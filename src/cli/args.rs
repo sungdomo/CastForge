@@ -977,6 +977,18 @@ pub struct DiffArgs {
     #[arg(long = "json", requires = "numeric")]
     pub json: bool,
 
+    /// Compare all intermediate SSA tensors in topological execution order (requires `--numeric`)
+    #[arg(long = "all-tensors", requires = "numeric")]
+    pub all_tensors: bool,
+
+    /// Stop comparing intermediate tensors on the first mismatch (requires `--numeric` and
+    /// `--all-tensors`)
+    #[arg(
+        long = "stop-on-first-mismatch",
+        requires_all = ["numeric", "all_tensors"]
+    )]
+    pub stop_on_first_mismatch: bool,
+
     /// Optional output file path (defaults to stdout)
     #[arg(short = 'o', long = "output")]
     pub output: Option<PathBuf>,

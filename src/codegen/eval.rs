@@ -12,7 +12,7 @@ use crate::stablehlo::StableHloOp;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 const MAX_EVAL_CALL_DEPTH: usize = 64;
 const MAX_WHILE_ITERS: usize = 1024;
@@ -474,6 +474,286 @@ pub fn compare_output_tensors_with_metrics(
     })
 }
 
+/// Snapshot of an evaluated intermediate SSA tensor captured during interpreter execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntermediateTensorSnapshot {
+    /// Formatted SSA value name (e.g. `"%0"` or `"%h1"`).
+    pub ssa_name: String,
+    /// Producing operation name (e.g. `"stablehlo.add"`).
+    pub op_name: String,
+    /// Number of elements in the evaluated tensor (`values.len()`).
+    pub element_count: usize,
+    /// Evaluated `f32` tensor elements.
+    pub values: Vec<f32>,
+}
+
+/// Final outputs and ordered intermediate SSA tensor snapshots from function evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionTraceResult {
+    /// Final return tensors produced by the function.
+    pub outputs: Vec<Vec<f32>>,
+    /// Intermediate SSA tensor snapshots recorded in topological execution order.
+    pub intermediates: Vec<IntermediateTensorSnapshot>,
+}
+
+/// Strategy used to align an intermediate tensor pair between baseline and candidate modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TensorMatchKind {
+    /// Matched by identical SSA value name.
+    SsaName,
+    /// Matched by fallback topological operator position (matching op name and element count).
+    TopologicalOp,
+}
+
+impl std::fmt::Display for TensorMatchKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SsaName => f.write_str("ssa_name"),
+            Self::TopologicalOp => f.write_str("topological_op"),
+        }
+    }
+}
+
+/// Which module side an unmatched intermediate tensor belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TensorSide {
+    /// Present only in the baseline module.
+    Baseline,
+    /// Present only in the candidate module.
+    Candidate,
+}
+
+impl std::fmt::Display for TensorSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Baseline => f.write_str("baseline"),
+            Self::Candidate => f.write_str("candidate"),
+        }
+    }
+}
+
+/// Metadata for an intermediate tensor that could not be aligned across modules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnmatchedTensorInfo {
+    /// Module side containing this unmatched tensor (`baseline` or `candidate`).
+    pub side: TensorSide,
+    /// Zero-based topological execution index within that module.
+    pub order_index: usize,
+    /// Formatted SSA value name.
+    pub ssa_name: String,
+    /// Producing operator name.
+    pub op_name: String,
+    /// Number of elements in the tensor.
+    pub element_count: usize,
+}
+
+/// Per-tensor numerical comparison result for an aligned intermediate SSA tensor pair.
+#[derive(Debug, Clone)]
+pub struct IntermediateTensorDiff {
+    /// Zero-based topological execution index in the baseline module.
+    pub baseline_index: usize,
+    /// Zero-based topological execution index in the candidate module.
+    pub candidate_index: usize,
+    /// Baseline SSA value name.
+    pub ssa_name: String,
+    /// Candidate SSA value name (may differ from `ssa_name` under topological fallback).
+    pub candidate_ssa_name: String,
+    /// Baseline producing operator name.
+    pub op_name: String,
+    /// Candidate producing operator name (may differ when an operator is rewritten or fused).
+    pub candidate_op_name: String,
+    /// Alignment strategy used to pair this tensor.
+    pub match_kind: TensorMatchKind,
+    /// Number of elements compared.
+    pub element_count: usize,
+    /// Full numerical diff metrics (`max_abs_diff`, `max_rel_diff`, `rmse`,
+    /// `cosine_similarity`, `worst_mismatch`, and pass/fail status).
+    pub report: NumericDiffReport,
+}
+
+impl IntermediateTensorDiff {
+    /// Formats an actionable failure diagnostic identifying this tensor's SSA name,
+    /// producing operator, element index, and metric or non-finite failure reason.
+    pub fn format_failure(&self) -> String {
+        let ssa_label = if self.ssa_name == self.candidate_ssa_name {
+            self.ssa_name.clone()
+        } else {
+            format!("{} (candidate {})", self.ssa_name, self.candidate_ssa_name)
+        };
+        let op_label = if self.op_name == self.candidate_op_name {
+            self.op_name.clone()
+        } else {
+            format!("{} -> {}", self.op_name, self.candidate_op_name)
+        };
+        if let Some(m) = self.report.verification.worst_mismatch
+            && let Some(kind) = m.non_finite_kind
+        {
+            return format!(
+                "Intermediate tensor {ssa_label} (op `{op_label}`) failed: \
+                 non-finite {kind} at element[{}] (expected={}, actual={})",
+                m.element_index, m.expected, m.actual
+            );
+        }
+        format!(
+            "Intermediate tensor {ssa_label} (op `{op_label}`) failed: {}",
+            self.report.format_failure()
+        )
+    }
+}
+
+/// Summary of intermediate SSA tensor alignment and comparison across two evaluated functions.
+#[derive(Debug, Clone)]
+pub struct IntermediateDiffSummary {
+    /// Per-tensor comparison results in baseline topological execution order.
+    pub tensors: Vec<IntermediateTensorDiff>,
+    /// First failing intermediate tensor in topological execution order, if any.
+    pub first_mismatch: Option<IntermediateTensorDiff>,
+    /// Intermediate tensors that could not be aligned (e.g. from fused or eliminated ops).
+    pub unmatched_tensors: Vec<UnmatchedTensorInfo>,
+    /// Whether comparison halted early due to `stop_on_first_mismatch`.
+    pub stopped_early: bool,
+    /// Whether all compared intermediate tensors passed tolerance and metric checks.
+    pub passed: bool,
+}
+
+/// Aligns and compares intermediate SSA tensor snapshots from baseline and candidate evaluations.
+///
+/// Alignment matches identical SSA names (with matching element counts) first, then falls back
+/// to monotonic topological operator position matching (`op_name` and `element_count`) for
+/// cross-format comparisons where SSA names differ. Any remaining tensors from either side are
+/// recorded in [`IntermediateDiffSummary::unmatched_tensors`].
+pub fn compare_intermediate_tensors(
+    baseline: &[IntermediateTensorSnapshot],
+    candidate: &[IntermediateTensorSnapshot],
+    atol: f32,
+    rtol: f32,
+    min_cosine: Option<f64>,
+    max_rmse: Option<f64>,
+    stop_on_first_mismatch: bool,
+) -> Result<IntermediateDiffSummary> {
+    // Validate tolerance and metric thresholds upfront even if no tensors match.
+    let _ = compare_output_tensors_with_metrics(&[], &[], atol, rtol, min_cosine, max_rmse)?;
+
+    let mut base_used = vec![false; baseline.len()];
+    let mut cand_used = vec![false; candidate.len()];
+    let mut matched_pairs: Vec<(usize, usize, TensorMatchKind)> = Vec::new();
+
+    // Pass 1: exact SSA name match (with matching element count).
+    let mut cand_by_name: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (j, snap) in candidate.iter().enumerate() {
+        cand_by_name
+            .entry(snap.ssa_name.as_str())
+            .or_default()
+            .push_back(j);
+    }
+    for (i, base_snap) in baseline.iter().enumerate() {
+        if let Some(queue) = cand_by_name.get_mut(base_snap.ssa_name.as_str())
+            && let Some(pos) = queue.iter().position(|&j| {
+                !cand_used[j] && candidate[j].element_count == base_snap.element_count
+            })
+            && let Some(j) = queue.remove(pos)
+        {
+            base_used[i] = true;
+            cand_used[j] = true;
+            matched_pairs.push((i, j, TensorMatchKind::SsaName));
+        }
+    }
+
+    // Pass 2: fallback topological operator position match (op_name + element_count).
+    let mut cand_cursor = 0usize;
+    for (i, base_snap) in baseline.iter().enumerate() {
+        if base_used[i] {
+            continue;
+        }
+        let found = (cand_cursor..candidate.len()).find(|&j| {
+            !cand_used[j]
+                && candidate[j].op_name == base_snap.op_name
+                && candidate[j].element_count == base_snap.element_count
+        });
+        if let Some(j) = found {
+            base_used[i] = true;
+            cand_used[j] = true;
+            cand_cursor = j + 1;
+            matched_pairs.push((i, j, TensorMatchKind::TopologicalOp));
+        }
+    }
+
+    // Preserve baseline topological execution order.
+    matched_pairs.sort_by_key(|&(base_idx, _, _)| base_idx);
+
+    let mut unmatched_tensors = Vec::new();
+    for (i, snap) in baseline.iter().enumerate() {
+        if !base_used[i] {
+            unmatched_tensors.push(UnmatchedTensorInfo {
+                side: TensorSide::Baseline,
+                order_index: i,
+                ssa_name: snap.ssa_name.clone(),
+                op_name: snap.op_name.clone(),
+                element_count: snap.element_count,
+            });
+        }
+    }
+    for (j, snap) in candidate.iter().enumerate() {
+        if !cand_used[j] {
+            unmatched_tensors.push(UnmatchedTensorInfo {
+                side: TensorSide::Candidate,
+                order_index: j,
+                ssa_name: snap.ssa_name.clone(),
+                op_name: snap.op_name.clone(),
+                element_count: snap.element_count,
+            });
+        }
+    }
+
+    let mut tensors = Vec::with_capacity(matched_pairs.len());
+    let mut first_mismatch: Option<IntermediateTensorDiff> = None;
+    let mut stopped_early = false;
+
+    for (pair_idx, &(base_idx, cand_idx, match_kind)) in matched_pairs.iter().enumerate() {
+        let base_snap = &baseline[base_idx];
+        let cand_snap = &candidate[cand_idx];
+        let report = compare_output_tensors_with_metrics(
+            std::slice::from_ref(&base_snap.values),
+            std::slice::from_ref(&cand_snap.values),
+            atol,
+            rtol,
+            min_cosine,
+            max_rmse,
+        )?;
+        let diff = IntermediateTensorDiff {
+            baseline_index: base_idx,
+            candidate_index: cand_idx,
+            ssa_name: base_snap.ssa_name.clone(),
+            candidate_ssa_name: cand_snap.ssa_name.clone(),
+            op_name: base_snap.op_name.clone(),
+            candidate_op_name: cand_snap.op_name.clone(),
+            match_kind,
+            element_count: base_snap.element_count,
+            report,
+        };
+        let failed = !diff.report.passed;
+        if failed && first_mismatch.is_none() {
+            first_mismatch = Some(diff.clone());
+        }
+        tensors.push(diff);
+        if failed && stop_on_first_mismatch {
+            stopped_early = pair_idx + 1 < matched_pairs.len();
+            break;
+        }
+    }
+
+    let passed = first_mismatch.is_none();
+    Ok(IntermediateDiffSummary {
+        tensors,
+        first_mismatch,
+        unmatched_tensors,
+        stopped_early,
+        passed,
+    })
+}
+
 /// Numerical verification result for a single step in [`bisect_module_snapshots`].
 #[derive(Debug, Clone)]
 pub struct BisectStep {
@@ -556,7 +836,23 @@ pub fn evaluate_function(
     fn_op_id: OpId,
     inputs: &[Vec<f32>],
 ) -> Result<Vec<Vec<f32>>> {
-    evaluate_function_inner(module, fn_op_id, inputs, 0, None)
+    evaluate_function_inner(module, fn_op_id, inputs, 0, None, None)
+}
+
+/// Evaluates a specific `func.func` operation in `module`, recording ordered intermediate SSA
+/// tensor snapshots alongside the final return outputs.
+pub fn evaluate_function_with_trace(
+    module: &Module,
+    fn_op_id: OpId,
+    inputs: &[Vec<f32>],
+) -> Result<FunctionTraceResult> {
+    let mut intermediates = Vec::new();
+    let outputs =
+        evaluate_function_inner(module, fn_op_id, inputs, 0, None, Some(&mut intermediates))?;
+    Ok(FunctionTraceResult {
+        outputs,
+        intermediates,
+    })
 }
 
 /// Evaluates a specific `func.func` operation in `module`, recording per-operator wall-clock
@@ -567,7 +863,7 @@ pub fn evaluate_function_profiled(
     inputs: &[Vec<f32>],
     profiler: &mut crate::codegen::OpProfiler,
 ) -> Result<Vec<Vec<f32>>> {
-    evaluate_function_inner(module, fn_op_id, inputs, 0, Some(profiler))
+    evaluate_function_inner(module, fn_op_id, inputs, 0, Some(profiler), None)
 }
 
 fn evaluate_function_inner(
@@ -576,6 +872,7 @@ fn evaluate_function_inner(
     inputs: &[Vec<f32>],
     depth: usize,
     profiler: Option<&mut crate::codegen::OpProfiler>,
+    trace: Option<&mut Vec<IntermediateTensorSnapshot>>,
 ) -> Result<Vec<Vec<f32>>> {
     let fn_op = &module.ops[fn_op_id];
     let reg_id = fn_op.regions[0];
@@ -593,7 +890,7 @@ fn evaluate_function_inner(
     let mut env: HashMap<ValueId, Vec<f32>> = HashMap::new();
     let mut q_env: HashMap<ValueId, Vec<i8>> = HashMap::new();
     evaluate_region(
-        module, reg_id, inputs, &mut env, &mut q_env, depth, profiler,
+        module, reg_id, inputs, &mut env, &mut q_env, depth, profiler, trace,
     )
 }
 
@@ -604,6 +901,26 @@ fn format_value_name(module: &Module, vid: ValueId) -> String {
         .map_or_else(|| format!("{vid:?}"), |name| format!("%{name}"))
 }
 
+fn record_trace_snapshot(
+    trace: &mut Option<&mut Vec<IntermediateTensorSnapshot>>,
+    module: &Module,
+    op: &Operation,
+    res_id: ValueId,
+    env: &HashMap<ValueId, Vec<f32>>,
+) {
+    if let Some(snapshots) = trace.as_deref_mut()
+        && let Some(values) = env.get(&res_id)
+    {
+        snapshots.push(IntermediateTensorSnapshot {
+            ssa_name: format_value_name(module, res_id),
+            op_name: op.name.to_string(),
+            element_count: values.len(),
+            values: values.clone(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn evaluate_region(
     module: &Module,
     reg_id: crate::ir::RegionId,
@@ -612,6 +929,7 @@ fn evaluate_region(
     q_env: &mut HashMap<ValueId, Vec<i8>>,
     depth: usize,
     mut profiler: Option<&mut crate::codegen::OpProfiler>,
+    mut trace: Option<&mut Vec<IntermediateTensorSnapshot>>,
 ) -> Result<Vec<Vec<f32>>> {
     let blk_id = module.regions[reg_id].blocks[0];
     let block = &module.blocks[blk_id];
@@ -662,6 +980,7 @@ fn evaluate_region(
                     q_env,
                     depth,
                     profiler.as_deref_mut(),
+                    None,
                 )?;
                 let keep_going = cond_out
                     .first()
@@ -679,6 +998,7 @@ fn evaluate_region(
                     q_env,
                     depth,
                     profiler.as_deref_mut(),
+                    None,
                 )?;
             }
             if !terminated {
@@ -686,6 +1006,7 @@ fn evaluate_region(
             }
             for (&res_id, vec_val) in op.results.iter().zip(state) {
                 env.insert(res_id, vec_val);
+                record_trace_snapshot(&mut trace, module, op, res_id, env);
             }
             continue;
         }
@@ -708,9 +1029,11 @@ fn evaluate_region(
                 q_env,
                 depth,
                 profiler.as_deref_mut(),
+                None,
             )?;
             for (&res_id, vec_val) in op.results.iter().zip(branch_outs) {
                 env.insert(res_id, vec_val);
+                record_trace_snapshot(&mut trace, module, op, res_id, env);
             }
             continue;
         }
@@ -745,9 +1068,11 @@ fn evaluate_region(
                     &call_args,
                     depth + 1,
                     profiler.as_deref_mut(),
+                    None,
                 )?;
                 for (&res_id, out_vec) in op.results.iter().zip(call_outs) {
                     env.insert(res_id, out_vec);
+                    record_trace_snapshot(&mut trace, module, op, res_id, env);
                 }
                 continue;
             }
@@ -817,6 +1142,7 @@ fn evaluate_region(
                 };
                 env.insert(res_val, vals);
             }
+            record_trace_snapshot(&mut trace, module, op, res_val, env);
             continue;
         }
 
@@ -838,6 +1164,7 @@ fn evaluate_region(
                 .map(|q| (q as i32 - zp as i32) as f32 * scale)
                 .collect();
             env.insert(res_val, deq);
+            record_trace_snapshot(&mut trace, module, op, res_val, env);
             if let (Some(prof), Some(start)) = (profiler.as_deref_mut(), t0) {
                 prof.record(module, op_id, start, start.elapsed().as_secs_f64() * 1e9);
             }
@@ -851,6 +1178,7 @@ fn evaluate_region(
         } else {
             eval_stablehlo_op(module, op_id, res_val, res_len, env)?;
         }
+        record_trace_snapshot(&mut trace, module, op, res_val, env);
     }
 
     Ok(Vec::new())
@@ -3101,5 +3429,224 @@ module @chain_test {
         )
         .expect("eval chain");
         assert_eq!(chain_out[0], vec![11.0, 44.0, 99.0, 176.0]);
+    }
+
+    #[test]
+    fn test_evaluate_function_with_trace_order_and_exact_ssa_match() {
+        let mlir_a = r#"
+module @trace_a {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %c1 = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %h1 = stablehlo.add %x, %c1 : tensor<4xf32>
+    %c2 = stablehlo.constant dense<2.0> : tensor<4xf32>
+    %y = stablehlo.multiply %h1, %c2 : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+        let mlir_b = r#"
+module @trace_b {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %c1 = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %h1 = stablehlo.add %x, %c1 : tensor<4xf32>
+    %c2 = stablehlo.constant dense<2.5> : tensor<4xf32>
+    %y = stablehlo.multiply %h1, %c2 : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+        let mod_a = crate::ir::parse_mlir(mlir_a).expect("parse mod_a");
+        let mod_b = crate::ir::parse_mlir(mlir_b).expect("parse mod_b");
+        let fn_a = mod_a.functions()[0];
+        let fn_b = mod_b.functions()[0];
+        let inputs = vec![vec![1.0, 2.0, 3.0, 4.0]];
+
+        let trace_a = evaluate_function_with_trace(&mod_a, fn_a, &inputs).expect("trace a");
+        let trace_b = evaluate_function_with_trace(&mod_b, fn_b, &inputs).expect("trace b");
+
+        assert_eq!(trace_a.intermediates.len(), 4);
+        assert_eq!(trace_a.intermediates[0].ssa_name, "%c1");
+        assert_eq!(trace_a.intermediates[0].op_name, "stablehlo.constant");
+        assert_eq!(trace_a.intermediates[0].element_count, 4);
+        assert_eq!(trace_a.intermediates[1].ssa_name, "%h1");
+        assert_eq!(trace_a.intermediates[1].op_name, "stablehlo.add");
+        assert_eq!(trace_a.intermediates[1].values, vec![2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(trace_a.intermediates[2].ssa_name, "%c2");
+        assert_eq!(trace_a.intermediates[3].ssa_name, "%y");
+        assert_eq!(trace_a.intermediates[3].op_name, "stablehlo.multiply");
+
+        // Full comparison without stop_on_first_mismatch visits all 4 tensors.
+        let full = compare_intermediate_tensors(
+            &trace_a.intermediates,
+            &trace_b.intermediates,
+            1e-4,
+            0.0,
+            None,
+            None,
+            false,
+        )
+        .expect("compare full");
+        assert!(!full.passed);
+        assert!(!full.stopped_early);
+        assert_eq!(full.tensors.len(), 4);
+        assert!(full.unmatched_tensors.is_empty());
+        assert!(full.tensors[0].report.passed);
+        assert!(full.tensors[1].report.passed);
+        assert!(!full.tensors[2].report.passed);
+        assert!(!full.tensors[3].report.passed);
+        assert_eq!(full.tensors[2].match_kind, TensorMatchKind::SsaName);
+        let first = full.first_mismatch.as_ref().expect("first mismatch");
+        assert_eq!(first.ssa_name, "%c2");
+        assert_eq!(first.op_name, "stablehlo.constant");
+
+        // With stop_on_first_mismatch, stops at %c2 (index 2) and skips %y (index 3).
+        let stopped = compare_intermediate_tensors(
+            &trace_a.intermediates,
+            &trace_b.intermediates,
+            1e-4,
+            0.0,
+            None,
+            None,
+            true,
+        )
+        .expect("compare stopped");
+        assert!(!stopped.passed);
+        assert!(stopped.stopped_early);
+        assert_eq!(stopped.tensors.len(), 3);
+        let stop_first = stopped.first_mismatch.as_ref().expect("stop first");
+        assert_eq!(stop_first.ssa_name, "%c2");
+        assert_eq!(stop_first.op_name, "stablehlo.constant");
+    }
+
+    #[test]
+    fn test_compare_intermediate_tensors_topological_fallback_and_unmatched() {
+        let baseline = vec![
+            IntermediateTensorSnapshot {
+                ssa_name: "%h1".to_string(),
+                op_name: "stablehlo.add".to_string(),
+                element_count: 4,
+                values: vec![1.0, 2.0, 3.0, 4.0],
+            },
+            IntermediateTensorSnapshot {
+                ssa_name: "%unfused_tmp".to_string(),
+                op_name: "stablehlo.rsqrt".to_string(),
+                element_count: 4,
+                values: vec![1.0, 0.5, 0.25, 0.125],
+            },
+            IntermediateTensorSnapshot {
+                ssa_name: "%y".to_string(),
+                op_name: "stablehlo.multiply".to_string(),
+                element_count: 4,
+                values: vec![2.0, 4.0, 6.0, 8.0],
+            },
+        ];
+        let candidate = vec![
+            IntermediateTensorSnapshot {
+                ssa_name: "%v0".to_string(),
+                op_name: "stablehlo.add".to_string(),
+                element_count: 4,
+                values: vec![1.0, 2.0, 3.0, 4.0],
+            },
+            IntermediateTensorSnapshot {
+                ssa_name: "%v1".to_string(),
+                op_name: "castforge.fused_rmsnorm".to_string(),
+                element_count: 4,
+                values: vec![0.5, 0.5, 0.5, 0.5],
+            },
+            IntermediateTensorSnapshot {
+                ssa_name: "%v2".to_string(),
+                op_name: "stablehlo.multiply".to_string(),
+                element_count: 4,
+                values: vec![2.0, 4.0, 6.0, 9.0],
+            },
+        ];
+
+        let summary = compare_intermediate_tensors(
+            &baseline,
+            &candidate,
+            1e-4,
+            0.0,
+            Some(0.99),
+            Some(0.1),
+            false,
+        )
+        .expect("fallback compare");
+        assert!(!summary.passed);
+        assert_eq!(summary.tensors.len(), 2);
+        assert_eq!(summary.tensors[0].ssa_name, "%h1");
+        assert_eq!(summary.tensors[0].candidate_ssa_name, "%v0");
+        assert_eq!(
+            summary.tensors[0].match_kind,
+            TensorMatchKind::TopologicalOp
+        );
+        assert!(summary.tensors[0].report.passed);
+        assert_eq!(summary.tensors[1].ssa_name, "%y");
+        assert_eq!(summary.tensors[1].candidate_ssa_name, "%v2");
+        assert_eq!(
+            summary.tensors[1].match_kind,
+            TensorMatchKind::TopologicalOp
+        );
+        assert!(!summary.tensors[1].report.passed);
+
+        assert_eq!(summary.unmatched_tensors.len(), 2);
+        assert_eq!(summary.unmatched_tensors[0].side, TensorSide::Baseline);
+        assert_eq!(summary.unmatched_tensors[0].ssa_name, "%unfused_tmp");
+        assert_eq!(summary.unmatched_tensors[1].side, TensorSide::Candidate);
+        assert_eq!(summary.unmatched_tensors[1].ssa_name, "%v1");
+        assert_eq!(
+            summary.unmatched_tensors[1].op_name,
+            "castforge.fused_rmsnorm"
+        );
+    }
+
+    #[test]
+    fn test_compare_intermediate_tensors_non_finite_fails_with_op_and_index() {
+        let baseline = vec![IntermediateTensorSnapshot {
+            ssa_name: "%z".to_string(),
+            op_name: "stablehlo.divide".to_string(),
+            element_count: 3,
+            values: vec![1.0, 2.0, 3.0],
+        }];
+        let candidate_nan = vec![IntermediateTensorSnapshot {
+            ssa_name: "%z".to_string(),
+            op_name: "stablehlo.divide".to_string(),
+            element_count: 3,
+            values: vec![1.0, f32::NAN, 3.0],
+        }];
+        let rep =
+            compare_intermediate_tensors(&baseline, &candidate_nan, 1e6, 1e6, None, None, false)
+                .expect("nan compare");
+        assert!(!rep.passed);
+        let first = rep.first_mismatch.as_ref().expect("nan mismatch");
+        let wm = first
+            .report
+            .verification
+            .worst_mismatch
+            .expect("worst mismatch");
+        assert_eq!(wm.element_index, 1);
+        assert_eq!(wm.non_finite_kind, Some(NonFiniteKind::Nan));
+        let msg = first.format_failure();
+        assert!(msg.contains("%z") && msg.contains("stablehlo.divide") && msg.contains("1"));
+        assert!(msg.contains("NaN"));
+
+        let candidate_inf = vec![IntermediateTensorSnapshot {
+            ssa_name: "%z".to_string(),
+            op_name: "stablehlo.divide".to_string(),
+            element_count: 3,
+            values: vec![1.0, 2.0, f32::INFINITY],
+        }];
+        let rep_inf =
+            compare_intermediate_tensors(&baseline, &candidate_inf, 1e6, 1e6, None, None, false)
+                .expect("inf compare");
+        assert!(!rep_inf.passed);
+        let first_inf = rep_inf.first_mismatch.as_ref().expect("inf mismatch");
+        let wm_inf = first_inf
+            .report
+            .verification
+            .worst_mismatch
+            .expect("worst mismatch inf");
+        assert_eq!(wm_inf.element_index, 2);
+        assert_eq!(wm_inf.non_finite_kind, Some(NonFiniteKind::Inf));
+        assert!(first_inf.format_failure().contains("Inf"));
     }
 }
