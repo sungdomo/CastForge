@@ -6,9 +6,9 @@
 //! `u8..u64`, and `bool`).
 
 use crate::codegen::{
-    DEFAULT_DENSE_CONST_FAST_THRESHOLD, STACK_ARENA_MAX_ELEMS, format_c_f32, format_rust_f32,
-    format_wgsl_f32, sanitize_comment, write_c_f32, write_c_f32_hex_array, write_rust_f32,
-    write_rust_f32_bits_array, write_wgsl_f32, write_wgsl_f32_hex_array,
+    DEFAULT_DENSE_CONST_FAST_THRESHOLD, STACK_ARENA_MAX_ELEMS, sanitize_comment, write_c_f32,
+    write_c_f32_hex_array, write_rust_f32, write_rust_f32_bits_array, write_wgsl_f32,
+    write_wgsl_f32_hex_array,
 };
 use crate::ir::tensor_store::{f32_to_bf16_bits, f32_to_f16_bits};
 use crate::ir::{
@@ -441,6 +441,17 @@ pub(crate) fn emit_round_ties_even_helpers(
     Ok(())
 }
 
+const INDENT_SPACES: &str = "                                                                ";
+
+fn write_indent(out: &mut String, indent: usize) {
+    let mut remaining = indent.saturating_mul(4);
+    while remaining > 0 {
+        let chunk = remaining.min(INDENT_SPACES.len());
+        out.push_str(&INDENT_SPACES[..chunk]);
+        remaining -= chunk;
+    }
+}
+
 fn write_f32_lit(out: &mut String, v: f32, dialect: LoopDialect) -> Result<()> {
     match dialect {
         LoopDialect::Rust => write_rust_f32(out, v)?,
@@ -448,14 +459,6 @@ fn write_f32_lit(out: &mut String, v: f32, dialect: LoopDialect) -> Result<()> {
         _ => write_c_f32(out, v)?,
     }
     Ok(())
-}
-
-fn format_f32_lit(v: f32, dialect: LoopDialect) -> String {
-    match dialect {
-        LoopDialect::Rust => format_rust_f32(v),
-        LoopDialect::Wgsl => format_wgsl_f32(v),
-        _ => format_c_f32(v),
-    }
 }
 
 fn write_f64_lit(out: &mut String, v: f64, dialect: LoopDialect) -> Result<()> {
@@ -496,12 +499,6 @@ fn write_f64_lit(out: &mut String, v: f64, dialect: LoopDialect) -> Result<()> {
         out.push_str("_f64");
     }
     Ok(())
-}
-
-fn format_f64_lit(v: f64, dialect: LoopDialect) -> String {
-    let mut out = String::with_capacity(24);
-    let _ = write_f64_lit(&mut out, v, dialect);
-    out
 }
 
 fn write_int_lit(out: &mut String, v: i64, dt: LoopDType, dialect: LoopDialect) -> Result<()> {
@@ -558,12 +555,6 @@ fn write_int_lit(out: &mut String, v: i64, dt: LoopDType, dialect: LoopDialect) 
     Ok(())
 }
 
-fn format_int_lit(v: i64, dt: LoopDType, dialect: LoopDialect) -> String {
-    let mut out = String::with_capacity(24);
-    let _ = write_int_lit(&mut out, v, dt, dialect);
-    out
-}
-
 fn index_needs_signed(expr: &IndexExpr) -> bool {
     match expr {
         IndexExpr::Const(v) => *v < 0,
@@ -576,80 +567,128 @@ fn index_needs_signed(expr: &IndexExpr) -> bool {
     }
 }
 
-fn format_wgsl_buf_access(
+fn write_wgsl_buf_access(
+    out: &mut String,
     buf: &str,
-    idx: &str,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
+    write_idx: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
     if let Some((arena_name, map)) = arena_offsets
         && let Some(&off) = map.get(buf)
     {
         if off == 0 {
-            format!("{arena_name}[{idx}]")
+            out.push_str(arena_name);
+            out.push('[');
+            write_idx(out)?;
+            out.push(']');
         } else {
-            format!("{arena_name}[{off}u + ({idx})]")
+            write!(out, "{arena_name}[{off}u + (")?;
+            write_idx(out)?;
+            out.push_str(")]");
         }
     } else {
-        format!("{buf}[{idx}]")
+        out.push_str(buf);
+        out.push('[');
+        write_idx(out)?;
+        out.push(']');
     }
+    Ok(())
 }
 
-fn render_signed_index_typed(
+fn write_signed_index_typed(
+    out: &mut String,
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
+) -> Result<()> {
     match expr {
         IndexExpr::Const(v) => match dialect {
-            LoopDialect::Rust => format!("{v}_isize"),
-            LoopDialect::Wgsl => format!("i32({v})"),
-            _ => format!("{v}"),
+            LoopDialect::Rust => write!(out, "{v}_isize")?,
+            LoopDialect::Wgsl => write!(out, "i32({v})")?,
+            _ => write!(out, "{v}")?,
         },
         IndexExpr::Var(v) => match dialect {
-            LoopDialect::Rust => format!("({v} as isize)"),
-            LoopDialect::Wgsl => format!("i32({v})"),
-            _ => format!("((int){v})"),
+            LoopDialect::Rust => write!(out, "({v} as isize)")?,
+            LoopDialect::Wgsl => write!(out, "i32({v})")?,
+            _ => write!(out, "((int){v})")?,
         },
         IndexExpr::LoadToInt { buf, index } => {
-            let idx = render_index_expr_typed(index, dialect, buf_dtypes, arena_offsets);
             let src_dt = buf_dtypes.get(buf).copied().unwrap_or(LoopDType::F32);
             match (src_dt, dialect) {
-                (LoopDType::F16, LoopDialect::Msl) => format!("((int)(float){buf}[{idx}])"),
+                (LoopDType::F16, LoopDialect::Msl) => {
+                    write!(out, "((int)(float){buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("])");
+                }
                 (LoopDType::F16, LoopDialect::Rust) => {
-                    format!("(cf_f16_to_f32({buf}[{idx}]) as isize)")
+                    write!(out, "(cf_f16_to_f32({buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("]) as isize)");
                 }
                 (
                     LoopDType::F16,
                     LoopDialect::C99 | LoopDialect::Cuda | LoopDialect::Hip | LoopDialect::OpenCl,
                 ) => {
-                    format!("((int)cf_f16_to_f32({buf}[{idx}]))")
+                    write!(out, "((int)cf_f16_to_f32({buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("]))");
                 }
                 (LoopDType::BF16, LoopDialect::Rust) => {
-                    format!("(cf_bf16_to_f32({buf}[{idx}]) as isize)")
+                    write!(out, "(cf_bf16_to_f32({buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("]) as isize)");
                 }
                 (LoopDType::BF16, _) if !matches!(dialect, LoopDialect::Wgsl) => {
-                    format!("((int)cf_bf16_to_f32({buf}[{idx}]))")
+                    write!(out, "((int)cf_bf16_to_f32({buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("]))");
                 }
                 (LoopDType::Bool, LoopDialect::Rust) => {
-                    format!("(if {buf}[{idx}] {{ 1_isize }} else {{ 0_isize }})")
+                    write!(out, "(if {buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("] { 1_isize } else { 0_isize })");
                 }
-                (_, LoopDialect::Rust) => format!("({buf}[{idx}] as isize)"),
+                (_, LoopDialect::Rust) => {
+                    write!(out, "({buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("] as isize)");
+                }
                 (_, LoopDialect::Wgsl) => {
-                    let access = format_wgsl_buf_access(buf, &idx, arena_offsets);
-                    format!("i32({access})")
+                    out.push_str("i32(");
+                    write_wgsl_buf_access(out, buf, arena_offsets, |o| {
+                        write_index_expr_typed(o, index, dialect, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push(')');
                 }
-                _ => format!("((int){buf}[{idx}])"),
+                _ => {
+                    write!(out, "((int){buf}[")?;
+                    write_index_expr_typed(out, index, dialect, buf_dtypes, arena_offsets)?;
+                    out.push_str("])");
+                }
             }
         }
-        IndexExpr::Clamp { val, lo, hi } => {
-            let v = render_signed_index_typed(val, dialect, buf_dtypes, arena_offsets);
-            match dialect {
-                LoopDialect::Rust => format!("({v}).clamp({lo}, {hi})"),
-                LoopDialect::Wgsl => format!("clamp({v}, i32({lo}), i32({hi}))"),
-                _ => format!("(({v}) < {lo} ? {lo} : (({v}) > {hi} ? {hi} : ({v})))"),
+        IndexExpr::Clamp { val, lo, hi } => match dialect {
+            LoopDialect::Rust => {
+                out.push('(');
+                write_signed_index_typed(out, val, dialect, buf_dtypes, arena_offsets)?;
+                write!(out, ").clamp({lo}, {hi})")?;
             }
-        }
+            LoopDialect::Wgsl => {
+                out.push_str("clamp(");
+                write_signed_index_typed(out, val, dialect, buf_dtypes, arena_offsets)?;
+                write!(out, ", i32({lo}), i32({hi}))")?;
+            }
+            _ => {
+                out.push_str("((");
+                write_signed_index_typed(out, val, dialect, buf_dtypes, arena_offsets)?;
+                write!(out, ") < {lo} ? {lo} : ((")?;
+                write_signed_index_typed(out, val, dialect, buf_dtypes, arena_offsets)?;
+                write!(out, ") > {hi} ? {hi} : (")?;
+                write_signed_index_typed(out, val, dialect, buf_dtypes, arena_offsets)?;
+                out.push_str(")))");
+            }
+        },
         IndexExpr::Add(a, b)
         | IndexExpr::Sub(a, b)
         | IndexExpr::Mul(a, b)
@@ -663,33 +702,45 @@ fn render_signed_index_typed(
                 IndexExpr::Rem(..) => "%",
                 _ => "",
             };
-            let la = render_signed_index_typed(a, dialect, buf_dtypes, arena_offsets);
-            let rb = render_signed_index_typed(b, dialect, buf_dtypes, arena_offsets);
-            format!("({la} {sym} {rb})")
+            out.push('(');
+            write_signed_index_typed(out, a, dialect, buf_dtypes, arena_offsets)?;
+            write!(out, " {sym} ")?;
+            write_signed_index_typed(out, b, dialect, buf_dtypes, arena_offsets)?;
+            out.push(')');
         }
     }
+    Ok(())
 }
 
-fn render_unsigned_index_typed(
+fn write_unsigned_index_typed(
+    out: &mut String,
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
+) -> Result<()> {
     match expr {
         IndexExpr::Const(v) => match dialect {
-            LoopDialect::Wgsl => format!("{v}u"),
-            _ => format!("{v}"),
+            LoopDialect::Wgsl => write!(out, "{v}u")?,
+            _ => write!(out, "{v}")?,
         },
-        IndexExpr::Var(v) => v.clone(),
-        IndexExpr::LoadToInt { .. } | IndexExpr::Sub(..) | IndexExpr::Clamp { .. } => {
-            let signed = render_signed_index_typed(expr, dialect, buf_dtypes, arena_offsets);
-            match dialect {
-                LoopDialect::Rust => format!("({signed} as usize)"),
-                LoopDialect::Wgsl => format!("u32({signed})"),
-                _ => signed,
+        IndexExpr::Var(v) => out.push_str(v),
+        IndexExpr::LoadToInt { .. } | IndexExpr::Sub(..) | IndexExpr::Clamp { .. } => match dialect
+        {
+            LoopDialect::Rust => {
+                out.push('(');
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                out.push_str(" as usize)");
             }
-        }
+            LoopDialect::Wgsl => {
+                out.push_str("u32(");
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                out.push(')');
+            }
+            _ => {
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+            }
+        },
         IndexExpr::Add(a, b)
         | IndexExpr::Mul(a, b)
         | IndexExpr::Div(a, b)
@@ -701,30 +752,45 @@ fn render_unsigned_index_typed(
                 IndexExpr::Rem(..) => "%",
                 _ => "",
             };
-            let la = render_unsigned_index_typed(a, dialect, buf_dtypes, arena_offsets);
-            let rb = render_unsigned_index_typed(b, dialect, buf_dtypes, arena_offsets);
-            format!("({la} {sym} {rb})")
+            out.push('(');
+            write_unsigned_index_typed(out, a, dialect, buf_dtypes, arena_offsets)?;
+            write!(out, " {sym} ")?;
+            write_unsigned_index_typed(out, b, dialect, buf_dtypes, arena_offsets)?;
+            out.push(')');
         }
     }
+    Ok(())
 }
 
-fn render_index_expr_typed(
+fn write_index_expr_typed(
+    out: &mut String,
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
-    let raw = if index_needs_signed(expr) {
-        let signed = render_signed_index_typed(expr, dialect, buf_dtypes, arena_offsets);
+) -> Result<()> {
+    let start = out.len();
+    if index_needs_signed(expr) {
         match dialect {
-            LoopDialect::Rust => format!("({signed} as usize)"),
-            LoopDialect::Wgsl => format!("u32({signed})"),
-            _ => signed,
+            LoopDialect::Rust => {
+                out.push('(');
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                out.push_str(" as usize)");
+            }
+            LoopDialect::Wgsl => {
+                out.push_str("u32(");
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                out.push(')');
+            }
+            _ => {
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+            }
         }
     } else {
-        render_unsigned_index_typed(expr, dialect, buf_dtypes, arena_offsets)
-    };
-    unwrap_outer_parens(&raw).to_string()
+        write_unsigned_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+    }
+    strip_outer_parens_from(out, start);
+    Ok(())
 }
 
 fn expr_supports_int(expr: &LoopExpr, buf_dtypes: &IndexMap<String, LoopDType>, top: bool) -> bool {
@@ -799,11 +865,13 @@ fn choose_compute_mode(
     ComputeMode::F32
 }
 
-fn unwrap_outer_parens(mut s: &str) -> &str {
+fn strip_outer_parens_from(out: &mut String, start: usize) {
+    let mut s = &out[start..];
+    let mut trim = 0usize;
     loop {
         let bytes = s.as_bytes();
         if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
-            return s;
+            break;
         }
         let mut depth = 0usize;
         let mut outer_wraps_all = true;
@@ -822,617 +890,1481 @@ fn unwrap_outer_parens(mut s: &str) -> &str {
         }
         if outer_wraps_all && depth == 0 {
             s = &s[1..s.len() - 1];
+            trim += 1;
         } else {
-            return s;
+            break;
         }
+    }
+    if trim > 0 {
+        let new_end = out.len() - trim;
+        out.truncate(new_end);
+        out.drain(start..start + trim);
     }
 }
 
-fn paren_receiver(s: &str) -> String {
-    format!("({})", unwrap_outer_parens(s))
+fn write_paren_receiver(
+    out: &mut String,
+    write_inner: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
+    out.push('(');
+    let start = out.len();
+    write_inner(out)?;
+    strip_outer_parens_from(out, start);
+    out.push(')');
+    Ok(())
 }
 
-fn load_to_mode(raw: String, src_dt: LoopDType, dialect: LoopDialect, mode: ComputeMode) -> String {
+fn write_load_to_mode(
+    out: &mut String,
+    src_dt: LoopDType,
+    dialect: LoopDialect,
+    mode: ComputeMode,
+    write_raw: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
     match mode {
         ComputeMode::F32 => match src_dt {
-            LoopDType::F32 => raw,
+            LoopDType::F32 => write_raw(out),
             LoopDType::F16 => match dialect {
-                LoopDialect::Msl => format!("((float){raw})"),
-                LoopDialect::Wgsl => raw,
-                _ => format!("cf_f16_to_f32({raw})"),
+                LoopDialect::Msl => {
+                    out.push_str("((float)");
+                    write_raw(out)?;
+                    out.push(')');
+                    Ok(())
+                }
+                LoopDialect::Wgsl => write_raw(out),
+                _ => {
+                    out.push_str("cf_f16_to_f32(");
+                    write_raw(out)?;
+                    out.push(')');
+                    Ok(())
+                }
             },
             LoopDType::BF16 => match dialect {
-                LoopDialect::Wgsl => raw,
-                _ => format!("cf_bf16_to_f32({raw})"),
+                LoopDialect::Wgsl => write_raw(out),
+                _ => {
+                    out.push_str("cf_bf16_to_f32(");
+                    write_raw(out)?;
+                    out.push(')');
+                    Ok(())
+                }
             },
             LoopDType::Bool => match dialect {
-                LoopDialect::Rust => format!("(if {raw} {{ 1.0_f32 }} else {{ 0.0_f32 }})"),
-                LoopDialect::Wgsl => format!("f32({raw})"),
-                _ => format!("((float)({raw}))"),
+                LoopDialect::Rust => {
+                    out.push_str("(if ");
+                    write_raw(out)?;
+                    out.push_str(" { 1.0_f32 } else { 0.0_f32 })");
+                    Ok(())
+                }
+                LoopDialect::Wgsl => {
+                    out.push_str("f32(");
+                    write_raw(out)?;
+                    out.push(')');
+                    Ok(())
+                }
+                _ => {
+                    out.push_str("((float)(");
+                    write_raw(out)?;
+                    out.push_str("))");
+                    Ok(())
+                }
             },
             _ => match dialect {
-                LoopDialect::Rust => format!("({raw} as f32)"),
-                LoopDialect::Wgsl => format!("f32({raw})"),
-                _ => format!("((float)({raw}))"),
+                LoopDialect::Rust => {
+                    out.push('(');
+                    write_raw(out)?;
+                    out.push_str(" as f32)");
+                    Ok(())
+                }
+                LoopDialect::Wgsl => {
+                    out.push_str("f32(");
+                    write_raw(out)?;
+                    out.push(')');
+                    Ok(())
+                }
+                _ => {
+                    out.push_str("((float)(");
+                    write_raw(out)?;
+                    out.push_str("))");
+                    Ok(())
+                }
             },
         },
         ComputeMode::F64 => match src_dt {
-            LoopDType::F64 => raw,
+            LoopDType::F64 => write_raw(out),
             LoopDType::F16 => match dialect {
-                LoopDialect::Rust => format!("(cf_f16_to_f32({raw}) as f64)"),
-                _ => format!("((double)cf_f16_to_f32({raw}))"),
+                LoopDialect::Rust => {
+                    out.push_str("(cf_f16_to_f32(");
+                    write_raw(out)?;
+                    out.push_str(") as f64)");
+                    Ok(())
+                }
+                _ => {
+                    out.push_str("((double)cf_f16_to_f32(");
+                    write_raw(out)?;
+                    out.push_str("))");
+                    Ok(())
+                }
             },
             LoopDType::BF16 => match dialect {
-                LoopDialect::Rust => format!("(cf_bf16_to_f32({raw}) as f64)"),
-                _ => format!("((double)cf_bf16_to_f32({raw}))"),
+                LoopDialect::Rust => {
+                    out.push_str("(cf_bf16_to_f32(");
+                    write_raw(out)?;
+                    out.push_str(") as f64)");
+                    Ok(())
+                }
+                _ => {
+                    out.push_str("((double)cf_bf16_to_f32(");
+                    write_raw(out)?;
+                    out.push_str("))");
+                    Ok(())
+                }
             },
             LoopDType::Bool => match dialect {
-                LoopDialect::Rust => format!("(if {raw} {{ 1.0_f64 }} else {{ 0.0_f64 }})"),
-                _ => format!("((double)({raw}))"),
+                LoopDialect::Rust => {
+                    out.push_str("(if ");
+                    write_raw(out)?;
+                    out.push_str(" { 1.0_f64 } else { 0.0_f64 })");
+                    Ok(())
+                }
+                _ => {
+                    out.push_str("((double)(");
+                    write_raw(out)?;
+                    out.push_str("))");
+                    Ok(())
+                }
             },
             _ => match dialect {
-                LoopDialect::Rust => format!("({raw} as f64)"),
-                _ => format!("((double)({raw}))"),
+                LoopDialect::Rust => {
+                    out.push('(');
+                    write_raw(out)?;
+                    out.push_str(" as f64)");
+                    Ok(())
+                }
+                _ => {
+                    out.push_str("((double)(");
+                    write_raw(out)?;
+                    out.push_str("))");
+                    Ok(())
+                }
             },
         },
         ComputeMode::Int(int_dt) => {
             if src_dt == int_dt {
-                return raw;
+                return write_raw(out);
             }
-            let as_f32 = if src_dt == LoopDType::F16 {
-                match dialect {
-                    LoopDialect::Msl => format!("((float){raw})"),
-                    LoopDialect::Wgsl => raw,
-                    _ => format!("cf_f16_to_f32({raw})"),
+            let write_as_f32 = |out: &mut String| -> Result<()> {
+                if src_dt == LoopDType::F16 {
+                    match dialect {
+                        LoopDialect::Msl => {
+                            out.push_str("((float)");
+                            write_raw(out)?;
+                            out.push(')');
+                            Ok(())
+                        }
+                        LoopDialect::Wgsl => write_raw(out),
+                        _ => {
+                            out.push_str("cf_f16_to_f32(");
+                            write_raw(out)?;
+                            out.push(')');
+                            Ok(())
+                        }
+                    }
+                } else if src_dt == LoopDType::BF16 && !matches!(dialect, LoopDialect::Wgsl) {
+                    out.push_str("cf_bf16_to_f32(");
+                    write_raw(out)?;
+                    out.push(')');
+                    Ok(())
+                } else {
+                    write_raw(out)
                 }
-            } else if src_dt == LoopDType::BF16 && !matches!(dialect, LoopDialect::Wgsl) {
-                format!("cf_bf16_to_f32({raw})")
-            } else {
-                raw
             };
             let ty = target_type_name(int_dt, dialect);
             match dialect {
                 LoopDialect::Rust => {
                     if src_dt == LoopDType::Bool {
-                        format!("(if {as_f32} {{ 1_{ty} }} else {{ 0_{ty} }})")
+                        out.push_str("(if ");
+                        write_as_f32(out)?;
+                        write!(out, " {{ 1_{ty} }} else {{ 0_{ty} }})")?;
                     } else {
-                        format!("({as_f32} as {ty})")
+                        out.push('(');
+                        write_as_f32(out)?;
+                        write!(out, " as {ty})")?;
                     }
                 }
-                LoopDialect::Wgsl => format!("{ty}({as_f32})"),
-                _ => format!("(({ty})({as_f32}))"),
+                LoopDialect::Wgsl => {
+                    write!(out, "{ty}(")?;
+                    write_as_f32(out)?;
+                    out.push(')');
+                }
+                _ => {
+                    write!(out, "(({ty})(")?;
+                    write_as_f32(out)?;
+                    out.push_str("))");
+                }
             }
+            Ok(())
         }
     }
 }
 
-fn cast_mode_for_store(
-    rendered: String,
+fn write_cast_mode_for_store(
+    out: &mut String,
     src_mode: ComputeMode,
     dst_dt: LoopDType,
     dialect: LoopDialect,
-) -> String {
+    write_expr: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
     match (src_mode, dst_dt) {
-        (ComputeMode::F32, LoopDType::F32) | (ComputeMode::F64, LoopDType::F64) => rendered,
-        (ComputeMode::Int(m), dt) if m == dt => rendered,
+        (ComputeMode::F32, LoopDType::F32) | (ComputeMode::F64, LoopDType::F64) => write_expr(out),
+        (ComputeMode::Int(m), dt) if m == dt => write_expr(out),
         (_, LoopDType::F16) => {
-            let as_f32 = if src_mode == ComputeMode::F64 {
-                match dialect {
-                    LoopDialect::Rust => format!("({rendered} as f32)"),
-                    _ => format!("((float)({rendered}))"),
+            let write_as_f32 = |out: &mut String| -> Result<()> {
+                if src_mode == ComputeMode::F64 {
+                    match dialect {
+                        LoopDialect::Rust => {
+                            out.push('(');
+                            write_expr(out)?;
+                            out.push_str(" as f32)");
+                        }
+                        _ => {
+                            out.push_str("((float)(");
+                            write_expr(out)?;
+                            out.push_str("))");
+                        }
+                    }
+                    Ok(())
+                } else {
+                    write_expr(out)
                 }
-            } else {
-                rendered
             };
-            let inner = unwrap_outer_parens(&as_f32);
             match dialect {
-                LoopDialect::Msl => format!("half({inner})"),
-                LoopDialect::Wgsl => as_f32,
-                _ => format!("cf_f32_to_f16({inner})"),
+                LoopDialect::Msl => {
+                    out.push_str("half(");
+                    let start = out.len();
+                    write_as_f32(out)?;
+                    strip_outer_parens_from(out, start);
+                    out.push(')');
+                    Ok(())
+                }
+                LoopDialect::Wgsl => write_as_f32(out),
+                _ => {
+                    out.push_str("cf_f32_to_f16(");
+                    let start = out.len();
+                    write_as_f32(out)?;
+                    strip_outer_parens_from(out, start);
+                    out.push(')');
+                    Ok(())
+                }
             }
         }
         (_, LoopDType::BF16) => {
-            let as_f32 = if src_mode == ComputeMode::F64 {
-                match dialect {
-                    LoopDialect::Rust => format!("({rendered} as f32)"),
-                    _ => format!("((float)({rendered}))"),
+            let write_as_f32 = |out: &mut String| -> Result<()> {
+                if src_mode == ComputeMode::F64 {
+                    match dialect {
+                        LoopDialect::Rust => {
+                            out.push('(');
+                            write_expr(out)?;
+                            out.push_str(" as f32)");
+                        }
+                        _ => {
+                            out.push_str("((float)(");
+                            write_expr(out)?;
+                            out.push_str("))");
+                        }
+                    }
+                    Ok(())
+                } else {
+                    write_expr(out)
                 }
-            } else {
-                rendered
             };
-            let inner = unwrap_outer_parens(&as_f32);
             match dialect {
-                LoopDialect::Wgsl => as_f32,
-                _ => format!("cf_f32_to_bf16({inner})"),
+                LoopDialect::Wgsl => write_as_f32(out),
+                _ => {
+                    out.push_str("cf_f32_to_bf16(");
+                    let start = out.len();
+                    write_as_f32(out)?;
+                    strip_outer_parens_from(out, start);
+                    out.push(')');
+                    Ok(())
+                }
             }
         }
         (_, LoopDType::Bool) => {
             let zero = match (src_mode, dialect) {
-                (ComputeMode::F64, LoopDialect::Rust) => "0.0_f64".to_string(),
-                (ComputeMode::F64, _) => "0.0".to_string(),
-                (ComputeMode::F32, LoopDialect::Rust) => "0.0_f32".to_string(),
-                (ComputeMode::F32, LoopDialect::Wgsl) => "0.0".to_string(),
-                (ComputeMode::F32, _) => "0.0f".to_string(),
-                (ComputeMode::Int(dt), _) => target_zero_lit(dt, dialect).to_string(),
+                (ComputeMode::F64, LoopDialect::Rust) => "0.0_f64",
+                (ComputeMode::F64, _) => "0.0",
+                (ComputeMode::F32, LoopDialect::Rust) => "0.0_f32",
+                (ComputeMode::F32, LoopDialect::Wgsl) => "0.0",
+                (ComputeMode::F32, _) => "0.0f",
+                (ComputeMode::Int(dt), _) => target_zero_lit(dt, dialect),
             };
             match dialect {
-                LoopDialect::Wgsl => format!("select(0u, 1u, ({rendered}) != {zero})"),
-                _ => format!("(({rendered}) != {zero})"),
+                LoopDialect::Wgsl => {
+                    out.push_str("select(0u, 1u, (");
+                    write_expr(out)?;
+                    write!(out, ") != {zero})")?;
+                }
+                _ => {
+                    out.push_str("((");
+                    write_expr(out)?;
+                    write!(out, ") != {zero})")?;
+                }
             }
+            Ok(())
         }
         _ => {
             let ty = target_type_name(dst_dt, dialect);
             match dialect {
-                LoopDialect::Rust => format!("({rendered} as {ty})"),
-                LoopDialect::Wgsl => format!("{ty}({rendered})"),
-                _ => format!("(({ty})({rendered}))"),
+                LoopDialect::Rust => {
+                    out.push('(');
+                    write_expr(out)?;
+                    write!(out, " as {ty})")?;
+                }
+                LoopDialect::Wgsl => {
+                    write!(out, "{ty}(")?;
+                    write_expr(out)?;
+                    out.push(')');
+                }
+                _ => {
+                    write!(out, "(({ty})(")?;
+                    write_expr(out)?;
+                    out.push_str("))");
+                }
             }
+            Ok(())
         }
     }
 }
 
-fn render_bool_expr_typed(
+fn write_bool_expr_typed(
+    out: &mut String,
     expr: &LoopExpr,
     dialect: LoopDialect,
     mode: ComputeMode,
     buf_dtypes: &IndexMap<String, LoopDType>,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
+) -> Result<()> {
     match expr {
         LoopExpr::Compare { op, lhs, rhs } => {
-            let l = render_expr_mode(lhs, dialect, mode, buf_dtypes, arena_offsets);
-            let r = render_expr_mode(rhs, dialect, mode, buf_dtypes, arena_offsets);
-            format!("({l} {} {r})", op.symbol())
+            out.push('(');
+            write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+            write!(out, " {} ", op.symbol())?;
+            write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+            out.push(')');
         }
-        LoopExpr::IsNan(arg) => {
-            let a = render_expr_mode(arg, dialect, mode, buf_dtypes, arena_offsets);
-            match dialect {
-                LoopDialect::Rust => format!("{}.is_nan()", paren_receiver(&a)),
-                LoopDialect::Wgsl => format!("({a} != {a})"),
-                _ => format!("isnan({a})"),
+        LoopExpr::IsNan(arg) => match dialect {
+            LoopDialect::Rust => {
+                write_paren_receiver(out, |o| {
+                    write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                })?;
+                out.push_str(".is_nan()");
             }
-        }
+            LoopDialect::Wgsl => {
+                out.push('(');
+                write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(" != ");
+                write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push(')');
+            }
+            _ => {
+                out.push_str("isnan(");
+                write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push(')');
+            }
+        },
         other => {
-            let v = render_expr_mode(other, dialect, mode, buf_dtypes, arena_offsets);
-            let zero = match (mode, dialect) {
-                (ComputeMode::Int(dt), _) => target_zero_lit(dt, dialect).to_string(),
-                (ComputeMode::F64, LoopDialect::Rust) => "0.0_f64".to_string(),
-                (ComputeMode::F64, _) => "0.0".to_string(),
-                (ComputeMode::F32, _) => format_f32_lit(0.0, dialect),
-            };
-            format!("(({v}) != {zero})")
+            out.push_str("((");
+            write_expr_mode(out, other, dialect, mode, buf_dtypes, arena_offsets)?;
+            out.push_str(") != ");
+            match (mode, dialect) {
+                (ComputeMode::Int(dt), _) => out.push_str(target_zero_lit(dt, dialect)),
+                (ComputeMode::F64, LoopDialect::Rust) => out.push_str("0.0_f64"),
+                (ComputeMode::F64, _) => out.push_str("0.0"),
+                (ComputeMode::F32, _) => write_f32_lit(out, 0.0, dialect)?,
+            }
+            out.push(')');
         }
     }
+    Ok(())
 }
 
-fn render_expr_mode(
+fn write_expr_mode(
+    out: &mut String,
     expr: &LoopExpr,
     dialect: LoopDialect,
     mode: ComputeMode,
     buf_dtypes: &IndexMap<String, LoopDType>,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
+) -> Result<()> {
     match expr {
         LoopExpr::ConstF32(v) => match mode {
-            ComputeMode::F32 => format_f32_lit(*v, dialect),
-            ComputeMode::F64 => format_f64_lit(*v as f64, dialect),
-            ComputeMode::Int(dt) => format_int_lit(*v as i64, dt, dialect),
+            ComputeMode::F32 => write_f32_lit(out, *v, dialect)?,
+            ComputeMode::F64 => write_f64_lit(out, *v as f64, dialect)?,
+            ComputeMode::Int(dt) => write_int_lit(out, *v as i64, dt, dialect)?,
         },
-        LoopExpr::Var(v) => v.clone(),
+        LoopExpr::Var(v) => out.push_str(v),
         LoopExpr::IndexAsF32(idx) => {
-            let rendered = if index_needs_signed(idx) {
-                render_signed_index_typed(idx, dialect, buf_dtypes, arena_offsets)
-            } else {
-                render_unsigned_index_typed(idx, dialect, buf_dtypes, arena_offsets)
+            let write_idx = |o: &mut String| -> Result<()> {
+                if index_needs_signed(idx) {
+                    write_signed_index_typed(o, idx, dialect, buf_dtypes, arena_offsets)
+                } else {
+                    write_unsigned_index_typed(o, idx, dialect, buf_dtypes, arena_offsets)
+                }
             };
             match mode {
                 ComputeMode::F64 => match dialect {
-                    LoopDialect::Rust => format!("(({rendered}) as f64)"),
-                    _ => format!("((double)({rendered}))"),
+                    LoopDialect::Rust => {
+                        out.push_str("((");
+                        write_idx(out)?;
+                        out.push_str(") as f64)");
+                    }
+                    _ => {
+                        out.push_str("((double)(");
+                        write_idx(out)?;
+                        out.push_str("))");
+                    }
                 },
                 ComputeMode::Int(dt) => {
                     let ty = target_type_name(dt, dialect);
                     match dialect {
-                        LoopDialect::Rust => format!("(({rendered}) as {ty})"),
-                        LoopDialect::Wgsl => format!("{ty}({rendered})"),
-                        _ => format!("(({ty})({rendered}))"),
+                        LoopDialect::Rust => {
+                            out.push_str("((");
+                            write_idx(out)?;
+                            write!(out, ") as {ty})")?;
+                        }
+                        LoopDialect::Wgsl => {
+                            write!(out, "{ty}(")?;
+                            write_idx(out)?;
+                            out.push(')');
+                        }
+                        _ => {
+                            write!(out, "(({ty})(")?;
+                            write_idx(out)?;
+                            out.push_str("))");
+                        }
                     }
                 }
                 ComputeMode::F32 => match dialect {
-                    LoopDialect::Rust => format!("(({rendered}) as f32)"),
-                    LoopDialect::Wgsl => format!("f32({rendered})"),
-                    _ => format!("((float)({rendered}))"),
+                    LoopDialect::Rust => {
+                        out.push_str("((");
+                        write_idx(out)?;
+                        out.push_str(") as f32)");
+                    }
+                    LoopDialect::Wgsl => {
+                        out.push_str("f32(");
+                        write_idx(out)?;
+                        out.push(')');
+                    }
+                    _ => {
+                        out.push_str("((float)(");
+                        write_idx(out)?;
+                        out.push_str("))");
+                    }
                 },
             }
         }
         LoopExpr::Load { buf, index } => {
-            let idx = render_index_expr_typed(index, dialect, buf_dtypes, arena_offsets);
             let src_dt = buf_dtypes.get(buf).copied().unwrap_or(LoopDType::F32);
-            let access = if matches!(dialect, LoopDialect::Wgsl) {
-                format_wgsl_buf_access(buf, &idx, arena_offsets)
-            } else {
-                format!("{buf}[{idx}]")
-            };
-            load_to_mode(access, src_dt, dialect, mode)
-        }
-        LoopExpr::Unary { op, arg } => {
-            let a = render_expr_mode(arg, dialect, mode, buf_dtypes, arena_offsets);
-            match mode {
-                ComputeMode::Int(dt) => match (op, dialect) {
-                    (UnaryLoopOp::Neg, _) => format!("(-({a}))"),
-                    (UnaryLoopOp::Abs, LoopDialect::Rust) => {
-                        format!("{}.abs()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Abs, LoopDialect::Wgsl) => format!("abs({a})"),
-                    (UnaryLoopOp::Abs, _) => {
-                        let zero = target_zero_lit(dt, dialect);
-                        let ty = target_type_name(dt, dialect);
-                        format!("(({a}) < {zero} ? ({ty})(-({a})) : ({a}))")
-                    }
-                    (UnaryLoopOp::Sign, LoopDialect::Rust) => {
-                        let z = format_int_lit(0, dt, dialect);
-                        let p = format_int_lit(1, dt, dialect);
-                        let n = format_int_lit(-1, dt, dialect);
-                        format!(
-                            "(if ({a}) > {z} {{ {p} }} else if ({a}) < {z} \
-                             {{ {n} }} else {{ {z} }})"
-                        )
-                    }
-                    (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
-                        let z = format_int_lit(0, dt, dialect);
-                        let p = format_int_lit(1, dt, dialect);
-                        let n = format_int_lit(-1, dt, dialect);
-                        format!("select(select({z}, {n}, ({a}) < {z}), {p}, ({a}) > {z})")
-                    }
-                    (UnaryLoopOp::Sign, _) => {
-                        let z = format_int_lit(0, dt, dialect);
-                        let p = format_int_lit(1, dt, dialect);
-                        let n = format_int_lit(-1, dt, dialect);
-                        format!("((({a}) > {z}) ? {p} : ((({a}) < {z}) ? {n} : {z}))")
-                    }
-                    _ => {
-                        render_expr_mode(expr, dialect, ComputeMode::F32, buf_dtypes, arena_offsets)
-                    }
-                },
-                ComputeMode::F64 => match (op, dialect) {
-                    (UnaryLoopOp::Neg, _) => format!("(-({a}))"),
-                    (UnaryLoopOp::Abs, LoopDialect::Rust) => {
-                        format!("{}.abs()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Abs, _) => format!("fabs({a})"),
-                    (UnaryLoopOp::Exp, LoopDialect::Rust) => {
-                        format!("{}.exp()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Exp, _) => format!("exp({a})"),
-                    (UnaryLoopOp::Log, LoopDialect::Rust) => {
-                        format!("{}.ln()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Log, _) => format!("log({a})"),
-                    (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
-                        format!("{}.tanh()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Tanh, _) => format!("tanh({a})"),
-                    (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
-                        format!("{}.sqrt()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Sqrt, _) => format!("sqrt({a})"),
-                    (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
-                        format!("(1.0_f64 / {}.sqrt())", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Rsqrt, _) => format!("(1.0 / sqrt({a}))"),
-                    (UnaryLoopOp::Sin, LoopDialect::Rust) => {
-                        format!("{}.sin()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Sin, _) => format!("sin({a})"),
-                    (UnaryLoopOp::Cos, LoopDialect::Rust) => {
-                        format!("{}.cos()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Cos, _) => format!("cos({a})"),
-                    (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
-                        format!("(1.0_f64 / (1.0_f64 + (-({a})).exp()))")
-                    }
-                    (UnaryLoopOp::Logistic, _) => format!("(1.0 / (1.0 + exp(-({a}))))"),
-                    (UnaryLoopOp::Floor, LoopDialect::Rust) => {
-                        format!("{}.floor()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Floor, _) => format!("floor({a})"),
-                    (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
-                        format!("{}.ceil()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Ceil, _) => format!("ceil({a})"),
-                    (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
-                        format!("{}.trunc()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Trunc, _) => format!("trunc({a})"),
-                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
-                        format!("{}.round_ties_even()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::RoundNearestEven, _) => {
-                        format!("cf_round_ties_even_f64({a})")
-                    }
-                    (UnaryLoopOp::Sign, LoopDialect::Rust) => format!(
-                        "(if ({a}) > 0.0_f64 {{ 1.0_f64 }} else if ({a}) < 0.0_f64 \
-                             {{ -1.0_f64 }} else {{ 0.0_f64 }})"
-                    ),
-                    (UnaryLoopOp::Sign, _) => {
-                        format!("((({a}) > 0.0) ? 1.0 : ((({a}) < 0.0) ? -1.0 : 0.0))")
-                    }
-                },
-                ComputeMode::F32 => match (op, dialect) {
-                    (UnaryLoopOp::Neg, _) => format!("(-({a}))"),
-                    (UnaryLoopOp::Abs, LoopDialect::Rust) => {
-                        format!("{}.abs()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Abs, LoopDialect::Wgsl) => format!("abs({a})"),
-                    (UnaryLoopOp::Abs, _) => format!("fabsf({a})"),
-                    (UnaryLoopOp::Exp, LoopDialect::Rust) => {
-                        format!("{}.exp()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Exp, LoopDialect::Wgsl) => format!("exp({a})"),
-                    (UnaryLoopOp::Exp, _) => format!("expf({a})"),
-                    (UnaryLoopOp::Log, LoopDialect::Rust) => format!("{}.ln()", paren_receiver(&a)),
-                    (UnaryLoopOp::Log, LoopDialect::Wgsl) => format!("log({a})"),
-                    (UnaryLoopOp::Log, _) => format!("logf({a})"),
-                    (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
-                        format!("{}.tanh()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Tanh, LoopDialect::Wgsl) => format!("tanh({a})"),
-                    (UnaryLoopOp::Tanh, _) => format!("tanhf({a})"),
-                    (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
-                        format!("{}.sqrt()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Sqrt, LoopDialect::Wgsl) => format!("sqrt({a})"),
-                    (UnaryLoopOp::Sqrt, _) => format!("sqrtf({a})"),
-                    (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
-                        format!("(1.0_f32 / {}.sqrt())", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Rsqrt, LoopDialect::Wgsl) => format!("(1.0 / sqrt({a}))"),
-                    (UnaryLoopOp::Rsqrt, _) => format!("(1.0f / sqrtf({a}))"),
-                    (UnaryLoopOp::Sin, LoopDialect::Rust) => {
-                        format!("{}.sin()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Sin, LoopDialect::Wgsl) => format!("sin({a})"),
-                    (UnaryLoopOp::Sin, _) => format!("sinf({a})"),
-                    (UnaryLoopOp::Cos, LoopDialect::Rust) => {
-                        format!("{}.cos()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Cos, LoopDialect::Wgsl) => format!("cos({a})"),
-                    (UnaryLoopOp::Cos, _) => format!("cosf({a})"),
-                    (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
-                        format!("(1.0_f32 / (1.0_f32 + (-({a})).exp()))")
-                    }
-                    (UnaryLoopOp::Logistic, LoopDialect::Wgsl) => {
-                        format!("(1.0 / (1.0 + exp(-({a}))))")
-                    }
-                    (UnaryLoopOp::Logistic, _) => format!("(1.0f / (1.0f + expf(-({a}))))"),
-                    (UnaryLoopOp::Floor, LoopDialect::Rust) => {
-                        format!("{}.floor()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Floor, LoopDialect::Wgsl) => format!("floor({a})"),
-                    (UnaryLoopOp::Floor, _) => format!("floorf({a})"),
-                    (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
-                        format!("{}.ceil()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::Ceil, LoopDialect::Wgsl) => format!("ceil({a})"),
-                    (UnaryLoopOp::Ceil, _) => format!("ceilf({a})"),
-                    (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
-                        format!("{}.trunc()", paren_receiver(&a))
-                    }
-                    (
-                        UnaryLoopOp::Trunc,
-                        LoopDialect::Wgsl | LoopDialect::Msl | LoopDialect::OpenCl,
-                    ) => {
-                        format!("trunc({a})")
-                    }
-                    (UnaryLoopOp::Trunc, _) => format!("truncf({a})"),
-                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
-                        format!("{}.round_ties_even()", paren_receiver(&a))
-                    }
-                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Wgsl) => format!("round({a})"),
-                    (UnaryLoopOp::RoundNearestEven, _) => {
-                        format!("cf_round_ties_even_f32({a})")
-                    }
-                    (UnaryLoopOp::Sign, LoopDialect::Rust) => format!(
-                        "(if ({a}) > 0.0_f32 {{ 1.0_f32 }} else if ({a}) < 0.0_f32 \
-                         {{ -1.0_f32 }} else {{ 0.0_f32 }})"
-                    ),
-                    (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
-                        format!("select(select(0.0, -1.0, ({a}) < 0.0), 1.0, ({a}) > 0.0)")
-                    }
-                    (UnaryLoopOp::Sign, _) => {
-                        format!("((({a}) > 0.0f) ? 1.0f : ((({a}) < 0.0f) ? -1.0f : 0.0f))")
-                    }
-                },
-            }
-        }
-        LoopExpr::Binary { op, lhs, rhs } => {
-            let l = render_expr_mode(lhs, dialect, mode, buf_dtypes, arena_offsets);
-            let r = render_expr_mode(rhs, dialect, mode, buf_dtypes, arena_offsets);
-            match mode {
-                ComputeMode::Int(_) => match (op, dialect) {
-                    (BinaryLoopOp::Add, _) => format!("({l} + {r})"),
-                    (BinaryLoopOp::Sub, _) => format!("({l} - {r})"),
-                    (BinaryLoopOp::Mul, _) => format!("({l} * {r})"),
-                    (BinaryLoopOp::Div, _) => format!("({l} / {r})"),
-                    (BinaryLoopOp::Max, LoopDialect::Rust) => {
-                        format!("{}.max({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Max, LoopDialect::Wgsl) => format!("max({l}, {r})"),
-                    (BinaryLoopOp::Max, _) => format!("(({l}) > ({r}) ? ({l}) : ({r}))"),
-                    (BinaryLoopOp::Min, LoopDialect::Rust) => {
-                        format!("{}.min({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Min, LoopDialect::Wgsl) => format!("min({l}, {r})"),
-                    (BinaryLoopOp::Min, _) => format!("(({l}) < ({r}) ? ({l}) : ({r}))"),
-                    (BinaryLoopOp::Pow, _) => {
-                        render_expr_mode(expr, dialect, ComputeMode::F32, buf_dtypes, arena_offsets)
-                    }
-                },
-                ComputeMode::F64 => match (op, dialect) {
-                    (BinaryLoopOp::Add, _) => format!("({l} + {r})"),
-                    (BinaryLoopOp::Sub, _) => format!("({l} - {r})"),
-                    (BinaryLoopOp::Mul, _) => format!("({l} * {r})"),
-                    (BinaryLoopOp::Div, _) => format!("({l} / {r})"),
-                    (BinaryLoopOp::Max, LoopDialect::Rust) => {
-                        format!("{}.max({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Max, _) => format!("fmax({l}, {r})"),
-                    (BinaryLoopOp::Min, LoopDialect::Rust) => {
-                        format!("{}.min({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Min, _) => format!("fmin({l}, {r})"),
-                    (BinaryLoopOp::Pow, LoopDialect::Rust) => {
-                        format!("{}.powf({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Pow, _) => format!("pow({l}, {r})"),
-                },
-                ComputeMode::F32 => match (op, dialect) {
-                    (BinaryLoopOp::Add, _) => format!("({l} + {r})"),
-                    (BinaryLoopOp::Sub, _) => format!("({l} - {r})"),
-                    (BinaryLoopOp::Mul, _) => format!("({l} * {r})"),
-                    (BinaryLoopOp::Div, _) => format!("({l} / {r})"),
-                    (BinaryLoopOp::Max, LoopDialect::Rust) => {
-                        format!("{}.max({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Max, LoopDialect::Wgsl) => format!("max({l}, {r})"),
-                    (BinaryLoopOp::Max, _) => format!("fmaxf({l}, {r})"),
-                    (BinaryLoopOp::Min, LoopDialect::Rust) => {
-                        format!("{}.min({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Min, LoopDialect::Wgsl) => format!("min({l}, {r})"),
-                    (BinaryLoopOp::Min, _) => format!("fminf({l}, {r})"),
-                    (BinaryLoopOp::Pow, LoopDialect::Rust) => {
-                        format!("{}.powf({r})", paren_receiver(&l))
-                    }
-                    (BinaryLoopOp::Pow, LoopDialect::Wgsl) => format!("pow({l}, {r})"),
-                    (BinaryLoopOp::Pow, _) => format!("powf({l}, {r})"),
-                },
-            }
-        }
-        LoopExpr::Compare { op, lhs, rhs } => {
-            let l = render_expr_mode(lhs, dialect, mode, buf_dtypes, arena_offsets);
-            let r = render_expr_mode(rhs, dialect, mode, buf_dtypes, arena_offsets);
-            let sym = op.symbol();
-            let (one, zero) = match (mode, dialect) {
-                (ComputeMode::Int(dt), _) => (
-                    format_int_lit(1, dt, dialect),
-                    format_int_lit(0, dt, dialect),
-                ),
-                (ComputeMode::F64, _) => {
-                    (format_f64_lit(1.0, dialect), format_f64_lit(0.0, dialect))
+            write_load_to_mode(out, src_dt, dialect, mode, |o| {
+                if matches!(dialect, LoopDialect::Wgsl) {
+                    write_wgsl_buf_access(o, buf, arena_offsets, |o2| {
+                        write_index_expr_typed(o2, index, dialect, buf_dtypes, arena_offsets)
+                    })
+                } else {
+                    o.push_str(buf);
+                    o.push('[');
+                    write_index_expr_typed(o, index, dialect, buf_dtypes, arena_offsets)?;
+                    o.push(']');
+                    Ok(())
                 }
-                (ComputeMode::F32, _) => {
-                    (format_f32_lit(1.0, dialect), format_f32_lit(0.0, dialect))
+            })?;
+        }
+        LoopExpr::Unary { op, arg } => match mode {
+            ComputeMode::Int(dt) => match (op, dialect) {
+                (UnaryLoopOp::Neg, _) => {
+                    out.push_str("(-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::Abs, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".abs()");
+                }
+                (UnaryLoopOp::Abs, LoopDialect::Wgsl) => {
+                    out.push_str("abs(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Abs, _) => {
+                    let zero = target_zero_lit(dt, dialect);
+                    let ty = target_type_name(dt, dialect);
+                    out.push_str("((");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    write!(out, ") < {zero} ? ({ty})(-(")?;
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(")) : (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+                    out.push_str("(if (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(" { ");
+                    write_int_lit(out, 1, dt, dialect)?;
+                    out.push_str(" } else if (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(" { ");
+                    write_int_lit(out, -1, dt, dialect)?;
+                    out.push_str(" } else { ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(" })");
+                }
+                (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
+                    out.push_str("select(select(");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(", ");
+                    write_int_lit(out, -1, dt, dialect)?;
+                    out.push_str(", (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str("), ");
+                    write_int_lit(out, 1, dt, dialect)?;
+                    out.push_str(", (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Sign, _) => {
+                    out.push_str("(((");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(") ? ");
+                    write_int_lit(out, 1, dt, dialect)?;
+                    out.push_str(" : (((");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(") ? ");
+                    write_int_lit(out, -1, dt, dialect)?;
+                    out.push_str(" : ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str("))");
+                }
+                _ => {
+                    write_expr_mode(
+                        out,
+                        expr,
+                        dialect,
+                        ComputeMode::F32,
+                        buf_dtypes,
+                        arena_offsets,
+                    )?;
+                }
+            },
+            ComputeMode::F64 => match (op, dialect) {
+                (UnaryLoopOp::Neg, _) => {
+                    out.push_str("(-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::Abs, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".abs()");
+                }
+                (UnaryLoopOp::Abs, _) => {
+                    out.push_str("fabs(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Exp, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".exp()");
+                }
+                (UnaryLoopOp::Exp, _) => {
+                    out.push_str("exp(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Log, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".ln()");
+                }
+                (UnaryLoopOp::Log, _) => {
+                    out.push_str("log(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".tanh()");
+                }
+                (UnaryLoopOp::Tanh, _) => {
+                    out.push_str("tanh(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".sqrt()");
+                }
+                (UnaryLoopOp::Sqrt, _) => {
+                    out.push_str("sqrt(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
+                    out.push_str("(1.0_f64 / ");
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".sqrt())");
+                }
+                (UnaryLoopOp::Rsqrt, _) => {
+                    out.push_str("(1.0 / sqrt(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::Sin, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".sin()");
+                }
+                (UnaryLoopOp::Sin, _) => {
+                    out.push_str("sin(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Cos, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".cos()");
+                }
+                (UnaryLoopOp::Cos, _) => {
+                    out.push_str("cos(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
+                    out.push_str("(1.0_f64 / (1.0_f64 + (-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(")).exp()))");
+                }
+                (UnaryLoopOp::Logistic, _) => {
+                    out.push_str("(1.0 / (1.0 + exp(-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))))");
+                }
+                (UnaryLoopOp::Floor, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".floor()");
+                }
+                (UnaryLoopOp::Floor, _) => {
+                    out.push_str("floor(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".ceil()");
+                }
+                (UnaryLoopOp::Ceil, _) => {
+                    out.push_str("ceil(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".trunc()");
+                }
+                (UnaryLoopOp::Trunc, _) => {
+                    out.push_str("trunc(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".round_ties_even()");
+                }
+                (UnaryLoopOp::RoundNearestEven, _) => {
+                    out.push_str("cf_round_ties_even_f64(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+                    out.push_str("(if (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > 0.0_f64 { 1.0_f64 } else if (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < 0.0_f64 { -1.0_f64 } else { 0.0_f64 })");
+                }
+                (UnaryLoopOp::Sign, _) => {
+                    out.push_str("(((");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > 0.0) ? 1.0 : (((");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < 0.0) ? -1.0 : 0.0))");
+                }
+            },
+            ComputeMode::F32 => match (op, dialect) {
+                (UnaryLoopOp::Neg, _) => {
+                    out.push_str("(-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::Abs, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".abs()");
+                }
+                (UnaryLoopOp::Abs, LoopDialect::Wgsl) => {
+                    out.push_str("abs(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Abs, _) => {
+                    out.push_str("fabsf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Exp, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".exp()");
+                }
+                (UnaryLoopOp::Exp, LoopDialect::Wgsl) => {
+                    out.push_str("exp(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Exp, _) => {
+                    out.push_str("expf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Log, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".ln()");
+                }
+                (UnaryLoopOp::Log, LoopDialect::Wgsl) => {
+                    out.push_str("log(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Log, _) => {
+                    out.push_str("logf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".tanh()");
+                }
+                (UnaryLoopOp::Tanh, LoopDialect::Wgsl) => {
+                    out.push_str("tanh(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Tanh, _) => {
+                    out.push_str("tanhf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".sqrt()");
+                }
+                (UnaryLoopOp::Sqrt, LoopDialect::Wgsl) => {
+                    out.push_str("sqrt(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Sqrt, _) => {
+                    out.push_str("sqrtf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
+                    out.push_str("(1.0_f32 / ");
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".sqrt())");
+                }
+                (UnaryLoopOp::Rsqrt, LoopDialect::Wgsl) => {
+                    out.push_str("(1.0 / sqrt(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::Rsqrt, _) => {
+                    out.push_str("(1.0f / sqrtf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::Sin, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".sin()");
+                }
+                (UnaryLoopOp::Sin, LoopDialect::Wgsl) => {
+                    out.push_str("sin(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Sin, _) => {
+                    out.push_str("sinf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Cos, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".cos()");
+                }
+                (UnaryLoopOp::Cos, LoopDialect::Wgsl) => {
+                    out.push_str("cos(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Cos, _) => {
+                    out.push_str("cosf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
+                    out.push_str("(1.0_f32 / (1.0_f32 + (-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(")).exp()))");
+                }
+                (UnaryLoopOp::Logistic, LoopDialect::Wgsl) => {
+                    out.push_str("(1.0 / (1.0 + exp(-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))))");
+                }
+                (UnaryLoopOp::Logistic, _) => {
+                    out.push_str("(1.0f / (1.0f + expf(-(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))))");
+                }
+                (UnaryLoopOp::Floor, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".floor()");
+                }
+                (UnaryLoopOp::Floor, LoopDialect::Wgsl) => {
+                    out.push_str("floor(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Floor, _) => {
+                    out.push_str("floorf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".ceil()");
+                }
+                (UnaryLoopOp::Ceil, LoopDialect::Wgsl) => {
+                    out.push_str("ceil(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Ceil, _) => {
+                    out.push_str("ceilf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".trunc()");
+                }
+                (
+                    UnaryLoopOp::Trunc,
+                    LoopDialect::Wgsl | LoopDialect::Msl | LoopDialect::OpenCl,
+                ) => {
+                    out.push_str("trunc(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Trunc, _) => {
+                    out.push_str("truncf(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".round_ties_even()");
+                }
+                (UnaryLoopOp::RoundNearestEven, LoopDialect::Wgsl) => {
+                    out.push_str("round(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::RoundNearestEven, _) => {
+                    out.push_str("cf_round_ties_even_f32(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+                    out.push_str("(if (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > 0.0_f32 { 1.0_f32 } else if (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < 0.0_f32 { -1.0_f32 } else { 0.0_f32 })");
+                }
+                (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
+                    out.push_str("select(select(0.0, -1.0, (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < 0.0), 1.0, (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > 0.0)");
+                }
+                (UnaryLoopOp::Sign, _) => {
+                    out.push_str("(((");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > 0.0f) ? 1.0f : (((");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < 0.0f) ? -1.0f : 0.0f))");
+                }
+            },
+        },
+        LoopExpr::Binary { op, lhs, rhs } => match mode {
+            ComputeMode::Int(_) => match (op, dialect) {
+                (
+                    BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div,
+                    _,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::Add => " + ",
+                        BinaryLoopOp::Sub => " - ",
+                        BinaryLoopOp::Mul => " * ",
+                        _ => " / ",
+                    };
+                    out.push('(');
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".max(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, LoopDialect::Wgsl) => {
+                    out.push_str("max(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, _) => {
+                    out.push_str("((");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") > (");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") ? (");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") : (");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (BinaryLoopOp::Min, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".min(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Min, LoopDialect::Wgsl) => {
+                    out.push_str("min(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Min, _) => {
+                    out.push_str("((");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") < (");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") ? (");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") : (");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (BinaryLoopOp::Pow, _) => {
+                    write_expr_mode(
+                        out,
+                        expr,
+                        dialect,
+                        ComputeMode::F32,
+                        buf_dtypes,
+                        arena_offsets,
+                    )?;
+                }
+            },
+            ComputeMode::F64 => match (op, dialect) {
+                (
+                    BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div,
+                    _,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::Add => " + ",
+                        BinaryLoopOp::Sub => " - ",
+                        BinaryLoopOp::Mul => " * ",
+                        _ => " / ",
+                    };
+                    out.push('(');
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".max(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, _) => {
+                    out.push_str("fmax(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Min, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".min(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Min, _) => {
+                    out.push_str("fmin(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Pow, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".powf(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Pow, _) => {
+                    out.push_str("pow(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+            },
+            ComputeMode::F32 => match (op, dialect) {
+                (
+                    BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div,
+                    _,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::Add => " + ",
+                        BinaryLoopOp::Sub => " - ",
+                        BinaryLoopOp::Mul => " * ",
+                        _ => " / ",
+                    };
+                    out.push('(');
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".max(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, LoopDialect::Wgsl) => {
+                    out.push_str("max(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Max, _) => {
+                    out.push_str("fmaxf(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Min, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".min(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Min, LoopDialect::Wgsl) => {
+                    out.push_str("min(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Min, _) => {
+                    out.push_str("fminf(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Pow, LoopDialect::Rust) => {
+                    write_paren_receiver(out, |o| {
+                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
+                    })?;
+                    out.push_str(".powf(");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Pow, LoopDialect::Wgsl) => {
+                    out.push_str("pow(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::Pow, _) => {
+                    out.push_str("powf(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+            },
+        },
+        LoopExpr::Compare { op, lhs, rhs } => {
+            let sym = op.symbol();
+            let write_one = |o: &mut String| -> Result<()> {
+                match mode {
+                    ComputeMode::Int(dt) => write_int_lit(o, 1, dt, dialect),
+                    ComputeMode::F64 => write_f64_lit(o, 1.0, dialect),
+                    ComputeMode::F32 => write_f32_lit(o, 1.0, dialect),
+                }
+            };
+            let write_zero = |o: &mut String| -> Result<()> {
+                match mode {
+                    ComputeMode::Int(dt) => write_int_lit(o, 0, dt, dialect),
+                    ComputeMode::F64 => write_f64_lit(o, 0.0, dialect),
+                    ComputeMode::F32 => write_f32_lit(o, 0.0, dialect),
                 }
             };
             match dialect {
-                LoopDialect::Rust => format!("(if {l} {sym} {r} {{ {one} }} else {{ {zero} }})"),
-                LoopDialect::Wgsl => format!("select({zero}, {one}, {l} {sym} {r})"),
-                _ => format!("(({l} {sym} {r}) ? {one} : {zero})"),
+                LoopDialect::Rust => {
+                    out.push_str("(if ");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    write!(out, " {sym} ")?;
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(" { ");
+                    write_one(out)?;
+                    out.push_str(" } else { ");
+                    write_zero(out)?;
+                    out.push_str(" })");
+                }
+                LoopDialect::Wgsl => {
+                    out.push_str("select(");
+                    write_zero(out)?;
+                    out.push_str(", ");
+                    write_one(out)?;
+                    out.push_str(", ");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    write!(out, " {sym} ")?;
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                _ => {
+                    out.push_str("((");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    write!(out, " {sym} ")?;
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") ? ");
+                    write_one(out)?;
+                    out.push_str(" : ");
+                    write_zero(out)?;
+                    out.push(')');
+                }
             }
         }
         LoopExpr::Select {
             cond,
             on_true,
             on_false,
-        } => {
-            let c = render_bool_expr_typed(cond, dialect, mode, buf_dtypes, arena_offsets);
-            let t = render_expr_mode(on_true, dialect, mode, buf_dtypes, arena_offsets);
-            let f = render_expr_mode(on_false, dialect, mode, buf_dtypes, arena_offsets);
-            match dialect {
-                LoopDialect::Rust => format!("(if {c} {{ {t} }} else {{ {f} }})"),
-                LoopDialect::Wgsl => format!("select({f}, {t}, {c})"),
-                _ => format!("(({c}) ? ({t}) : ({f}))"),
+        } => match dialect {
+            LoopDialect::Rust => {
+                out.push_str("(if ");
+                write_bool_expr_typed(out, cond, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(" { ");
+                write_expr_mode(out, on_true, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(" } else { ");
+                write_expr_mode(out, on_false, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(" })");
             }
-        }
+            LoopDialect::Wgsl => {
+                out.push_str("select(");
+                write_expr_mode(out, on_false, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(", ");
+                write_expr_mode(out, on_true, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(", ");
+                write_bool_expr_typed(out, cond, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push(')');
+            }
+            _ => {
+                out.push_str("((");
+                write_bool_expr_typed(out, cond, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(") ? (");
+                write_expr_mode(out, on_true, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str(") : (");
+                write_expr_mode(out, on_false, dialect, mode, buf_dtypes, arena_offsets)?;
+                out.push_str("))");
+            }
+        },
         LoopExpr::IsNan(arg) => {
             let f_mode = if mode == ComputeMode::F64 {
                 ComputeMode::F64
             } else {
                 ComputeMode::F32
             };
-            let a = render_expr_mode(arg, dialect, f_mode, buf_dtypes, arena_offsets);
             match (mode, dialect) {
                 (ComputeMode::F64, LoopDialect::Rust) => {
-                    format!("(if ({a}).is_nan() {{ 1.0_f64 }} else {{ 0.0_f64 }})")
+                    out.push_str("(if (");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(").is_nan() { 1.0_f64 } else { 0.0_f64 })");
                 }
-                (ComputeMode::F64, _) => format!("(isnan({a}) ? 1.0 : 0.0)"),
+                (ComputeMode::F64, _) => {
+                    out.push_str("(isnan(");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") ? 1.0 : 0.0)");
+                }
                 (ComputeMode::Int(dt), LoopDialect::Rust) => {
-                    let o = format_int_lit(1, dt, dialect);
-                    let z = format_int_lit(0, dt, dialect);
-                    format!("(if ({a}).is_nan() {{ {o} }} else {{ {z} }})")
+                    out.push_str("(if (");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(").is_nan() { ");
+                    write_int_lit(out, 1, dt, dialect)?;
+                    out.push_str(" } else { ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(" })");
                 }
                 (ComputeMode::Int(dt), LoopDialect::Wgsl) => {
-                    let o = format_int_lit(1, dt, dialect);
-                    let z = format_int_lit(0, dt, dialect);
-                    format!("select({z}, {o}, ({a} != {a}))")
+                    out.push_str("select(");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push_str(", ");
+                    write_int_lit(out, 1, dt, dialect)?;
+                    out.push_str(", (");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(" != ");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
                 }
                 (ComputeMode::Int(dt), _) => {
-                    let o = format_int_lit(1, dt, dialect);
-                    let z = format_int_lit(0, dt, dialect);
-                    format!("(isnan({a}) ? {o} : {z})")
+                    out.push_str("(isnan(");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") ? ");
+                    write_int_lit(out, 1, dt, dialect)?;
+                    out.push_str(" : ");
+                    write_int_lit(out, 0, dt, dialect)?;
+                    out.push(')');
                 }
                 (ComputeMode::F32, LoopDialect::Rust) => {
-                    format!("(if ({a}).is_nan() {{ 1.0_f32 }} else {{ 0.0_f32 }})")
+                    out.push_str("(if (");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(").is_nan() { 1.0_f32 } else { 0.0_f32 })");
                 }
-                (ComputeMode::F32, LoopDialect::Wgsl) => format!("select(0.0, 1.0, ({a} != {a}))"),
-                (ComputeMode::F32, _) => format!("(isnan({a}) ? 1.0f : 0.0f)"),
+                (ComputeMode::F32, LoopDialect::Wgsl) => {
+                    out.push_str("select(0.0, 1.0, (");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(" != ");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (ComputeMode::F32, _) => {
+                    out.push_str("(isnan(");
+                    write_expr_mode(out, arg, dialect, f_mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") ? 1.0f : 0.0f)");
+                }
             }
         }
         LoopExpr::DequantI8 {
             val,
             scale,
             zero_point,
-        } => {
-            let v = render_expr_mode(val, dialect, ComputeMode::F32, buf_dtypes, arena_offsets);
-            let sc = format_f32_lit(*scale, dialect);
-            match dialect {
-                LoopDialect::Rust => {
-                    format!("((((({v}) as i32) - ({zero_point})) as f32) * {sc})")
-                }
-                LoopDialect::Wgsl => format!("(f32(i32({v}) - ({zero_point})) * {sc})"),
-                _ => format!("(((float)(((int)({v})) - ({zero_point}))) * {sc})"),
+        } => match dialect {
+            LoopDialect::Rust => {
+                out.push_str("(((((");
+                write_expr_mode(
+                    out,
+                    val,
+                    dialect,
+                    ComputeMode::F32,
+                    buf_dtypes,
+                    arena_offsets,
+                )?;
+                write!(out, ") as i32) - ({zero_point})) as f32) * ")?;
+                write_f32_lit(out, *scale, dialect)?;
+                out.push(')');
             }
-        }
+            LoopDialect::Wgsl => {
+                out.push_str("(f32(i32(");
+                write_expr_mode(
+                    out,
+                    val,
+                    dialect,
+                    ComputeMode::F32,
+                    buf_dtypes,
+                    arena_offsets,
+                )?;
+                write!(out, ") - ({zero_point})) * ")?;
+                write_f32_lit(out, *scale, dialect)?;
+                out.push(')');
+            }
+            _ => {
+                out.push_str("(((float)(((int)(");
+                write_expr_mode(
+                    out,
+                    val,
+                    dialect,
+                    ComputeMode::F32,
+                    buf_dtypes,
+                    arena_offsets,
+                )?;
+                write!(out, ")) - ({zero_point}))) * ")?;
+                write_f32_lit(out, *scale, dialect)?;
+                out.push(')');
+            }
+        },
     }
+    Ok(())
 }
 
-fn render_top_loop_expr_for_dst(
+fn write_top_loop_expr_for_dst(
+    out: &mut String,
     expr: &LoopExpr,
     dst_dt: LoopDType,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
+) -> Result<()> {
     let mode = choose_compute_mode(dst_dt, expr, dialect, buf_dtypes);
-    let raw = render_expr_mode(expr, dialect, mode, buf_dtypes, arena_offsets);
-    let conv = cast_mode_for_store(raw, mode, dst_dt, dialect);
-    unwrap_outer_parens(&conv).to_string()
+    let start = out.len();
+    write_cast_mode_for_store(out, mode, dst_dt, dialect, |o| {
+        write_expr_mode(o, expr, dialect, mode, buf_dtypes, arena_offsets)
+    })?;
+    strip_outer_parens_from(out, start);
+    Ok(())
 }
 
-fn render_loop_cond_typed(
+fn write_loop_cond_typed(
+    out: &mut String,
     cond: &LoopCond,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
-) -> String {
+) -> Result<()> {
     match cond {
-        LoopCond::InBounds { expr, lo, hi } => {
-            let e = render_signed_index_typed(expr, dialect, buf_dtypes, arena_offsets);
-            match dialect {
-                LoopDialect::Wgsl => format!("(i32({lo}) <= {e} && {e} < i32({hi}))"),
-                _ => format!("({lo} <= {e} && {e} < {hi})"),
+        LoopCond::InBounds { expr, lo, hi } => match dialect {
+            LoopDialect::Wgsl => {
+                write!(out, "(i32({lo}) <= ")?;
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                out.push_str(" && ");
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                write!(out, " < i32({hi}))")?;
             }
+            _ => {
+                write!(out, "({lo} <= ")?;
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                out.push_str(" && ");
+                write_signed_index_typed(out, expr, dialect, buf_dtypes, arena_offsets)?;
+                write!(out, " < {hi})")?;
+            }
+        },
+        LoopCond::And(a, b) => {
+            out.push('(');
+            write_loop_cond_typed(out, a, dialect, buf_dtypes, arena_offsets)?;
+            out.push_str(" && ");
+            write_loop_cond_typed(out, b, dialect, buf_dtypes, arena_offsets)?;
+            out.push(')');
         }
-        LoopCond::And(a, b) => format!(
-            "({} && {})",
-            render_loop_cond_typed(a, dialect, buf_dtypes, arena_offsets),
-            render_loop_cond_typed(b, dialect, buf_dtypes, arena_offsets)
-        ),
         LoopCond::NonZero(expr) => {
-            render_bool_expr_typed(expr, dialect, ComputeMode::F32, buf_dtypes, arena_offsets)
+            write_bool_expr_typed(
+                out,
+                expr,
+                dialect,
+                ComputeMode::F32,
+                buf_dtypes,
+                arena_offsets,
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Checks whether a slice of statements allocates any heap buffer (`len > STACK_ARENA_MAX_ELEMS`).
@@ -1603,7 +2535,7 @@ fn write_dense_elem_range(
 
 fn emit_dense_rust_f32_bits_array(
     out: &mut String,
-    pad: &str,
+    indent: usize,
     dst: &str,
     vals: &[f32],
 ) -> Result<()> {
@@ -1616,21 +2548,25 @@ fn emit_dense_rust_f32_bits_array(
     } else {
         "_CF_BITS"
     };
-    writeln!(out, "{pad}{{")?;
-    write!(out, "{pad}    static {rust_bits_name}: [u32; {len}] = [")?;
+    write_indent(out, indent);
+    writeln!(out, "{{")?;
+    write_indent(out, indent + 1);
+    write!(out, "static {rust_bits_name}: [u32; {len}] = [")?;
     write_rust_f32_bits_array(out, vals);
     writeln!(out, "];")?;
+    write_indent(out, indent + 1);
     writeln!(
         out,
-        "{pad}    for _ci in 0..{len} {{ {dst}[_ci] = \
+        "for _ci in 0..{len} {{ {dst}[_ci] = \
          f32::from_bits({rust_bits_name}[_ci]); }}"
     )?;
-    writeln!(out, "{pad}}}")?;
+    write_indent(out, indent);
+    writeln!(out, "}}")?;
     Ok(())
 }
 
 struct ConstFillContext<'a> {
-    pad: &'a str,
+    indent: usize,
     dst: &'a str,
     dialect: LoopDialect,
     thread_var: &'a str,
@@ -1649,7 +2585,7 @@ impl ConstFillContext<'_> {
         if len == 0 {
             return Ok(());
         }
-        let pad = self.pad;
+        let indent = self.indent;
         let dst = self.dst;
         let dialect = self.dialect;
         let thread_var = self.thread_var;
@@ -1671,28 +2607,32 @@ impl ConstFillContext<'_> {
             let mut offset = 0usize;
             while offset < len {
                 let chunk_len = (len - offset).min(WGSL_CHUNK_ELEMS);
-                writeln!(out, "{pad}{{")?;
+                write_indent(out, indent);
+                writeln!(out, "{{")?;
+                write_indent(out, indent + 1);
                 write!(
                     out,
-                    "{pad}    var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
+                    "var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
                 )?;
                 write_range(out, offset..offset + chunk_len)?;
                 writeln!(out, ");")?;
                 let total_offset = base_offset + offset;
+                write_indent(out, indent + 1);
                 if total_offset == 0 {
                     writeln!(
                         out,
-                        "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
+                        "for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
                          _ci = _ci + 1u) {{ {dst_buf}[_ci] = {tmp_name}[_ci]; }}"
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "{pad}    for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
+                        "for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
                          _ci = _ci + 1u) {{ {dst_buf}[{total_offset}u + _ci] = {tmp_name}[_ci]; }}"
                     )?;
                 }
-                writeln!(out, "{pad}}}")?;
+                write_indent(out, indent);
+                writeln!(out, "}}")?;
                 offset += chunk_len;
             }
             return Ok(());
@@ -1709,26 +2649,28 @@ impl ConstFillContext<'_> {
         };
         match dialect {
             LoopDialect::Rust => {
-                writeln!(out, "{pad}{{")?;
-                write!(out, "{pad}    static {rust_tmp_name}: [{ty}; {len}] = [")?;
+                write_indent(out, indent);
+                writeln!(out, "{{")?;
+                write_indent(out, indent + 1);
+                write!(out, "static {rust_tmp_name}: [{ty}; {len}] = [")?;
                 write_range(out, 0..len)?;
                 writeln!(out, "];")?;
-                writeln!(
-                    out,
-                    "{pad}    {dst}[..{len}].copy_from_slice(&{rust_tmp_name});"
-                )?;
-                writeln!(out, "{pad}}}")?;
+                write_indent(out, indent + 1);
+                writeln!(out, "{dst}[..{len}].copy_from_slice(&{rust_tmp_name});")?;
+                write_indent(out, indent);
+                writeln!(out, "}}")?;
             }
             LoopDialect::C99 => {
-                writeln!(out, "{pad}{{")?;
-                write!(out, "{pad}    static const {ty} {tmp_name}[{len}] = {{ ")?;
+                write_indent(out, indent);
+                writeln!(out, "{{")?;
+                write_indent(out, indent + 1);
+                write!(out, "static const {ty} {tmp_name}[{len}] = {{ ")?;
                 write_range(out, 0..len)?;
                 writeln!(out, " }};")?;
-                writeln!(
-                    out,
-                    "{pad}    memcpy({dst}, {tmp_name}, sizeof({tmp_name}));"
-                )?;
-                writeln!(out, "{pad}}}")?;
+                write_indent(out, indent + 1);
+                writeln!(out, "memcpy({dst}, {tmp_name}, sizeof({tmp_name}));")?;
+                write_indent(out, indent);
+                writeln!(out, "}}")?;
             }
             LoopDialect::Msl => {
                 const GPU_C_CHUNK_ELEMS: usize = 1024;
@@ -1736,24 +2678,28 @@ impl ConstFillContext<'_> {
                 while offset < len {
                     let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
                     let end = offset + chunk_len;
-                    writeln!(out, "{pad}{{")?;
-                    write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
+                    write_indent(out, indent);
+                    writeln!(out, "{{")?;
+                    write_indent(out, indent + 1);
+                    write!(out, "const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
                     write_range(out, offset..end)?;
                     writeln!(out, " }};")?;
+                    write_indent(out, indent + 1);
                     if offset == 0 {
                         writeln!(
                             out,
-                            "{pad}    if ({thread_var} < {chunk_len}u) \
+                            "if ({thread_var} < {chunk_len}u) \
                              {{ {dst}[{thread_var}] = {tmp_name}[{thread_var}]; }}"
                         )?;
                     } else {
                         writeln!(
                             out,
-                            "{pad}    if ({thread_var} >= {offset}u && {thread_var} < {end}u) \
+                            "if ({thread_var} >= {offset}u && {thread_var} < {end}u) \
                              {{ {dst}[{thread_var}] = {tmp_name}[{thread_var} - {offset}u]; }}"
                         )?;
                     }
-                    writeln!(out, "{pad}}}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}}")?;
                     offset += chunk_len;
                 }
             }
@@ -1766,24 +2712,28 @@ impl ConstFillContext<'_> {
                 let mut offset = 0usize;
                 while offset < len {
                     let chunk_len = (len - offset).min(GPU_C_CHUNK_ELEMS);
-                    writeln!(out, "{pad}{{")?;
-                    write!(out, "{pad}    const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
+                    write_indent(out, indent);
+                    writeln!(out, "{{")?;
+                    write_indent(out, indent + 1);
+                    write!(out, "const {ty} {tmp_name}[{chunk_len}] = {{ ")?;
                     write_range(out, offset..offset + chunk_len)?;
                     writeln!(out, " }};")?;
+                    write_indent(out, indent + 1);
                     if offset == 0 {
                         writeln!(
                             out,
-                            "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
+                            "for (int _ci = {thread_var}; _ci < {chunk_len}; \
                              _ci += {stride}) {{ {dst}[_ci] = {tmp_name}[_ci]; }}"
                         )?;
                     } else {
                         writeln!(
                             out,
-                            "{pad}    for (int _ci = {thread_var}; _ci < {chunk_len}; \
+                            "for (int _ci = {thread_var}; _ci < {chunk_len}; \
                              _ci += {stride}) {{ {dst}[{offset} + _ci] = {tmp_name}[_ci]; }}"
                         )?;
                     }
-                    writeln!(out, "{pad}}}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}}")?;
                     offset += chunk_len;
                 }
             }
@@ -1816,7 +2766,7 @@ impl ConstFillContext<'_> {
                 if dst_dt == LoopDType::F32 && vals.len() >= self.dense_const_fast_threshold =>
             {
                 if dialect == LoopDialect::Rust {
-                    emit_dense_rust_f32_bits_array(out, self.pad, self.dst, vals)
+                    emit_dense_rust_f32_bits_array(out, self.indent, self.dst, vals)
                 } else {
                     self.emit_dense_const_array(out, vals.len(), dst_dt, |buf, range| {
                         if dialect == LoopDialect::Wgsl {
@@ -1856,12 +2806,13 @@ impl ConstFillContext<'_> {
     where
         F: FnOnce(&mut String) -> Result<()>,
     {
-        let pad = self.pad;
+        let indent = self.indent;
         let dst = self.dst;
         let thread_var = self.thread_var;
+        write_indent(out, indent);
         match self.dialect {
             LoopDialect::Rust => {
-                write!(out, "{pad}for _ci in 0..{len} {{ {dst}[_ci] = ")?;
+                write!(out, "for _ci in 0..{len} {{ {dst}[_ci] = ")?;
             }
             LoopDialect::Wgsl => match self
                 .arena_offsets
@@ -1870,49 +2821,46 @@ impl ConstFillContext<'_> {
                 Some((arena_name, 0)) => {
                     write!(
                         out,
-                        "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
+                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
                          {{ {arena_name}[_ci] = "
                     )?;
                 }
                 Some((arena_name, off)) => {
                     write!(
                         out,
-                        "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
+                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
                          {{ {arena_name}[{off}u + _ci] = "
                     )?;
                 }
                 None => {
                     write!(
                         out,
-                        "{pad}for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
+                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
                          {{ {dst}[_ci] = "
                     )?;
                 }
             },
             LoopDialect::Msl => {
-                write!(
-                    out,
-                    "{pad}if ({thread_var} < {len}u) {{ {dst}[{thread_var}] = "
-                )?;
+                write!(out, "if ({thread_var} < {len}u) {{ {dst}[{thread_var}] = ")?;
             }
             LoopDialect::OpenCl => {
                 write!(
                     out,
-                    "{pad}for (int _ci = {thread_var}; _ci < {len}; \
+                    "for (int _ci = {thread_var}; _ci < {len}; \
                      _ci += (int)get_global_size(0)) {{ {dst}[_ci] = "
                 )?;
             }
             LoopDialect::Cuda | LoopDialect::Hip => {
                 write!(
                     out,
-                    "{pad}for (int _ci = {thread_var}; _ci < {len}; \
+                    "for (int _ci = {thread_var}; _ci < {len}; \
                      _ci += blockDim.x * gridDim.x) {{ {dst}[_ci] = "
                 )?;
             }
             LoopDialect::C99 => {
                 write!(
                     out,
-                    "{pad}for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = "
+                    "for (int _ci = 0; _ci < {len}; ++_ci) {{ {dst}[_ci] = "
                 )?;
             }
         }
@@ -1969,36 +2917,37 @@ impl CFamilyLoopEmitter<'_> {
         map_outer_for_to_thread: bool,
         grid_stride_for: bool,
     ) -> Result<()> {
-        let pad = "    ".repeat(indent);
         let dialect = self.dialect;
         let thread_var = self.thread_var;
         let buf_dtypes = self.buf_dtypes;
         match stmt {
             LoopStmt::Comment(c) => {
                 let safe = sanitize_comment(c);
-                writeln!(out, "{pad}// {safe}")?;
+                write_indent(out, indent);
+                writeln!(out, "// {safe}")?;
             }
             LoopStmt::Alloc { name, len } if !self.ret_names.contains(&name.as_str()) => {
                 let alloc_len = (*len).max(1);
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
                 let ty = target_type_name(dt, dialect);
+                write_indent(out, indent);
                 if matches!(dialect, LoopDialect::C99) && alloc_len > STACK_ARENA_MAX_ELEMS {
                     writeln!(
                         out,
-                        "{pad}{ty}* {name} = ({ty}*)calloc({alloc_len}u, sizeof({ty}));"
+                        "{ty}* {name} = ({ty}*)calloc({alloc_len}u, sizeof({ty}));"
                     )?;
                     if let Some(track) = self.heap_allocs.as_deref_mut() {
                         track.push(name.clone());
                     }
                 } else {
-                    writeln!(out, "{pad}{ty} {name}[{alloc_len}] = {{0}};")?;
+                    writeln!(out, "{ty} {name}[{alloc_len}] = {{0}};")?;
                 }
             }
             LoopStmt::Alloc { .. } => {}
             LoopStmt::ConstFill { dst, values } => {
                 let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
                 ConstFillContext {
-                    pad: &pad,
+                    indent,
                     dst,
                     dialect,
                     thread_var,
@@ -2010,13 +2959,17 @@ impl CFamilyLoopEmitter<'_> {
             LoopStmt::LetScalar { name, init } => {
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
                 let ty = target_type_name(dt, dialect);
-                let init_s = render_top_loop_expr_for_dst(init, dt, dialect, buf_dtypes, None);
-                writeln!(out, "{pad}{ty} {name} = {init_s};")?;
+                write_indent(out, indent);
+                write!(out, "{ty} {name} = ")?;
+                write_top_loop_expr_for_dst(out, init, dt, dialect, buf_dtypes, None)?;
+                writeln!(out, ";")?;
             }
             LoopStmt::SetScalar { name, expr } => {
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-                let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes, None);
-                writeln!(out, "{pad}{name} = {expr_s};")?;
+                write_indent(out, indent);
+                write!(out, "{name} = ")?;
+                write_top_loop_expr_for_dst(out, expr, dt, dialect, buf_dtypes, None)?;
+                writeln!(out, ";")?;
             }
             LoopStmt::For {
                 var,
@@ -2029,26 +2982,29 @@ impl CFamilyLoopEmitter<'_> {
             } => {
                 let st = (*step).max(1);
                 if *unroll > 1 && matches!(dialect, LoopDialect::Cuda) {
-                    writeln!(out, "{pad}#pragma unroll {unroll}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "#pragma unroll {unroll}")?;
                 }
                 if grid_stride_for {
+                    write_indent(out, indent);
                     if st > 1 || *lower > 0 {
                         writeln!(
                             out,
-                            "{pad}for (int {var} = {lower} + {thread_var} * {st}; \
+                            "for (int {var} = {lower} + {thread_var} * {st}; \
                              {var} < {upper}; {var} += blockDim.x * gridDim.x * {st}) {{"
                         )?;
                     } else {
                         writeln!(
                             out,
-                            "{pad}for (int {var} = {thread_var}; {var} < {upper}; \
+                            "for (int {var} = {thread_var}; {var} < {upper}; \
                              {var} += blockDim.x * gridDim.x) {{"
                         )?;
                     }
                     for inner in body {
                         self.emit_stmt(out, inner, indent + 1, false, false)?;
                     }
-                    writeln!(out, "{pad}}}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}}")?;
                 } else if map_outer_for_to_thread {
                     let idx_ty = if matches!(dialect, LoopDialect::Msl) {
                         "uint"
@@ -2056,28 +3012,32 @@ impl CFamilyLoopEmitter<'_> {
                         "const int"
                     };
                     if st > 1 || *lower > 0 {
-                        writeln!(out, "{pad}if ({lower} + {thread_var} * {st} < {upper}) {{")?;
-                        writeln!(
-                            out,
-                            "{pad}    {idx_ty} {var} = {lower} + {thread_var} * {st};"
-                        )?;
+                        write_indent(out, indent);
+                        writeln!(out, "if ({lower} + {thread_var} * {st} < {upper}) {{")?;
+                        write_indent(out, indent + 1);
+                        writeln!(out, "{idx_ty} {var} = {lower} + {thread_var} * {st};")?;
                     } else {
-                        writeln!(out, "{pad}if ({thread_var} < {upper}) {{")?;
-                        writeln!(out, "{pad}    {idx_ty} {var} = {thread_var};")?;
+                        write_indent(out, indent);
+                        writeln!(out, "if ({thread_var} < {upper}) {{")?;
+                        write_indent(out, indent + 1);
+                        writeln!(out, "{idx_ty} {var} = {thread_var};")?;
                     }
                     for inner in body {
                         self.emit_stmt(out, inner, indent + 1, false, false)?;
                     }
-                    writeln!(out, "{pad}}}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}}")?;
                 } else {
+                    write_indent(out, indent);
                     writeln!(
                         out,
-                        "{pad}for (int {var} = {lower}; {var} < {upper}; {var} += {st}) {{"
+                        "for (int {var} = {lower}; {var} < {upper}; {var} += {st}) {{"
                     )?;
                     for inner in body {
                         self.emit_stmt(out, inner, indent + 1, false, false)?;
                     }
-                    writeln!(out, "{pad}}}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}}")?;
                 }
             }
             LoopStmt::If {
@@ -2085,31 +3045,48 @@ impl CFamilyLoopEmitter<'_> {
                 then_body,
                 else_body,
             } => {
-                let c_str = render_loop_cond_typed(cond, dialect, buf_dtypes, None);
-                writeln!(out, "{pad}if ({c_str}) {{")?;
+                write_indent(out, indent);
+                out.push_str("if (");
+                write_loop_cond_typed(out, cond, dialect, buf_dtypes, None)?;
+                writeln!(out, ") {{")?;
                 for inner in then_body {
                     self.emit_stmt(out, inner, indent + 1, false, false)?;
                 }
                 if !else_body.is_empty() {
-                    writeln!(out, "{pad}}} else {{")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}} else {{")?;
                     for inner in else_body {
                         self.emit_stmt(out, inner, indent + 1, false, false)?;
                     }
                 }
-                writeln!(out, "{pad}}}")?;
+                write_indent(out, indent);
+                writeln!(out, "}}")?;
             }
             LoopStmt::Assign { dst, index, expr } => {
                 let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-                let idx_s = render_index_expr_typed(index, dialect, buf_dtypes, None);
-                let expr_s = render_top_loop_expr_for_dst(expr, dt, dialect, buf_dtypes, None);
-                writeln!(out, "{pad}{dst}[{idx_s}] = {expr_s};")?;
+                write_indent(out, indent);
+                out.push_str(dst);
+                out.push('[');
+                write_index_expr_typed(out, index, dialect, buf_dtypes, None)?;
+                out.push_str("] = ");
+                write_top_loop_expr_for_dst(out, expr, dt, dialect, buf_dtypes, None)?;
+                writeln!(out, ";")?;
             }
             LoopStmt::Call {
                 callee, args, dst, ..
             } => {
-                let mut call_args = args.clone();
-                call_args.push(dst.clone());
-                writeln!(out, "{pad}{callee}({});", call_args.join(", "))?;
+                write_indent(out, indent);
+                write!(out, "{callee}(")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(arg);
+                }
+                if !args.is_empty() {
+                    out.push_str(", ");
+                }
+                writeln!(out, "{dst});")?;
             }
         }
         Ok(())
@@ -2167,27 +3144,28 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
     dense_const_fast_threshold: usize,
     out: &mut String,
 ) -> Result<()> {
-    let pad = "    ".repeat(indent);
     match stmt {
         LoopStmt::Comment(c) => {
             let safe = sanitize_comment(c);
-            writeln!(out, "{pad}// {safe}")?;
+            write_indent(out, indent);
+            writeln!(out, "// {safe}")?;
         }
         LoopStmt::Alloc { name, len } if !ret_names.contains(&name.as_str()) => {
             let alloc_len = (*len).max(1);
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
             let zero = target_zero_lit(dt, LoopDialect::Rust);
+            write_indent(out, indent);
             if alloc_len > STACK_ARENA_MAX_ELEMS {
-                writeln!(out, "{pad}let mut {name} = vec![{zero}; {alloc_len}];")?;
+                writeln!(out, "let mut {name} = vec![{zero}; {alloc_len}];")?;
             } else {
-                writeln!(out, "{pad}let mut {name} = [{zero}; {alloc_len}];")?;
+                writeln!(out, "let mut {name} = [{zero}; {alloc_len}];")?;
             }
         }
         LoopStmt::Alloc { .. } => {}
         LoopStmt::ConstFill { dst, values } => {
             let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
             ConstFillContext {
-                pad: &pad,
+                indent,
                 dst,
                 dialect: LoopDialect::Rust,
                 thread_var: "",
@@ -2199,15 +3177,17 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
         LoopStmt::LetScalar { name, init } => {
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
             let ty = target_type_name(dt, LoopDialect::Rust);
-            let init_s =
-                render_top_loop_expr_for_dst(init, dt, LoopDialect::Rust, buf_dtypes, None);
-            writeln!(out, "{pad}let mut {name}: {ty} = {init_s};")?;
+            write_indent(out, indent);
+            write!(out, "let mut {name}: {ty} = ")?;
+            write_top_loop_expr_for_dst(out, init, dt, LoopDialect::Rust, buf_dtypes, None)?;
+            writeln!(out, ";")?;
         }
         LoopStmt::SetScalar { name, expr } => {
             let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-            let expr_s =
-                render_top_loop_expr_for_dst(expr, dt, LoopDialect::Rust, buf_dtypes, None);
-            writeln!(out, "{pad}{name} = {expr_s};")?;
+            write_indent(out, indent);
+            write!(out, "{name} = ")?;
+            write_top_loop_expr_for_dst(out, expr, dt, LoopDialect::Rust, buf_dtypes, None)?;
+            writeln!(out, ";")?;
         }
         LoopStmt::For {
             var,
@@ -2220,21 +3200,22 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
             body,
         } => {
             if *parallel {
-                writeln!(out, "{pad}// [parallel]")?;
+                write_indent(out, indent);
+                writeln!(out, "// [parallel]")?;
             }
             if *vectorized {
-                writeln!(out, "{pad}// [vectorize]")?;
+                write_indent(out, indent);
+                writeln!(out, "// [vectorize]")?;
             }
             if *unroll > 1 {
-                writeln!(out, "{pad}// [unroll({unroll})]")?;
+                write_indent(out, indent);
+                writeln!(out, "// [unroll({unroll})]")?;
             }
+            write_indent(out, indent);
             if *step <= 1 {
-                writeln!(out, "{pad}for {var} in {lower}..{upper} {{")?;
+                writeln!(out, "for {var} in {lower}..{upper} {{")?;
             } else {
-                writeln!(
-                    out,
-                    "{pad}for {var} in ({lower}..{upper}).step_by({step}) {{"
-                )?;
+                writeln!(out, "for {var} in ({lower}..{upper}).step_by({step}) {{")?;
             }
             for inner in body {
                 emit_rust_loop_stmt_with_threshold(
@@ -2246,16 +3227,20 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
                     out,
                 )?;
             }
-            writeln!(out, "{pad}}}")?;
+            write_indent(out, indent);
+            writeln!(out, "}}")?;
         }
         LoopStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            let c_raw = render_loop_cond_typed(cond, LoopDialect::Rust, buf_dtypes, None);
-            let c_str = unwrap_outer_parens(&c_raw);
-            writeln!(out, "{pad}if {c_str} {{")?;
+            write_indent(out, indent);
+            out.push_str("if ");
+            let start = out.len();
+            write_loop_cond_typed(out, cond, LoopDialect::Rust, buf_dtypes, None)?;
+            strip_outer_parens_from(out, start);
+            writeln!(out, " {{")?;
             for inner in then_body {
                 emit_rust_loop_stmt_with_threshold(
                     inner,
@@ -2267,7 +3252,8 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
                 )?;
             }
             if !else_body.is_empty() {
-                writeln!(out, "{pad}}} else {{")?;
+                write_indent(out, indent);
+                writeln!(out, "}} else {{")?;
                 for inner in else_body {
                     emit_rust_loop_stmt_with_threshold(
                         inner,
@@ -2279,20 +3265,32 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
                     )?;
                 }
             }
-            writeln!(out, "{pad}}}")?;
+            write_indent(out, indent);
+            writeln!(out, "}}")?;
         }
         LoopStmt::Assign { dst, index, expr } => {
             let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-            let r_index = render_index_expr_typed(index, LoopDialect::Rust, buf_dtypes, None);
-            let r_expr =
-                render_top_loop_expr_for_dst(expr, dt, LoopDialect::Rust, buf_dtypes, None);
-            writeln!(out, "{pad}{dst}[{r_index}] = {r_expr};")?;
+            write_indent(out, indent);
+            out.push_str(dst);
+            out.push('[');
+            write_index_expr_typed(out, index, LoopDialect::Rust, buf_dtypes, None)?;
+            out.push_str("] = ");
+            write_top_loop_expr_for_dst(out, expr, dt, LoopDialect::Rust, buf_dtypes, None)?;
+            writeln!(out, ";")?;
         }
         LoopStmt::Call {
             callee, args, dst, ..
         } => {
-            let ref_args: Vec<String> = args.iter().map(|a| format!("&{a}")).collect();
-            writeln!(out, "{pad}{dst} = {callee}({});", ref_args.join(", "))?;
+            write_indent(out, indent);
+            write!(out, "{dst} = {callee}(")?;
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('&');
+                out.push_str(arg);
+            }
+            writeln!(out, ");")?;
         }
     }
     Ok(())
@@ -2335,13 +3333,13 @@ impl WgslLoopEmitter<'_> {
         map_outer_to_gid: bool,
         out: &mut String,
     ) -> Result<()> {
-        let pad = "    ".repeat(indent);
         let buf_dtypes = self.buf_dtypes;
         let arena_offsets = self.arena_offsets;
         match stmt {
             LoopStmt::Comment(c) => {
                 let safe = sanitize_comment(c);
-                writeln!(out, "{pad}// {safe}")?;
+                write_indent(out, indent);
+                writeln!(out, "// {safe}")?;
             }
             LoopStmt::Alloc { name, len }
                 if !self.ret_names.contains(&name.as_str())
@@ -2349,13 +3347,14 @@ impl WgslLoopEmitter<'_> {
             {
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
                 let ty = target_type_name(dt, LoopDialect::Wgsl);
-                writeln!(out, "{pad}var {name}: array<{ty}, {len}>;")?;
+                write_indent(out, indent);
+                writeln!(out, "var {name}: array<{ty}, {len}>;")?;
             }
             LoopStmt::Alloc { .. } => {}
             LoopStmt::ConstFill { dst, values } => {
                 let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
                 ConstFillContext {
-                    pad: &pad,
+                    indent,
                     dst,
                     dialect: LoopDialect::Wgsl,
                     thread_var: "",
@@ -2367,25 +3366,31 @@ impl WgslLoopEmitter<'_> {
             LoopStmt::LetScalar { name, init } => {
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
                 let ty = target_type_name(dt, LoopDialect::Wgsl);
-                let init_s = render_top_loop_expr_for_dst(
+                write_indent(out, indent);
+                write!(out, "var {name}: {ty} = ")?;
+                write_top_loop_expr_for_dst(
+                    out,
                     init,
                     dt,
                     LoopDialect::Wgsl,
                     buf_dtypes,
                     arena_offsets,
-                );
-                writeln!(out, "{pad}var {name}: {ty} = {init_s};")?;
+                )?;
+                writeln!(out, ";")?;
             }
             LoopStmt::SetScalar { name, expr } => {
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
-                let expr_s = render_top_loop_expr_for_dst(
+                write_indent(out, indent);
+                write!(out, "{name} = ")?;
+                write_top_loop_expr_for_dst(
+                    out,
                     expr,
                     dt,
                     LoopDialect::Wgsl,
                     buf_dtypes,
                     arena_offsets,
-                );
-                writeln!(out, "{pad}{name} = {expr_s};")?;
+                )?;
+                writeln!(out, ";")?;
             }
             LoopStmt::For {
                 var,
@@ -2397,22 +3402,27 @@ impl WgslLoopEmitter<'_> {
             } => {
                 let st = (*step).max(1);
                 if map_outer_to_gid && *lower == 0 && st == 1 {
-                    writeln!(out, "{pad}if (gid.x < {upper}u) {{")?;
-                    writeln!(out, "{pad}    let {var}: u32 = gid.x;")?;
+                    write_indent(out, indent);
+                    writeln!(out, "if (gid.x < {upper}u) {{")?;
+                    write_indent(out, indent + 1);
+                    writeln!(out, "let {var}: u32 = gid.x;")?;
                     for inner in body {
                         self.emit_stmt(inner, indent + 1, false, out)?;
                     }
-                    writeln!(out, "{pad}}}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}}")?;
                 } else {
+                    write_indent(out, indent);
                     writeln!(
                         out,
-                        "{pad}for (var {var}: u32 = {lower}u; {var} < {upper}u; \
+                        "for (var {var}: u32 = {lower}u; {var} < {upper}u; \
                          {var} = {var} + {st}u) {{"
                     )?;
                     for inner in body {
                         self.emit_stmt(inner, indent + 1, false, out)?;
                     }
-                    writeln!(out, "{pad}}}")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}}")?;
                 }
             }
             LoopStmt::If {
@@ -2420,42 +3430,52 @@ impl WgslLoopEmitter<'_> {
                 then_body,
                 else_body,
             } => {
-                let c_str =
-                    render_loop_cond_typed(cond, LoopDialect::Wgsl, buf_dtypes, arena_offsets);
-                writeln!(out, "{pad}if ({c_str}) {{")?;
+                write_indent(out, indent);
+                out.push_str("if (");
+                write_loop_cond_typed(out, cond, LoopDialect::Wgsl, buf_dtypes, arena_offsets)?;
+                writeln!(out, ") {{")?;
                 for inner in then_body {
                     self.emit_stmt(inner, indent + 1, false, out)?;
                 }
                 if !else_body.is_empty() {
-                    writeln!(out, "{pad}}} else {{")?;
+                    write_indent(out, indent);
+                    writeln!(out, "}} else {{")?;
                     for inner in else_body {
                         self.emit_stmt(inner, indent + 1, false, out)?;
                     }
                 }
-                writeln!(out, "{pad}}}")?;
+                write_indent(out, indent);
+                writeln!(out, "}}")?;
             }
             LoopStmt::Assign { dst, index, expr } => {
                 let dt = buf_dtypes.get(dst).copied().unwrap_or(LoopDType::F32);
-                let w_index =
-                    render_index_expr_typed(index, LoopDialect::Wgsl, buf_dtypes, arena_offsets);
-                let w_expr = render_top_loop_expr_for_dst(
+                write_indent(out, indent);
+                write_wgsl_buf_access(out, dst, arena_offsets, |o| {
+                    write_index_expr_typed(o, index, LoopDialect::Wgsl, buf_dtypes, arena_offsets)
+                })?;
+                out.push_str(" = ");
+                write_top_loop_expr_for_dst(
+                    out,
                     expr,
                     dt,
                     LoopDialect::Wgsl,
                     buf_dtypes,
                     arena_offsets,
-                );
-                let lhs = format_wgsl_buf_access(dst, &w_index, arena_offsets);
-                writeln!(out, "{pad}{lhs} = {w_expr};")?;
+                )?;
+                writeln!(out, ";")?;
             }
             LoopStmt::Call {
                 callee, args, dst, ..
             } => {
-                writeln!(
-                    out,
-                    "{pad}// Unsupported nested call @{callee}({}) -> {dst}",
-                    args.join(", ")
-                )?;
+                write_indent(out, indent);
+                write!(out, "// Unsupported nested call @{callee}(")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(arg);
+                }
+                writeln!(out, ") -> {dst}")?;
             }
         }
         Ok(())
