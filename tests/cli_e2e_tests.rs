@@ -7055,6 +7055,421 @@ module @all_tensors_nan {
 }
 
 #[test]
+fn test_cli_diff_numeric_all_tensors_type_checked_omitted_and_bounded() {
+    let mlir_2x4 = r#"
+module @shape_2x4 {
+  func.func @forward(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %c = stablehlo.constant dense<1.0> : tensor<2x4xf32>
+    %y = stablehlo.add %x, %c : tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let mlir_4x2 = r#"
+module @shape_4x2 {
+  func.func @forward(%x: tensor<4x2xf32>) -> tensor<4x2xf32> {
+    %c = stablehlo.constant dense<1.0> : tensor<4x2xf32>
+    %y = stablehlo.add %x, %c : tensor<4x2xf32>
+    func.return %y : tensor<4x2xf32>
+  }
+}
+"#;
+    let mlir_f32 = r#"
+module @dtype_f32 {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %y = stablehlo.add %x, %c : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_bf16 = r#"
+module @dtype_bf16 {
+  func.func @forward(%x: tensor<4xbf16>) -> tensor<4xbf16> {
+    %c = stablehlo.constant dense<1.0> : tensor<4xbf16>
+    %y = stablehlo.add %x, %c : tensor<4xbf16>
+    func.return %y : tensor<4xbf16>
+  }
+}
+"#;
+    let mlir_i32 = r#"
+module @dtype_i32 {
+  func.func @forward(%x: tensor<4xi32>) -> tensor<4xi32> {
+    %c = stablehlo.constant dense<1> : tensor<4xi32>
+    %y = stablehlo.add %x, %c : tensor<4xi32>
+    func.return %y : tensor<4xi32>
+  }
+}
+"#;
+    // Disjoint SSA names and op names so zero tensors align while unmatched tensors exist.
+    let mlir_disjoint_a = r#"
+module @disjoint_a {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %a0 = stablehlo.negate %x : tensor<4xf32>
+    func.return %a0 : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_disjoint_b = r#"
+module @disjoint_b {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %b0 = stablehlo.abs %x : tensor<4xf32>
+    func.return %b0 : tensor<4xf32>
+  }
+}
+"#;
+    // Nested while, case, and func.call for omitted subgraph coverage reporting.
+    let mlir_nested = r#"
+module @nested_cli {
+  func.func @helper(%v: tensor<1xf32>) -> tensor<1xf32> {
+    %one = stablehlo.constant dense<1.0> : tensor<1xf32>
+    %out = stablehlo.add %v, %one : tensor<1xf32>
+    func.return %out : tensor<1xf32>
+  }
+  func.func @main(%x: tensor<1xf32>) -> tensor<1xf32> {
+    %c0 = stablehlo.constant dense<0.0> : tensor<1xf32>
+    %lim = stablehlo.constant dense<2.0> : tensor<1xf32>
+    %step = stablehlo.constant dense<1.0> : tensor<1xf32>
+    %loop = "stablehlo.while"(%c0) ({
+    ^bb0(%i: tensor<1xf32>):
+      %cmp = stablehlo.compare LT, %i, %lim : (tensor<1xf32>, tensor<1xf32>) -> tensor<1xi1>
+      "stablehlo.return"(%cmp) : (tensor<1xi1>) -> ()
+    }, {
+    ^bb0(%i: tensor<1xf32>):
+      %next = stablehlo.add %i, %step : tensor<1xf32>
+      "stablehlo.return"(%next) : (tensor<1xf32>) -> ()
+    }) : (tensor<1xf32>) -> tensor<1xf32>
+    %idx = stablehlo.constant dense<0> : tensor<i32>
+    %br = "stablehlo.case"(%idx) ({
+      %b0 = stablehlo.add %loop, %x : tensor<1xf32>
+      "stablehlo.return"(%b0) : (tensor<1xf32>) -> ()
+    }, {
+      %b1 = stablehlo.subtract %loop, %x : tensor<1xf32>
+      "stablehlo.return"(%b1) : (tensor<1xf32>) -> ()
+    }) : (tensor<i32>) -> tensor<1xf32>
+    %res = func.call @helper(%br) : (tensor<1xf32>) -> tensor<1xf32>
+    func.return %res : tensor<1xf32>
+  }
+}
+"#;
+    // Larger graph with 8 matched ops (first 2 pass, next 6 fail) + 6 unmatched ops.
+    let mlir_large_a = r#"
+module @large_a {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %p0 = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %p1 = stablehlo.add %x, %p0 : tensor<4xf32>
+    %f0 = stablehlo.constant dense<2.0> : tensor<4xf32>
+    %f1 = stablehlo.add %p1, %f0 : tensor<4xf32>
+    %f2 = stablehlo.add %f1, %f0 : tensor<4xf32>
+    %f3 = stablehlo.add %f2, %f0 : tensor<4xf32>
+    %f4 = stablehlo.add %f3, %f0 : tensor<4xf32>
+    %f5 = stablehlo.add %f4, %f0 : tensor<4xf32>
+    %u0 = stablehlo.negate %f5 : tensor<4xf32>
+    %u1 = stablehlo.negate %u0 : tensor<4xf32>
+    %u2 = stablehlo.negate %u1 : tensor<4xf32>
+    %u3 = stablehlo.negate %u2 : tensor<4xf32>
+    %u4 = stablehlo.negate %u3 : tensor<4xf32>
+    %u5 = stablehlo.negate %u4 : tensor<4xf32>
+    func.return %u5 : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_large_b = r#"
+module @large_b {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %p0 = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %p1 = stablehlo.add %x, %p0 : tensor<4xf32>
+    %f0 = stablehlo.constant dense<2.5> : tensor<4xf32>
+    %f1 = stablehlo.add %p1, %f0 : tensor<4xf32>
+    %f2 = stablehlo.add %f1, %f0 : tensor<4xf32>
+    %f3 = stablehlo.add %f2, %f0 : tensor<4xf32>
+    %f4 = stablehlo.add %f3, %f0 : tensor<4xf32>
+    %f5 = stablehlo.add %f4, %f0 : tensor<4xf32>
+    func.return %f5 : tensor<4xf32>
+  }
+}
+"#;
+
+    let p_2x4 = unique_tmp_path("diff_shape_2x4", "mlir");
+    let p_4x2 = unique_tmp_path("diff_shape_4x2", "mlir");
+    let p_f32 = unique_tmp_path("diff_dtype_f32", "mlir");
+    let p_bf16 = unique_tmp_path("diff_dtype_bf16", "mlir");
+    let p_i32 = unique_tmp_path("diff_dtype_i32", "mlir");
+    let p_dis_a = unique_tmp_path("diff_disjoint_a", "mlir");
+    let p_dis_b = unique_tmp_path("diff_disjoint_b", "mlir");
+    let p_nested = unique_tmp_path("diff_nested", "mlir");
+    let p_large_a = unique_tmp_path("diff_large_a", "mlir");
+    let p_large_b = unique_tmp_path("diff_large_b", "mlir");
+    for (p, s) in [
+        (&p_2x4, mlir_2x4),
+        (&p_4x2, mlir_4x2),
+        (&p_f32, mlir_f32),
+        (&p_bf16, mlir_bf16),
+        (&p_i32, mlir_i32),
+        (&p_dis_a, mlir_disjoint_a),
+        (&p_dis_b, mlir_disjoint_b),
+        (&p_nested, mlir_nested),
+        (&p_large_a, mlir_large_a),
+        (&p_large_b, mlir_large_b),
+    ] {
+        fs::write(p, s).expect("write mlir fixture");
+    }
+    let s_2x4 = p_2x4.to_str().expect("utf8");
+    let s_4x2 = p_4x2.to_str().expect("utf8");
+    let s_f32 = p_f32.to_str().expect("utf8");
+    let s_bf16 = p_bf16.to_str().expect("utf8");
+    let s_i32 = p_i32.to_str().expect("utf8");
+    let s_dis_a = p_dis_a.to_str().expect("utf8");
+    let s_dis_b = p_dis_b.to_str().expect("utf8");
+    let s_nested = p_nested.to_str().expect("utf8");
+    let s_large_a = p_large_a.to_str().expect("utf8");
+    let s_large_b = p_large_b.to_str().expect("utf8");
+
+    // 1. Flag gating for --mismatches-only and --max-tensors.
+    assert!(
+        !run_cli(
+            &["diff", s_f32, s_f32, "--numeric", "--mismatches-only"],
+            None
+        )
+        .status
+        .success(),
+        "--mismatches-only without --all-tensors must fail"
+    );
+    assert!(
+        !run_cli(
+            &["diff", s_f32, s_f32, "--numeric", "--max-tensors", "5"],
+            None
+        )
+        .status
+        .success(),
+        "--max-tensors without --all-tensors must fail"
+    );
+
+    // 2. Shape mismatch (tensor<2x4xf32> vs tensor<4x2xf32>) with identical flat values fails.
+    let shape_out = run_cli(
+        &[
+            "diff",
+            s_2x4,
+            s_4x2,
+            "--numeric",
+            "--all-tensors",
+            "--inputs",
+            "1,2,3,4,5,6,7,8",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        !shape_out.status.success(),
+        "shape mismatch 2x4 vs 4x2 must exit non-zero"
+    );
+    let shape_json: serde_json::Value =
+        serde_json::from_slice(&shape_out.stdout).expect("parse shape json");
+    assert_eq!(shape_json["passed"], serde_json::json!(false));
+    assert_eq!(shape_json["tensors"][0]["shape"], serde_json::json!([2, 4]));
+    assert_eq!(
+        shape_json["tensors"][0]["candidate_shape"],
+        serde_json::json!([4, 2])
+    );
+    let shape_reason = shape_json["first_mismatch"]["type_mismatch"]
+        .as_str()
+        .expect("type_mismatch string");
+    assert!(
+        shape_reason.contains("shape mismatch")
+            && shape_reason.contains("tensor<2x4xf32>")
+            && shape_reason.contains("tensor<4x2xf32>"),
+        "unexpected shape mismatch diagnostic: {shape_reason}"
+    );
+
+    // 3. Dtype mismatches (f32 vs bf16 and f32 vs i32) fail and report dtype mismatch.
+    for (cand_path, expected_dtype) in [(s_bf16, "tensor<4xbf16>"), (s_i32, "tensor<4xi32>")] {
+        let dtype_out = run_cli(
+            &[
+                "diff",
+                s_f32,
+                cand_path,
+                "--numeric",
+                "--all-tensors",
+                "--inputs",
+                "1,2,3,4",
+            ],
+            None,
+        );
+        assert!(
+            !dtype_out.status.success(),
+            "dtype mismatch f32 vs {expected_dtype} must exit non-zero"
+        );
+        let stdout = String::from_utf8_lossy(&dtype_out.stdout);
+        assert!(
+            stdout.contains("dtype mismatch")
+                && stdout.contains("tensor<4xf32>")
+                && stdout.contains(expected_dtype),
+            "expected dtype mismatch diagnostic for {expected_dtype}:\n{stdout}"
+        );
+    }
+
+    // 4. Zero aligned tensors with non-empty unmatched tensors fails non-zero.
+    let zero_out = run_cli(
+        &[
+            "diff",
+            s_dis_a,
+            s_dis_b,
+            "--numeric",
+            "--all-tensors",
+            "--inputs",
+            "0,0,0,0",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        !zero_out.status.success(),
+        "zero aligned tensors with unmatched tensors must exit non-zero"
+    );
+    let zero_json: serde_json::Value =
+        serde_json::from_slice(&zero_out.stdout).expect("parse zero json");
+    assert_eq!(zero_json["passed"], serde_json::json!(false));
+    assert_eq!(zero_json["tensors_checked"], serde_json::json!(0));
+    assert!(
+        zero_json["alignment_failure"]
+            .as_str()
+            .is_some_and(|s| s.contains("Zero intermediate tensors aligned")),
+        "expected alignment_failure in JSON: {zero_json}"
+    );
+
+    // 5. Nested while, case, and func.call report non-zero omitted subgraph counts in text & JSON.
+    let nested_text = run_cli(
+        &[
+            "diff",
+            s_nested,
+            s_nested,
+            "--numeric",
+            "--all-tensors",
+            "--func",
+            "main",
+            "--inputs",
+            "3.0",
+        ],
+        None,
+    );
+    assert!(
+        nested_text.status.success(),
+        "identical nested module should pass: {}",
+        String::from_utf8_lossy(&nested_text.stderr)
+    );
+    let nested_stdout = String::from_utf8_lossy(&nested_text.stdout);
+    assert!(
+        nested_stdout.contains("Coverage notice: skipped nested subgraphs")
+            && nested_stdout.contains("while=5, case=1, call=1"),
+        "expected coverage notice in text output:\n{nested_stdout}"
+    );
+
+    let nested_json_out = run_cli(
+        &[
+            "diff",
+            s_nested,
+            s_nested,
+            "--numeric",
+            "--all-tensors",
+            "--func",
+            "main",
+            "--inputs",
+            "3.0",
+            "--json",
+        ],
+        None,
+    );
+    assert!(nested_json_out.status.success());
+    let nested_json: serde_json::Value =
+        serde_json::from_slice(&nested_json_out.stdout).expect("parse nested json");
+    assert_eq!(
+        nested_json["omitted_subgraphs"]["baseline"]["while_regions"],
+        serde_json::json!(5)
+    );
+    assert_eq!(
+        nested_json["omitted_subgraphs"]["baseline"]["case_branches"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        nested_json["omitted_subgraphs"]["baseline"]["func_calls"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        nested_json["omitted_subgraphs"]["total"],
+        serde_json::json!(14)
+    );
+
+    // 6. --mismatches-only hides passing rows, prints hidden summary, and First mismatch comes
+    // before the tensor listing.
+    let mm_out = run_cli(
+        &[
+            "diff",
+            s_large_a,
+            s_large_b,
+            "--numeric",
+            "--all-tensors",
+            "--mismatches-only",
+            "--inputs",
+            "1,2,3,4",
+        ],
+        None,
+    );
+    assert!(!mm_out.status.success());
+    let mm_stdout = String::from_utf8_lossy(&mm_out.stdout);
+    let first_pos = mm_stdout
+        .find("First mismatch:")
+        .expect("First mismatch line");
+    let list_pos = mm_stdout
+        .find("Intermediate tensors (")
+        .expect("Intermediate tensors header");
+    assert!(
+        first_pos < list_pos,
+        "First mismatch must be printed before tensor listing:\n{mm_stdout}"
+    );
+    assert!(
+        !mm_stdout.contains("[PASS]"),
+        "--mismatches-only must not print passing rows:\n{mm_stdout}"
+    );
+    assert!(
+        mm_stdout.contains("2 passing tensor(s) hidden (--mismatches-only)"),
+        "expected hidden passing count summary:\n{mm_stdout}"
+    );
+
+    // 7. --max-tensors 5 caps matched and unmatched rows and reports omitted counts.
+    let max_out = run_cli(
+        &[
+            "diff",
+            s_large_a,
+            s_large_b,
+            "--numeric",
+            "--all-tensors",
+            "--max-tensors",
+            "5",
+            "--inputs",
+            "1,2,3,4",
+        ],
+        None,
+    );
+    assert!(!max_out.status.success());
+    let max_stdout = String::from_utf8_lossy(&max_out.stdout);
+    assert!(
+        max_stdout.contains("3 more matched tensor(s) omitted (--max-tensors 5)"),
+        "expected matched omission summary:\n{max_stdout}"
+    );
+    assert!(
+        max_stdout.contains("1 more unmatched tensor(s) omitted (--max-tensors 5)"),
+        "expected unmatched omission summary:\n{max_stdout}"
+    );
+
+    for p in [
+        &p_2x4, &p_4x2, &p_f32, &p_bf16, &p_i32, &p_dis_a, &p_dis_b, &p_nested, &p_large_a,
+        &p_large_b,
+    ] {
+        let _ = fs::remove_file(p);
+    }
+}
+
+#[test]
 fn test_cli_export_gguf_type_fallbacks_pure_and_chain_parity() {
     use castforge::ir::{DType, GgmlType, TensorBacking, import_gguf_bytes};
 

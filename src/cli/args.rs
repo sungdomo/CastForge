@@ -1093,6 +1093,23 @@ pub struct DiffArgs {
     )]
     pub stop_on_first_mismatch: bool,
 
+    /// Print only failing intermediate tensors in `--all-tensors` output (requires `--numeric`
+    /// and `--all-tensors`)
+    #[arg(
+        long = "mismatches-only",
+        requires_all = ["numeric", "all_tensors"]
+    )]
+    pub mismatches_only: bool,
+
+    /// Maximum number of matched and unmatched intermediate tensor rows to print (requires
+    /// `--numeric` and `--all-tensors`)
+    #[arg(
+        long = "max-tensors",
+        value_name = "N",
+        requires_all = ["numeric", "all_tensors"]
+    )]
+    pub max_tensors: Option<usize>,
+
     /// Optional output file path (defaults to stdout)
     #[arg(short = 'o', long = "output")]
     pub output: Option<PathBuf>,
