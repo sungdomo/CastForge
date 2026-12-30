@@ -963,3 +963,129 @@ fn test_castforge_serve_api_key_auth_env_cli_and_file() {
         assert_eq!(st, 200, "expected 200 for key {key}");
     }
 }
+
+#[test]
+fn test_castforge_serve_rejects_whitespace_keys_and_reports_startup_auth_sources() {
+    let dir = fresh_temp_dir("api_key_whitespace_ux");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_add_artifact(&dir);
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let so_str = so_path.to_str().expect("utf8 path");
+
+    // 1. Padded CASTFORGE_API_KEY fails before binding and names CASTFORGE_API_KEY without secret.
+    let env_secret = "sk-env-padded-secret";
+    let env_out = Command::new(bin)
+        .env("CASTFORGE_API_KEY", format!(" {env_secret} "))
+        .args([
+            "serve",
+            "--model",
+            so_str,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .output()
+        .expect("run serve with padded env key");
+    assert!(
+        !env_out.status.success(),
+        "padded CASTFORGE_API_KEY must exit non-zero"
+    );
+    let env_stderr = String::from_utf8_lossy(&env_out.stderr);
+    assert!(
+        env_stderr.contains("CASTFORGE_API_KEY") && env_stderr.contains("whitespace"),
+        "expected source-aware whitespace error on stderr, got:\n{env_stderr}"
+    );
+    assert!(!env_stderr.contains("verifier API key") && !env_stderr.contains(env_secret));
+
+    // 2. --api-key-file with internal whitespace fails with file path and 1-based line number.
+    let bad_file = dir.join("bad_keys.txt");
+    let file_secret = "sk-file-broken-secret";
+    fs::write(
+        &bad_file,
+        format!("# header\n  sk-good-indented  \n{file_secret} tail\n"),
+    )
+    .expect("write bad key file");
+    let file_out = Command::new(bin)
+        .env_remove("CASTFORGE_API_KEY")
+        .args([
+            "serve",
+            "--model",
+            so_str,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--api-key-file",
+            bad_file.to_str().expect("utf8 bad key file"),
+        ])
+        .output()
+        .expect("run serve with bad key file");
+    assert!(
+        !file_out.status.success(),
+        "internal whitespace in --api-key-file must exit non-zero"
+    );
+    let file_stderr = String::from_utf8_lossy(&file_out.stderr);
+    assert!(
+        file_stderr.contains("--api-key-file")
+            && file_stderr.contains(&bad_file.display().to_string())
+            && file_stderr.contains("line 3")
+            && file_stderr.contains("whitespace"),
+        "expected file path and line 3 on stderr, got:\n{file_stderr}"
+    );
+    assert!(!file_stderr.contains("verifier API key") && !file_stderr.contains(file_secret));
+
+    // 3. Valid --api-key + --api-key-file logs key count and active sources on stdout, and warns
+    // on stderr about --api-key visibility in process listings without printing secrets.
+    let good_file = dir.join("good_keys.txt");
+    fs::write(&good_file, "# rotated\n  sk-file-valid  \n").expect("write good key file");
+    let cli_secret = "sk-cli-inline-secret";
+    let mut child = Command::new(bin)
+        .env_remove("CASTFORGE_API_KEY")
+        .args([
+            "serve",
+            "--model",
+            so_str,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "1",
+            "--api-key",
+            cli_secret,
+            "--api-key-file",
+            good_file.to_str().expect("utf8 good key file"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve with valid --api-key and --api-key-file");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut stderr = child.stderr.take().expect("capture stderr");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    assert!(
+        startup_line.contains("auth: enabled; 2 keys from --api-key, --api-key-file"),
+        "expected key count and active sources in startup banner, got: {startup_line}"
+    );
+    assert!(!startup_line.contains(cli_secret));
+    assert!(!startup_line.contains("sk-file-valid"));
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let mut stderr_text = String::new();
+    Read::read_to_string(&mut stderr, &mut stderr_text).expect("read stderr");
+    assert!(
+        stderr_text.contains("--api-key")
+            && stderr_text.contains("--api-key-file")
+            && stderr_text.contains("CASTFORGE_API_KEY"),
+        "expected inline --api-key warning on stderr, got:\n{stderr_text}"
+    );
+    assert!(!stderr_text.contains(cli_secret));
+}
