@@ -374,9 +374,15 @@ fn infer_op_result_shape(
             | StableHloOp::Divide { lhs, .. }
             | StableHloOp::Maximum { lhs, .. }
             | StableHloOp::Minimum { lhs, .. }
+            | StableHloOp::And { lhs, .. }
+            | StableHloOp::Or { lhs, .. }
+            | StableHloOp::Xor { lhs, .. }
             | StableHloOp::Exp { operand: lhs, .. }
             | StableHloOp::Tanh { operand: lhs, .. }
             | StableHloOp::Rsqrt { operand: lhs, .. }
+            | StableHloOp::Floor { operand: lhs, .. }
+            | StableHloOp::Ceil { operand: lhs, .. }
+            | StableHloOp::Not { operand: lhs, .. }
             | StableHloOp::Convert { operand: lhs, .. } => {
                 if let Some(in_t) = module.values[lhs].ty.as_tensor() {
                     inferred_shape = Some(in_t.shape.clone());

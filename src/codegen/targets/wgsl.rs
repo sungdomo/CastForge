@@ -715,11 +715,18 @@ fn emit_wgsl_op_stmt(
             | StableHloOp::Divide { lhs, rhs, .. }
             | StableHloOp::Maximum { lhs, rhs, .. }
             | StableHloOp::Minimum { lhs, rhs, .. }
-            | StableHloOp::Power { lhs, rhs, .. } => {
+            | StableHloOp::Power { lhs, rhs, .. }
+            | StableHloOp::And { lhs, rhs, .. }
+            | StableHloOp::Or { lhs, rhs, .. }
+            | StableHloOp::Xor { lhs, rhs, .. } => {
                 let a_name = value_ident(module, lhs, names, counter);
                 let b_name = value_ident(module, rhs, names, counter);
                 let a = wgsl_idx(module, lhs, res_len, &a_name, "i");
                 let b = wgsl_idx(module, rhs, res_len, &b_name, "i");
+                let is_bool = matches!(
+                    module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+                    Some(DType::I1)
+                );
                 let expr = match op.name.name.as_str() {
                     "add" => format!("{a} + {b}"),
                     "subtract" => format!("{a} - {b}"),
@@ -727,6 +734,14 @@ fn emit_wgsl_op_stmt(
                     "divide" => format!("{a} / {b}"),
                     "maximum" => format!("max({a}, {b})"),
                     "power" => format!("pow({a}, {b})"),
+                    "and" if is_bool => format!("select(0.0, 1.0, ({a} != 0.0) && ({b} != 0.0))"),
+                    "and" => format!("f32(i32({a}) & i32({b}))"),
+                    "or" if is_bool => format!("select(0.0, 1.0, ({a} != 0.0) || ({b} != 0.0))"),
+                    "or" => format!("f32(i32({a}) | i32({b}))"),
+                    "xor" if is_bool => {
+                        format!("select(0.0, 1.0, ({a} != 0.0) != ({b} != 0.0))")
+                    }
+                    "xor" => format!("f32(i32({a}) ^ i32({b}))"),
                     _ => format!("min({a}, {b})"),
                 };
                 writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;
@@ -745,8 +760,15 @@ fn emit_wgsl_op_stmt(
             | StableHloOp::Negate { operand, .. }
             | StableHloOp::Logistic { operand, .. }
             | StableHloOp::RoundNearestEven { operand, .. }
+            | StableHloOp::Floor { operand, .. }
+            | StableHloOp::Ceil { operand, .. }
+            | StableHloOp::Not { operand, .. }
             | StableHloOp::Reshape { operand, .. } => {
                 let x = value_ident(module, operand, names, counter);
+                let is_bool = matches!(
+                    module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+                    Some(DType::I1)
+                );
                 let expr = match op.name.name.as_str() {
                     "exponential" => format!("exp({x}[i])"),
                     "log" => format!("log({x}[i])"),
@@ -759,6 +781,10 @@ fn emit_wgsl_op_stmt(
                     "negate" => format!("-{x}[i]"),
                     "logistic" => format!("1.0 / (1.0 + exp(-{x}[i]))"),
                     "round_nearest_even" => format!("round({x}[i])"),
+                    "floor" => format!("floor({x}[i])"),
+                    "ceil" => format!("ceil({x}[i])"),
+                    "not" if is_bool => format!("select(0.0, 1.0, {x}[i] == 0.0)"),
+                    "not" => format!("f32(~i32({x}[i]))"),
                     _ => format!("{x}[i]"),
                 };
                 writeln!(out, "    var {res_name}: array<f32, {res_len}>;")?;

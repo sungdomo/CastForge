@@ -3610,7 +3610,7 @@ fn test_binary_onnx_resize_nearest_and_bilinear_eval_and_codegen() {
     }
     assert_c_and_rust_compile(&lin_mod, "Resize bilinear");
 
-    // 3. Reject cubic mode explicitly
+    // 3. Cubic mode is now supported
     let cubic_node = enc_node(
         "Resize",
         "r_cubic",
@@ -3625,8 +3625,8 @@ fn test_binary_onnx_resize_nearest_and_bilinear_eval_and_codegen() {
         &[enc_tensor_f32("scales", &[4], &[1.0, 1.0, 2.0, 2.0])],
         &[cubic_node],
     );
-    let err_cubic = import_onnx_bytes(&cubic_bytes).expect_err("cubic Resize must fail");
-    assert!(err_cubic.to_string().contains("cubic"));
+    let cubic_mod = import_onnx_bytes(&cubic_bytes).expect("cubic Resize should succeed");
+    assert!(cubic_mod.verify_strict().is_ok());
 
     // 4. Reject dynamic spatial dimensions explicitly
     let dyn_node = enc_node(
@@ -4373,7 +4373,8 @@ fn test_pr237_review_hardening_and_edge_cases() {
             &[enc_attr_i64("antialias", 1)],
         )],
     );
-    assert!(import_onnx_bytes(&rsz_aa_bytes).is_err());
+    let rsz_aa_mod = import_onnx_bytes(&rsz_aa_bytes).expect("Resize antialias=1 should succeed");
+    assert!(rsz_aa_mod.verify_strict().is_ok());
 
     // 8. Non-4D Conv rejected, invalid Conv bias rejected.
     let w_3d = enc_tensor_f32("w3", &[2, 1, 3], &[1.0; 6]);
@@ -5037,5 +5038,85 @@ fn test_binary_onnx_tile_hardening_rejects_missing_dynamic_and_wrong_rank_repeat
     assert!(
         err_bad.to_string().contains("node 0") && err_bad.to_string().contains("rank"),
         "unexpected error: {err_bad}"
+    );
+}
+
+#[test]
+fn test_pr289_floor_ceil_and_bitwise_logical_eval_and_codegen() {
+    use castforge::codegen::{emit_wgsl_module, evaluate_module};
+    use castforge::ir::parse_mlir;
+
+    // 1. Floor and Ceil on f32
+    let fc_mlir = "module @fc_ops {\n\
+        func.func @forward(%x: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {\n\
+            %f = stablehlo.floor %x : tensor<4xf32>\n\
+            %c = stablehlo.ceil %x : tensor<4xf32>\n\
+            func.return %f, %c : tensor<4xf32>, tensor<4xf32>\n\
+        }\n\
+    }\n";
+    let fc_mod = parse_mlir(fc_mlir).expect("parse floor/ceil MLIR");
+    assert!(fc_mod.verify_strict().is_ok());
+    let fc_outs = evaluate_module(&fc_mod, &[vec![-1.7, -0.2, 0.3, 2.9]]).expect("eval floor/ceil");
+    assert_eq!(fc_outs[0], vec![-2.0, -1.0, 0.0, 2.0]);
+    assert_eq!(fc_outs[1], vec![-1.0, 0.0, 1.0, 3.0]);
+    assert_c_and_rust_compile(&fc_mod, "floor/ceil");
+    let fc_wgsl = emit_wgsl_module(&fc_mod).expect("emit WGSL floor/ceil");
+    assert!(fc_wgsl.contains("floor(") && fc_wgsl.contains("ceil("));
+
+    // 2. Boolean Not / And / Or / Xor on i1
+    let bool_mlir = "module @bool_ops {\n\
+        func.func @forward(%a: tensor<4xi1>, %b: tensor<4xi1>) \
+            -> (tensor<4xi1>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>) {\n\
+            %n = stablehlo.not %a : tensor<4xi1>\n\
+            %an = stablehlo.and %a, %b : tensor<4xi1>\n\
+            %or = stablehlo.or %a, %b : tensor<4xi1>\n\
+            %xr = stablehlo.xor %a, %b : tensor<4xi1>\n\
+            func.return %n, %an, %or, %xr \
+                : tensor<4xi1>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>\n\
+        }\n\
+    }\n";
+    let bool_mod = parse_mlir(bool_mlir).expect("parse i1 logic MLIR");
+    assert!(bool_mod.verify_strict().is_ok());
+    let bool_outs = evaluate_module(
+        &bool_mod,
+        &[vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 1.0, 0.0, 1.0]],
+    )
+    .expect("eval i1 logic");
+    assert_eq!(bool_outs[0], vec![1.0, 1.0, 0.0, 0.0]);
+    assert_eq!(bool_outs[1], vec![0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(bool_outs[2], vec![0.0, 1.0, 1.0, 1.0]);
+    assert_eq!(bool_outs[3], vec![0.0, 1.0, 1.0, 0.0]);
+    assert_c_and_rust_compile(&bool_mod, "i1 logic");
+    let bool_wgsl = emit_wgsl_module(&bool_mod).expect("emit WGSL i1 logic");
+    assert!(bool_wgsl.contains("select(0u, 1u") || bool_wgsl.contains("select(0.0, 1.0"));
+
+    // 3. Bitwise Not / And / Or / Xor on i32
+    let bit_mlir = "module @bit_ops {\n\
+        func.func @forward(%a: tensor<4xi32>, %b: tensor<4xi32>) \
+            -> (tensor<4xi32>, tensor<4xi32>, tensor<4xi32>, tensor<4xi32>) {\n\
+            %n = stablehlo.not %a : tensor<4xi32>\n\
+            %an = stablehlo.and %a, %b : tensor<4xi32>\n\
+            %or = stablehlo.or %a, %b : tensor<4xi32>\n\
+            %xr = stablehlo.xor %a, %b : tensor<4xi32>\n\
+            func.return %n, %an, %or, %xr \
+                : tensor<4xi32>, tensor<4xi32>, tensor<4xi32>, tensor<4xi32>\n\
+        }\n\
+    }\n";
+    let bit_mod = parse_mlir(bit_mlir).expect("parse i32 bitwise MLIR");
+    assert!(bit_mod.verify_strict().is_ok());
+    let bit_outs = evaluate_module(
+        &bit_mod,
+        &[vec![0.0, 5.0, 6.0, 12.0], vec![3.0, 3.0, 10.0, 10.0]],
+    )
+    .expect("eval i32 bitwise");
+    assert_eq!(bit_outs[0], vec![-1.0, -6.0, -7.0, -13.0]);
+    assert_eq!(bit_outs[1], vec![0.0, 1.0, 2.0, 8.0]);
+    assert_eq!(bit_outs[2], vec![3.0, 7.0, 14.0, 14.0]);
+    assert_eq!(bit_outs[3], vec![3.0, 6.0, 12.0, 6.0]);
+    assert_c_and_rust_compile(&bit_mod, "i32 bitwise");
+    let bit_wgsl = emit_wgsl_module(&bit_mod).expect("emit WGSL i32 bitwise");
+    assert!(
+        (bit_wgsl.contains("~(") || bit_wgsl.contains("f32(~i32(")) && bit_wgsl.contains(" & "),
+        "unexpected WGSL bitwise output:\n{bit_wgsl}"
     );
 }

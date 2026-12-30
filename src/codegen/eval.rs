@@ -1220,6 +1220,8 @@ fn eval_stablehlo_op(
                     "rsqrt" => 1.0 / x.sqrt(),
                     "logistic" => 1.0 / (1.0 + (-x).exp()),
                     "round_nearest_even" => x.round_ties_even(),
+                    "floor" => x.floor(),
+                    "ceil" => x.ceil(),
                     _ => x,
                 })
                 .collect();
@@ -1286,6 +1288,79 @@ fn eval_stablehlo_op(
             .copied()
             .map(f32::round_ties_even)
             .collect(),
+        StableHloOp::Floor { operand, .. } => {
+            get_v(operand)?.iter().copied().map(f32::floor).collect()
+        }
+        StableHloOp::Ceil { operand, .. } => {
+            get_v(operand)?.iter().copied().map(f32::ceil).collect()
+        }
+        StableHloOp::Not { operand, result } => {
+            let is_bool = matches!(
+                module.values[result].ty.as_tensor().map(|t| &t.dtype),
+                Some(DType::I1)
+            );
+            get_v(operand)?
+                .iter()
+                .map(|&x| {
+                    if is_bool {
+                        if x == 0.0 { 1.0 } else { 0.0 }
+                    } else {
+                        (!(x as i32)) as f32
+                    }
+                })
+                .collect()
+        }
+        StableHloOp::And { lhs, rhs, result } => {
+            let is_bool = matches!(
+                module.values[result].ty.as_tensor().map(|t| &t.dtype),
+                Some(DType::I1)
+            );
+            if is_bool {
+                eval_bin(
+                    lhs,
+                    rhs,
+                    |a, b| {
+                        if a != 0.0 && b != 0.0 { 1.0 } else { 0.0 }
+                    },
+                )?
+            } else {
+                eval_bin(lhs, rhs, |a, b| ((a as i32) & (b as i32)) as f32)?
+            }
+        }
+        StableHloOp::Or { lhs, rhs, result } => {
+            let is_bool = matches!(
+                module.values[result].ty.as_tensor().map(|t| &t.dtype),
+                Some(DType::I1)
+            );
+            if is_bool {
+                eval_bin(
+                    lhs,
+                    rhs,
+                    |a, b| {
+                        if a != 0.0 || b != 0.0 { 1.0 } else { 0.0 }
+                    },
+                )?
+            } else {
+                eval_bin(lhs, rhs, |a, b| ((a as i32) | (b as i32)) as f32)?
+            }
+        }
+        StableHloOp::Xor { lhs, rhs, result } => {
+            let is_bool = matches!(
+                module.values[result].ty.as_tensor().map(|t| &t.dtype),
+                Some(DType::I1)
+            );
+            if is_bool {
+                eval_bin(
+                    lhs,
+                    rhs,
+                    |a, b| {
+                        if (a != 0.0) != (b != 0.0) { 1.0 } else { 0.0 }
+                    },
+                )?
+            } else {
+                eval_bin(lhs, rhs, |a, b| ((a as i32) ^ (b as i32)) as f32)?
+            }
+        }
         StableHloOp::Power { lhs, rhs, .. } => eval_bin(lhs, rhs, f32::powf)?,
         StableHloOp::Clamp {
             min, operand, max, ..

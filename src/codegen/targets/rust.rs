@@ -1435,16 +1435,39 @@ fn emit_rust_hlo_op(
         | StableHloOp::Multiply { lhs, rhs, .. }
         | StableHloOp::Divide { lhs, rhs, .. }
         | StableHloOp::Maximum { lhs, rhs, .. }
-        | StableHloOp::Minimum { lhs, rhs, .. } => {
+        | StableHloOp::Minimum { lhs, rhs, .. }
+        | StableHloOp::And { lhs, rhs, .. }
+        | StableHloOp::Or { lhs, rhs, .. }
+        | StableHloOp::Xor { lhs, rhs, .. } => {
             let a = r_bcast_idx(module, plan, lhs, "i", res_len, names, counter);
             let b = r_bcast_idx(module, plan, rhs, "i", res_len, names, counter);
             let dst = r_idx(module, plan, res_val, "i", names, counter);
+            let is_bool = matches!(
+                module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+                Some(DType::I1)
+            );
             let expr = match op.name.name.as_str() {
                 "add" => format!("{a} + {b}"),
                 "subtract" => format!("{a} - {b}"),
                 "multiply" => format!("{a} * {b}"),
                 "divide" => format!("{a} / {b}"),
                 "maximum" => format!("({a}).max({b})"),
+                "and" if is_bool => {
+                    format!(
+                        "if ({a}) != 0.0_f32 && ({b}) != 0.0_f32 {{ 1.0_f32 }} else {{ 0.0_f32 }}"
+                    )
+                }
+                "and" => format!("((({a}) as i32) & (({b}) as i32)) as f32"),
+                "or" if is_bool => {
+                    format!(
+                        "if ({a}) != 0.0_f32 || ({b}) != 0.0_f32 {{ 1.0_f32 }} else {{ 0.0_f32 }}"
+                    )
+                }
+                "or" => format!("((({a}) as i32) | (({b}) as i32)) as f32"),
+                "xor" if is_bool => format!(
+                    "if (({a}) != 0.0_f32) != (({b}) != 0.0_f32) {{ 1.0_f32 }} else {{ 0.0_f32 }}"
+                ),
+                "xor" => format!("((({a}) as i32) ^ (({b}) as i32)) as f32"),
                 _ => format!("({a}).min({b})"),
             };
             writeln!(out, "    for i in 0..{res_len} {{")?;
@@ -1462,9 +1485,16 @@ fn emit_rust_hlo_op(
         | StableHloOp::Negate { operand, .. }
         | StableHloOp::Logistic { operand, .. }
         | StableHloOp::RoundNearestEven { operand, .. }
+        | StableHloOp::Floor { operand, .. }
+        | StableHloOp::Ceil { operand, .. }
+        | StableHloOp::Not { operand, .. }
         | StableHloOp::Reshape { operand, .. } => {
             let x = r_idx(module, plan, operand, "i", names, counter);
             let dst = r_idx(module, plan, res_val, "i", names, counter);
+            let is_bool = matches!(
+                module.values[res_val].ty.as_tensor().map(|t| &t.dtype),
+                Some(DType::I1)
+            );
             let expr = match op.name.name.as_str() {
                 "exponential" => format!("({x}).exp()"),
                 "tanh" => format!("({x}).tanh()"),
@@ -1477,6 +1507,12 @@ fn emit_rust_hlo_op(
                 "negate" => format!("-({x})"),
                 "logistic" => format!("1.0_f32 / (1.0_f32 + (-({x})).exp())"),
                 "round_nearest_even" => format!("({x}).round_ties_even()"),
+                "floor" => format!("({x}).floor()"),
+                "ceil" => format!("({x}).ceil()"),
+                "not" if is_bool => {
+                    format!("if ({x}) == 0.0_f32 {{ 1.0_f32 }} else {{ 0.0_f32 }}")
+                }
+                "not" => format!("(!(({x}) as i32)) as f32"),
                 _ => x,
             };
             writeln!(out, "    for i in 0..{res_len} {{")?;

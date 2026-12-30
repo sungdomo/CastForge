@@ -98,6 +98,33 @@ pub enum StableHloOp {
         operand: ValueId,
         result: ValueId,
     },
+    Floor {
+        operand: ValueId,
+        result: ValueId,
+    },
+    Ceil {
+        operand: ValueId,
+        result: ValueId,
+    },
+    Not {
+        operand: ValueId,
+        result: ValueId,
+    },
+    And {
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+    },
+    Or {
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+    },
+    Xor {
+        lhs: ValueId,
+        rhs: ValueId,
+        result: ValueId,
+    },
     Power {
         lhs: ValueId,
         rhs: ValueId,
@@ -337,6 +364,33 @@ impl StableHloOp {
             }),
             "round_nearest_even" => Some(StableHloOp::RoundNearestEven {
                 operand: *op.operands.first()?,
+                result: first_res?,
+            }),
+            "floor" => Some(StableHloOp::Floor {
+                operand: *op.operands.first()?,
+                result: first_res?,
+            }),
+            "ceil" => Some(StableHloOp::Ceil {
+                operand: *op.operands.first()?,
+                result: first_res?,
+            }),
+            "not" => Some(StableHloOp::Not {
+                operand: *op.operands.first()?,
+                result: first_res?,
+            }),
+            "and" => Some(StableHloOp::And {
+                lhs: *op.operands.first()?,
+                rhs: *op.operands.get(1)?,
+                result: first_res?,
+            }),
+            "or" => Some(StableHloOp::Or {
+                lhs: *op.operands.first()?,
+                rhs: *op.operands.get(1)?,
+                result: first_res?,
+            }),
+            "xor" => Some(StableHloOp::Xor {
+                lhs: *op.operands.first()?,
+                rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
             "power" => Some(StableHloOp::Power {
@@ -1298,6 +1352,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
         | StableHloOp::Negate { operand, result }
         | StableHloOp::Logistic { operand, result }
         | StableHloOp::RoundNearestEven { operand, result }
+        | StableHloOp::Floor { operand, result }
+        | StableHloOp::Ceil { operand, result }
+        | StableHloOp::Not { operand, result }
         | StableHloOp::UniformDequantize { operand, result } => {
             if let (Some(in_ty), Some(out_ty)) = (
                 module.values[operand].ty.as_tensor(),
@@ -1330,6 +1387,9 @@ pub fn verify_stablehlo_shapes(module: &Module, op_id: OpId) -> Result<(), Box<S
         | StableHloOp::Maximum { lhs, rhs, result }
         | StableHloOp::Minimum { lhs, rhs, result }
         | StableHloOp::Power { lhs, rhs, result }
+        | StableHloOp::And { lhs, rhs, result }
+        | StableHloOp::Or { lhs, rhs, result }
+        | StableHloOp::Xor { lhs, rhs, result }
         | StableHloOp::Compare {
             lhs, rhs, result, ..
         } => {

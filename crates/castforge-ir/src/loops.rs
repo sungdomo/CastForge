@@ -330,6 +330,7 @@ pub enum UnaryLoopOp {
     Trunc,
     RoundNearestEven,
     Sign,
+    BitNot,
 }
 
 impl UnaryLoopOp {
@@ -351,6 +352,7 @@ impl UnaryLoopOp {
             Self::Trunc => "trunc",
             Self::RoundNearestEven => "round_nearest_even",
             Self::Sign => "sign",
+            Self::BitNot => "bit_not",
         }
     }
 }
@@ -365,6 +367,9 @@ pub enum BinaryLoopOp {
     Max,
     Min,
     Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 /// Scalar comparison operation in [`LoopExpr`].
@@ -638,7 +643,13 @@ impl LoopExpr {
             | Self::IsNan(_)
             | Self::DequantI8 { .. }
             | Self::Binary {
-                op: BinaryLoopOp::Max | BinaryLoopOp::Min | BinaryLoopOp::Pow,
+                op:
+                    BinaryLoopOp::Max
+                    | BinaryLoopOp::Min
+                    | BinaryLoopOp::Pow
+                    | BinaryLoopOp::BitAnd
+                    | BinaryLoopOp::BitOr
+                    | BinaryLoopOp::BitXor,
                 ..
             } => 4,
             Self::Binary {
@@ -672,6 +683,9 @@ impl fmt::Display for LoopExpr {
                 BinaryLoopOp::Max => write!(f, "max({lhs}, {rhs})"),
                 BinaryLoopOp::Min => write!(f, "min({lhs}, {rhs})"),
                 BinaryLoopOp::Pow => write!(f, "pow({lhs}, {rhs})"),
+                BinaryLoopOp::BitAnd => write!(f, "bit_and({lhs}, {rhs})"),
+                BinaryLoopOp::BitOr => write!(f, "bit_or({lhs}, {rhs})"),
+                BinaryLoopOp::BitXor => write!(f, "bit_xor({lhs}, {rhs})"),
                 BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div => {
                     let sym = match op {
                         BinaryLoopOp::Add => "+",

@@ -1594,18 +1594,33 @@ fn emit_c_hlo_op(
         | StableHloOp::Multiply { lhs, rhs, .. }
         | StableHloOp::Divide { lhs, rhs, .. }
         | StableHloOp::Maximum { lhs, rhs, .. }
-        | StableHloOp::Minimum { lhs, rhs, .. } => {
+        | StableHloOp::Minimum { lhs, rhs, .. }
+        | StableHloOp::And { lhs, rhs, .. }
+        | StableHloOp::Or { lhs, rhs, .. }
+        | StableHloOp::Xor { lhs, rhs, .. } => {
             ensure_i32_extent(&op.name.full_name(), "result extent", res_len)?;
             let a_n = value_ident(module, lhs, names, counter);
             let b_n = value_ident(module, rhs, names, counter);
             let a = c_idx(module, lhs, res_len, &a_n, "i");
             let b = c_idx(module, rhs, res_len, &b_n, "i");
+            let is_bool = op.results.first().is_some_and(|&rv| {
+                matches!(
+                    module.values[rv].ty.as_tensor().map(|t| &t.dtype),
+                    Some(DType::I1)
+                )
+            });
             let expr = match op.name.name.as_str() {
                 "add" => format!("{a} + {b}"),
                 "subtract" => format!("{a} - {b}"),
                 "multiply" => format!("{a} * {b}"),
                 "divide" => format!("{a} / {b}"),
                 "maximum" => format!("fmaxf({a}, {b})"),
+                "and" if is_bool => format!("(({a} != 0.0f && {b} != 0.0f) ? 1.0f : 0.0f)"),
+                "and" => format!("(float)((int32_t)({a}) & (int32_t)({b}))"),
+                "or" if is_bool => format!("(({a} != 0.0f || {b} != 0.0f) ? 1.0f : 0.0f)"),
+                "or" => format!("(float)((int32_t)({a}) | (int32_t)({b}))"),
+                "xor" if is_bool => format!("((({a} != 0.0f) != ({b} != 0.0f)) ? 1.0f : 0.0f)"),
+                "xor" => format!("(float)((int32_t)({a}) ^ (int32_t)({b}))"),
                 _ => format!("fminf({a}, {b})"),
             };
             writeln!(
@@ -1624,6 +1639,9 @@ fn emit_c_hlo_op(
         | StableHloOp::Negate { operand, .. }
         | StableHloOp::Logistic { operand, .. }
         | StableHloOp::RoundNearestEven { operand, .. }
+        | StableHloOp::Floor { operand, .. }
+        | StableHloOp::Ceil { operand, .. }
+        | StableHloOp::Not { operand, .. }
         | StableHloOp::Reshape { operand, .. } => {
             let op_name = op.name.full_name();
             let src_len = tensor_len(module, operand);
@@ -1632,6 +1650,12 @@ fn emit_c_hlo_op(
             }
             ensure_i32_extent(&op_name, "result extent", res_len)?;
             let x = value_ident(module, operand, names, counter);
+            let is_bool = op.results.first().is_some_and(|&rv| {
+                matches!(
+                    module.values[rv].ty.as_tensor().map(|t| &t.dtype),
+                    Some(DType::I1)
+                )
+            });
             let expr = match op.name.name.as_str() {
                 "exponential" => format!("expf({x}[i])"),
                 "tanh" => format!("tanhf({x}[i])"),
@@ -1644,6 +1668,10 @@ fn emit_c_hlo_op(
                 "negate" => format!("-{x}[i]"),
                 "logistic" => format!("1.0f / (1.0f + expf(-{x}[i]))"),
                 "round_nearest_even" => format!("cf_round_ties_even_f32({x}[i])"),
+                "floor" => format!("floorf({x}[i])"),
+                "ceil" => format!("ceilf({x}[i])"),
+                "not" if is_bool => format!("({x}[i] == 0.0f ? 1.0f : 0.0f)"),
+                "not" => format!("(float)(~(int32_t)({x}[i]))"),
                 _ => format!("{x}[i]"),
             };
             writeln!(
