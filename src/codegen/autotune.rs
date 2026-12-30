@@ -708,7 +708,11 @@ pub fn apply_schedule_to_module(module: &mut Module, config: &TargetConfig) {
 }
 
 /// Current schema version for JSONL [`TuningRecord`] entries.
-pub const TUNING_RECORD_SCHEMA_VERSION: u32 = 1;
+///
+/// Version 2 reflects direct binary structural hashing of IR types and attributes in
+/// [`compute_module_structural_hash`], which produces different 64-bit `workload_hash` values than
+/// version 1 (stringified type/attribute hashing).
+pub const TUNING_RECORD_SCHEMA_VERSION: u32 = 2;
 
 const SCHEDULE_ATTR_KEYS: &[&str] = &[
     "loop_tile_m",
@@ -763,9 +767,11 @@ fn current_unix_timestamp_s() -> u64 {
 /// A single persistent tuning measurement serialized as one JSON object per line (JSONL).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TuningRecord {
-    /// Schema version for forward/backward compatibility.
+    /// Schema version for forward/backward compatibility (v2 uses direct binary structural
+    /// hashing and is not hash-compatible with v1 stringified hashes).
     pub schema_version: u32,
-    /// Deterministic structural hash of the module (from [`compute_module_structural_hash`]).
+    /// Deterministic structural hash of the module (from [`compute_module_structural_hash`],
+    /// computed via direct binary field hashing in schema v2).
     pub workload_hash: String,
     /// Codegen target measured (`Rust`, `C`, etc.).
     pub target: CodegenTarget,
