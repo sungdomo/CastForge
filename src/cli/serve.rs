@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -151,6 +152,12 @@ pub struct ServeOptions<'a> {
     pub workers: Option<usize>,
     /// Maximum accepted HTTP request body size in bytes.
     pub max_body_bytes: usize,
+    /// HTTP/1.1 keep-alive idle timeout in seconds (`0` disables keep-alive).
+    pub keep_alive_timeout_secs: u64,
+    /// Maximum requests served per keep-alive connection (`0` disables keep-alive).
+    pub max_keep_alive_requests: usize,
+    /// Optional `Access-Control-Allow-Origin` header value (`None` disables CORS).
+    pub cors_allow_origin: Option<&'a str>,
     /// Optional inline API keys accepted on protected `/v2/models/*` routes.
     pub api_keys: &'a [String],
     /// Optional path to a newline-delimited file of accepted API keys.
@@ -282,10 +289,15 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     let backend = Arc::new(SessionInferenceBackend::new(session)?);
 
     let auth_enabled = api_key_verifier.is_some();
+    let keep_alive_timeout = (opts.keep_alive_timeout_secs > 0)
+        .then(|| Duration::from_secs(opts.keep_alive_timeout_secs));
     let mut config = HttpServerConfig {
         host: opts.host.to_string(),
         port: opts.port,
         max_body_bytes: opts.max_body_bytes,
+        keep_alive_timeout,
+        max_keep_alive_requests: opts.max_keep_alive_requests,
+        cors_allow_origin: opts.cors_allow_origin.map(str::to_owned),
         api_key_verifier,
         ..HttpServerConfig::default()
     };

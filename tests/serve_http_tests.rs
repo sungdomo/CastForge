@@ -98,6 +98,7 @@ fn send_http(addr: SocketAddr, raw_request: &[u8]) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr).expect("connect to castforge serve");
     stream.write_all(raw_request).expect("write HTTP request");
     stream.flush().expect("flush HTTP request");
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).expect("read HTTP response");
     let sep = buf

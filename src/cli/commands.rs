@@ -2478,41 +2478,26 @@ fn run_cli(cli: Cli) -> Result<()> {
             run_direct_pass(&registry, &args)?;
         }
 
-        Commands::Serve {
-            model,
-            metadata,
-            host,
-            port,
-            workers,
-            max_body_bytes,
-            api_keys,
-            api_key_file,
-        } => {
+        Commands::Serve(args) => {
             #[cfg(feature = "serving")]
             {
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
-                    model: &model,
-                    metadata: metadata.as_deref(),
-                    host: &host,
-                    port,
-                    workers,
-                    max_body_bytes,
-                    api_keys: &api_keys,
-                    api_key_file: api_key_file.as_deref(),
+                    model: &args.model,
+                    metadata: args.metadata.as_deref(),
+                    host: &args.host,
+                    port: args.port,
+                    workers: args.workers,
+                    max_body_bytes: args.max_body_bytes,
+                    keep_alive_timeout_secs: args.keep_alive_timeout_secs,
+                    max_keep_alive_requests: args.max_keep_alive_requests,
+                    cors_allow_origin: args.cors_allow_origin.as_deref(),
+                    api_keys: &args.api_keys,
+                    api_key_file: args.api_key_file.as_deref(),
                 })?;
             }
             #[cfg(not(feature = "serving"))]
             {
-                let _ = (
-                    model,
-                    metadata,
-                    host,
-                    port,
-                    workers,
-                    max_body_bytes,
-                    api_keys,
-                    api_key_file,
-                );
+                let _ = args;
                 anyhow::bail!(
                     "HTTP model serving (`castforge serve`) requires the `serving` Cargo feature; \
                      rebuild CastForge with `--features serving` \

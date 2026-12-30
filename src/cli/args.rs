@@ -50,8 +50,34 @@ fn parse_threads_arg(raw: &str) -> Result<usize, String> {
 /// Default maximum HTTP request body size (`16 MiB`) for `castforge serve --max-body-bytes`.
 const DEFAULT_SERVE_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default HTTP/1.1 keep-alive idle timeout in seconds for `castforge serve`.
+const DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS: u64 = 5;
+
+/// Default maximum requests served per keep-alive connection for `castforge serve`.
+const DEFAULT_SERVE_MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
+
 #[cfg(feature = "serving")]
-const _: () = assert!(DEFAULT_SERVE_MAX_BODY_BYTES == castforge_serving::DEFAULT_MAX_BODY_BYTES);
+const _: () = {
+    assert!(DEFAULT_SERVE_MAX_BODY_BYTES == castforge_serving::DEFAULT_MAX_BODY_BYTES);
+    assert!(
+        DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS
+            == castforge_serving::DEFAULT_KEEP_ALIVE_TIMEOUT.as_secs()
+    );
+    assert!(
+        DEFAULT_SERVE_MAX_KEEP_ALIVE_REQUESTS == castforge_serving::DEFAULT_MAX_KEEP_ALIVE_REQUESTS
+    );
+};
+
+fn parse_cors_allow_origin_arg(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return Err("CORS origin must not contain ASCII control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("CORS origin must not be empty or whitespace-only".to_string());
+    }
+    Ok(trimmed.to_string())
+}
 
 fn parse_positive_usize_arg(raw: &str) -> Result<usize, String> {
     let parsed: usize = raw
@@ -1451,50 +1477,72 @@ pub enum Commands {
     },
 
     /// Serve a precompiled `.so` model artifact over HTTP using KServe Open Inference Protocol v2
-    Serve {
-        /// Path to the precompiled `.so` shared library artifact
-        #[arg(short = 'm', long = "model")]
-        model: PathBuf,
-
-        /// Optional path to the `.castforge.json` metadata sidecar (defaults to
-        /// `<model>.castforge.json`)
-        #[arg(long = "metadata")]
-        metadata: Option<PathBuf>,
-
-        /// Host address to bind the HTTP listener on
-        #[arg(long = "host", default_value = "127.0.0.1")]
-        host: String,
-
-        /// TCP port to bind the HTTP listener on (`0` selects an ephemeral OS port)
-        #[arg(long = "port", default_value_t = 8080)]
-        port: u16,
-
-        /// Number of HTTP worker threads (defaults to host available parallelism; must be >= 1)
-        #[arg(long = "workers", value_parser = parse_positive_usize_arg)]
-        workers: Option<usize>,
-
-        /// Maximum accepted HTTP request body size in bytes (must be >= 1)
-        #[arg(
-            long = "max-body-bytes",
-            default_value_t = DEFAULT_SERVE_MAX_BODY_BYTES,
-            value_parser = parse_positive_usize_arg
-        )]
-        max_body_bytes: usize,
-
-        /// Accepted API key for `/v2/models/*` routes (repeatable for key rotation; prefer
-        /// `--api-key-file` or `CASTFORGE_API_KEY` in production)
-        #[arg(long = "api-key", value_name = "KEY")]
-        api_keys: Vec<String>,
-
-        /// Path to a newline-delimited file of accepted API keys for `/v2/models/*` routes
-        #[arg(long = "api-key-file", value_name = "PATH")]
-        api_key_file: Option<PathBuf>,
-    },
+    Serve(Box<ServeArgs>),
 
     /// Dynamically invoke a single pass or preset directly by subcommand name
     /// (e.g., `castforge canonicalize model.mlir -o out.mlir`)
     #[command(external_subcommand)]
     DirectPass(Vec<String>),
+}
+
+/// CLI arguments for `castforge serve`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct ServeArgs {
+    /// Path to the precompiled `.so` shared library artifact
+    #[arg(short = 'm', long = "model")]
+    pub model: PathBuf,
+
+    /// Optional path to the `.castforge.json` metadata sidecar (defaults to
+    /// `<model>.castforge.json`)
+    #[arg(long = "metadata")]
+    pub metadata: Option<PathBuf>,
+
+    /// Host address to bind the HTTP listener on
+    #[arg(long = "host", default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// TCP port to bind the HTTP listener on (`0` selects an ephemeral OS port)
+    #[arg(long = "port", default_value_t = 8080)]
+    pub port: u16,
+
+    /// Number of HTTP worker threads (defaults to host available parallelism; must be >= 1)
+    #[arg(long = "workers", value_parser = parse_positive_usize_arg)]
+    pub workers: Option<usize>,
+
+    /// Maximum accepted HTTP request body size in bytes (must be >= 1)
+    #[arg(
+        long = "max-body-bytes",
+        default_value_t = DEFAULT_SERVE_MAX_BODY_BYTES,
+        value_parser = parse_positive_usize_arg
+    )]
+    pub max_body_bytes: usize,
+
+    /// HTTP/1.1 keep-alive idle timeout in seconds (`0` disables keep-alive)
+    #[arg(
+        long = "keep-alive-timeout-secs",
+        default_value_t = DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS
+    )]
+    pub keep_alive_timeout_secs: u64,
+
+    /// Maximum requests served per keep-alive HTTP/1.1 connection (`0` disables keep-alive)
+    #[arg(
+        long = "max-keep-alive-requests",
+        default_value_t = DEFAULT_SERVE_MAX_KEEP_ALIVE_REQUESTS
+    )]
+    pub max_keep_alive_requests: usize,
+
+    /// Optional `Access-Control-Allow-Origin` header value (disabled by default)
+    #[arg(long = "cors-allow-origin", value_parser = parse_cors_allow_origin_arg)]
+    pub cors_allow_origin: Option<String>,
+
+    /// Accepted API key for `/v2/models/*` routes (repeatable for key rotation; prefer
+    /// `--api-key-file` or `CASTFORGE_API_KEY` in production)
+    #[arg(long = "api-key", value_name = "KEY")]
+    pub api_keys: Vec<String>,
+
+    /// Path to a newline-delimited file of accepted API keys for `/v2/models/*` routes
+    #[arg(long = "api-key-file", value_name = "PATH")]
+    pub api_key_file: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -1641,26 +1689,29 @@ mod tests {
         let parsed = Cli::try_parse_from(["castforge", "serve", "--model", "model.so"])
             .expect("serve with required --model should parse");
         match parsed.command {
-            Commands::Serve {
-                model,
-                metadata,
-                host,
-                port,
-                workers,
-                max_body_bytes,
-                api_keys,
-                api_key_file,
-            } => {
-                assert_eq!(model, PathBuf::from("model.so"));
-                assert_eq!(metadata, None);
-                assert_eq!(host, "127.0.0.1");
-                assert_eq!(port, 8080);
-                assert_eq!(workers, None);
-                assert_eq!(max_body_bytes, DEFAULT_SERVE_MAX_BODY_BYTES);
-                assert!(api_keys.is_empty());
-                assert_eq!(api_key_file, None);
+            Commands::Serve(args) => {
+                assert_eq!(args.model, PathBuf::from("model.so"));
+                assert_eq!(args.metadata, None);
+                assert_eq!(args.host, "127.0.0.1");
+                assert_eq!(args.port, 8080);
+                assert_eq!(args.workers, None);
+                assert_eq!(args.max_body_bytes, DEFAULT_SERVE_MAX_BODY_BYTES);
+                assert_eq!(
+                    args.keep_alive_timeout_secs,
+                    DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS
+                );
+                assert_eq!(
+                    args.max_keep_alive_requests,
+                    DEFAULT_SERVE_MAX_KEEP_ALIVE_REQUESTS
+                );
+                assert_eq!(args.cors_allow_origin, None);
+                assert!(args.api_keys.is_empty());
+                assert_eq!(args.api_key_file, None);
                 #[cfg(feature = "serving")]
-                assert_eq!(max_body_bytes, castforge_serving::DEFAULT_MAX_BODY_BYTES);
+                assert_eq!(
+                    args.max_body_bytes,
+                    castforge_serving::DEFAULT_MAX_BODY_BYTES
+                );
             }
             _ => panic!("expected Commands::Serve"),
         }
@@ -1680,6 +1731,12 @@ mod tests {
             "4",
             "--max-body-bytes",
             "2048",
+            "--keep-alive-timeout-secs",
+            "0",
+            "--max-keep-alive-requests",
+            "50",
+            "--cors-allow-origin",
+            "https://app.example.com",
             "--api-key",
             "sk-1",
             "--api-key",
@@ -1689,24 +1746,21 @@ mod tests {
         ])
         .expect("serve with explicit options should parse");
         match custom.command {
-            Commands::Serve {
-                model,
-                metadata,
-                host,
-                port,
-                workers,
-                max_body_bytes,
-                api_keys,
-                api_key_file,
-            } => {
-                assert_eq!(model, PathBuf::from("m.so"));
-                assert_eq!(metadata, Some(PathBuf::from("m.json")));
-                assert_eq!(host, "0.0.0.0");
-                assert_eq!(port, 9090);
-                assert_eq!(workers, Some(4));
-                assert_eq!(max_body_bytes, 2048);
-                assert_eq!(api_keys, vec!["sk-1".to_string(), "sk-2".to_string()]);
-                assert_eq!(api_key_file, Some(PathBuf::from("keys.txt")));
+            Commands::Serve(args) => {
+                assert_eq!(args.model, PathBuf::from("m.so"));
+                assert_eq!(args.metadata, Some(PathBuf::from("m.json")));
+                assert_eq!(args.host, "0.0.0.0");
+                assert_eq!(args.port, 9090);
+                assert_eq!(args.workers, Some(4));
+                assert_eq!(args.max_body_bytes, 2048);
+                assert_eq!(args.keep_alive_timeout_secs, 0);
+                assert_eq!(args.max_keep_alive_requests, 50);
+                assert_eq!(
+                    args.cors_allow_origin.as_deref(),
+                    Some("https://app.example.com")
+                );
+                assert_eq!(args.api_keys, vec!["sk-1".to_string(), "sk-2".to_string()]);
+                assert_eq!(args.api_key_file, Some(PathBuf::from("keys.txt")));
             }
             _ => panic!("expected Commands::Serve"),
         }
@@ -1723,6 +1777,28 @@ mod tests {
                 "m.so",
                 "--max-body-bytes",
                 "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--cors-allow-origin",
+                "https://bad.example\r\nX-Injected: 1"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--cors-allow-origin",
+                "   "
             ])
             .is_err()
         );
