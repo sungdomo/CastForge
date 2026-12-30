@@ -829,7 +829,6 @@ mod tests {
     #[test]
     fn test_probe_cache_dir_reports_entries_bytes_and_corrupt_orphans_readonly() {
         let dir = unique_tmp_dir("inspect_stats");
-        fs::create_dir_all(&dir).expect("create cache dir");
         let cache = DiskArtifactCache::new(&dir);
 
         // 1 valid ELF entry

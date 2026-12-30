@@ -865,8 +865,10 @@ fn write_toggleable_openmp_cc_wrapper(wrapper_path: &Path, fail_openmp: bool) {
         "#!/bin/sh\n\
          exec /usr/bin/cc \"$@\"\n"
     };
-    fs::write(wrapper_path, script).expect("write wrapper cc");
-    fs::set_permissions(wrapper_path, fs::Permissions::from_mode(0o755)).expect("chmod wrapper cc");
+    let tmp_path = wrapper_path.with_extension("tmp");
+    fs::write(&tmp_path, script).expect("write wrapper cc");
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755)).expect("chmod wrapper cc");
+    fs::rename(&tmp_path, wrapper_path).expect("replace wrapper cc");
 }
 
 #[cfg(unix)]

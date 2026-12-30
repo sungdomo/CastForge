@@ -1492,14 +1492,10 @@ module @py_gguf_quant {
                     )
                     with self.assertRaises(CastForgeError) as mismatch_ctx:
                         bad_a = (
-                            memoryview(array.array("f", [1.0] * 36))
-                            .cast("B")
-                            .cast("f", (3, 3, 4))
+                            memoryview(array.array("f", [1.0] * 36)).cast("B").cast("f", (3, 3, 4))
                         )
                         bad_b = (
-                            memoryview(array.array("f", [2.0] * 36))
-                            .cast("B")
-                            .cast("f", (3, 3, 4))
+                            memoryview(array.array("f", [2.0] * 36)).cast("B").cast("f", (3, 3, 4))
                         )
                         sess.run([bad_a, bad_b])
                     self.assertIn("shape mismatch", str(mismatch_ctx.exception))
