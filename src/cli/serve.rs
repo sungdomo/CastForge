@@ -364,6 +364,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     if let Some(workers) = opts.workers {
         config.workers = workers;
         config.max_queue_size = workers.saturating_mul(4).max(16);
+        config.max_idle_connections = workers.saturating_mul(16).max(16);
     }
 
     let worker_count = config.workers;
