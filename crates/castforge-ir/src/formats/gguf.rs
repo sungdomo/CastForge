@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
@@ -1528,7 +1528,245 @@ fn resolve_tensor_gguf_target(
     Ok(Some(requested))
 }
 
-fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Result<Vec<u8>> {
+struct GgufCountingWriter<'a, W: Write + ?Sized> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write + ?Sized> Write for GgufCountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+enum GgufWriteMode<'a> {
+    InMemorySlice(&'a [u8]),
+    ExternalStream {
+        path: &'a Path,
+        offset: u64,
+        length: u64,
+    },
+    RequantizeBlocks {
+        src_type: GgmlType,
+        storage: &'a GgmlBlockStorage,
+        target: GgmlType,
+    },
+    QuantizedI8ToQ8_0 {
+        data: &'a [i8],
+        scale: f32,
+    },
+    QuantizedI8Reencode {
+        data: &'a [i8],
+        scale: f32,
+        zero_point: i64,
+        target: GgmlType,
+    },
+    F32Slice {
+        vals: &'a [f32],
+        target: GgmlType,
+    },
+    SplatF32 {
+        val: f32,
+        target: GgmlType,
+    },
+    ResolveAndEncode {
+        target: GgmlType,
+    },
+}
+
+struct GgufTensorPlan<'a> {
+    name: &'a str,
+    tensor: &'a TensorEntry,
+    expected_len: usize,
+    byte_len: usize,
+    padding: usize,
+    mode: GgufWriteMode<'a>,
+}
+
+struct GgufExportPlan<'a> {
+    header_bytes: Vec<u8>,
+    total_bytes: usize,
+    tensors: Vec<GgufTensorPlan<'a>>,
+}
+
+fn encoded_ggml_byte_size(ggml_type: GgmlType, num_elems: usize) -> Result<usize> {
+    let effective = if ggml_type.is_block_quantized() {
+        num_elems.max(1)
+    } else {
+        num_elems
+    };
+    ggml_type.tensor_byte_size(effective)
+}
+
+fn write_zero_padding<W: Write>(writer: &mut W, mut count: usize) -> std::io::Result<()> {
+    const ZEROS: [u8; 4096] = [0u8; 4096];
+    while count > 0 {
+        let n = count.min(ZEROS.len());
+        writer.write_all(&ZEROS[..n])?;
+        count -= n;
+    }
+    Ok(())
+}
+
+fn write_f32_as_ggml<W: Write>(
+    vals: &[f32],
+    target: GgmlType,
+    name: &str,
+    writer: &mut W,
+) -> Result<()> {
+    const BUF_BYTES: usize = 4096;
+    match target {
+        GgmlType::F32 => {
+            let mut buf = [0u8; BUF_BYTES];
+            for chunk in vals.chunks(BUF_BYTES / 4) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+                writer.write_all(&buf[..pos])?;
+            }
+            Ok(())
+        }
+        GgmlType::F16 => {
+            let mut buf = [0u8; BUF_BYTES];
+            for chunk in vals.chunks(BUF_BYTES / 2) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    buf[pos..pos + 2].copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                    pos += 2;
+                }
+                writer.write_all(&buf[..pos])?;
+            }
+            Ok(())
+        }
+        GgmlType::BF16 => {
+            let mut buf = [0u8; BUF_BYTES];
+            for chunk in vals.chunks(BUF_BYTES / 2) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    buf[pos..pos + 2].copy_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                    pos += 2;
+                }
+                writer.write_all(&buf[..pos])?;
+            }
+            Ok(())
+        }
+        _ => {
+            let encoded = encode_ggml_blocks(vals, target)
+                .with_context(|| format!("Failed to encode GGUF tensor `{name}` as {target:?}"))?;
+            writer.write_all(&encoded)?;
+            Ok(())
+        }
+    }
+}
+
+fn write_q8_0_from_i8<W: Write>(data: &[i8], scale: f32, writer: &mut W) -> std::io::Result<()> {
+    const BLOCK_BYTES: usize = 34;
+    const BATCH_BLOCKS: usize = 128;
+    let blocks = data.len().max(1).div_ceil(32);
+    let sc_bits = f32_to_f16_bits(scale).to_le_bytes();
+    let mut buf = [0u8; BLOCK_BYTES * BATCH_BLOCKS];
+    let mut blk_idx = 0usize;
+    while blk_idx < blocks {
+        let batch = (blocks - blk_idx).min(BATCH_BLOCKS);
+        let mut pos = 0usize;
+        for b in 0..batch {
+            let cur = blk_idx + b;
+            buf[pos..pos + 2].copy_from_slice(&sc_bits);
+            pos += 2;
+            for i in 0..32 {
+                buf[pos] = data.get(cur * 32 + i).copied().unwrap_or(0) as u8;
+                pos += 1;
+            }
+        }
+        writer.write_all(&buf[..pos])?;
+        blk_idx += batch;
+    }
+    Ok(())
+}
+
+fn write_splat_as_ggml<W: Write>(
+    val: f32,
+    expected_len: usize,
+    target: GgmlType,
+    name: &str,
+    writer: &mut W,
+) -> Result<()> {
+    const BUF_BYTES: usize = 4096;
+    match target {
+        GgmlType::F32 => {
+            let pattern = val.to_le_bytes();
+            let mut buf = [0u8; BUF_BYTES];
+            let chunk_elems = BUF_BYTES / 4;
+            let fill = expected_len.min(chunk_elems);
+            for i in 0..fill {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&pattern);
+            }
+            let mut remaining = expected_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk_elems);
+                writer.write_all(&buf[..n * 4])?;
+                remaining -= n;
+            }
+            Ok(())
+        }
+        GgmlType::F16 | GgmlType::BF16 => {
+            let pattern = if target == GgmlType::F16 {
+                f32_to_f16_bits(val).to_le_bytes()
+            } else {
+                f32_to_bf16_bits(val).to_le_bytes()
+            };
+            let mut buf = [0u8; BUF_BYTES];
+            let chunk_elems = BUF_BYTES / 2;
+            let fill = expected_len.min(chunk_elems);
+            for i in 0..fill {
+                buf[i * 2..i * 2 + 2].copy_from_slice(&pattern);
+            }
+            let mut remaining = expected_len;
+            while remaining > 0 {
+                let n = remaining.min(chunk_elems);
+                writer.write_all(&buf[..n * 2])?;
+                remaining -= n;
+            }
+            Ok(())
+        }
+        _ => {
+            let blk_elems = target.block_elements();
+            let full_blocks = expected_len / blk_elems;
+            let rem = expected_len % blk_elems;
+            if full_blocks > 0 {
+                let full_vals = vec![val; blk_elems];
+                let full_block = encode_ggml_blocks(&full_vals, target).with_context(|| {
+                    format!("Failed to encode GGUF tensor `{name}` as {target:?}")
+                })?;
+                for _ in 0..full_blocks {
+                    writer.write_all(&full_block)?;
+                }
+            }
+            if rem > 0 || full_blocks == 0 {
+                let tail_vals = vec![val; rem];
+                let tail_block = encode_ggml_blocks(&tail_vals, target).with_context(|| {
+                    format!("Failed to encode GGUF tensor `{name}` as {target:?}")
+                })?;
+                writer.write_all(&tail_block)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn plan_gguf_export<'a>(
+    module: &Module,
+    store: &'a TensorStore,
+    options: &GgufExportOptions,
+) -> Result<GgufExportPlan<'a>> {
     if let Some(target) = options.target_type {
         validate_gguf_export_target(target)?;
     }
@@ -1548,13 +1786,12 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
         validate_gguf_export_target(output_target)?;
     }
 
-    let store = collect_module_tensors(module);
-    let layout = GgufModelLayout::from_store(&store);
-    let mut out = Vec::new();
-    out.extend_from_slice(GGUF_MAGIC);
-    out.extend_from_slice(&3u32.to_le_bytes()); // version 3
+    let layout = GgufModelLayout::from_store(store);
+    let mut header_bytes = Vec::new();
+    header_bytes.extend_from_slice(GGUF_MAGIC);
+    header_bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
     let tensor_count = store.len() as u64;
-    out.extend_from_slice(&tensor_count.to_le_bytes());
+    header_bytes.extend_from_slice(&tensor_count.to_le_bytes());
 
     let effective_file_type = match options.preset {
         Some(preset) => preset.gguf_file_type(),
@@ -1574,7 +1811,7 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
     let kv_count = (exported_kv_count
         + usize::from(!has_general_name)
         + usize::from(add_general_file_type)) as u64;
-    out.extend_from_slice(&kv_count.to_le_bytes());
+    header_bytes.extend_from_slice(&kv_count.to_le_bytes());
 
     let mut alignment = GGUF_DEFAULT_ALIGNMENT;
     for (k, v) in &module.gguf_metadata {
@@ -1589,36 +1826,36 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
         {
             alignment = a;
         }
-        write_gguf_string(&mut out, k);
+        write_gguf_string(&mut header_bytes, k);
         if k == "general.file_type"
             && let Some(file_type) = effective_file_type
         {
             let ft_val = GgufMetadataValue::UInt32(file_type);
-            out.extend_from_slice(&(ft_val.value_type() as u32).to_le_bytes());
-            write_gguf_value(&mut out, &ft_val);
+            header_bytes.extend_from_slice(&(ft_val.value_type() as u32).to_le_bytes());
+            write_gguf_value(&mut header_bytes, &ft_val);
         } else {
-            out.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
-            write_gguf_value(&mut out, v);
+            header_bytes.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+            write_gguf_value(&mut header_bytes, v);
         }
     }
     if !has_general_name {
         let mod_name = module.name.as_deref().unwrap_or("castforge_model");
-        write_gguf_string(&mut out, "general.name");
-        out.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
-        write_gguf_string(&mut out, mod_name);
+        write_gguf_string(&mut header_bytes, "general.name");
+        header_bytes.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
+        write_gguf_string(&mut header_bytes, mod_name);
     }
     if add_general_file_type && let Some(file_type) = effective_file_type {
         let ft_val = GgufMetadataValue::UInt32(file_type);
-        write_gguf_string(&mut out, "general.file_type");
-        out.extend_from_slice(&(ft_val.value_type() as u32).to_le_bytes());
-        write_gguf_value(&mut out, &ft_val);
+        write_gguf_string(&mut header_bytes, "general.file_type");
+        header_bytes.extend_from_slice(&(ft_val.value_type() as u32).to_le_bytes());
+        write_gguf_value(&mut header_bytes, &ft_val);
     }
 
-    let mut raw_payloads: Vec<Vec<u8>> = Vec::with_capacity(store.len());
+    let mut tensors: Vec<GgufTensorPlan<'a>> = Vec::with_capacity(store.len());
     let mut current_offset = 0usize;
 
     for (name, tensor) in store.iter() {
-        write_gguf_string(&mut out, name);
+        write_gguf_string(&mut header_bytes, name);
         let mut static_dims: Vec<u64> = tensor
             .ty
             .shape
@@ -1632,10 +1869,10 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
             static_dims.push(1);
         }
         let n_dims = static_dims.len() as u32;
-        out.extend_from_slice(&n_dims.to_le_bytes());
+        header_bytes.extend_from_slice(&n_dims.to_le_bytes());
         // GGUF stores dimensions inner-most first
         for &d in static_dims.iter().rev() {
-            out.extend_from_slice(&d.to_le_bytes());
+            header_bytes.extend_from_slice(&d.to_le_bytes());
         }
         let expected_len = tensor
             .ty
@@ -1648,81 +1885,122 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
             resolve_tensor_gguf_target(name, tensor, &static_dims, options, layout)?;
         let native_float = dtype_to_ggml_float(&tensor.ty.dtype);
         let passthrough_float = resolved_target.is_none() || resolved_target == Some(native_float);
+        let raw_float_bytes = expected_len.checked_mul(dtype_raw_elem_bytes(&tensor.ty.dtype));
 
-        let (ggml_ty, mut bytes) = match &tensor.backing {
-            TensorBacking::QuantizedBlocks { ggml_type, storage } => {
-                let raw = match storage {
-                    GgmlBlockStorage::InMemory(b) => b.clone(),
+        let (ggml_ty, byte_len, mode) = match &tensor.backing {
+            TensorBacking::QuantizedBlocks { ggml_type, storage } => match resolved_target {
+                None => match storage {
+                    GgmlBlockStorage::InMemory(b) => (
+                        *ggml_type,
+                        b.len(),
+                        GgufWriteMode::InMemorySlice(b.as_slice()),
+                    ),
                     GgmlBlockStorage::ExternalFile {
                         path,
                         offset,
                         length,
-                    } => TensorStore::read_external_slice(path, *offset, *length).with_context(
-                        || {
-                            format!(
-                                "Failed to read external GGUF tensor `{name}` from {}",
-                                path.display()
+                    } => {
+                        let byte_len = usize::try_from(*length).map_err(|_| {
+                            anyhow!(
+                                "External GGUF tensor `{name}` byte length {length} overflows \
+                                 usize"
                             )
-                        },
-                    )?,
-                };
-                match resolved_target {
-                    None => (*ggml_type, raw),
-                    Some(target) if target == *ggml_type => (*ggml_type, raw),
-                    Some(target) => {
-                        let f32_vals = decode_ggml_blocks(&raw, expected_len, *ggml_type)
-                            .with_context(|| {
-                                format!(
-                                    "Failed to decode GGUF tensor `{name}` ({ggml_type:?}) \
-                                         for re-quantization to {target:?}"
-                                )
-                            })?;
-                        let encoded = encode_ggml_blocks(&f32_vals, target).with_context(|| {
-                            format!("Failed to encode GGUF tensor `{name}` as {target:?}")
                         })?;
-                        (target, encoded)
+                        (
+                            *ggml_type,
+                            byte_len,
+                            GgufWriteMode::ExternalStream {
+                                path: path.as_path(),
+                                offset: *offset,
+                                length: *length,
+                            },
+                        )
                     }
+                },
+                Some(target) if target == *ggml_type => match storage {
+                    GgmlBlockStorage::InMemory(b) => (
+                        *ggml_type,
+                        b.len(),
+                        GgufWriteMode::InMemorySlice(b.as_slice()),
+                    ),
+                    GgmlBlockStorage::ExternalFile {
+                        path,
+                        offset,
+                        length,
+                    } => {
+                        let byte_len = usize::try_from(*length).map_err(|_| {
+                            anyhow!(
+                                "External GGUF tensor `{name}` byte length {length} overflows \
+                                 usize"
+                            )
+                        })?;
+                        (
+                            *ggml_type,
+                            byte_len,
+                            GgufWriteMode::ExternalStream {
+                                path: path.as_path(),
+                                offset: *offset,
+                                length: *length,
+                            },
+                        )
+                    }
+                },
+                Some(target) => {
+                    let byte_len = encoded_ggml_byte_size(target, expected_len)?;
+                    (
+                        target,
+                        byte_len,
+                        GgufWriteMode::RequantizeBlocks {
+                            src_type: *ggml_type,
+                            storage,
+                            target,
+                        },
+                    )
                 }
-            }
+            },
             TensorBacking::QuantizedI8 {
                 data,
                 scale,
                 zero_point,
             } if *zero_point == 0 && matches!(resolved_target, None | Some(GgmlType::Q8_0)) => {
-                // Q8_0 block: 2-byte f16 scale + 32 x i8 quants = 34 bytes per 32 elements
-                let blocks = data.len().max(1).div_ceil(32);
-                let mut b = Vec::with_capacity(blocks * 34);
-                let sc_bits = f32_to_f16_bits(*scale).to_le_bytes();
-                for blk_idx in 0..blocks {
-                    b.extend_from_slice(&sc_bits);
-                    for i in 0..32 {
-                        let q = data.get(blk_idx * 32 + i).copied().unwrap_or(0);
-                        b.push(q as u8);
-                    }
-                }
-                (GgmlType::Q8_0, b)
+                let byte_len = encoded_ggml_byte_size(GgmlType::Q8_0, data.len())?;
+                (
+                    GgmlType::Q8_0,
+                    byte_len,
+                    GgufWriteMode::QuantizedI8ToQ8_0 {
+                        data: data.as_slice(),
+                        scale: *scale,
+                    },
+                )
             }
             TensorBacking::QuantizedI8 {
                 data,
                 scale,
                 zero_point,
             } => {
-                // Dequantize to F32 and encode to the resolved target (defaulting to F32 when
-                // asymmetric with no explicit target, since GGUF Q8_0 has no zero-point field).
-                let zp = *zero_point as f32;
-                let f32_vals: Vec<f32> = data.iter().map(|&q| (q as f32 - zp) * *scale).collect();
                 let target = resolved_target.unwrap_or(GgmlType::F32);
-                let encoded = encode_ggml_blocks(&f32_vals, target).with_context(|| {
-                    format!("Failed to encode GGUF tensor `{name}` as {target:?}")
-                })?;
-                (target, encoded)
+                let byte_len = encoded_ggml_byte_size(target, data.len())?;
+                (
+                    target,
+                    byte_len,
+                    GgufWriteMode::QuantizedI8Reencode {
+                        data: data.as_slice(),
+                        scale: *scale,
+                        zero_point: *zero_point,
+                        target,
+                    },
+                )
             }
             TensorBacking::InMemory(raw)
                 if passthrough_float
                     && matches!(tensor.ty.dtype, DType::F32 | DType::F16 | DType::BF16)
-                    && raw.len() == expected_len * dtype_raw_elem_bytes(&tensor.ty.dtype) =>
+                    && Some(raw.len()) == raw_float_bytes =>
             {
-                (native_float, raw.clone())
+                (
+                    native_float,
+                    raw.len(),
+                    GgufWriteMode::InMemorySlice(raw.as_slice()),
+                )
             }
             TensorBacking::ExternalFile {
                 path,
@@ -1730,47 +2008,243 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
                 length,
             } if passthrough_float
                 && matches!(tensor.ty.dtype, DType::F32 | DType::F16 | DType::BF16)
-                && *length as usize == expected_len * dtype_raw_elem_bytes(&tensor.ty.dtype) =>
+                && usize::try_from(*length).ok() == raw_float_bytes =>
             {
-                let raw = TensorStore::read_external_slice(path, *offset, *length).with_context(
+                let byte_len = usize::try_from(*length).map_err(|_| {
+                    anyhow!("External float tensor `{name}` byte length {length} overflows usize")
+                })?;
+                (
+                    native_float,
+                    byte_len,
+                    GgufWriteMode::ExternalStream {
+                        path: path.as_path(),
+                        offset: *offset,
+                        length: *length,
+                    },
+                )
+            }
+            TensorBacking::F32Data(vals) => {
+                let target = resolved_target.unwrap_or(native_float);
+                let byte_len = encoded_ggml_byte_size(target, vals.len())?;
+                (
+                    target,
+                    byte_len,
+                    GgufWriteMode::F32Slice {
+                        vals: vals.as_slice(),
+                        target,
+                    },
+                )
+            }
+            TensorBacking::SplatF32(val) => {
+                let needed_f32_bytes = expected_len.saturating_mul(size_of::<f32>());
+                if expected_len > crate::MAX_INLINE_DENSE_ELEMENTS
+                    || needed_f32_bytes > store.max_bytes()
+                {
+                    bail!(
+                        "Splat tensor `{name}` ({expected_len} elements, {needed_f32_bytes} B) \
+                         exceeds TensorStore budget ({} B)",
+                        store.max_bytes()
+                    );
+                }
+                let target = resolved_target.unwrap_or(native_float);
+                let byte_len = encoded_ggml_byte_size(target, expected_len)?;
+                (
+                    target,
+                    byte_len,
+                    GgufWriteMode::SplatF32 { val: *val, target },
+                )
+            }
+            TensorBacking::Symbolic => {
+                bail!("Failed to resolve float tensor `{name}` for GGUF");
+            }
+            TensorBacking::InMemory(_) | TensorBacking::ExternalFile { .. } => {
+                let target = resolved_target.unwrap_or(native_float);
+                let byte_len = encoded_ggml_byte_size(target, expected_len)?;
+                (target, byte_len, GgufWriteMode::ResolveAndEncode { target })
+            }
+        };
+
+        header_bytes.extend_from_slice(&(ggml_ty as u32).to_le_bytes());
+        header_bytes.extend_from_slice(&(current_offset as u64).to_le_bytes());
+
+        let padded_len = byte_len
+            .div_ceil(alignment)
+            .checked_mul(alignment)
+            .ok_or_else(|| anyhow!("GGUF tensor `{name}` aligned size overflow"))?;
+        let padding = padded_len - byte_len;
+        current_offset = current_offset
+            .checked_add(padded_len)
+            .ok_or_else(|| anyhow!("GGUF data section offset overflow at tensor `{name}`"))?;
+
+        tensors.push(GgufTensorPlan {
+            name: name.as_str(),
+            tensor,
+            expected_len,
+            byte_len,
+            padding,
+            mode,
+        });
+    }
+
+    let aligned_header = header_bytes
+        .len()
+        .div_ceil(alignment)
+        .checked_mul(alignment)
+        .ok_or_else(|| anyhow!("GGUF aligned header size overflow"))?;
+    header_bytes.resize(aligned_header, 0);
+
+    let total_bytes = header_bytes
+        .len()
+        .checked_add(current_offset)
+        .ok_or_else(|| anyhow!("GGUF total output size overflow"))?;
+
+    Ok(GgufExportPlan {
+        header_bytes,
+        total_bytes,
+        tensors,
+    })
+}
+
+fn write_gguf_plan<W: Write>(
+    store: &TensorStore,
+    plan: &GgufExportPlan<'_>,
+    writer: &mut W,
+) -> Result<()> {
+    writer
+        .write_all(&plan.header_bytes)
+        .context("Failed to write GGUF header")?;
+
+    for item in &plan.tensors {
+        let mut cw = GgufCountingWriter {
+            inner: writer,
+            written: 0,
+        };
+        match item.mode {
+            GgufWriteMode::InMemorySlice(slice) => {
+                cw.write_all(slice).with_context(|| {
+                    format!("Failed to write GGUF tensor `{}` payload", item.name)
+                })?;
+            }
+            GgufWriteMode::ExternalStream {
+                path,
+                offset,
+                length,
+            } => {
+                TensorStore::stream_external_slice(path, offset, length, &mut cw).with_context(
                     || {
                         format!(
-                            "Failed to read external float tensor `{name}` from {}",
+                            "Failed to stream external GGUF tensor `{}` from {}",
+                            item.name,
                             path.display()
                         )
                     },
                 )?;
-                (native_float, raw)
             }
-            _ => {
+            GgufWriteMode::RequantizeBlocks {
+                src_type,
+                storage,
+                target,
+            } => {
+                let raw_owned;
+                let raw: &[u8] = match storage {
+                    GgmlBlockStorage::InMemory(b) => b.as_slice(),
+                    GgmlBlockStorage::ExternalFile {
+                        path,
+                        offset,
+                        length,
+                    } => {
+                        raw_owned = TensorStore::read_external_slice(path, *offset, *length)
+                            .with_context(|| {
+                                format!(
+                                    "Failed to read external GGUF tensor `{}` from {}",
+                                    item.name,
+                                    path.display()
+                                )
+                            })?;
+                        raw_owned.as_slice()
+                    }
+                };
+                let f32_vals =
+                    decode_ggml_blocks(raw, item.expected_len, src_type).with_context(|| {
+                        format!(
+                            "Failed to decode GGUF tensor `{}` ({src_type:?}) \
+                             for re-quantization to {target:?}",
+                            item.name
+                        )
+                    })?;
+                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+            }
+            GgufWriteMode::QuantizedI8ToQ8_0 { data, scale } => {
+                write_q8_0_from_i8(data, scale, &mut cw).with_context(|| {
+                    format!("Failed to stream Q8_0 GGUF tensor `{}`", item.name)
+                })?;
+            }
+            GgufWriteMode::QuantizedI8Reencode {
+                data,
+                scale,
+                zero_point,
+                target,
+            } => {
+                let zp = zero_point as f32;
+                let f32_vals: Vec<f32> = data.iter().map(|&q| (q as f32 - zp) * scale).collect();
+                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+            }
+            GgufWriteMode::F32Slice { vals, target } => {
+                write_f32_as_ggml(vals, target, item.name, &mut cw)?;
+            }
+            GgufWriteMode::SplatF32 { val, target } => {
+                write_splat_as_ggml(val, item.expected_len, target, item.name, &mut cw)?;
+            }
+            GgufWriteMode::ResolveAndEncode { target } => {
                 let attr = Attribute::TensorRef {
-                    key: name.clone(),
-                    ty: tensor.ty.clone(),
+                    key: item.name.to_string(),
+                    ty: item.tensor.ty.clone(),
                 };
                 let f32_vals = store
-                    .try_resolve_f32_attr(&attr, expected_len)?
-                    .or_else(|| tensor.as_f32_slice().map(|s| s.to_vec()))
-                    .ok_or_else(|| anyhow!("Failed to resolve float tensor `{name}` for GGUF"))?;
-                let target = resolved_target.unwrap_or(native_float);
-                let encoded = encode_ggml_blocks(&f32_vals, target).with_context(|| {
-                    format!("Failed to encode GGUF tensor `{name}` as {target:?}")
-                })?;
-                (target, encoded)
+                    .try_resolve_f32_attr(&attr, item.expected_len)?
+                    .or_else(|| item.tensor.as_f32_slice().map(|s| s.to_vec()))
+                    .ok_or_else(|| {
+                        anyhow!("Failed to resolve float tensor `{}` for GGUF", item.name)
+                    })?;
+                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
             }
-        };
-        out.extend_from_slice(&(ggml_ty as u32).to_le_bytes());
-        out.extend_from_slice(&(current_offset as u64).to_le_bytes());
-        let padded_len = bytes.len().div_ceil(alignment) * alignment;
-        bytes.resize(padded_len, 0);
-        current_offset += bytes.len();
-        raw_payloads.push(bytes);
+        }
+
+        if cw.written != item.byte_len as u64 {
+            bail!(
+                "GGUF tensor `{}` wrote {} bytes, expected {} bytes",
+                item.name,
+                cw.written,
+                item.byte_len
+            );
+        }
+        if item.padding > 0 {
+            write_zero_padding(writer, item.padding).with_context(|| {
+                format!("Failed to write GGUF alignment padding for `{}`", item.name)
+            })?;
+        }
     }
 
-    let aligned_header = out.len().div_ceil(alignment) * alignment;
-    out.resize(aligned_header, 0);
-    for payload in raw_payloads {
-        out.extend_from_slice(&payload);
-    }
+    Ok(())
+}
+
+/// Streams a CastForge [`Module`] into any [`std::io::Write`] sink as a binary GGUF v3 payload
+/// using a two-pass layout-then-stream pipeline without buffering all tensor payloads in RAM.
+pub fn export_gguf_writer<W: Write>(
+    module: &Module,
+    options: &GgufExportOptions,
+    writer: &mut W,
+) -> Result<()> {
+    let store = collect_module_tensors(module);
+    let plan = plan_gguf_export(module, &store, options)?;
+    write_gguf_plan(&store, &plan, writer)
+}
+
+fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Result<Vec<u8>> {
+    let store = collect_module_tensors(module);
+    let plan = plan_gguf_export(module, &store, options)?;
+    let mut out = Vec::with_capacity(plan.total_bytes);
+    write_gguf_plan(&store, &plan, &mut out)?;
     Ok(out)
 }
 
@@ -1789,11 +2263,10 @@ fn dtype_to_ggml_float(dtype: &DType) -> GgmlType {
     }
 }
 
-/// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk.
+/// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk by streaming directly through
+/// a buffered file writer without materializing the full file in RAM.
 pub fn export_gguf_file(module: &Module, path: impl AsRef<Path>) -> Result<()> {
-    let bytes = export_gguf_bytes(module)?;
-    fs::write(path.as_ref(), bytes)
-        .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
+    export_gguf_file_with_options(module, path, &GgufExportOptions::default())
 }
 
 /// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk, encoding tensors to
@@ -1804,21 +2277,39 @@ pub fn export_gguf_file_with_target(
     path: impl AsRef<Path>,
     f32_target: GgmlType,
 ) -> Result<()> {
-    let bytes = export_gguf_bytes_with_target(module, f32_target)?;
-    fs::write(path.as_ref(), bytes)
-        .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
+    let options = GgufExportOptions {
+        target_type: Some(f32_target),
+        pure: true,
+        ..GgufExportOptions::default()
+    };
+    export_gguf_file_with_options(module, path, &options)
 }
 
 /// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk using explicit
-/// [`GgufExportOptions`].
+/// [`GgufExportOptions`], streaming Pass 2 to a sibling temporary file and atomically renaming
+/// into place so in-place overwrites of lazy-backed files and Pass 2 errors never corrupt `path`.
 pub fn export_gguf_file_with_options(
     module: &Module,
     path: impl AsRef<Path>,
     options: &GgufExportOptions,
 ) -> Result<()> {
-    let bytes = export_gguf_bytes_with_options(module, options)?;
-    fs::write(path.as_ref(), bytes)
-        .with_context(|| format!("Failed to write GGUF file {}", path.as_ref().display()))
+    let store = collect_module_tensors(module);
+    let plan = plan_gguf_export(module, &store, options)?;
+    let path_ref = path.as_ref();
+    let (tmp_file, mut guard) = crate::tensor_store::SiblingTempFile::create(path_ref)
+        .with_context(|| format!("Failed to create temp GGUF file for {}", path_ref.display()))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+    write_gguf_plan(&store, &plan, &mut writer)?;
+    writer
+        .flush()
+        .with_context(|| format!("Failed to flush GGUF file {}", path_ref.display()))?;
+    let inner_file = writer
+        .into_inner()
+        .map_err(|e| anyhow!("Failed to finalize GGUF writer: {}", e.into_error()))?;
+    drop(inner_file);
+    guard
+        .commit(path_ref)
+        .with_context(|| format!("Failed to commit GGUF file {}", path_ref.display()))
 }
 
 /// A-to-B Model Import Translator (`Bytes(GGUF) -> Ir(Module)`).
@@ -3810,5 +4301,229 @@ mod tests {
             resolve_preset_tensor_type(&name, GgufExportPreset::Q4_K_M, layout),
             GgmlType::Q6_K
         );
+    }
+
+    #[test]
+    fn export_gguf_writer_parity_exact_alloc_external_stream_and_errors() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_gguf_stream_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        // External float payload > 64 KiB and external quantized payload > 64 KiB.
+        let ext_f32_elems = 20_000usize; // 80_000 bytes
+        let mut ext_f32_raw = Vec::with_capacity(ext_f32_elems * 4);
+        for i in 0..ext_f32_elems {
+            ext_f32_raw.extend_from_slice(&((i as f32) * 0.5 - 10.0).to_le_bytes());
+        }
+        let ext_f32_path = tmp_dir.join("ext_f32.bin");
+        fs::write(&ext_f32_path, &ext_f32_raw).expect("write ext_f32");
+
+        let ext_q8_elems = 65_536usize; // 2048 blocks * 34 B = 69_632 B (> 64 KiB)
+        let ext_q8_vals: Vec<f32> = (0..ext_q8_elems)
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.05)
+            .collect();
+        let ext_q8_raw = encode_ggml_blocks(&ext_q8_vals, GgmlType::Q8_0).expect("encode Q8_0");
+        let ext_q8_path = tmp_dir.join("ext_q8.bin");
+        fs::write(&ext_q8_path, &ext_q8_raw).expect("write ext_q8");
+
+        let mut module = Module::new(Some("streaming_gguf_test".to_string()));
+        module.gguf_metadata.insert(
+            "general.alignment".to_string(),
+            GgufMetadataValue::UInt32(64),
+        );
+        module
+            .gguf_metadata
+            .insert("split.no".to_string(), GgufMetadataValue::UInt16(0));
+        module
+            .gguf_metadata
+            .insert("split.count".to_string(), GgufMetadataValue::UInt16(2));
+
+        module.tensor_store.insert(TensorEntry {
+            name: "ext_float".to_string(),
+            ty: TensorType::new(vec![Dim::Static(ext_f32_elems as i64)], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: ext_f32_path.clone(),
+                offset: 0,
+                length: ext_f32_raw.len() as u64,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "ext_q8".to_string(),
+            ty: TensorType::new(vec![Dim::Static(ext_q8_elems as i64)], DType::F32),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                storage: GgmlBlockStorage::ExternalFile {
+                    path: ext_q8_path,
+                    offset: 0,
+                    length: ext_q8_raw.len() as u64,
+                },
+            },
+        });
+        module.tensor_store.insert(TensorEntry::from_splat_f32(
+            "splat_f16",
+            TensorType::new(vec![Dim::Static(256)], DType::F16),
+            1.25,
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "dense_bf16",
+            TensorType::new(vec![Dim::Static(8)], DType::BF16),
+            vec![1.0, -2.0, 3.0, -4.0, 0.5, -0.5, 2.5, -1.5],
+        ));
+        module.tensor_store.insert(TensorEntry {
+            name: "sym_i8".to_string(),
+            ty: TensorType::new(vec![Dim::Static(64)], DType::F32),
+            backing: TensorBacking::QuantizedI8 {
+                data: (0..64).map(|i| (i as i8) - 32).collect(),
+                scale: 0.1,
+                zero_point: 0,
+            },
+        });
+
+        let opts = GgufExportOptions::default();
+        let bytes = export_gguf_bytes_with_options(&module, &opts).expect("export bytes");
+        assert_eq!(
+            bytes.len(),
+            bytes.capacity(),
+            "export_gguf_bytes must allocate exact single-pass capacity"
+        );
+
+        let mut streamed = Vec::new();
+        export_gguf_writer(&module, &opts, &mut streamed).expect("export writer");
+        assert_eq!(bytes, streamed);
+
+        let out_path = tmp_dir.join("streamed.gguf");
+        export_gguf_file_with_options(&module, &out_path, &opts).expect("export file");
+        let file_bytes = fs::read(&out_path).expect("read gguf file");
+        assert_eq!(bytes, file_bytes);
+
+        let imported = import_gguf_bytes(&bytes).expect("import streamed gguf");
+        assert_eq!(imported.tensor_store.len(), 5);
+        assert!(!imported.gguf_metadata.contains_key("split.no"));
+        assert!(!imported.gguf_metadata.contains_key("split.count"));
+        assert_eq!(
+            imported.gguf_metadata.get("general.name"),
+            Some(&GgufMetadataValue::String(
+                "streaming_gguf_test".to_string()
+            ))
+        );
+        match &imported.tensor_store.get("ext_q8").expect("ext_q8").backing {
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q8_0,
+                storage: GgmlBlockStorage::InMemory(raw),
+            } => assert_eq!(raw, &ext_q8_raw),
+            other => panic!("expected verbatim Q8_0 for ext_q8, got {other:?}"),
+        }
+
+        // Also test block-quantized splat streaming parity.
+        let mut splat_mod = Module::new(Some("splat_q4_0".to_string()));
+        splat_mod.tensor_store.insert(TensorEntry::from_splat_f32(
+            "w",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(64)], DType::F32),
+            0.75,
+        ));
+        let splat_q4_file = tmp_dir.join("splat_q4_0.gguf");
+        export_gguf_file_with_target(&splat_mod, &splat_q4_file, GgmlType::Q4_0)
+            .expect("export splat q4_0 file");
+        let splat_q4_bytes =
+            export_gguf_bytes_with_target(&splat_mod, GgmlType::Q4_0).expect("export splat bytes");
+        assert_eq!(
+            fs::read(&splat_q4_file).expect("read splat q4_0"),
+            splat_q4_bytes
+        );
+
+        // Symbolic tensor must fail in pass 1 before writing any bytes.
+        let mut sym_mod = Module::new(Some("sym".to_string()));
+        sym_mod.tensor_store.insert(TensorEntry {
+            name: "missing".to_string(),
+            ty: TensorType::new(vec![Dim::Static(4)], DType::F32),
+            backing: TensorBacking::Symbolic,
+        });
+        let mut sink = Vec::new();
+        assert!(export_gguf_writer(&sym_mod, &opts, &mut sink).is_err());
+        assert!(
+            sink.is_empty(),
+            "pass 1 failure must not write partial header bytes"
+        );
+
+        // Truncated external file must fail during streaming.
+        let mut trunc_mod = Module::new(Some("trunc".to_string()));
+        trunc_mod.tensor_store.insert(TensorEntry {
+            name: "bad_ext".to_string(),
+            ty: TensorType::new(vec![Dim::Static((ext_f32_elems + 4) as i64)], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: ext_f32_path,
+                offset: 0,
+                length: (ext_f32_raw.len() + 16) as u64,
+            },
+        });
+        assert!(export_gguf_bytes(&trunc_mod).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn export_gguf_file_inplace_overwrite_and_error_cleanup() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_gguf_atomic_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let path = tmp_dir.join("model.gguf");
+
+        let mut module = Module::new(Some("atomic_gguf".to_string()));
+        let ty = TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32);
+        let vals: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
+        module
+            .tensor_store
+            .insert(TensorEntry::from_f32("w", ty.clone(), vals.clone()));
+        export_gguf_file(&module, &path).expect("initial gguf export");
+
+        // Lazy load from `path`, add a tensor, and overwrite `path` in place.
+        let mut lazy = import_gguf_file(&path).expect("lazy import gguf");
+        lazy.tensor_store
+            .insert(TensorEntry::from_f32("b", ty.clone(), vec![2.0; 16]));
+        export_gguf_file(&lazy, &path).expect("in-place overwrite gguf export");
+
+        let reloaded = import_gguf_file(&path).expect("reimport overwritten gguf");
+        assert_eq!(
+            reloaded
+                .tensor_store
+                .get("w")
+                .expect("w")
+                .to_f32_vec()
+                .expect("w vals"),
+            vals
+        );
+        assert_eq!(
+            reloaded
+                .tensor_store
+                .get("b")
+                .expect("b")
+                .to_f32_vec()
+                .expect("b vals"),
+            vec![2.0; 16]
+        );
+
+        // Pass 2 error must preserve original file and remove temp file.
+        let orig_bytes = fs::read(&path).expect("read original");
+        let mut bad = Module::new(Some("bad_gguf".to_string()));
+        bad.tensor_store.insert(TensorEntry {
+            name: "bad".to_string(),
+            ty,
+            backing: TensorBacking::ExternalFile {
+                path: tmp_dir.join("missing.bin"),
+                offset: 0,
+                length: 64,
+            },
+        });
+        assert!(export_gguf_file(&bad, &path).is_err());
+        assert_eq!(fs::read(&path).expect("preserved bytes"), orig_bytes);
+        let leftover: Vec<_> = fs::read_dir(&tmp_dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(leftover.len(), 1);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

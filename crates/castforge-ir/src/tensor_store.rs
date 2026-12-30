@@ -1509,6 +1509,137 @@ struct SafeTensorEntryHeader {
     zero_point: Option<i64>,
 }
 
+struct SafetensorsCountingWriter<'a, W: std::io::Write + ?Sized> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: std::io::Write + ?Sized> std::io::Write for SafetensorsCountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+struct SafetensorsTensorPlan<'a> {
+    name: &'a str,
+    entry: &'a TensorEntry,
+    expected_bytes: usize,
+}
+
+struct SafetensorsLayoutPlan<'a> {
+    header_json: Vec<u8>,
+    total_bytes: usize,
+    tensors: Vec<SafetensorsTensorPlan<'a>>,
+}
+
+fn write_f32_slice_as_dtype<W: std::io::Write>(
+    vals: &[f32],
+    dtype: &DType,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    const BUF_BYTES: usize = 4096;
+    let mut buf = [0u8; BUF_BYTES];
+    match dtype {
+        DType::F16 => {
+            for chunk in vals.chunks(BUF_BYTES / 2) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    let b = f32_to_f16_bits(v).to_le_bytes();
+                    buf[pos..pos + 2].copy_from_slice(&b);
+                    pos += 2;
+                }
+                writer.write_all(&buf[..pos])?;
+            }
+        }
+        DType::BF16 => {
+            for chunk in vals.chunks(BUF_BYTES / 2) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    let b = f32_to_bf16_bits(v).to_le_bytes();
+                    buf[pos..pos + 2].copy_from_slice(&b);
+                    pos += 2;
+                }
+                writer.write_all(&buf[..pos])?;
+            }
+        }
+        _ => {
+            for chunk in vals.chunks(BUF_BYTES / 4) {
+                let mut pos = 0usize;
+                for &v in chunk {
+                    let b = v.to_le_bytes();
+                    buf[pos..pos + 4].copy_from_slice(&b);
+                    pos += 4;
+                }
+                writer.write_all(&buf[..pos])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_i8_slice_bytes<W: std::io::Write>(data: &[i8], writer: &mut W) -> std::io::Result<()> {
+    const BUF_BYTES: usize = 4096;
+    let mut buf = [0u8; BUF_BYTES];
+    for chunk in data.chunks(BUF_BYTES) {
+        for (dst, &src) in buf.iter_mut().zip(chunk.iter()) {
+            *dst = src as u8;
+        }
+        writer.write_all(&buf[..chunk.len()])?;
+    }
+    Ok(())
+}
+
+fn write_splat_f32_bytes<W: std::io::Write>(
+    val: f32,
+    dtype: &DType,
+    count: usize,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    const BUF_BYTES: usize = 4096;
+    let mut buf = [0u8; BUF_BYTES];
+    match dtype {
+        DType::F16 | DType::BF16 => {
+            let pattern = if matches!(dtype, DType::F16) {
+                f32_to_f16_bits(val).to_le_bytes()
+            } else {
+                f32_to_bf16_bits(val).to_le_bytes()
+            };
+            let chunk_elems = BUF_BYTES / 2;
+            let fill_elems = count.min(chunk_elems);
+            for i in 0..fill_elems {
+                buf[i * 2..i * 2 + 2].copy_from_slice(&pattern);
+            }
+            let mut remaining = count;
+            while remaining > 0 {
+                let n = remaining.min(chunk_elems);
+                writer.write_all(&buf[..n * 2])?;
+                remaining -= n;
+            }
+        }
+        _ => {
+            let pattern = val.to_le_bytes();
+            let chunk_elems = BUF_BYTES / 4;
+            let fill_elems = count.min(chunk_elems);
+            for i in 0..fill_elems {
+                buf[i * 4..i * 4 + 4].copy_from_slice(&pattern);
+            }
+            let mut remaining = count;
+            while remaining > 0 {
+                let n = remaining.min(chunk_elems);
+                writer.write_all(&buf[..n * 4])?;
+                remaining -= n;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl TensorStore {
     /// Returns `Some(val)` if `attr` resolves to a scalar/lazy splat `f32` without materializing
     /// a dense vector.
@@ -1994,11 +2125,12 @@ impl TensorStore {
         self.try_resolve_i8_attr(attr, expected_len).ok().flatten()
     }
 
-    /// Serialize all in-memory tensors in `TensorStore` into the binary `.safetensors` format.
-    pub fn to_safetensors_bytes(&self) -> Result<Vec<u8>, std::io::Error> {
+    fn plan_safetensors_layout(&self) -> Result<SafetensorsLayoutPlan<'_>, std::io::Error> {
         use std::io;
-        let mut headers: IndexMap<String, SafeTensorEntryHeader> = IndexMap::new();
-        let mut data_buf: Vec<u8> = Vec::new();
+        let mut headers: IndexMap<String, SafeTensorEntryHeader> =
+            IndexMap::with_capacity(self.entries.len());
+        let mut tensors: Vec<SafetensorsTensorPlan<'_>> = Vec::with_capacity(self.entries.len());
+        let mut current_offset = 0usize;
 
         for (name, entry) in self.entries.as_ref() {
             let shape: Vec<usize> = entry
@@ -2011,63 +2143,27 @@ impl TensorStore {
                 })
                 .collect();
 
-            let start = data_buf.len();
-            match &entry.backing {
+            let (dtype_str, byte_len, scale, zero_point) = match &entry.backing {
                 TensorBacking::F32Data(vals) => {
-                    let dtype_str = match entry.ty.dtype {
-                        DType::F16 => {
-                            for &v in vals {
-                                data_buf.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-                            }
-                            "F16"
-                        }
-                        DType::BF16 => {
-                            for &v in vals {
-                                data_buf.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-                            }
-                            "BF16"
-                        }
-                        _ => {
-                            for &v in vals {
-                                data_buf.extend_from_slice(&v.to_le_bytes());
-                            }
-                            "F32"
-                        }
+                    let (dtype_str, elem_bytes) = match entry.ty.dtype {
+                        DType::F16 => ("F16", 2usize),
+                        DType::BF16 => ("BF16", 2usize),
+                        _ => ("F32", 4usize),
                     };
-                    let end = data_buf.len();
-                    headers.insert(
-                        name.clone(),
-                        SafeTensorEntryHeader {
-                            dtype: dtype_str.to_string(),
-                            shape,
-                            data_offsets: [start, end],
-                            scale: None,
-                            zero_point: None,
-                        },
-                    );
+                    let byte_len = vals.len().checked_mul(elem_bytes).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Tensor `{name}` byte size overflow"),
+                        )
+                    })?;
+                    (dtype_str, byte_len, None, None)
                 }
                 TensorBacking::QuantizedI8 {
                     data,
                     scale,
                     zero_point,
-                } => {
-                    for &q in data {
-                        data_buf.push(q as u8);
-                    }
-                    let end = data_buf.len();
-                    headers.insert(
-                        name.clone(),
-                        SafeTensorEntryHeader {
-                            dtype: "I8".to_string(),
-                            shape,
-                            data_offsets: [start, end],
-                            scale: Some(*scale),
-                            zero_point: Some(*zero_point),
-                        },
-                    );
-                }
+                } => ("I8", data.len(), Some(*scale), Some(*zero_point)),
                 TensorBacking::InMemory(raw) => {
-                    data_buf.extend_from_slice(raw);
                     let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
                     let (scale, zero_point) = match &entry.ty.dtype {
                         DType::QuantUniform {
@@ -2075,25 +2171,17 @@ impl TensorStore {
                         } => (scale.parse::<f32>().ok(), Some(*zero_point)),
                         _ => (None, None),
                     };
-                    let end = data_buf.len();
-                    headers.insert(
-                        name.clone(),
-                        SafeTensorEntryHeader {
-                            dtype: dtype_str.to_string(),
-                            shape,
-                            data_offsets: [start, end],
-                            scale,
-                            zero_point,
-                        },
-                    );
+                    (dtype_str, raw.len(), scale, zero_point)
                 }
-                TensorBacking::ExternalFile {
-                    path,
-                    offset,
-                    length,
-                } => {
-                    let slice = Self::read_external_slice(path, *offset, *length)?;
-                    data_buf.extend_from_slice(&slice);
+                TensorBacking::ExternalFile { length, .. } => {
+                    let byte_len = usize::try_from(*length).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "External tensor `{name}` byte length {length} overflows usize"
+                            ),
+                        )
+                    })?;
                     let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
                     let (scale, zero_point) = match &entry.ty.dtype {
                         DType::QuantUniform {
@@ -2101,19 +2189,9 @@ impl TensorStore {
                         } => (scale.parse::<f32>().ok(), Some(*zero_point)),
                         _ => (None, None),
                     };
-                    let end = data_buf.len();
-                    headers.insert(
-                        name.clone(),
-                        SafeTensorEntryHeader {
-                            dtype: dtype_str.to_string(),
-                            shape,
-                            data_offsets: [start, end],
-                            scale,
-                            zero_point,
-                        },
-                    );
+                    (dtype_str, byte_len, scale, zero_point)
                 }
-                TensorBacking::SplatF32(val) => {
+                TensorBacking::SplatF32(_) => {
                     let count = shape
                         .iter()
                         .copied()
@@ -2124,9 +2202,10 @@ impl TensorStore {
                                 format!("Splat tensor `{name}` shape overflows element count"),
                             )
                         })?;
-                    let elem_bytes = match entry.ty.dtype {
-                        DType::F16 | DType::BF16 => 2usize,
-                        _ => 4usize,
+                    let (dtype_str, elem_bytes) = match entry.ty.dtype {
+                        DType::F16 => ("F16", 2usize),
+                        DType::BF16 => ("BF16", 2usize),
+                        _ => ("F32", 4usize),
                     };
                     let needed_bytes = count.checked_mul(elem_bytes).ok_or_else(|| {
                         io::Error::new(
@@ -2135,7 +2214,7 @@ impl TensorStore {
                         )
                     })?;
                     if count > MAX_INLINE_DENSE_ELEMENTS
-                        || data_buf.len().saturating_add(needed_bytes) > self.max_bytes
+                        || current_offset.saturating_add(needed_bytes) > self.max_bytes
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::OutOfMemory,
@@ -2146,43 +2225,116 @@ impl TensorStore {
                             ),
                         ));
                     }
-                    let dtype_str = match entry.ty.dtype {
-                        DType::F16 => {
-                            let bytes = f32_to_f16_bits(*val).to_le_bytes();
-                            for _ in 0..count {
-                                data_buf.extend_from_slice(&bytes);
-                            }
-                            "F16"
-                        }
-                        DType::BF16 => {
-                            let bytes = f32_to_bf16_bits(*val).to_le_bytes();
-                            for _ in 0..count {
-                                data_buf.extend_from_slice(&bytes);
-                            }
-                            "BF16"
-                        }
-                        _ => {
-                            let bytes = val.to_le_bytes();
-                            for _ in 0..count {
-                                data_buf.extend_from_slice(&bytes);
-                            }
-                            "F32"
-                        }
+                    (dtype_str, needed_bytes, None, None)
+                }
+                TensorBacking::QuantizedBlocks { .. } => {
+                    let num_elems = entry
+                        .ty
+                        .num_elements()
+                        .map(|n| n as usize)
+                        .unwrap_or(1)
+                        .max(1);
+                    let byte_len = num_elems.checked_mul(4).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Quantized tensor `{name}` decoded byte size overflow"),
+                        )
+                    })?;
+                    ("F32", byte_len, None, None)
+                }
+                TensorBacking::Symbolic => continue,
+            };
+
+            let start = current_offset;
+            let end = start.checked_add(byte_len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("SafeTensors data offset overflow at tensor `{name}`"),
+                )
+            })?;
+            headers.insert(
+                name.clone(),
+                SafeTensorEntryHeader {
+                    dtype: dtype_str.to_string(),
+                    shape,
+                    data_offsets: [start, end],
+                    scale,
+                    zero_point,
+                },
+            );
+            tensors.push(SafetensorsTensorPlan {
+                name: name.as_str(),
+                entry,
+                expected_bytes: byte_len,
+            });
+            current_offset = end;
+        }
+
+        let mut header_json = serde_json::to_vec(&headers)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        while !header_json.len().is_multiple_of(8) {
+            header_json.push(b' ');
+        }
+
+        let total_bytes = 8usize
+            .checked_add(header_json.len())
+            .and_then(|v| v.checked_add(current_offset))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SafeTensors total byte size overflow",
+                )
+            })?;
+
+        Ok(SafetensorsLayoutPlan {
+            header_json,
+            total_bytes,
+            tensors,
+        })
+    }
+
+    fn write_safetensors_plan<W: std::io::Write>(
+        plan: &SafetensorsLayoutPlan<'_>,
+        writer: &mut W,
+    ) -> Result<(), std::io::Error> {
+        use std::io::{self, Write};
+        let header_len = plan.header_json.len() as u64;
+        writer.write_all(&header_len.to_le_bytes())?;
+        writer.write_all(&plan.header_json)?;
+
+        for item in &plan.tensors {
+            let mut cw = SafetensorsCountingWriter {
+                inner: writer,
+                written: 0,
+            };
+            match &item.entry.backing {
+                TensorBacking::F32Data(vals) => {
+                    write_f32_slice_as_dtype(vals, &item.entry.ty.dtype, &mut cw)?;
+                }
+                TensorBacking::QuantizedI8 { data, .. } => {
+                    write_i8_slice_bytes(data, &mut cw)?;
+                }
+                TensorBacking::InMemory(raw) => {
+                    cw.write_all(raw)?;
+                }
+                TensorBacking::ExternalFile {
+                    path,
+                    offset,
+                    length,
+                } => {
+                    Self::stream_external_slice(path, *offset, *length, &mut cw)?;
+                }
+                TensorBacking::SplatF32(val) => {
+                    let elem_bytes = match item.entry.ty.dtype {
+                        DType::F16 | DType::BF16 => 2usize,
+                        _ => 4usize,
                     };
-                    let end = data_buf.len();
-                    headers.insert(
-                        name.clone(),
-                        SafeTensorEntryHeader {
-                            dtype: dtype_str.to_string(),
-                            shape,
-                            data_offsets: [start, end],
-                            scale: None,
-                            zero_point: None,
-                        },
-                    );
+                    let count = item.expected_bytes / elem_bytes;
+                    write_splat_f32_bytes(*val, &item.entry.ty.dtype, count, &mut cw)?;
                 }
                 TensorBacking::QuantizedBlocks { ggml_type, storage } => {
-                    let num_elems = entry
+                    let num_elems = item
+                        .entry
                         .ty
                         .num_elements()
                         .map(|n| n as usize)
@@ -2202,36 +2354,39 @@ impl TensorStore {
                     };
                     let vals = crate::formats::gguf::decode_ggml_blocks(raw, num_elems, *ggml_type)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    for v in vals {
-                        data_buf.extend_from_slice(&v.to_le_bytes());
-                    }
-                    let end = data_buf.len();
-                    headers.insert(
-                        name.clone(),
-                        SafeTensorEntryHeader {
-                            dtype: "F32".to_string(),
-                            shape,
-                            data_offsets: [start, end],
-                            scale: None,
-                            zero_point: None,
-                        },
-                    );
+                    write_f32_slice_as_dtype(&vals, &DType::F32, &mut cw)?;
                 }
                 TensorBacking::Symbolic => {}
             }
+            if cw.written != item.expected_bytes as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SafeTensors tensor `{}` wrote {} bytes, expected {} bytes",
+                        item.name, cw.written, item.expected_bytes
+                    ),
+                ));
+            }
         }
+        Ok(())
+    }
 
-        let mut header_json = serde_json::to_vec(&headers)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        while !header_json.len().is_multiple_of(8) {
-            header_json.push(b' ');
-        }
+    /// Stream all non-symbolic tensors in `TensorStore` directly into `writer` in binary
+    /// `.safetensors` format using a two-pass layout-then-stream pipeline.
+    pub fn write_safetensors<W: std::io::Write>(
+        &self,
+        writer: &mut W,
+    ) -> Result<(), std::io::Error> {
+        let plan = self.plan_safetensors_layout()?;
+        Self::write_safetensors_plan(&plan, writer)
+    }
 
-        let header_len = header_json.len() as u64;
-        let mut out = Vec::with_capacity(8 + header_json.len() + data_buf.len());
-        out.extend_from_slice(&header_len.to_le_bytes());
-        out.extend_from_slice(&header_json);
-        out.extend_from_slice(&data_buf);
+    /// Serialize all non-symbolic tensors in `TensorStore` into the binary `.safetensors` format
+    /// using a single pre-sized output allocation.
+    pub fn to_safetensors_bytes(&self) -> Result<Vec<u8>, std::io::Error> {
+        let plan = self.plan_safetensors_layout()?;
+        let mut out = Vec::with_capacity(plan.total_bytes);
+        Self::write_safetensors_plan(&plan, &mut out)?;
         Ok(out)
     }
 
@@ -2437,13 +2592,25 @@ impl TensorStore {
         Ok(loaded)
     }
 
-    /// Save this `TensorStore` to a `.safetensors` file on disk.
+    /// Save this `TensorStore` to a `.safetensors` file on disk by streaming directly through a
+    /// buffered sibling temp file and atomically renaming into place so in-place overwrites of
+    /// lazy-backed files and Pass 2 errors never truncate or corrupt `path`.
     pub fn save_safetensors_file(
         &self,
         path: impl AsRef<std::path::Path>,
     ) -> Result<(), std::io::Error> {
-        let bytes = self.to_safetensors_bytes()?;
-        std::fs::write(path, bytes)
+        use std::io::Write;
+        let path_ref = path.as_ref();
+        let plan = self.plan_safetensors_layout()?;
+        let (tmp_file, mut guard) = SiblingTempFile::create(path_ref)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
+        Self::write_safetensors_plan(&plan, &mut writer)?;
+        writer.flush()?;
+        let inner_file = writer
+            .into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?;
+        drop(inner_file);
+        guard.commit(path_ref)
     }
 
     /// Load a `.safetensors` file from disk into this `TensorStore`.
@@ -3507,6 +3674,70 @@ fn decode_npy_payload(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> V
                 v as f32
             })
             .collect(),
+    }
+}
+
+/// Unique sibling temporary file that is removed on `Drop` unless committed via `rename`.
+pub(crate) struct SiblingTempFile {
+    path: Option<PathBuf>,
+}
+
+impl SiblingTempFile {
+    pub(crate) fn create(dest: &std::path::Path) -> std::io::Result<(std::fs::File, Self)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let stem = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("output");
+        let pid = std::process::id();
+
+        for _ in 0..128 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = parent.join(format!(".{stem}.{pid}.{seq}.tmp"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => {
+                    return Ok((
+                        file,
+                        Self {
+                            path: Some(tmp_path),
+                        },
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique sibling temporary file",
+        ))
+    }
+
+    pub(crate) fn commit(&mut self, dest: &std::path::Path) -> std::io::Result<()> {
+        let Some(tmp_path) = self.path.as_ref() else {
+            return Err(std::io::Error::other("temporary file already committed"));
+        };
+        std::fs::rename(tmp_path, dest)?;
+        self.path = None;
+        Ok(())
+    }
+}
+
+impl Drop for SiblingTempFile {
+    fn drop(&mut self) {
+        if let Some(tmp_path) = self.path.take() {
+            let _ = std::fs::remove_file(tmp_path);
+        }
     }
 }
 
@@ -5777,5 +6008,195 @@ mod tests {
         assert_eq!(f32_to_f8e5m2_bits(61440.0), 0x7c); // tie -> +inf
         assert_eq!(f32_to_f8e5m2_bits(100_000.0), 0x7c);
         assert_eq!(f32_to_f8e5m2_bits(-100_000.0), 0xfc);
+    }
+
+    #[test]
+    fn test_streaming_safetensors_writer_parity_exact_alloc_and_errors() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_st_stream_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        // External file > 64 KiB to exercise multi-chunk stream_external_slice.
+        let ext_elems = 20_000usize; // 80_000 bytes (> 64 KiB)
+        let mut ext_raw = Vec::with_capacity(ext_elems * 4);
+        for i in 0..ext_elems {
+            ext_raw.extend_from_slice(&((i as f32) * 0.25).to_le_bytes());
+        }
+        let ext_path = tmp_dir.join("external_weights.bin");
+        std::fs::write(&ext_path, &ext_raw).expect("write ext file");
+
+        let q8_vals: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.1).collect();
+        let q8_blocks = crate::formats::gguf::encode_ggml_blocks(&q8_vals, crate::GgmlType::Q8_0)
+            .expect("encode Q8_0");
+
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "t_f32",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, -2.5, 3.25, 0.0],
+        ));
+        store.insert(TensorEntry::from_f32(
+            "t_f16",
+            TensorType::new(vec![Dim::Static(4)], DType::F16),
+            vec![0.5, -1.0, 2.0, 4.0],
+        ));
+        store.insert(TensorEntry::from_f32(
+            "t_bf16",
+            TensorType::new(vec![Dim::Static(4)], DType::BF16),
+            vec![1.5, -3.0, 0.25, 8.0],
+        ));
+        store.insert(TensorEntry {
+            name: "t_i8".to_string(),
+            ty: TensorType::new(vec![Dim::Static(4)], DType::I8),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![-12, 0, 7, 127],
+                scale: 0.05,
+                zero_point: 3,
+            },
+        });
+        store.insert(TensorEntry {
+            name: "t_inmem".to_string(),
+            ty: TensorType::new(
+                vec![Dim::Static(4)],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I8),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.125".to_string(),
+                    zero_point: -2,
+                },
+            ),
+            backing: TensorBacking::InMemory(vec![1, 2, 3, 4]),
+        });
+        store.insert(TensorEntry {
+            name: "t_ext".to_string(),
+            ty: TensorType::new(vec![Dim::Static(ext_elems as i64)], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: ext_path.clone(),
+                offset: 0,
+                length: ext_raw.len() as u64,
+            },
+        });
+        store.insert(TensorEntry::from_splat_f32(
+            "t_splat_f16",
+            TensorType::new(vec![Dim::Static(1024)], DType::F16),
+            1.5,
+        ));
+        store.insert(TensorEntry {
+            name: "t_qblocks".to_string(),
+            ty: TensorType::new(vec![Dim::Static(64)], DType::F32),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::Q8_0,
+                storage: GgmlBlockStorage::InMemory(q8_blocks),
+            },
+        });
+        store.insert(TensorEntry {
+            name: "t_sym".to_string(),
+            ty: TensorType::new(vec![Dim::Static(4)], DType::F32),
+            backing: TensorBacking::Symbolic,
+        });
+
+        let bytes = store.to_safetensors_bytes().expect("to_safetensors_bytes");
+        assert_eq!(
+            bytes.len(),
+            bytes.capacity(),
+            "to_safetensors_bytes must allocate exact single-pass capacity"
+        );
+
+        let mut streamed = Vec::new();
+        store
+            .write_safetensors(&mut streamed)
+            .expect("write_safetensors");
+        assert_eq!(bytes, streamed);
+
+        let out_path = tmp_dir.join("streamed.safetensors");
+        store
+            .save_safetensors_file(&out_path)
+            .expect("save_safetensors_file");
+        let file_bytes = std::fs::read(&out_path).expect("read saved safetensors");
+        assert_eq!(bytes, file_bytes);
+
+        let reloaded = TensorStore::from_safetensors_bytes(&bytes).expect("reload safetensors");
+        assert_eq!(reloaded.len(), 8); // Symbolic omitted
+        assert!(reloaded.get("t_sym").is_none());
+        let ext_reloaded = reloaded
+            .get("t_ext")
+            .expect("t_ext")
+            .to_f32_vec()
+            .expect("decode t_ext");
+        assert_eq!(ext_reloaded.len(), ext_elems);
+        assert_eq!(ext_reloaded[0], 0.0);
+        assert_eq!(ext_reloaded[ext_elems - 1], ((ext_elems - 1) as f32) * 0.25);
+
+        // Truncated external file must fail during streaming.
+        let mut bad_store = TensorStore::new();
+        bad_store.insert(TensorEntry {
+            name: "t_trunc".to_string(),
+            ty: TensorType::new(vec![Dim::Static(ext_elems as i64)], DType::F32),
+            backing: TensorBacking::ExternalFile {
+                path: ext_path,
+                offset: 0,
+                length: (ext_raw.len() as u64) + 16,
+            },
+        });
+        assert!(bad_store.to_safetensors_bytes().is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn save_safetensors_file_inplace_overwrite_and_error_cleanup() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_st_atomic_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let path = tmp_dir.join("model.safetensors");
+
+        let mut store = TensorStore::new();
+        let ty = TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32);
+        let vals: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
+        store.insert(TensorEntry::from_f32("w", ty.clone(), vals.clone()));
+        store.save_safetensors_file(&path).expect("initial save");
+
+        // Lazy load from `path`, add a tensor, and overwrite `path` in place.
+        let mut lazy = TensorStore::new();
+        lazy.load_safetensors_lazy_file(&path).expect("lazy load");
+        lazy.insert(TensorEntry::from_f32("b", ty.clone(), vec![1.0; 16]));
+        lazy.save_safetensors_file(&path)
+            .expect("in-place overwrite save");
+
+        let bytes = std::fs::read(&path).expect("read overwritten");
+        let reloaded = TensorStore::from_safetensors_bytes(&bytes).expect("reload");
+        assert_eq!(
+            reloaded.get("w").expect("w").to_f32_vec().expect("vals"),
+            vals
+        );
+        assert_eq!(
+            reloaded.get("b").expect("b").to_f32_vec().expect("vals"),
+            vec![1.0; 16]
+        );
+
+        // Pass 2 error must preserve original file and leave no sibling temp files behind.
+        let orig_bytes = bytes;
+        let mut bad = TensorStore::new();
+        bad.insert(TensorEntry {
+            name: "bad".to_string(),
+            ty,
+            backing: TensorBacking::ExternalFile {
+                path: tmp_dir.join("missing.bin"),
+                offset: 0,
+                length: 64,
+            },
+        });
+        assert!(bad.save_safetensors_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).expect("read preserved"), orig_bytes);
+        let leftover: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftover.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
