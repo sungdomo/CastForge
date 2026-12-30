@@ -68,11 +68,12 @@
   .node-card:focus-visible,
   .arg-chip:focus-visible,
   .pane-splitter:focus-visible,
-  #mlirCode:focus-visible {
+  #mlirCode:focus-visible,
+  #graphViewport:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
-  .graph-viewport:focus-visible {
+  #graphViewport:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }
@@ -1669,6 +1670,36 @@
             >0 matching nodes</span>
           </div>
           <div class="graph-actions">
+            <div class="zoom-controls pan-controls" role="group" aria-label="Graph pan controls">
+              <button
+                id="panLeftBtn"
+                type="button"
+                class="zoom-btn"
+                aria-label="Pan graph left"
+                title="Pan graph left"
+              >&larr;</button>
+              <button
+                id="panUpBtn"
+                type="button"
+                class="zoom-btn zoom-btn-sep"
+                aria-label="Pan graph up"
+                title="Pan graph up"
+              >&uarr;</button>
+              <button
+                id="panDownBtn"
+                type="button"
+                class="zoom-btn zoom-btn-sep"
+                aria-label="Pan graph down"
+                title="Pan graph down"
+              >&darr;</button>
+              <button
+                id="panRightBtn"
+                type="button"
+                class="zoom-btn zoom-btn-sep"
+                aria-label="Pan graph right"
+                title="Pan graph right"
+              >&rarr;</button>
+            </div>
             <div class="zoom-controls" role="group" aria-label="Graph zoom controls">
               <button
                 id="zoomOutBtn"
@@ -1893,6 +1924,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 2.5;
 const ZOOM_BUTTON_FACTOR = 1.2;
+const PAN_STEP_PX = 80;
+const PAN_SHIFT_STEP_PX = 240;
 const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
 const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
@@ -3606,11 +3639,20 @@ function resetViewport() {
   applyViewportTransform();
 }
 
+function panBy(dx, dy) {
+  if (isGraphOverlayActive()) return;
+  panX += dx;
+  panY += dy;
+  applyViewportTransform();
+}
+
 function ensureCardInViewport(card) {
   const vp = document.getElementById('graphViewport');
   if (!vp || !card) return;
   const vpRect = vp.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0) return;
   const cardRect = card.getBoundingClientRect();
+  if (cardRect.width <= 0 || cardRect.height <= 0) return;
   const margin = 24;
   const outX = cardRect.left < vpRect.left + margin
     || cardRect.right > vpRect.right - margin;
@@ -3686,6 +3728,53 @@ function setupViewportPanZoom() {
   vp.addEventListener('pointerup', stopPan);
   vp.addEventListener('pointercancel', stopPan);
   vp.addEventListener('lostpointercapture', stopPan);
+
+  vp.addEventListener('keydown', e => {
+    if (isGraphOverlayActive()) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.target && typeof e.target.closest === 'function') {
+      if (e.target.closest('input, textarea, select')) return;
+    }
+    const step = e.shiftKey ? PAN_SHIFT_STEP_PX : PAN_STEP_PX;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      e.stopPropagation();
+      panBy(step, 0);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      e.stopPropagation();
+      panBy(-step, 0);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      e.stopPropagation();
+      panBy(0, step);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      e.stopPropagation();
+      panBy(0, -step);
+    }
+  });
+
+  vp.addEventListener('focusin', e => {
+    const target = e.target && typeof e.target.closest === 'function'
+      ? e.target.closest('.node-card, .arg-chip')
+      : null;
+    if (target && vp.contains(target)) {
+      try {
+        if (!target.matches(':focus-visible')) return;
+      } catch (_) {}
+      ensureCardInViewport(target);
+    }
+  });
+
+  const panLeftBtn = document.getElementById('panLeftBtn');
+  const panUpBtn = document.getElementById('panUpBtn');
+  const panDownBtn = document.getElementById('panDownBtn');
+  const panRightBtn = document.getElementById('panRightBtn');
+  if (panLeftBtn) panLeftBtn.onclick = () => panBy(PAN_STEP_PX, 0);
+  if (panUpBtn) panUpBtn.onclick = () => panBy(0, PAN_STEP_PX);
+  if (panDownBtn) panDownBtn.onclick = () => panBy(0, -PAN_STEP_PX);
+  if (panRightBtn) panRightBtn.onclick = () => panBy(-PAN_STEP_PX, 0);
 
   const zoomInBtn = document.getElementById('zoomInBtn');
   const zoomOutBtn = document.getElementById('zoomOutBtn');
@@ -4844,6 +4933,7 @@ window.addEventListener('keydown', e => {
       || active.id === 'paneSplitter'
       || active.id === 'graphViewport'
       || active.closest('#mlirCode')
+      || active.closest('#graphViewport')
       || inTextInput
       || active.closest('[role="tablist"]')
     )
