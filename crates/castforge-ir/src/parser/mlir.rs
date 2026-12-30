@@ -3780,14 +3780,17 @@ mod tests {
 
     #[test]
     fn test_parser_lazy_splats_and_tensor_store_budget() {
+        use std::fmt::Write as _;
+
         // 12 repeated 64 MiB splats (scalar and bracketed) must store lazily with 0 heap bytes.
         let mut splat_mlir =
             String::from("module @splat_many {\n  func.func @main() -> tensor<16777216xf32> {\n");
         for i in 0..12 {
             let lit = if i % 2 == 0 { "0.0" } else { "[1.5]" };
-            splat_mlir.push_str(&format!(
-                "    %c{i} = stablehlo.constant dense<{lit}> : tensor<16777216xf32>\n"
-            ));
+            let _ = writeln!(
+                splat_mlir,
+                "    %c{i} = stablehlo.constant dense<{lit}> : tensor<16777216xf32>"
+            );
         }
         splat_mlir.push_str("    func.return %c0 : tensor<16777216xf32>\n  }\n}\n");
 

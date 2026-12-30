@@ -273,7 +273,7 @@ pub(crate) fn specialize_and_resize_single_traversal(
             .get("function_type")
             .cloned()
         {
-            let res_vec = new_results.unwrap_or(results.clone());
+            let res_vec = new_results.unwrap_or_else(|| results.clone());
             if inputs != new_inputs || results != res_vec {
                 module.ops[fn_op_id].attributes.insert(
                     "function_type".to_string(),

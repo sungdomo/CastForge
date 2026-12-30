@@ -602,14 +602,16 @@ fn compile_and_verify_c_rust_sources(
     let pid = std::process::id();
 
     if Command::new("cc").arg("--version").output().is_ok() {
+        use std::fmt::Write as _;
         let mut decls = String::new();
         let mut args = Vec::new();
         for (idx, inp) in inputs.iter().enumerate() {
-            decls.push_str(&format!(
-                "  float in_{idx}[{}] = {{{}}};\n",
+            let _ = writeln!(
+                decls,
+                "  float in_{idx}[{}] = {{{}}};",
                 inp.len(),
                 format_c_array_literal(inp)
-            ));
+            );
             args.push(format!("in_{idx}"));
         }
         args.push("out".to_string());
@@ -665,14 +667,16 @@ fn compile_and_verify_c_rust_sources(
     }
 
     if Command::new("rustc").arg("--version").output().is_ok() {
+        use std::fmt::Write as _;
         let mut decls = String::new();
         let mut args = Vec::new();
         for (idx, inp) in inputs.iter().enumerate() {
-            decls.push_str(&format!(
-                "    let in_{idx}: [f32; {}] = [{}];\n",
+            let _ = writeln!(
+                decls,
+                "    let in_{idx}: [f32; {}] = [{}];",
                 inp.len(),
                 format_rust_array_literal(inp)
-            ));
+            );
             args.push(format!("&in_{idx}"));
         }
         let harness = format!(
@@ -1710,6 +1714,8 @@ module @simd_gemm {
     let inputs = generate_synthetic_inputs(&llama, None).expect("synth inputs");
     let expected = evaluate_module(&llama, &inputs).expect("eval O3 llama")[0].clone();
 
+    use std::fmt::Write as _;
+
     let mut c_main = String::from("#include <stdio.h>\nint main(void) {\n");
     let mut c_args = Vec::new();
     let mut r_main = String::from("fn main() {\n");
@@ -1717,30 +1723,34 @@ module @simd_gemm {
     for (idx, vals) in inputs.iter().enumerate() {
         let c_lit: Vec<String> = vals.iter().map(|v| format!("{v:.6}f")).collect();
         let r_lit: Vec<String> = vals.iter().map(|v| format!("{v:.6}_f32")).collect();
-        c_main.push_str(&format!(
-            "  float a{idx}[{}] = {{{}}};\n",
+        let _ = writeln!(
+            c_main,
+            "  float a{idx}[{}] = {{{}}};",
             vals.len(),
             c_lit.join(", ")
-        ));
-        r_main.push_str(&format!(
-            "  let a{idx}: [f32; {}] = [{}];\n",
+        );
+        let _ = writeln!(
+            r_main,
+            "  let a{idx}: [f32; {}] = [{}];",
             vals.len(),
             r_lit.join(", ")
-        ));
+        );
         c_args.push(format!("a{idx}"));
         r_args.push(format!("&a{idx}"));
     }
-    c_main.push_str(&format!(
-        "  float out[{}] = {{0}}; forward({}, out);\n",
+    let _ = writeln!(
+        c_main,
+        "  float out[{}] = {{0}}; forward({}, out);",
         expected.len(),
         c_args.join(", ")
-    ));
-    c_main.push_str(&format!(
-        "  for (int i = 0; i < {}; ++i) printf(\"%.6f \", out[i]);\n",
+    );
+    let _ = writeln!(
+        c_main,
+        "  for (int i = 0; i < {}; ++i) printf(\"%.6f \", out[i]);",
         expected.len()
-    ));
+    );
     c_main.push_str("  printf(\"\\n\"); return 0; }\n");
-    r_main.push_str(&format!("  let out = forward({});\n", r_args.join(", ")));
+    let _ = writeln!(r_main, "  let out = forward({});", r_args.join(", "));
     r_main.push_str("  for v in out { print!(\"{v:.6} \"); } println!();\n}\n");
 
     let (c_out, r_out) =

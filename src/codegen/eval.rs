@@ -2121,7 +2121,11 @@ fn eval_stablehlo_op(
                     .as_tensor()
                     .map(tensor_shape_dims)
                     .unwrap_or_else(|| vec![1, x.len().max(1)]);
-                let in_cols = *in_dims.last().unwrap_or(&x.len().max(1)).max(&1);
+                let in_cols = in_dims
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| x.len().max(1))
+                    .max(1);
                 let out_dims = module.values[res_val]
                     .ty
                     .as_tensor()

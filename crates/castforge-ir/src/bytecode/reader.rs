@@ -185,7 +185,7 @@ impl<'a> Cursor<'a> {
         let end = self
             .pos
             .checked_add(len)
-            .ok_or(BytecodeError::UnexpectedEof {
+            .ok_or_else(|| BytecodeError::UnexpectedEof {
                 offset: self.abs_offset(),
                 version: self.version,
                 context,
@@ -227,13 +227,14 @@ impl<'a> Cursor<'a> {
         context: &'static str,
     ) -> Result<&'a str, BytecodeError> {
         let start = self.pos;
-        let rel = self.data[start..].iter().position(|&b| b == 0).ok_or(
-            BytecodeError::UnexpectedEof {
+        let rel = self.data[start..]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or_else(|| BytecodeError::UnexpectedEof {
                 offset: self.abs_offset(),
                 version: self.version,
                 context,
-            },
-        )?;
+            })?;
         let slice = &self.data[start..start + rel];
         self.pos = start + rel + 1;
         std::str::from_utf8(slice).map_err(|_| BytecodeError::InvalidUtf8 {

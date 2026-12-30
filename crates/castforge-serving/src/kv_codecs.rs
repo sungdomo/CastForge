@@ -619,7 +619,7 @@ impl CacheGenCdfCodec {
             let mut left = 0usize;
             let mut right = max_sym + 1;
             while left + 1 < right {
-                let mid = (left + right) / 2;
+                let mid = usize::midpoint(left, right);
                 let v = cdf[mid];
                 if v < count {
                     left = mid;

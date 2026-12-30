@@ -2,6 +2,7 @@
 
 use crate::parser::{ParseError, Span};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 
 const TAB_WIDTH: usize = 4;
 
@@ -90,15 +91,16 @@ pub fn render_span_snippet_with_line_offset(
     };
 
     let mut out = String::new();
-    out.push_str(&format!("{red}error{reset}: {message}\n"));
+    let _ = writeln!(out, "{red}error{reset}: {message}");
 
     let line_info = find_line_bounds(src, local_line_no);
     let gutter_width = display_line_no.to_string().len();
     let pad = " ".repeat(gutter_width);
 
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "{pad}{blue}-->{reset} {source_name}:{display_line_no}:{col_no}"
-    ));
+    );
 
     let Some((line_start, line_end)) = line_info else {
         return out;
@@ -111,11 +113,12 @@ pub fn render_span_snippet_with_line_offset(
     let caret_pad = " ".repeat(caret_offset);
     let carets = "^".repeat(caret_len.max(1));
 
-    out.push_str(&format!(
+    let _ = write!(
+        out,
         "\n{pad} {blue}|{reset}\n\
          {blue}{display_line_no:>gutter_width$} |{reset} {display_line}\n\
          {pad} {blue}|{reset} {caret_pad}{red}{carets}{reset}",
-    ));
+    );
     out
 }
 
