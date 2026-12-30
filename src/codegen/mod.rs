@@ -72,11 +72,12 @@ pub use disk_cache::{
 pub use eval::{
     BisectReport, BisectStep, FunctionTraceResult, IntermediateDiffSummary, IntermediateTensorDiff,
     IntermediateTensorSnapshot, NonFiniteKind, NumericDiffReport, NumericMismatchDetail,
-    NumericVerificationReport, TensorMatchKind, TensorSide, UnmatchedTensorInfo,
-    bisect_module_snapshots, compare_intermediate_tensors, compare_output_tensors,
-    compare_output_tensors_with_metrics, compare_output_tensors_with_tol, evaluate_function,
-    evaluate_function_profiled, evaluate_function_with_trace, evaluate_module,
-    evaluate_module_profiled, generate_synthetic_inputs, verify_module_numerics,
+    NumericVerificationReport, OmittedSubgraphCounts, TensorMatchKind, TensorSide,
+    UnmatchedTensorInfo, bisect_module_snapshots, compare_intermediate_tensors,
+    compare_output_tensors, compare_output_tensors_with_metrics, compare_output_tensors_with_tol,
+    evaluate_function, evaluate_function_profiled, evaluate_function_with_trace, evaluate_module,
+    evaluate_module_profiled, format_tensor_type_label, generate_synthetic_inputs,
+    verify_module_numerics,
 };
 pub use inspect::{
     FunctionSummary, ModuleInspectionReport, WeightTensorSummary, inspect_module,

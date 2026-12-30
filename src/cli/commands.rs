@@ -27,16 +27,17 @@ use crate::codegen::{
     AutotuneSearchSpace, CACHE_DIR_ENV, CodegenTarget, DiskArtifactCache, GemmLoopOrder,
     HardwareRoofline, IntermediateDiffSummary, IntermediateTensorDiff, JitAutotuneOptions,
     JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
-    NativeEmitFormat, NumericDiffReport, OpProfiler, OptimizeLoopIrPass, TargetConfig,
-    TuningDatabase, VerificationSkipReason, analyze_module_cost_with_roofline,
+    NativeEmitFormat, NumericDiffReport, OmittedSubgraphCounts, OpProfiler, OptimizeLoopIrPass,
+    TargetConfig, TuningDatabase, VerificationSkipReason, analyze_module_cost_with_roofline,
     apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
     autotune_module_with_search_space, build_memory_plan, compare_intermediate_tensors,
     compare_output_tensors_with_metrics, compare_output_tensors_with_tol,
     compile_native_artifact_detailed, compute_workload_hash, emit_c_header, evaluate_function,
     evaluate_function_profiled, evaluate_function_with_trace, evaluate_module,
-    format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
-    jit_execute_and_benchmark_with_options, plan_native_compile, resolve_cache_dir, tensor_len,
-    trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
+    format_op_profile_table, format_tensor_type_label, generate_code_with_config,
+    generate_synthetic_inputs, jit_execute_and_benchmark_with_options, plan_native_compile,
+    resolve_cache_dir, tensor_len, trace_spans_from_records, validate_thread_count,
+    validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
     SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
@@ -1774,6 +1775,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                 json,
                 all_tensors,
                 stop_on_first_mismatch,
+                mismatches_only,
+                max_tensors,
                 output,
             } = *args;
             let mut mod_a = load_any_module(input.as_ref())?;
@@ -1832,10 +1835,20 @@ fn run_cli(cli: Cli) -> Result<()> {
                         max_rmse,
                         stop_on_first_mismatch,
                     )?;
-                    let text = format_all_tensors_numeric_diff_output(&rep, &inter, json)?;
+                    let fmt_opts = AllTensorsDiffFormatOptions {
+                        json,
+                        mismatches_only,
+                        max_tensors,
+                        baseline_omitted_subgraphs: trace_a.omitted_subgraphs,
+                        candidate_omitted_subgraphs: trace_b.omitted_subgraphs,
+                    };
+                    let text = format_all_tensors_numeric_diff_output(&rep, &inter, &fmt_opts)?;
                     write_text_output(output.as_ref(), &text)?;
                     if let Some(first) = &inter.first_mismatch {
                         anyhow::bail!("{}", first.format_failure());
+                    }
+                    if let Some(reason) = &inter.alignment_failure {
+                        anyhow::bail!("{reason}");
                     }
                     if !rep.passed {
                         anyhow::bail!("{}", rep.format_failure());
@@ -3447,6 +3460,23 @@ fn format_worst_mismatch_json(
     }
 }
 
+struct AllTensorsDiffFormatOptions {
+    json: bool,
+    mismatches_only: bool,
+    max_tensors: Option<usize>,
+    baseline_omitted_subgraphs: OmittedSubgraphCounts,
+    candidate_omitted_subgraphs: OmittedSubgraphCounts,
+}
+
+fn format_omitted_subgraphs_json(counts: OmittedSubgraphCounts) -> serde_json::Value {
+    serde_json::json!({
+        "while_regions": counts.while_regions,
+        "case_branches": counts.case_branches,
+        "func_calls": counts.func_calls,
+        "total": counts.total(),
+    })
+}
+
 fn format_intermediate_tensor_json(t: &IntermediateTensorDiff) -> serde_json::Value {
     serde_json::json!({
         "baseline_index": t.baseline_index,
@@ -3456,6 +3486,11 @@ fn format_intermediate_tensor_json(t: &IntermediateTensorDiff) -> serde_json::Va
         "op_name": t.op_name,
         "candidate_op_name": t.candidate_op_name,
         "match_kind": t.match_kind,
+        "shape": t.shape,
+        "candidate_shape": t.candidate_shape,
+        "dtype": t.dtype,
+        "candidate_dtype": t.candidate_dtype,
+        "type_mismatch": t.type_mismatch,
         "element_count": t.element_count,
         "passed": t.report.passed,
         "tolerance_passed": t.report.verification.passed,
@@ -3472,14 +3507,33 @@ fn format_intermediate_tensor_json(t: &IntermediateTensorDiff) -> serde_json::Va
 fn format_all_tensors_numeric_diff_output(
     rep: &NumericDiffReport,
     inter: &IntermediateDiffSummary,
-    json: bool,
+    opts: &AllTensorsDiffFormatOptions,
 ) -> Result<String> {
     let overall_passed = rep.passed && inter.passed;
-    if json {
-        let tensors_json: Vec<serde_json::Value> = inter
-            .tensors
+    let filtered_matched: Vec<&IntermediateTensorDiff> = inter
+        .tensors
+        .iter()
+        .filter(|t| !opts.mismatches_only || !t.report.passed)
+        .collect();
+    let hidden_passing = inter.tensors.len().saturating_sub(filtered_matched.len());
+    let displayed_matched_len = opts.max_tensors.map_or(filtered_matched.len(), |limit| {
+        filtered_matched.len().min(limit)
+    });
+    let omitted_matched = filtered_matched.len().saturating_sub(displayed_matched_len);
+    let displayed_unmatched_len = opts
+        .max_tensors
+        .map_or(inter.unmatched_tensors.len(), |limit| {
+            inter.unmatched_tensors.len().min(limit)
+        });
+    let omitted_unmatched = inter
+        .unmatched_tensors
+        .len()
+        .saturating_sub(displayed_unmatched_len);
+
+    if opts.json {
+        let tensors_json: Vec<serde_json::Value> = filtered_matched[..displayed_matched_len]
             .iter()
-            .map(format_intermediate_tensor_json)
+            .map(|t| format_intermediate_tensor_json(t))
             .collect();
         let first_mismatch_json = match &inter.first_mismatch {
             Some(first) => {
@@ -3494,6 +3548,8 @@ fn format_all_tensors_numeric_diff_output(
             }
             None => serde_json::Value::Null,
         };
+        let omitted_subgraphs_total =
+            opts.baseline_omitted_subgraphs.total() + opts.candidate_omitted_subgraphs.total();
         let mut payload = format_numeric_diff_base_json(rep, overall_passed);
         if let Some(map) = payload.as_object_mut() {
             map.insert(
@@ -3509,13 +3565,37 @@ fn format_all_tensors_numeric_diff_output(
                 serde_json::json!(inter.stopped_early),
             );
             map.insert(
+                "alignment_failure".to_string(),
+                serde_json::json!(inter.alignment_failure),
+            );
+            map.insert(
+                "omitted_subgraphs".to_string(),
+                serde_json::json!({
+                    "baseline": format_omitted_subgraphs_json(opts.baseline_omitted_subgraphs),
+                    "candidate": format_omitted_subgraphs_json(opts.candidate_omitted_subgraphs),
+                    "total": omitted_subgraphs_total,
+                }),
+            );
+            map.insert(
+                "hidden_passing_tensors".to_string(),
+                serde_json::json!(hidden_passing),
+            );
+            map.insert(
+                "omitted_matched_tensors".to_string(),
+                serde_json::json!(omitted_matched),
+            );
+            map.insert(
+                "omitted_unmatched_tensors".to_string(),
+                serde_json::json!(omitted_unmatched),
+            );
+            map.insert(
                 "tensors".to_string(),
                 serde_json::Value::Array(tensors_json),
             );
             map.insert("first_mismatch".to_string(), first_mismatch_json);
             map.insert(
                 "unmatched_tensors".to_string(),
-                serde_json::json!(inter.unmatched_tensors),
+                serde_json::json!(&inter.unmatched_tensors[..displayed_unmatched_len]),
             );
         }
         return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
@@ -3523,6 +3603,30 @@ fn format_all_tensors_numeric_diff_output(
 
     use std::fmt::Write as _;
     let mut out = format_numeric_diff_summary_text(rep, overall_passed);
+
+    let base_om = opts.baseline_omitted_subgraphs;
+    let cand_om = opts.candidate_omitted_subgraphs;
+    if !base_om.is_empty() || !cand_om.is_empty() {
+        let _ = writeln!(
+            out,
+            "Coverage notice: skipped nested subgraphs \
+             (baseline: while={}, case={}, call={}; candidate: while={}, case={}, call={})",
+            base_om.while_regions,
+            base_om.case_branches,
+            base_om.func_calls,
+            cand_om.while_regions,
+            cand_om.case_branches,
+            cand_om.func_calls,
+        );
+    }
+
+    if let Some(reason) = &inter.alignment_failure {
+        let _ = writeln!(out, "Alignment failure: {reason}");
+    }
+
+    if let Some(first) = &inter.first_mismatch {
+        let _ = writeln!(out, "First mismatch: {}", first.format_failure());
+    }
 
     let early_note = if inter.stopped_early {
         ", stopped early on first mismatch"
@@ -3535,7 +3639,7 @@ fn format_all_tensors_numeric_diff_output(
         inter.tensors.len(),
         inter.unmatched_tensors.len()
     );
-    for t in &inter.tensors {
+    for t in &filtered_matched[..displayed_matched_len] {
         let tag = if t.report.passed { "PASS" } else { "FAIL" };
         let ssa_label = if t.ssa_name == t.candidate_ssa_name {
             t.ssa_name.clone()
@@ -3547,21 +3651,46 @@ fn format_all_tensors_numeric_diff_output(
         } else {
             format!("{} -> {}", t.op_name, t.candidate_op_name)
         };
+        let base_ty = format_tensor_type_label(&t.shape, &t.dtype);
+        let cand_ty = format_tensor_type_label(&t.candidate_shape, &t.candidate_dtype);
+        let ty_label = if base_ty == cand_ty {
+            base_ty
+        } else {
+            format!("{base_ty} -> {cand_ty}")
+        };
+        if let Some(type_err) = &t.type_mismatch {
+            let _ = writeln!(
+                out,
+                "  [{tag}] {ssa_label} ({op_label}, {ty_label}, {} elems, match={}): {type_err}",
+                t.element_count, t.match_kind,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  [{tag}] {ssa_label} ({op_label}, {ty_label}, {} elems, match={}): \
+                 max_abs_diff={:.6e}, max_rel_diff={:.6e}, rmse={:.6e}, cosine={:.6}",
+                t.element_count,
+                t.match_kind,
+                t.report.verification.max_abs_diff,
+                t.report.verification.max_rel_diff,
+                t.report.rmse,
+                t.report.cosine_similarity,
+            );
+        }
+    }
+    if hidden_passing > 0 {
         let _ = writeln!(
             out,
-            "  [{tag}] {ssa_label} ({op_label}, {} elems, match={}): \
-             max_abs_diff={:.6e}, max_rel_diff={:.6e}, rmse={:.6e}, cosine={:.6}",
-            t.element_count,
-            t.match_kind,
-            t.report.verification.max_abs_diff,
-            t.report.verification.max_rel_diff,
-            t.report.rmse,
-            t.report.cosine_similarity,
+            "  ... {hidden_passing} passing tensor(s) hidden (--mismatches-only)"
         );
     }
-
-    if let Some(first) = &inter.first_mismatch {
-        let _ = writeln!(out, "First mismatch: {}", first.format_failure());
+    if omitted_matched > 0
+        && let Some(limit) = opts.max_tensors
+    {
+        let _ = writeln!(
+            out,
+            "  ... {omitted_matched} more matched tensor(s) omitted (--max-tensors {limit})"
+        );
     }
 
     if !inter.unmatched_tensors.is_empty() {
@@ -3570,11 +3699,20 @@ fn format_all_tensors_numeric_diff_output(
             "Unmatched tensors ({}):",
             inter.unmatched_tensors.len()
         );
-        for u in &inter.unmatched_tensors {
+        for u in &inter.unmatched_tensors[..displayed_unmatched_len] {
+            let u_ty = format_tensor_type_label(&u.shape, &u.dtype);
             let _ = writeln!(
                 out,
-                "  [{}] #{} {} ({}, {} elems)",
-                u.side, u.order_index, u.ssa_name, u.op_name, u.element_count
+                "  [{}] #{} {} ({}, {}, {} elems)",
+                u.side, u.order_index, u.ssa_name, u.op_name, u_ty, u.element_count
+            );
+        }
+        if omitted_unmatched > 0
+            && let Some(limit) = opts.max_tensors
+        {
+            let _ = writeln!(
+                out,
+                "  ... {omitted_unmatched} more unmatched tensor(s) omitted (--max-tensors {limit})"
             );
         }
     }
