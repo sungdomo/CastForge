@@ -1880,6 +1880,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     cursor: grabbing;
     user-select: none;
   }}
+  .graph-viewport.has-overlay {{
+    cursor: default;
+    overflow: hidden;
+  }}
   .graph-stage {{
     position: relative;
     transform-origin: 0 0;
@@ -1887,6 +1891,25 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 20px 24px 36px;
     width: max-content;
     min-width: 100%;
+  }}
+  .graph-stage[hidden] {{
+    display: none;
+  }}
+  .graph-overlay {{
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    z-index: 5;
+  }}
+  .graph-overlay[hidden] {{
+    display: none;
+  }}
+  .graph-overlay .empty-state {{
+    margin: 0;
+    max-width: 100%;
   }}
   #canvasContent {{
     display: flex;
@@ -3161,6 +3184,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         <div class="graph-stage" id="graphStage">
           <div id="canvasContent"></div>
         </div>
+        <div class="graph-overlay" id="graphOverlay" hidden></div>
       </div>
     </section>
     <div
@@ -3403,6 +3427,7 @@ function setActiveCompactPane(pane, shouldFocus) {{
       if (match) scrollCodeElIntoView(codeEl, match);
     }}
   }} else if (valid === 'graph') {{
+    ensureGraphVisibleInViewport();
     scheduleEdgeOverlayUpdate();
   }}
 }}
@@ -4679,7 +4704,7 @@ function renderGraph(debounceCount = false) {{
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.textContent = 'No graph operations in this pass step.';
-    canvas.appendChild(empty);
+    showGraphOverlay(empty);
     reconcileSelectionAfterGraphRender(f, nodes, edges, new Map());
     syncExportButtonsState(false);
     return;
@@ -4704,16 +4729,19 @@ function renderGraph(debounceCount = false) {{
           const inp = document.getElementById('graphSearchInput');
           if (inp) inp.value = '';
           renderGraph();
+          fitGraphToViewport();
         }},
         ['#graphSearchInput', '#changedOnlyBtn']
       );
     }};
     empty.appendChild(clr);
-    canvas.appendChild(empty);
+    showGraphOverlay(empty);
     reconcileSelectionAfterGraphRender(f, nodes, edges, new Map());
     syncExportButtonsState(false);
     return;
   }}
+
+  clearGraphOverlay();
 
   const nodeById = new Map();
   nodes.forEach(n => nodeById.set(n.id, n));
@@ -4879,8 +4907,71 @@ function renderGraph(debounceCount = false) {{
 
   reconcileSelectionAfterGraphRender(f, nodes, edges, cardById);
   syncExportButtonsState(true);
+  ensureGraphVisibleInViewport();
   renderEdgeOverlays();
   scheduleEdgeOverlayUpdate();
+}}
+
+function isGraphOverlayActive() {{
+  const overlay = document.getElementById('graphOverlay');
+  return Boolean(overlay && !overlay.hidden);
+}}
+
+function showGraphOverlay(content) {{
+  const overlay = document.getElementById('graphOverlay');
+  const stage = document.getElementById('graphStage');
+  const vp = document.getElementById('graphViewport');
+  if (overlay) {{
+    overlay.innerHTML = '';
+    if (content) overlay.appendChild(content);
+    overlay.hidden = false;
+  }}
+  if (stage) stage.hidden = true;
+  if (vp) vp.classList.add('has-overlay');
+}}
+
+function clearGraphOverlay() {{
+  const overlay = document.getElementById('graphOverlay');
+  const stage = document.getElementById('graphStage');
+  const vp = document.getElementById('graphViewport');
+  if (overlay) {{
+    overlay.innerHTML = '';
+    overlay.hidden = true;
+  }}
+  if (stage) stage.hidden = false;
+  if (vp) vp.classList.remove('has-overlay');
+}}
+
+function ensureGraphVisibleInViewport() {{
+  const vp = document.getElementById('graphViewport');
+  const canvas = document.getElementById('canvasContent');
+  if (!vp || !canvas || isGraphOverlayActive()) return false;
+  const vpRect = vp.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0) return false;
+
+  const margin = 24;
+  const padX = vpRect.width > margin * 2 ? margin : 0;
+  const padY = vpRect.height > margin * 2 ? margin : 0;
+  const visLeft = vpRect.left + padX;
+  const visRight = vpRect.right - padX;
+  const visTop = vpRect.top + padY;
+  const visBottom = vpRect.bottom - padY;
+
+  const items = canvas.querySelectorAll('.node-card, .arg-chip');
+  const targets = items.length > 0 ? items : [canvas];
+  let hasVisible = false;
+  targets.forEach(el => {{
+    if (hasVisible) return;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    if (r.right > visLeft && r.left < visRight
+      && r.bottom > visTop && r.top < visBottom) {{
+      hasVisible = true;
+    }}
+  }});
+  if (hasVisible) return false;
+  fitGraphToViewport();
+  return true;
 }}
 
 function clampZoom(val) {{
@@ -4910,6 +5001,7 @@ function zoomAroundPoint(nextScale, viewX, viewY) {{
 }}
 
 function zoomByFactor(factor) {{
+  if (isGraphOverlayActive()) return;
   const vp = document.getElementById('graphViewport');
   if (!vp) {{
     zoomScale = clampZoom(zoomScale * factor);
@@ -4921,6 +5013,7 @@ function zoomByFactor(factor) {{
 }}
 
 function fitGraphToViewport() {{
+  if (isGraphOverlayActive()) return;
   const vp = document.getElementById('graphViewport');
   const stage = document.getElementById('graphStage');
   if (!vp || !stage) {{
@@ -4947,6 +5040,7 @@ function fitGraphToViewport() {{
 }}
 
 function resetViewport() {{
+  if (isGraphOverlayActive()) return;
   const vp = document.getElementById('graphViewport');
   const stage = document.getElementById('graphStage');
   zoomScale = 1;
@@ -4993,6 +5087,7 @@ function setupViewportPanZoom() {{
   let startPanY = 0;
 
   vp.addEventListener('wheel', e => {{
+    if (isGraphOverlayActive()) return;
     e.preventDefault();
     const rect = vp.getBoundingClientRect();
     const vx = e.clientX - rect.left;
@@ -5011,7 +5106,7 @@ function setupViewportPanZoom() {{
   }};
 
   vp.addEventListener('pointerdown', e => {{
-    if (e.button !== 0) return;
+    if (e.button !== 0 || isGraphOverlayActive()) return;
     if (
       e.pointerType === 'touch'
       && compactViewportQuery
@@ -5795,7 +5890,8 @@ function renderMain() {{
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.textContent = 'No timeline frames.';
-    canvas.appendChild(empty);
+    showGraphOverlay(empty);
+    syncExportButtonsState(false);
     syncSplitterAria();
     return;
   }}
@@ -7673,6 +7769,40 @@ mod tests {
         assert!(
             !html.contains("<link "),
             "generated HTML must not reference external stylesheets or fonts"
+        );
+    }
+
+    #[test]
+    fn timeline_html_pins_empty_states_to_graph_overlay_and_auto_frames_viewport() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"<div class="graph-overlay" id="graphOverlay" hidden></div>"#,
+            ".graph-viewport.has-overlay {",
+            ".graph-stage[hidden] {",
+            ".graph-overlay {",
+            ".graph-overlay[hidden] {",
+            "function isGraphOverlayActive()",
+            "function showGraphOverlay(content)",
+            "function clearGraphOverlay()",
+            "function ensureGraphVisibleInViewport()",
+            "showGraphOverlay(empty);",
+            "clearGraphOverlay();",
+            "ensureGraphVisibleInViewport();",
+            "if (e.button !== 0 || isGraphOverlayActive()) return;",
+            "if (isGraphOverlayActive()) return;",
+            "fitGraphToViewport();",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing graph overlay/auto-framing invariant `{needle}`"
+            );
+        }
+
+        // Empty states must route through #graphOverlay rather than #canvasContent.
+        assert!(
+            !html.contains("canvas.appendChild(empty)"),
+            "graph empty states must not be appended inside #canvasContent"
         );
     }
 }
