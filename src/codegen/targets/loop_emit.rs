@@ -1459,6 +1459,26 @@ fn write_expr_mode(
                     write_int_lit(out, 0, dt, dialect)?;
                     out.push_str("))");
                 }
+                (UnaryLoopOp::BitNot, LoopDialect::Wgsl) if dt == LoopDType::Bool => {
+                    out.push_str("select(0u, 1u, (");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") == 0u)");
+                }
+                (UnaryLoopOp::BitNot, _) if dt == LoopDType::Bool => {
+                    out.push_str("(!(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::BitNot, LoopDialect::Rust) => {
+                    out.push_str("(!(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::BitNot, _) => {
+                    out.push_str("(~(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
                 _ => {
                     write_expr_mode(
                         out,
@@ -1632,6 +1652,21 @@ fn write_expr_mode(
                     out.push_str(") > 0.0) ? 1.0 : (((");
                     write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
                     out.push_str(") < 0.0) ? -1.0 : 0.0))");
+                }
+                (UnaryLoopOp::BitNot, LoopDialect::Rust) => {
+                    out.push_str("((!(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(" as i32)) as f64)");
+                }
+                (UnaryLoopOp::BitNot, LoopDialect::Wgsl) => {
+                    out.push_str("f32(~i32(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::BitNot, _) => {
+                    out.push_str("((double)(~(int32_t)(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(")))");
                 }
             },
             ComputeMode::F32 => match (op, dialect) {
@@ -1872,10 +1907,25 @@ fn write_expr_mode(
                     write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
                     out.push_str(") < 0.0f) ? -1.0f : 0.0f))");
                 }
+                (UnaryLoopOp::BitNot, LoopDialect::Rust) => {
+                    out.push_str("((!(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(" as i32)) as f32)");
+                }
+                (UnaryLoopOp::BitNot, LoopDialect::Wgsl) => {
+                    out.push_str("f32(~i32(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (UnaryLoopOp::BitNot, _) => {
+                    out.push_str("((float)(~(int32_t)(");
+                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(")))");
+                }
             },
         },
         LoopExpr::Binary { op, lhs, rhs } => match mode {
-            ComputeMode::Int(_) => match (op, dialect) {
+            ComputeMode::Int(dt) => match (op, dialect) {
                 (
                     BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div,
                     _,
@@ -1954,6 +2004,75 @@ fn write_expr_mode(
                         arena_offsets,
                     )?;
                 }
+                (
+                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
+                    LoopDialect::Wgsl,
+                ) if dt == LoopDType::Bool => {
+                    let cmp = match op {
+                        BinaryLoopOp::BitAnd => ") != 0u) && ((",
+                        BinaryLoopOp::BitOr => ") != 0u) || ((",
+                        _ => ") != 0u) != ((",
+                    };
+                    out.push_str("select(0u, 1u, ((");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(cmp);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") != 0u))");
+                }
+                (
+                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
+                    LoopDialect::Rust,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => " & ",
+                        BinaryLoopOp::BitOr => " | ",
+                        _ => " ^ ",
+                    };
+                    out.push('(');
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
+                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _)
+                    if dt == LoopDType::Bool =>
+                {
+                    match op {
+                        BinaryLoopOp::BitAnd => {
+                            out.push('(');
+                            write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                            out.push_str(" && ");
+                            write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                            out.push(')');
+                        }
+                        BinaryLoopOp::BitOr => {
+                            out.push('(');
+                            write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                            out.push_str(" || ");
+                            write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                            out.push(')');
+                        }
+                        _ => {
+                            out.push_str("(((");
+                            write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                            out.push_str(") != 0) != ((");
+                            write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                            out.push_str(") != 0))");
+                        }
+                    }
+                }
+                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => " & ",
+                        BinaryLoopOp::BitOr => " | ",
+                        _ => " ^ ",
+                    };
+                    out.push('(');
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push(')');
+                }
             },
             ComputeMode::F64 => match (op, dialect) {
                 (
@@ -2016,6 +2135,50 @@ fn write_expr_mode(
                     out.push_str(", ");
                     write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
                     out.push(')');
+                }
+                (
+                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
+                    LoopDialect::Rust,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => ") & (",
+                        BinaryLoopOp::BitOr => ") | (",
+                        _ => ") ^ (",
+                    };
+                    out.push_str("((((");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") as i32");
+                    out.push_str(sym);
+                    out.push('(');
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") as i32)) as f64)");
+                }
+                (
+                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
+                    LoopDialect::Wgsl,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => ") & i32(",
+                        BinaryLoopOp::BitOr => ") | i32(",
+                        _ => ") ^ i32(",
+                    };
+                    out.push_str("f32(i32(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => ") & (int32_t)(",
+                        BinaryLoopOp::BitOr => ") | (int32_t)(",
+                        _ => ") ^ (int32_t)(",
+                    };
+                    out.push_str("((double)((int32_t)(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(")))");
                 }
             },
             ComputeMode::F32 => match (op, dialect) {
@@ -2100,6 +2263,50 @@ fn write_expr_mode(
                     out.push_str(", ");
                     write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
                     out.push(')');
+                }
+                (
+                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
+                    LoopDialect::Rust,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => ") & (",
+                        BinaryLoopOp::BitOr => ") | (",
+                        _ => ") ^ (",
+                    };
+                    out.push_str("((((");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") as i32");
+                    out.push_str(sym);
+                    out.push('(');
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(") as i32)) as f32)");
+                }
+                (
+                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
+                    LoopDialect::Wgsl,
+                ) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => ") & i32(",
+                        BinaryLoopOp::BitOr => ") | i32(",
+                        _ => ") ^ i32(",
+                    };
+                    out.push_str("f32(i32(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str("))");
+                }
+                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
+                    let sym = match op {
+                        BinaryLoopOp::BitAnd => ") & (int32_t)(",
+                        BinaryLoopOp::BitOr => ") | (int32_t)(",
+                        _ => ") ^ (int32_t)(",
+                    };
+                    out.push_str("((float)((int32_t)(");
+                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(sym);
+                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
+                    out.push_str(")))");
                 }
             },
         },

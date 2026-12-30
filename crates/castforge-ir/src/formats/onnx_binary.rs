@@ -254,6 +254,34 @@ impl LowerCtx {
         Ok(name)
     }
 
+    fn emit_dtype_max_const(&mut self, dtype: &DType) -> Result<String> {
+        let lit = if dtype.is_float() {
+            "inf".to_string()
+        } else {
+            match dtype {
+                DType::I8 => i8::MAX.to_string(),
+                DType::I16 => i16::MAX.to_string(),
+                DType::I32 => i32::MAX.to_string(),
+                DType::I64 => i64::MAX.to_string(),
+                DType::I4 => "7".to_string(),
+                DType::U8 => u8::MAX.to_string(),
+                DType::U16 => u16::MAX.to_string(),
+                DType::U32 => u32::MAX.to_string(),
+                DType::U64 => u64::MAX.to_string(),
+                DType::U4 => "15".to_string(),
+                DType::I1 => "true".to_string(),
+                other => bail!("ArgMin/Max const does not support dtype {other}"),
+            }
+        };
+        let name = self.fresh_tmp("cmax");
+        let ty = TensorType::new(Vec::new(), dtype.clone());
+        writeln!(
+            self.mlir,
+            "    %{name} = stablehlo.constant dense<{lit}> : {ty}"
+        )?;
+        Ok(name)
+    }
+
     fn emit_broadcast(
         &mut self,
         src_ssa: &str,
@@ -640,6 +668,9 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         "Split" => lower_split(ctx, node, idx),
         "Expand" => lower_expand(ctx, node, idx),
         "LayerNormalization" => lower_layer_norm(ctx, node, idx),
+        "GroupNormalization" => lower_group_norm(ctx, node, idx),
+        "InstanceNormalization" => lower_instance_norm(ctx, node, idx),
+        "RMSNormalization" => lower_rms_norm(ctx, node, idx),
         "BatchNormalization" => lower_batch_norm(ctx, node, idx),
         "QuantizeLinear" => lower_quantize_linear(ctx, node, idx),
         "DequantizeLinear" => lower_dequantize_linear(ctx, node, idx),
@@ -655,16 +686,29 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         "If" => lower_if(ctx, node, idx),
         "Loop" => lower_loop(ctx, node, idx),
         "Scan" => lower_scan(ctx, node, idx),
+        "LSTM" | "GRU" | "RNN" => lower_recurrent(ctx, node, idx),
         "Equal" | "Less" | "LessOrEqual" | "Greater" | "GreaterOrEqual" => {
             lower_compare(ctx, node, idx)
         }
-        "Add" | "Sub" | "Mul" | "Div" | "Max" | "Min" | "Pow" => lower_binary(ctx, node, idx),
+        "Add" | "Sub" | "Mul" | "Div" | "Max" | "Min" | "Pow" | "And" | "Or" | "Xor" => {
+            lower_binary(ctx, node, idx)
+        }
         "Relu" => lower_relu(ctx, node, idx),
+        "LeakyRelu" => lower_leaky_relu(ctx, node, idx),
+        "Elu" => lower_elu(ctx, node, idx),
+        "HardSigmoid" => lower_hard_sigmoid(ctx, node, idx),
+        "HardSwish" => lower_hard_swish(ctx, node, idx),
         "Tanh" | "Exp" | "Log" | "Sqrt" | "Rsqrt" | "Sigmoid" | "Sin" | "Cos" | "Abs" | "Neg"
-        | "Round" => lower_unary(ctx, node, idx),
+        | "Round" | "Floor" | "Ceil" | "Not" => lower_unary(ctx, node, idx),
         "Reciprocal" => lower_reciprocal(ctx, node, idx),
         "Clip" => lower_clip(ctx, node, idx),
         "Gather" => lower_gather(ctx, node, idx),
+        "GatherElements" => lower_gather_elements(ctx, node, idx),
+        "GatherND" => lower_gather_nd(ctx, node, idx),
+        "Trilu" => lower_trilu(ctx, node, idx),
+        "ArgMax" | "ArgMin" => lower_arg_extremum(ctx, node, idx),
+        "OneHot" => lower_one_hot(ctx, node, idx),
+        "CumSum" => lower_cumsum(ctx, node, idx),
         "Concat" => lower_concat(ctx, node, idx),
         "Where" => lower_where(ctx, node, idx),
         "ReduceSum" | "ReduceMax" | "ReduceMin" | "ReduceProd" | "ReduceMean" => {
@@ -678,6 +722,7 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         "GlobalAveragePool" => lower_global_average_pool(ctx, node, idx),
         "Resize" => lower_resize(ctx, node, idx),
         "Softmax" => lower_softmax(ctx, node, idx),
+        "LogSoftmax" => lower_log_softmax(ctx, node, idx),
         "Slice" | "slice" => lower_slice(ctx, node, idx),
         "Pad" | "pad" => lower_pad(ctx, node, idx),
         "Tile" => lower_tile(ctx, node, idx),
@@ -686,6 +731,11 @@ fn lower_node(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
         "BroadcastInDim" | "broadcast_in_dim" => lower_broadcast_in_dim(ctx, node, idx),
         "ScatterElements" | "ScatterND" | "scatter" => lower_scatter(ctx, node, idx),
         "Identity" | "Dropout" => lower_identity(ctx, node, idx),
+        "NonZero" => bail!(
+            "ONNX NonZero node {idx} (`{}`) produces a data-dependent dynamic output shape that \
+             cannot be represented statically in CastForge IR",
+            node.name
+        ),
         s if s.starts_with("castforge.") => lower_castforge_op(ctx, node, idx),
         other => bail!(
             "Unsupported ONNX op_type `{other}` at node {idx} (`{}`)",
@@ -1098,14 +1148,27 @@ fn lower_layer_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
     let scale_ty = ctx.type_of(scale_name)?;
     let dtype = x_ty.dtype.clone();
     let rank = x_ty.shape.len();
-    let axis = norm_axis(attr_i64(node, "axis").unwrap_or(-1), rank);
+    let axis = checked_axis(
+        attr_i64(node, "axis").unwrap_or(-1),
+        rank,
+        "LayerNormalization",
+        idx,
+    )?;
     let eps = f64::from(attr_f32(node, "epsilon").unwrap_or(1e-5));
 
     let norm_axes: Vec<usize> = (axis..rank).collect();
     let mut norm_elems: i64 = 1;
     for &a in &norm_axes {
-        if let Some(Dim::Static(d)) = x_ty.shape.get(a) {
-            norm_elems = norm_elems.saturating_mul((*d).max(1));
+        match x_ty.shape.get(a) {
+            Some(Dim::Static(d)) if *d > 0 => {
+                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
+                    anyhow!("ONNX LayerNormalization node {idx} axis size overflow")
+                })?;
+            }
+            other => bail!(
+                "ONNX LayerNormalization node {idx} requires static positive normalized axis {a}, \
+                 got {other:?}"
+            ),
         }
     }
     let reduced_shape: Vec<Dim> = x_ty.shape[..axis].to_vec();
@@ -1233,6 +1296,445 @@ fn lower_layer_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
         )?;
         ctx.types.insert(rstd_out.clone(), keep_ty);
     }
+    Ok(())
+}
+
+fn lower_rms_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "X")?;
+    let scale_name = input_at(node, 1, "scale")?;
+    let bias_opt = optional_input(node, 2);
+
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let scale_ssa = ctx.ssa_of(scale_name)?;
+    let scale_ty = ctx.type_of(scale_name)?;
+    let dtype = x_ty.dtype.clone();
+    let rank = x_ty.shape.len();
+    if rank == 0 {
+        bail!("ONNX RMSNormalization node {idx} requires rank >= 1");
+    }
+    let axis = checked_axis(
+        attr_i64(node, "axis").unwrap_or(-1),
+        rank,
+        "RMSNormalization",
+        idx,
+    )?;
+    let eps = f64::from(attr_f32(node, "epsilon").unwrap_or(1e-5));
+
+    let norm_axes: Vec<usize> = (axis..rank).collect();
+    let mut norm_elems: i64 = 1;
+    for &a in &norm_axes {
+        match x_ty.shape.get(a) {
+            Some(Dim::Static(d)) if *d > 0 => {
+                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
+                    anyhow!("ONNX RMSNormalization node {idx} axis size overflow")
+                })?;
+            }
+            other => bail!(
+                "ONNX RMSNormalization node {idx} requires static positive normalized axis {a}, \
+                 got {other:?}"
+            ),
+        }
+    }
+    let reduced_shape: Vec<Dim> = x_ty.shape[..axis].to_vec();
+    let reduced_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
+    let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
+    let axes_str = norm_axes
+        .iter()
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let keep_dims: String = (0..axis)
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let zero = ctx.emit_scalar_const(0.0, &dtype, &[])?;
+    let inv_n = ctx.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), &dtype, &reduced_shape)?;
+    let eps_c = ctx.emit_scalar_const(eps, &dtype, &reduced_shape)?;
+
+    let sq = ctx.fresh_tmp("rms_sq");
+    writeln!(
+        ctx.mlir,
+        "    %{sq} = stablehlo.multiply %{x_ssa}, %{x_ssa} : {x_ty}"
+    )?;
+    let sum_sq = ctx.fresh_tmp("rms_sum");
+    writeln!(
+        ctx.mlir,
+        "    %{sum_sq} = stablehlo.reduce %{sq}, %{zero} \
+         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
+         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    let mean_sq = ctx.fresh_tmp("rms_msq");
+    writeln!(
+        ctx.mlir,
+        "    %{mean_sq} = stablehlo.multiply %{sum_sq}, %{inv_n} : {reduced_ty}"
+    )?;
+    let msq_eps = ctx.fresh_tmp("rms_eps");
+    writeln!(
+        ctx.mlir,
+        "    %{msq_eps} = stablehlo.add %{mean_sq}, %{eps_c} : {reduced_ty}"
+    )?;
+    let rstd = ctx.fresh_tmp("rms_rstd");
+    writeln!(
+        ctx.mlir,
+        "    %{rstd} = stablehlo.rsqrt %{msq_eps} : {reduced_ty}"
+    )?;
+    let rstd_bc = ctx.fresh_tmp("rms_rstd_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{rstd_bc} = stablehlo.broadcast_in_dim %{rstd}, dims = [{keep_dims}] \
+         : ({reduced_ty}) -> {x_ty}"
+    )?;
+    let norm = ctx.fresh_tmp("rms_norm");
+    writeln!(
+        ctx.mlir,
+        "    %{norm} = stablehlo.multiply %{x_ssa}, %{rstd_bc} : {x_ty}"
+    )?;
+    let scale_bc = ctx.emit_broadcast(&scale_ssa, &scale_ty, &x_ty.shape)?;
+    if let Some(bias_name) = bias_opt {
+        let bias_ssa = ctx.ssa_of(bias_name)?;
+        let bias_ty = ctx.type_of(bias_name)?;
+        let bias_bc = ctx.emit_broadcast(&bias_ssa, &bias_ty, &x_ty.shape)?;
+        let scaled = ctx.fresh_tmp("rms_scaled");
+        writeln!(
+            ctx.mlir,
+            "    %{scaled} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
+        )?;
+    } else {
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
+        )?;
+    }
+    ctx.types.insert(out_orig.to_string(), x_ty);
+    Ok(())
+}
+
+fn lower_instance_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "input")?;
+    let scale_name = input_at(node, 1, "scale")?;
+    let bias_name = input_at(node, 2, "B")?;
+
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let scale_ssa = ctx.ssa_of(scale_name)?;
+    let scale_ty = ctx.type_of(scale_name)?;
+    let bias_ssa = ctx.ssa_of(bias_name)?;
+    let bias_ty = ctx.type_of(bias_name)?;
+    let dtype = x_ty.dtype.clone();
+    let rank = x_ty.shape.len();
+    if rank < 2 {
+        bail!("ONNX InstanceNormalization node {idx} requires rank >= 2, got {rank}");
+    }
+    let eps = f64::from(attr_f32(node, "epsilon").unwrap_or(1e-5));
+    let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, 1)?;
+    let bias_bc = ctx.emit_broadcast_channel(&bias_ssa, &bias_ty, &x_ty.shape, 1)?;
+
+    if rank == 2 {
+        // No spatial dimensions: x - mean == 0, so output is bias broadcast to [N, C].
+        let zero = ctx.emit_scalar_const(0.0, &dtype, &x_ty.shape)?;
+        let scaled = ctx.fresh_tmp("in_scaled");
+        writeln!(
+            ctx.mlir,
+            "    %{scaled} = stablehlo.multiply %{zero}, %{scale_bc} : {x_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
+        )?;
+        ctx.types.insert(out_orig.to_string(), x_ty);
+        return Ok(());
+    }
+
+    let norm_axes: Vec<usize> = (2..rank).collect();
+    let mut norm_elems: i64 = 1;
+    for &a in &norm_axes {
+        match x_ty.shape.get(a) {
+            Some(Dim::Static(d)) if *d > 0 => {
+                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
+                    anyhow!("ONNX InstanceNormalization node {idx} spatial size overflow")
+                })?;
+            }
+            other => bail!(
+                "ONNX InstanceNormalization node {idx} requires static positive spatial axis {a}, \
+                 got {other:?}"
+            ),
+        }
+    }
+    let reduced_shape: Vec<Dim> = x_ty.shape[..2].to_vec();
+    let reduced_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
+    let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
+    let axes_str = norm_axes
+        .iter()
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let zero = ctx.emit_scalar_const(0.0, &dtype, &[])?;
+    let inv_n = ctx.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), &dtype, &reduced_shape)?;
+    let eps_c = ctx.emit_scalar_const(eps, &dtype, &reduced_shape)?;
+
+    let sum_ssa = ctx.fresh_tmp("in_sum");
+    writeln!(
+        ctx.mlir,
+        "    %{sum_ssa} = stablehlo.reduce %{x_ssa}, %{zero} \
+         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
+         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    let mean_ssa = ctx.fresh_tmp("in_mean");
+    writeln!(
+        ctx.mlir,
+        "    %{mean_ssa} = stablehlo.multiply %{sum_ssa}, %{inv_n} : {reduced_ty}"
+    )?;
+    let mean_bc = ctx.fresh_tmp("in_mean_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{mean_bc} = stablehlo.broadcast_in_dim %{mean_ssa}, dims = [0, 1] \
+         : ({reduced_ty}) -> {x_ty}"
+    )?;
+    let diff = ctx.fresh_tmp("in_diff");
+    writeln!(
+        ctx.mlir,
+        "    %{diff} = stablehlo.subtract %{x_ssa}, %{mean_bc} : {x_ty}"
+    )?;
+    let sq = ctx.fresh_tmp("in_sq");
+    writeln!(
+        ctx.mlir,
+        "    %{sq} = stablehlo.multiply %{diff}, %{diff} : {x_ty}"
+    )?;
+    let var_sum = ctx.fresh_tmp("in_vsum");
+    writeln!(
+        ctx.mlir,
+        "    %{var_sum} = stablehlo.reduce %{sq}, %{zero} \
+         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
+         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    let var = ctx.fresh_tmp("in_var");
+    writeln!(
+        ctx.mlir,
+        "    %{var} = stablehlo.multiply %{var_sum}, %{inv_n} : {reduced_ty}"
+    )?;
+    let var_eps = ctx.fresh_tmp("in_veps");
+    writeln!(
+        ctx.mlir,
+        "    %{var_eps} = stablehlo.add %{var}, %{eps_c} : {reduced_ty}"
+    )?;
+    let rstd = ctx.fresh_tmp("in_rstd");
+    writeln!(
+        ctx.mlir,
+        "    %{rstd} = stablehlo.rsqrt %{var_eps} : {reduced_ty}"
+    )?;
+    let rstd_bc = ctx.fresh_tmp("in_rstd_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{rstd_bc} = stablehlo.broadcast_in_dim %{rstd}, dims = [0, 1] \
+         : ({reduced_ty}) -> {x_ty}"
+    )?;
+    let norm = ctx.fresh_tmp("in_norm");
+    writeln!(
+        ctx.mlir,
+        "    %{norm} = stablehlo.multiply %{diff}, %{rstd_bc} : {x_ty}"
+    )?;
+    let scaled = ctx.fresh_tmp("in_scaled");
+    writeln!(
+        ctx.mlir,
+        "    %{scaled} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), x_ty);
+    Ok(())
+}
+
+fn lower_group_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "X")?;
+    let scale_name = input_at(node, 1, "scale")?;
+    let bias_name = input_at(node, 2, "bias")?;
+
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let scale_ssa = ctx.ssa_of(scale_name)?;
+    let scale_ty = ctx.type_of(scale_name)?;
+    let bias_ssa = ctx.ssa_of(bias_name)?;
+    let bias_ty = ctx.type_of(bias_name)?;
+    let dtype = x_ty.dtype.clone();
+    let rank = x_ty.shape.len();
+    if rank < 2 {
+        bail!("ONNX GroupNormalization node {idx} requires rank >= 2, got {rank}");
+    }
+    let num_groups = attr_i64(node, "num_groups")
+        .ok_or_else(|| anyhow!("ONNX GroupNormalization node {idx} missing `num_groups` attr"))?;
+    if num_groups <= 0 {
+        bail!("ONNX GroupNormalization node {idx} requires num_groups > 0, got {num_groups}");
+    }
+    let Dim::Static(channels) = x_ty.shape[1] else {
+        bail!("ONNX GroupNormalization node {idx} requires static channel dim");
+    };
+    if channels <= 0 || channels % num_groups != 0 {
+        bail!(
+            "ONNX GroupNormalization node {idx} channel dim {channels} not divisible by \
+             num_groups {num_groups}"
+        );
+    }
+    let c_per_group = channels / num_groups;
+    let eps = f64::from(attr_f32(node, "epsilon").unwrap_or(1e-5));
+
+    // Reshape [N, C, D1, ...] -> [N, G, C/G, D1, ...]
+    let mut grouped_shape = Vec::with_capacity(rank + 1);
+    grouped_shape.push(x_ty.shape[0].clone());
+    grouped_shape.push(Dim::Static(num_groups));
+    grouped_shape.push(Dim::Static(c_per_group));
+    grouped_shape.extend_from_slice(&x_ty.shape[2..]);
+    let grouped_ty = TensorType::new(grouped_shape.clone(), dtype.clone());
+    let x_g = ctx.fresh_tmp("gn_x");
+    writeln!(
+        ctx.mlir,
+        "    %{x_g} = stablehlo.reshape %{x_ssa} : ({x_ty}) -> {grouped_ty}"
+    )?;
+
+    let norm_axes: Vec<usize> = (2..grouped_shape.len()).collect();
+    let mut norm_elems: i64 = 1;
+    for &a in &norm_axes {
+        match grouped_shape.get(a) {
+            Some(Dim::Static(d)) if *d > 0 => {
+                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
+                    anyhow!("ONNX GroupNormalization node {idx} group size overflow")
+                })?;
+            }
+            other => bail!(
+                "ONNX GroupNormalization node {idx} requires static positive normalized axis {a}, \
+                 got {other:?}"
+            ),
+        }
+    }
+    let reduced_shape = vec![x_ty.shape[0].clone(), Dim::Static(num_groups)];
+    let reduced_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
+    let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
+    let axes_str = norm_axes
+        .iter()
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let zero = ctx.emit_scalar_const(0.0, &dtype, &[])?;
+    let inv_n = ctx.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), &dtype, &reduced_shape)?;
+    let eps_c = ctx.emit_scalar_const(eps, &dtype, &reduced_shape)?;
+
+    let sum_ssa = ctx.fresh_tmp("gn_sum");
+    writeln!(
+        ctx.mlir,
+        "    %{sum_ssa} = stablehlo.reduce %{x_g}, %{zero} \
+         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
+         : ({grouped_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    let mean_ssa = ctx.fresh_tmp("gn_mean");
+    writeln!(
+        ctx.mlir,
+        "    %{mean_ssa} = stablehlo.multiply %{sum_ssa}, %{inv_n} : {reduced_ty}"
+    )?;
+    let mean_bc = ctx.fresh_tmp("gn_mean_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{mean_bc} = stablehlo.broadcast_in_dim %{mean_ssa}, dims = [0, 1] \
+         : ({reduced_ty}) -> {grouped_ty}"
+    )?;
+    let diff = ctx.fresh_tmp("gn_diff");
+    writeln!(
+        ctx.mlir,
+        "    %{diff} = stablehlo.subtract %{x_g}, %{mean_bc} : {grouped_ty}"
+    )?;
+    let sq = ctx.fresh_tmp("gn_sq");
+    writeln!(
+        ctx.mlir,
+        "    %{sq} = stablehlo.multiply %{diff}, %{diff} : {grouped_ty}"
+    )?;
+    let var_sum = ctx.fresh_tmp("gn_vsum");
+    writeln!(
+        ctx.mlir,
+        "    %{var_sum} = stablehlo.reduce %{sq}, %{zero} \
+         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
+         : ({grouped_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    let var = ctx.fresh_tmp("gn_var");
+    writeln!(
+        ctx.mlir,
+        "    %{var} = stablehlo.multiply %{var_sum}, %{inv_n} : {reduced_ty}"
+    )?;
+    let var_eps = ctx.fresh_tmp("gn_veps");
+    writeln!(
+        ctx.mlir,
+        "    %{var_eps} = stablehlo.add %{var}, %{eps_c} : {reduced_ty}"
+    )?;
+    let rstd = ctx.fresh_tmp("gn_rstd");
+    writeln!(
+        ctx.mlir,
+        "    %{rstd} = stablehlo.rsqrt %{var_eps} : {reduced_ty}"
+    )?;
+    let rstd_bc = ctx.fresh_tmp("gn_rstd_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{rstd_bc} = stablehlo.broadcast_in_dim %{rstd}, dims = [0, 1] \
+         : ({reduced_ty}) -> {grouped_ty}"
+    )?;
+    let norm_g = ctx.fresh_tmp("gn_norm_g");
+    writeln!(
+        ctx.mlir,
+        "    %{norm_g} = stablehlo.multiply %{diff}, %{rstd_bc} : {grouped_ty}"
+    )?;
+
+    // Opset 18 uses scale/bias of shape [num_groups]; opset 21 uses [C].
+    let per_group_affine = scale_ty.shape.len() == 1
+        && matches!(scale_ty.shape.first(), Some(Dim::Static(g)) if *g == num_groups)
+        && num_groups != channels;
+    if per_group_affine {
+        let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &grouped_shape, 1)?;
+        let bias_bc = ctx.emit_broadcast_channel(&bias_ssa, &bias_ty, &grouped_shape, 1)?;
+        let scaled = ctx.fresh_tmp("gn_scaled");
+        let added = ctx.fresh_tmp("gn_added");
+        writeln!(
+            ctx.mlir,
+            "    %{scaled} = stablehlo.multiply %{norm_g}, %{scale_bc} : {grouped_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{added} = stablehlo.add %{scaled}, %{bias_bc} : {grouped_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.reshape %{added} : ({grouped_ty}) -> {x_ty}"
+        )?;
+    } else {
+        let norm = ctx.fresh_tmp("gn_norm");
+        writeln!(
+            ctx.mlir,
+            "    %{norm} = stablehlo.reshape %{norm_g} : ({grouped_ty}) -> {x_ty}"
+        )?;
+        let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, 1)?;
+        let bias_bc = ctx.emit_broadcast_channel(&bias_ssa, &bias_ty, &x_ty.shape, 1)?;
+        let scaled = ctx.fresh_tmp("gn_scaled");
+        writeln!(
+            ctx.mlir,
+            "    %{scaled} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
+        )?;
+    }
+    ctx.types.insert(out_orig.to_string(), x_ty);
     Ok(())
 }
 
@@ -2085,6 +2587,9 @@ fn lower_binary(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
         "Div" => "divide",
         "Max" => "maximum",
         "Pow" => "power",
+        "And" => "and",
+        "Or" => "or",
+        "Xor" => "xor",
         _ => "minimum",
     };
     writeln!(
@@ -2127,11 +2632,150 @@ fn lower_unary(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<(
         "Abs" => "abs",
         "Neg" => "negate",
         "Round" => "round_nearest_even",
+        "Floor" => "floor",
+        "Ceil" => "ceil",
+        "Not" => "not",
         _ => "logistic",
     };
     writeln!(
         ctx.mlir,
         "    %{out_ssa} = stablehlo.{hlo} %{in0_ssa} : {in0_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), in0_ty);
+    Ok(())
+}
+
+fn lower_leaky_relu(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let in0 = input_at(node, 0, "X")?;
+    let in0_ssa = ctx.ssa_of(in0)?;
+    let in0_ty = ctx.type_of(in0)?;
+    let alpha = f64::from(attr_f32(node, "alpha").unwrap_or(0.01));
+    let zero = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let alpha_c = ctx.emit_scalar_const(alpha, &in0_ty.dtype, &in0_ty.shape)?;
+    let mask_ty = TensorType::new(in0_ty.shape.clone(), DType::I1);
+    let scaled = ctx.fresh_tmp("lrelu_sc");
+    let pred = ctx.fresh_tmp("lrelu_ge");
+    writeln!(
+        ctx.mlir,
+        "    %{scaled} = stablehlo.multiply %{in0_ssa}, %{alpha_c} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{pred} = stablehlo.compare %{in0_ssa}, %{zero}, GE \
+         : ({in0_ty}, {in0_ty}) -> {mask_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.select %{pred}, %{in0_ssa}, %{scaled} \
+         : ({mask_ty}, {in0_ty}, {in0_ty}) -> {in0_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), in0_ty);
+    Ok(())
+}
+
+fn lower_elu(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let in0 = input_at(node, 0, "X")?;
+    let in0_ssa = ctx.ssa_of(in0)?;
+    let in0_ty = ctx.type_of(in0)?;
+    let alpha = f64::from(attr_f32(node, "alpha").unwrap_or(1.0));
+    let zero = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let one = ctx.emit_scalar_const(1.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let alpha_c = ctx.emit_scalar_const(alpha, &in0_ty.dtype, &in0_ty.shape)?;
+    let mask_ty = TensorType::new(in0_ty.shape.clone(), DType::I1);
+    let ex = ctx.fresh_tmp("elu_exp");
+    let exm1 = ctx.fresh_tmp("elu_exm1");
+    let neg = ctx.fresh_tmp("elu_neg");
+    let pred = ctx.fresh_tmp("elu_gt");
+    writeln!(
+        ctx.mlir,
+        "    %{ex} = stablehlo.exponential %{in0_ssa} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{exm1} = stablehlo.subtract %{ex}, %{one} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{neg} = stablehlo.multiply %{alpha_c}, %{exm1} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{pred} = stablehlo.compare %{in0_ssa}, %{zero}, GT \
+         : ({in0_ty}, {in0_ty}) -> {mask_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.select %{pred}, %{in0_ssa}, %{neg} \
+         : ({mask_ty}, {in0_ty}, {in0_ty}) -> {in0_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), in0_ty);
+    Ok(())
+}
+
+fn lower_hard_sigmoid(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let in0 = input_at(node, 0, "X")?;
+    let in0_ssa = ctx.ssa_of(in0)?;
+    let in0_ty = ctx.type_of(in0)?;
+    let alpha = f64::from(attr_f32(node, "alpha").unwrap_or(0.2));
+    let beta = f64::from(attr_f32(node, "beta").unwrap_or(0.5));
+    let zero = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let one = ctx.emit_scalar_const(1.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let alpha_c = ctx.emit_scalar_const(alpha, &in0_ty.dtype, &in0_ty.shape)?;
+    let beta_c = ctx.emit_scalar_const(beta, &in0_ty.dtype, &in0_ty.shape)?;
+    let scaled = ctx.fresh_tmp("hsig_mul");
+    let shifted = ctx.fresh_tmp("hsig_add");
+    writeln!(
+        ctx.mlir,
+        "    %{scaled} = stablehlo.multiply %{in0_ssa}, %{alpha_c} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{shifted} = stablehlo.add %{scaled}, %{beta_c} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = \"stablehlo.clamp\"(%{zero}, %{shifted}, %{one}) \
+         : ({in0_ty}, {in0_ty}, {in0_ty}) -> {in0_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), in0_ty);
+    Ok(())
+}
+
+fn lower_hard_swish(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let in0 = input_at(node, 0, "X")?;
+    let in0_ssa = ctx.ssa_of(in0)?;
+    let in0_ty = ctx.type_of(in0)?;
+    let zero = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let one = ctx.emit_scalar_const(1.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let sixth = ctx.emit_scalar_const(1.0 / 6.0, &in0_ty.dtype, &in0_ty.shape)?;
+    let half = ctx.emit_scalar_const(0.5, &in0_ty.dtype, &in0_ty.shape)?;
+    let scaled = ctx.fresh_tmp("hsw_mul");
+    let shifted = ctx.fresh_tmp("hsw_add");
+    let gate = ctx.fresh_tmp("hsw_gate");
+    writeln!(
+        ctx.mlir,
+        "    %{scaled} = stablehlo.multiply %{in0_ssa}, %{sixth} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{shifted} = stablehlo.add %{scaled}, %{half} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{gate} = \"stablehlo.clamp\"(%{zero}, %{shifted}, %{one}) \
+         : ({in0_ty}, {in0_ty}, {in0_ty}) -> {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.multiply %{in0_ssa}, %{gate} : {in0_ty}"
     )?;
     ctx.types.insert(out_orig.to_string(), in0_ty);
     Ok(())
@@ -2224,6 +2868,703 @@ fn lower_gather(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
          {{slice_sizes = [1, {row_w}]}} : ({data_ty}, {idx_ty}) -> {out_ty}"
     )?;
     ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn ensure_i64_tensor(
+    ctx: &mut LowerCtx,
+    ssa: &str,
+    ty: &TensorType,
+    prefix: &str,
+) -> Result<(String, TensorType)> {
+    if ty.dtype == DType::I64 {
+        return Ok((ssa.to_string(), ty.clone()));
+    }
+    let dst_ty = TensorType::new(ty.shape.clone(), DType::I64);
+    let tmp = ctx.fresh_tmp(prefix);
+    writeln!(
+        ctx.mlir,
+        "    %{tmp} = stablehlo.convert %{ssa} : ({ty}) -> {dst_ty}"
+    )?;
+    Ok((tmp, dst_ty))
+}
+
+fn normalize_indices_along_axis(
+    ctx: &mut LowerCtx,
+    idx_ssa: &str,
+    idx_ty: &TensorType,
+    axis_dim: &Dim,
+    prefix: &str,
+) -> Result<(String, TensorType)> {
+    let (idx_i64, i64_ty) = ensure_i64_tensor(ctx, idx_ssa, idx_ty, &format!("{prefix}_i64"))?;
+    let Dim::Static(axis_len) = *axis_dim else {
+        return Ok((idx_i64, i64_ty));
+    };
+    let zero = ctx.emit_scalar_const(0.0, &DType::I64, &i64_ty.shape)?;
+    let len_c = ctx.emit_scalar_const(axis_len as f64, &DType::I64, &i64_ty.shape)?;
+    let mask_ty = TensorType::new(i64_ty.shape.clone(), DType::I1);
+    let is_neg = ctx.fresh_tmp(&format!("{prefix}_neg"));
+    let shifted = ctx.fresh_tmp(&format!("{prefix}_add"));
+    let norm = ctx.fresh_tmp(&format!("{prefix}_norm"));
+    writeln!(
+        ctx.mlir,
+        "    %{is_neg} = stablehlo.compare %{idx_i64}, %{zero}, LT \
+         : ({i64_ty}, {i64_ty}) -> {mask_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{shifted} = stablehlo.add %{idx_i64}, %{len_c} : {i64_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{norm} = stablehlo.select %{is_neg}, %{shifted}, %{idx_i64} \
+         : ({mask_ty}, {i64_ty}, {i64_ty}) -> {i64_ty}"
+    )?;
+    Ok((norm, i64_ty))
+}
+
+fn build_element_coords(
+    ctx: &mut LowerCtx,
+    idx_norm_ssa: &str,
+    idx_shape: &[Dim],
+    axis: usize,
+    prefix: &str,
+) -> Result<(String, TensorType)> {
+    let rank = idx_shape.len();
+    let idx_i64_ty = TensorType::new(idx_shape.to_vec(), DType::I64);
+    let mut part_shape = idx_shape.to_vec();
+    part_shape.push(Dim::Static(1));
+    let part_ty = TensorType::new(part_shape, DType::I64);
+    let mut coords_shape = idx_shape.to_vec();
+    coords_shape.push(Dim::Static(rank as i64));
+    let coords_ty = TensorType::new(coords_shape, DType::I64);
+
+    let mut parts = Vec::with_capacity(rank);
+    let mut part_tys = Vec::with_capacity(rank);
+    for d in 0..rank {
+        let src = if d == axis {
+            idx_norm_ssa.to_string()
+        } else {
+            let iota = ctx.fresh_tmp(&format!("{prefix}_iota_{d}"));
+            writeln!(
+                ctx.mlir,
+                "    %{iota} = stablehlo.iota dim = {d} : {idx_i64_ty}"
+            )?;
+            iota
+        };
+        let reshaped = ctx.fresh_tmp(&format!("{prefix}_c_{d}"));
+        writeln!(
+            ctx.mlir,
+            "    %{reshaped} = stablehlo.reshape %{src} : ({idx_i64_ty}) -> {part_ty}"
+        )?;
+        parts.push(format!("%{reshaped}"));
+        part_tys.push(part_ty.to_string());
+    }
+    let coords = ctx.fresh_tmp(&format!("{prefix}_coords"));
+    writeln!(
+        ctx.mlir,
+        "    %{coords} = stablehlo.concatenate {}, dim = {rank} : ({}) -> {coords_ty}",
+        parts.join(", "),
+        part_tys.join(", ")
+    )?;
+    Ok((coords, coords_ty))
+}
+
+fn normalize_nd_indices(
+    ctx: &mut LowerCtx,
+    idx_ssa: &str,
+    idx_ty: &TensorType,
+    indexed_dims: &[Dim],
+    prefix: &str,
+) -> Result<(String, TensorType)> {
+    let (idx_i64, i64_ty) = ensure_i64_tensor(ctx, idx_ssa, idx_ty, &format!("{prefix}_i64"))?;
+    let Some(static_dims) = static_dims_of(indexed_dims) else {
+        return Ok((idx_i64, i64_ty));
+    };
+    let k = static_dims.len();
+    let dims_1d_ssa = emit_1d_i64_resource(ctx, &format!("{prefix}_dims"), &static_dims)?;
+    let dims_1d_ty = TensorType::new(vec![Dim::Static(k as i64)], DType::I64);
+    let dims_bc = ctx.emit_broadcast(&dims_1d_ssa, &dims_1d_ty, &i64_ty.shape)?;
+    let zero = ctx.emit_scalar_const(0.0, &DType::I64, &i64_ty.shape)?;
+    let mask_ty = TensorType::new(i64_ty.shape.clone(), DType::I1);
+    let is_neg = ctx.fresh_tmp(&format!("{prefix}_neg"));
+    let shifted = ctx.fresh_tmp(&format!("{prefix}_add"));
+    let norm = ctx.fresh_tmp(&format!("{prefix}_norm"));
+    writeln!(
+        ctx.mlir,
+        "    %{is_neg} = stablehlo.compare %{idx_i64}, %{zero}, LT \
+         : ({i64_ty}, {i64_ty}) -> {mask_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{shifted} = stablehlo.add %{idx_i64}, %{dims_bc} : {i64_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{norm} = stablehlo.select %{is_neg}, %{shifted}, %{idx_i64} \
+         : ({mask_ty}, {i64_ty}, {i64_ty}) -> {i64_ty}"
+    )?;
+    Ok((norm, i64_ty))
+}
+
+fn lower_gather_elements(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let data = input_at(node, 0, "data")?;
+    let indices = input_at(node, 1, "indices")?;
+    let data_ssa = ctx.ssa_of(data)?;
+    let idx_ssa = ctx.ssa_of(indices)?;
+    let data_ty = ctx.type_of(data)?;
+    let idx_ty = ctx.type_of(indices)?;
+    let rank = data_ty.shape.len();
+    if rank == 0 || idx_ty.shape.len() != rank {
+        bail!(
+            "ONNX GatherElements node {idx} requires matching non-zero ranks \
+             (data rank {rank}, indices rank {})",
+            idx_ty.shape.len()
+        );
+    }
+    let axis = checked_axis(
+        attr_i64(node, "axis").unwrap_or(0),
+        rank,
+        "GatherElements",
+        idx,
+    )?;
+    let (idx_norm, _) =
+        normalize_indices_along_axis(ctx, &idx_ssa, &idx_ty, &data_ty.shape[axis], "ge")?;
+    let (coords_ssa, coords_ty) = build_element_coords(ctx, &idx_norm, &idx_ty.shape, axis, "ge")?;
+    let out_ty = TensorType::new(idx_ty.shape.clone(), data_ty.dtype.clone());
+    let slice_sizes = vec![1i64; rank];
+    let all_dims: Vec<i64> = (0..rank as i64).collect();
+    let dims_str = fmt_i64_list(&all_dims);
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.gather %{data_ssa}, %{coords_ssa}, \
+         offset_dims = [], collapsed_slice_dims = [{dims_str}], \
+         start_index_map = [{dims_str}], index_vector_dim = {rank}, \
+         slice_sizes = [{}] : ({data_ty}, {coords_ty}) -> {out_ty}",
+        fmt_i64_list(&slice_sizes)
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn lower_gather_nd(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let data = input_at(node, 0, "data")?;
+    let indices = input_at(node, 1, "indices")?;
+    let data_ssa = ctx.ssa_of(data)?;
+    let idx_ssa = ctx.ssa_of(indices)?;
+    let data_ty = ctx.type_of(data)?;
+    let idx_ty = ctx.type_of(indices)?;
+    let r = data_ty.shape.len();
+    let q = idx_ty.shape.len();
+    if r == 0 || q == 0 {
+        bail!("ONNX GatherND node {idx} requires rank >= 1 for data ({r}) and indices ({q})");
+    }
+    let batch_dims_raw = attr_i64(node, "batch_dims").unwrap_or(0);
+    if batch_dims_raw < 0 {
+        bail!("ONNX GatherND node {idx} requires batch_dims >= 0, got {batch_dims_raw}");
+    }
+    let b = batch_dims_raw as usize;
+    if b >= q || b >= r {
+        bail!("ONNX GatherND node {idx} batch_dims={b} exceeds data ({r}) or indices ({q}) rank");
+    }
+    if data_ty.shape[..b] != idx_ty.shape[..b] {
+        bail!(
+            "ONNX GatherND node {idx} batch dims mismatch: data {:?} vs indices {:?}",
+            &data_ty.shape[..b],
+            &idx_ty.shape[..b]
+        );
+    }
+    let Some(Dim::Static(k_i64)) = idx_ty.shape.last() else {
+        bail!("ONNX GatherND node {idx} requires static last dimension on indices");
+    };
+    if *k_i64 <= 0 {
+        bail!("ONNX GatherND node {idx} requires indices last dim > 0, got {k_i64}");
+    }
+    let k = *k_i64 as usize;
+    if b + k > r {
+        bail!(
+            "ONNX GatherND node {idx} batch_dims ({b}) + indices[-1] ({k}) exceeds data rank ({r})"
+        );
+    }
+
+    let (idx_norm, idx_norm_ty) =
+        normalize_nd_indices(ctx, &idx_ssa, &idx_ty, &data_ty.shape[b..b + k], "gnd")?;
+
+    let mut out_shape = idx_ty.shape[..q - 1].to_vec();
+    out_shape.extend_from_slice(&data_ty.shape[b + k..]);
+    let out_ty = TensorType::new(out_shape, data_ty.dtype.clone());
+
+    let mut slice_sizes = vec![1i64; b + k];
+    for d in &data_ty.shape[b + k..] {
+        let Dim::Static(sz) = *d else {
+            bail!("ONNX GatherND node {idx} requires static trailing slice dimensions");
+        };
+        slice_sizes.push(sz);
+    }
+    let batch_list: Vec<i64> = (0..b as i64).collect();
+    let collapsed: Vec<i64> = (b as i64..(b + k) as i64).collect();
+    let offset_dims: Vec<i64> = ((q - 1) as i64..(q - 1 + r - b - k) as i64).collect();
+    let batch_clause = if b > 0 {
+        let bs = fmt_i64_list(&batch_list);
+        format!("operand_batching_dims = [{bs}], start_indices_batching_dims = [{bs}], ")
+    } else {
+        String::new()
+    };
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.gather %{data_ssa}, %{idx_norm}, \
+         offset_dims = [{}], collapsed_slice_dims = [{}], {batch_clause}\
+         start_index_map = [{}], index_vector_dim = {}, slice_sizes = [{}] \
+         : ({data_ty}, {idx_norm_ty}) -> {out_ty}",
+        fmt_i64_list(&offset_dims),
+        fmt_i64_list(&collapsed),
+        fmt_i64_list(&collapsed),
+        q - 1,
+        fmt_i64_list(&slice_sizes)
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn lower_trilu(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "input")?;
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let rank = x_ty.shape.len();
+    if rank < 2 {
+        bail!("ONNX Trilu node {idx} requires rank >= 2, got {rank}");
+    }
+    let upper = attr_i64(node, "upper").unwrap_or(1) != 0;
+    let i64_ty = TensorType::new(x_ty.shape.clone(), DType::I64);
+    let mask_ty = TensorType::new(x_ty.shape.clone(), DType::I1);
+
+    let row_ssa = ctx.fresh_tmp("trilu_row");
+    let col_ssa = ctx.fresh_tmp("trilu_col");
+    writeln!(
+        ctx.mlir,
+        "    %{row_ssa} = stablehlo.iota dim = {} : {i64_ty}",
+        rank - 2
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{col_ssa} = stablehlo.iota dim = {} : {i64_ty}",
+        rank - 1
+    )?;
+
+    let rhs_ssa = if let Some(k_name) = optional_input(node, 1) {
+        let k_ssa = ctx.ssa_of(k_name)?;
+        let k_ty = ctx.type_of(k_name)?;
+        let (k_i64, k_i64_ty) = ensure_i64_tensor(ctx, &k_ssa, &k_ty, "trilu_k")?;
+        let k_bc = ctx.emit_broadcast(&k_i64, &k_i64_ty, &x_ty.shape)?;
+        let sum = ctx.fresh_tmp("trilu_rk");
+        writeln!(
+            ctx.mlir,
+            "    %{sum} = stablehlo.add %{row_ssa}, %{k_bc} : {i64_ty}"
+        )?;
+        sum
+    } else {
+        row_ssa
+    };
+
+    let dir = if upper { "GE" } else { "LE" };
+    let mask = ctx.fresh_tmp("trilu_mask");
+    writeln!(
+        ctx.mlir,
+        "    %{mask} = stablehlo.compare %{col_ssa}, %{rhs_ssa}, {dir} \
+         : ({i64_ty}, {i64_ty}) -> {mask_ty}"
+    )?;
+    let zero = ctx.emit_scalar_const(0.0, &x_ty.dtype, &x_ty.shape)?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.select %{mask}, %{x_ssa}, %{zero} \
+         : ({mask_ty}, {x_ty}, {x_ty}) -> {x_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), x_ty);
+    Ok(())
+}
+
+fn lower_arg_extremum(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "data")?;
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let rank = x_ty.shape.len();
+    if rank == 0 {
+        bail!("ONNX {} node {idx} requires rank >= 1", node.op_type);
+    }
+    let axis = checked_axis(
+        attr_i64(node, "axis").unwrap_or(0),
+        rank,
+        &node.op_type,
+        idx,
+    )?;
+    let keepdims = attr_i64(node, "keepdims").unwrap_or(1) != 0;
+    let select_last = attr_i64(node, "select_last_index").unwrap_or(0) != 0;
+    let is_max = node.op_type == "ArgMax";
+
+    let reduced_shape: Vec<Dim> = x_ty
+        .shape
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != axis)
+        .map(|(_, d)| d.clone())
+        .collect();
+    let keep_shape: Vec<Dim> = x_ty
+        .shape
+        .iter()
+        .enumerate()
+        .map(|(i, d)| if i == axis { Dim::Static(1) } else { d.clone() })
+        .collect();
+    let reduced_val_ty = TensorType::new(reduced_shape.clone(), x_ty.dtype.clone());
+    let reduced_idx_ty = TensorType::new(reduced_shape, DType::I64);
+    let keep_idx_ty = TensorType::new(keep_shape, DType::I64);
+    let scalar_val_ty = TensorType::new(Vec::new(), x_ty.dtype.clone());
+    let scalar_i64_ty = TensorType::new(Vec::new(), DType::I64);
+    let full_i64_ty = TensorType::new(x_ty.shape.clone(), DType::I64);
+    let full_i1_ty = TensorType::new(x_ty.shape.clone(), DType::I1);
+    let bc_dims: String = (0..rank)
+        .filter(|&i| i != axis)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let (init_val, val_reducer) = if is_max {
+        (ctx.emit_dtype_min_const(&x_ty.dtype)?, "stablehlo.maximum")
+    } else {
+        (ctx.emit_dtype_max_const(&x_ty.dtype)?, "stablehlo.minimum")
+    };
+    let ext_v = ctx.fresh_tmp("arg_ext");
+    writeln!(
+        ctx.mlir,
+        "    %{ext_v} = stablehlo.reduce %{x_ssa}, %{init_val} \
+         {{dimensions = [{axis}], reducer = \"{val_reducer}\"}} \
+         : ({x_ty}, {scalar_val_ty}) -> {reduced_val_ty}"
+    )?;
+    let ext_bc = ctx.fresh_tmp("arg_ext_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{ext_bc} = stablehlo.broadcast_in_dim %{ext_v}, dims = [{bc_dims}] \
+         : ({reduced_val_ty}) -> {x_ty}"
+    )?;
+    let is_ext = ctx.fresh_tmp("arg_eq");
+    writeln!(
+        ctx.mlir,
+        "    %{is_ext} = stablehlo.compare %{x_ssa}, %{ext_bc}, EQ \
+         : ({x_ty}, {x_ty}) -> {full_i1_ty}"
+    )?;
+    let iota = ctx.fresh_tmp("arg_iota");
+    writeln!(
+        ctx.mlir,
+        "    %{iota} = stablehlo.iota dim = {axis} : {full_i64_ty}"
+    )?;
+
+    let (sentinel_lit, idx_reducer) = if select_last {
+        ("-1", "stablehlo.maximum")
+    } else {
+        ("9223372036854775807", "stablehlo.minimum")
+    };
+    let sentinel_full = ctx.fresh_tmp("arg_sfull");
+    let sentinel_sc = ctx.fresh_tmp("arg_ssc");
+    writeln!(
+        ctx.mlir,
+        "    %{sentinel_full} = stablehlo.constant dense<{sentinel_lit}> : {full_i64_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{sentinel_sc} = stablehlo.constant dense<{sentinel_lit}> : {scalar_i64_ty}"
+    )?;
+    let cand = ctx.fresh_tmp("arg_cand");
+    writeln!(
+        ctx.mlir,
+        "    %{cand} = stablehlo.select %{is_ext}, %{iota}, %{sentinel_full} \
+         : ({full_i1_ty}, {full_i64_ty}, {full_i64_ty}) -> {full_i64_ty}"
+    )?;
+
+    if keepdims {
+        let red = ctx.fresh_tmp("arg_red");
+        writeln!(
+            ctx.mlir,
+            "    %{red} = stablehlo.reduce %{cand}, %{sentinel_sc} \
+             {{dimensions = [{axis}], reducer = \"{idx_reducer}\"}} \
+             : ({full_i64_ty}, {scalar_i64_ty}) -> {reduced_idx_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.reshape %{red} : ({reduced_idx_ty}) -> {keep_idx_ty}"
+        )?;
+        ctx.types.insert(out_orig.to_string(), keep_idx_ty);
+    } else {
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.reduce %{cand}, %{sentinel_sc} \
+             {{dimensions = [{axis}], reducer = \"{idx_reducer}\"}} \
+             : ({full_i64_ty}, {scalar_i64_ty}) -> {reduced_idx_ty}"
+        )?;
+        ctx.types.insert(out_orig.to_string(), reduced_idx_ty);
+    }
+    Ok(())
+}
+
+fn lower_one_hot(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let idx_name = input_at(node, 0, "indices")?;
+    let depth_name = input_at(node, 1, "depth")?;
+    let values_name = input_at(node, 2, "values")?;
+
+    let idx_ssa = ctx.ssa_of(idx_name)?;
+    let idx_ty = ctx.type_of(idx_name)?;
+    let values_ssa = ctx.ssa_of(values_name)?;
+    let values_ty = ctx.type_of(values_name)?;
+
+    let depth = ctx
+        .const_ints
+        .get(depth_name)
+        .and_then(|v| v.first().copied())
+        .or_else(|| {
+            ctx.const_floats
+                .get(depth_name)
+                .and_then(|v| v.first().copied())
+                .map(|f| f as i64)
+        })
+        .ok_or_else(|| anyhow!("ONNX OneHot node {idx} requires constant static `depth` input"))?;
+    if depth <= 0 {
+        bail!("ONNX OneHot node {idx} requires depth > 0, got {depth}");
+    }
+    if values_ty.shape != [Dim::Static(2)] {
+        bail!("ONNX OneHot node {idx} requires `values` shape [2], got {values_ty}");
+    }
+
+    let out_rank = idx_ty.shape.len() + 1;
+    let axis = checked_axis(
+        attr_i64(node, "axis").unwrap_or(-1),
+        out_rank,
+        "OneHot",
+        idx,
+    )?;
+    let mut out_shape = idx_ty.shape.clone();
+    out_shape.insert(axis, Dim::Static(depth));
+    validate_ir_shape(&out_shape, &format!("OneHot node {idx}"))?;
+    let out_ty = TensorType::new(out_shape.clone(), values_ty.dtype.clone());
+    let i64_out_ty = TensorType::new(out_shape.clone(), DType::I64);
+    let mask_ty = TensorType::new(out_shape.clone(), DType::I1);
+
+    let (idx_norm, idx_i64_ty) =
+        normalize_indices_along_axis(ctx, &idx_ssa, &idx_ty, &Dim::Static(depth), "oh")?;
+    let idx_bc_dims: String = (0..out_rank)
+        .filter(|&d| d != axis)
+        .map(|d| d.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let idx_bc = ctx.fresh_tmp("oh_idx_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{idx_bc} = stablehlo.broadcast_in_dim %{idx_norm}, dims = [{idx_bc_dims}] \
+         : ({idx_i64_ty}) -> {i64_out_ty}"
+    )?;
+    let iota = ctx.fresh_tmp("oh_iota");
+    writeln!(
+        ctx.mlir,
+        "    %{iota} = stablehlo.iota dim = {axis} : {i64_out_ty}"
+    )?;
+    let eq = ctx.fresh_tmp("oh_eq");
+    writeln!(
+        ctx.mlir,
+        "    %{eq} = stablehlo.compare %{idx_bc}, %{iota}, EQ \
+         : ({i64_out_ty}, {i64_out_ty}) -> {mask_ty}"
+    )?;
+
+    let one_ty = TensorType::new(vec![Dim::Static(1)], values_ty.dtype.clone());
+    let scalar_ty = TensorType::new(Vec::new(), values_ty.dtype.clone());
+    let off_s = ctx.fresh_tmp("oh_off_s");
+    let on_s = ctx.fresh_tmp("oh_on_s");
+    let off_sc = ctx.fresh_tmp("oh_off_sc");
+    let on_sc = ctx.fresh_tmp("oh_on_sc");
+    writeln!(
+        ctx.mlir,
+        "    %{off_s} = stablehlo.slice %{values_ssa} [0:1] : ({values_ty}) -> {one_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{on_s} = stablehlo.slice %{values_ssa} [1:2] : ({values_ty}) -> {one_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{off_sc} = stablehlo.reshape %{off_s} : ({one_ty}) -> {scalar_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{on_sc} = stablehlo.reshape %{on_s} : ({one_ty}) -> {scalar_ty}"
+    )?;
+    let off_bc = ctx.emit_broadcast(&off_sc, &scalar_ty, &out_shape)?;
+    let on_bc = ctx.emit_broadcast(&on_sc, &scalar_ty, &out_shape)?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.select %{eq}, %{on_bc}, %{off_bc} \
+         : ({mask_ty}, {out_ty}, {out_ty}) -> {out_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), out_ty);
+    Ok(())
+}
+
+fn lower_cumsum(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let x_name = input_at(node, 0, "x")?;
+    let axis_name = input_at(node, 1, "axis")?;
+    let x_ssa = ctx.ssa_of(x_name)?;
+    let x_ty = ctx.type_of(x_name)?;
+    let rank = x_ty.shape.len();
+    if rank == 0 {
+        bail!("ONNX CumSum node {idx} requires rank >= 1");
+    }
+    let raw_axis = ctx
+        .const_ints
+        .get(axis_name)
+        .and_then(|v| v.first().copied())
+        .ok_or_else(|| anyhow!("ONNX CumSum node {idx} requires constant static `axis` input"))?;
+    let axis = checked_axis(raw_axis, rank, "CumSum", idx)?;
+    let exclusive = attr_i64(node, "exclusive").unwrap_or(0) != 0;
+    let reverse = attr_i64(node, "reverse").unwrap_or(0) != 0;
+
+    let in_dims = static_dims_of(&x_ty.shape)
+        .ok_or_else(|| anyhow!("ONNX CumSum node {idx} requires static input shape, got {x_ty}"))?;
+    let axis_len = in_dims[axis];
+    if axis_len <= 0 {
+        let out_ty = x_ty.clone();
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.reshape %{x_ssa} : ({x_ty}) -> {out_ty}"
+        )?;
+        ctx.types.insert(out_orig.to_string(), out_ty);
+        return Ok(());
+    }
+
+    // Move `axis` to dim 0 so slice/update always index along leading dim 0.
+    let mut perm: Vec<i64> = Vec::with_capacity(rank);
+    perm.push(axis as i64);
+    for d in 0..rank {
+        if d != axis {
+            perm.push(d as i64);
+        }
+    }
+    let mut inv_perm = vec![0i64; rank];
+    for (new_pos, &old_pos) in perm.iter().enumerate() {
+        inv_perm[old_pos as usize] = new_pos as i64;
+    }
+    let t_dims: Vec<i64> = perm.iter().map(|&p| in_dims[p as usize]).collect();
+    let t_shape: Vec<Dim> = t_dims.iter().map(|&d| Dim::Static(d)).collect();
+    let t_ty = TensorType::new(t_shape.clone(), x_ty.dtype.clone());
+    let t_in_ssa = if axis == 0 {
+        x_ssa
+    } else {
+        let tmp = ctx.fresh_tmp("cs_tin");
+        writeln!(
+            ctx.mlir,
+            "    %{tmp} = stablehlo.transpose %{x_ssa}, dims = [{}] : ({x_ty}) -> {t_ty}",
+            fmt_i64_list(&perm)
+        )?;
+        tmp
+    };
+
+    let mut slice_dims = t_dims;
+    slice_dims[0] = 1;
+    let slice_shape: Vec<Dim> = slice_dims.iter().map(|&d| Dim::Static(d)).collect();
+    let slice_ty = TensorType::new(slice_shape.clone(), x_ty.dtype.clone());
+    let i64_ty = TensorType::new(Vec::new(), DType::I64);
+    let i32_ty = TensorType::new(Vec::new(), DType::I32);
+    let i1_ty = TensorType::new(Vec::new(), DType::I1);
+
+    let iter_init = ctx.emit_scalar_const(0.0, &DType::I64, &[])?;
+    let acc_init = ctx.emit_scalar_const(0.0, &x_ty.dtype, &slice_shape)?;
+    let out_init = ctx.emit_scalar_const(0.0, &x_ty.dtype, &t_shape)?;
+    let limit_c = ctx.emit_scalar_const(axis_len as f64, &DType::I64, &[])?;
+    let last_c = ctx.emit_scalar_const((axis_len - 1) as f64, &DType::I64, &[])?;
+    let one_i64 = ctx.emit_scalar_const(1.0, &DType::I64, &[])?;
+    let zero_i32 = ctx.emit_scalar_const(0.0, &DType::I32, &[])?;
+
+    let c_iter = ctx.fresh_tmp("cs_c_iter");
+    let c_acc = ctx.fresh_tmp("cs_c_acc");
+    let c_out = ctx.fresh_tmp("cs_c_out");
+    let b_iter = ctx.fresh_tmp("cs_b_iter");
+    let b_acc = ctx.fresh_tmp("cs_b_acc");
+    let b_out = ctx.fresh_tmp("cs_b_out");
+    let w_iter = ctx.fresh_tmp("cs_w_iter");
+    let w_acc = ctx.fresh_tmp("cs_w_acc");
+    let w_out = if axis == 0 {
+        out_ssa.clone()
+    } else {
+        ctx.fresh_tmp("cs_w_out")
+    };
+
+    let cond_lt = ctx.fresh_tmp("cs_lt");
+    let pos_i64 = if reverse {
+        ctx.fresh_tmp("cs_rpos")
+    } else {
+        b_iter.clone()
+    };
+    let pos_i32 = ctx.fresh_tmp("cs_pos32");
+    let cur_sl = ctx.fresh_tmp("cs_cur");
+    let next_acc = ctx.fresh_tmp("cs_nacc");
+    let next_out = ctx.fresh_tmp("cs_nout");
+    let next_iter = ctx.fresh_tmp("cs_niter");
+
+    let mut idx_args = vec![format!("%{pos_i32}")];
+    let mut idx_tys = vec![i32_ty.to_string()];
+    for _ in 1..rank {
+        idx_args.push(format!("%{zero_i32}"));
+        idx_tys.push(i32_ty.to_string());
+    }
+    let idx_args_csv = idx_args.join(", ");
+    let idx_tys_csv = idx_tys.join(", ");
+    let write_val = if exclusive { &b_acc } else { &next_acc };
+
+    writeln!(
+        ctx.mlir,
+        "    %{w_iter}, %{w_acc}, %{w_out} = \"stablehlo.while\"(\
+         %{iter_init}, %{acc_init}, %{out_init}) ({{\n\
+         ^bb0(%{c_iter}: {i64_ty}, %{c_acc}: {slice_ty}, %{c_out}: {t_ty}):\n\
+             %{cond_lt} = stablehlo.compare %{c_iter}, %{limit_c}, LT \
+         : ({i64_ty}, {i64_ty}) -> {i1_ty}\n\
+             stablehlo.return %{cond_lt} : {i1_ty}\n\
+         }}, {{\n\
+         ^bb0(%{b_iter}: {i64_ty}, %{b_acc}: {slice_ty}, %{b_out}: {t_ty}):"
+    )?;
+    if reverse {
+        writeln!(
+            ctx.mlir,
+            "      %{pos_i64} = stablehlo.subtract %{last_c}, %{b_iter} : {i64_ty}"
+        )?;
+    }
+    writeln!(
+        ctx.mlir,
+        "      %{pos_i32} = stablehlo.convert %{pos_i64} : ({i64_ty}) -> {i32_ty}\n\
+         %{cur_sl} = \"stablehlo.dynamic_slice\"(%{t_in_ssa}, {idx_args_csv}) \
+         {{slice_sizes = [{}]}} : ({t_ty}, {idx_tys_csv}) -> {slice_ty}\n\
+         %{next_acc} = stablehlo.add %{b_acc}, %{cur_sl} : {slice_ty}\n\
+         %{next_out} = \"stablehlo.dynamic_update_slice\"(%{b_out}, %{write_val}, {idx_args_csv}) \
+         : ({t_ty}, {slice_ty}, {idx_tys_csv}) -> {t_ty}\n\
+         %{next_iter} = stablehlo.add %{b_iter}, %{one_i64} : {i64_ty}\n\
+         stablehlo.return %{next_iter}, %{next_acc}, %{next_out} : {i64_ty}, {slice_ty}, {t_ty}\n\
+         }}) : ({i64_ty}, {slice_ty}, {t_ty}) -> ({i64_ty}, {slice_ty}, {t_ty})",
+        fmt_i64_list(&slice_dims)
+    )?;
+
+    if axis != 0 {
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.transpose %{w_out}, dims = [{}] : ({t_ty}) -> {x_ty}",
+            fmt_i64_list(&inv_perm)
+        )?;
+    }
+    ctx.types.insert(out_orig.to_string(), x_ty);
     Ok(())
 }
 
@@ -3567,6 +4908,132 @@ fn emit_1d_f32_resource(
     }
 }
 
+fn resize_cubic_weight(dist: f64, a: f64) -> f64 {
+    let t = dist.abs();
+    if t <= 1.0 {
+        ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0
+    } else if t < 2.0 {
+        (((a * t - 5.0 * a) * t) + 8.0 * a) * t - 4.0 * a
+    } else {
+        0.0
+    }
+}
+
+fn resize_linear_weight(dist: f64) -> f64 {
+    (1.0 - dist.abs()).max(0.0)
+}
+
+type ResizeFilterTaps = (Vec<Vec<i64>>, Vec<Vec<f32>>);
+
+#[allow(clippy::too_many_arguments)]
+fn build_resize_filter_taps(
+    in_len: i64,
+    out_len: i64,
+    scale: f64,
+    coord_mode: &str,
+    is_cubic: bool,
+    cubic_a: f64,
+    antialias: bool,
+) -> Result<ResizeFilterTaps> {
+    let out_usize = out_len as usize;
+    if antialias && scale < 1.0 {
+        const MAX_RESIZE_ANTIALIAS_TAPS: usize = 64;
+        let support = if is_cubic { 2.0 } else { 1.0 };
+        let scaled_support = support / scale;
+        let estimated_taps = (2.0 * scaled_support).ceil() as usize + 2;
+        if estimated_taps > MAX_RESIZE_ANTIALIAS_TAPS {
+            bail!(
+                "ONNX Resize antialias kernel support ({estimated_taps} taps) exceeds \
+                 MAX_RESIZE_ANTIALIAS_TAPS ({MAX_RESIZE_ANTIALIAS_TAPS}) for scale={scale}"
+            );
+        }
+        let mut per_out: Vec<Vec<(i64, f64)>> = Vec::with_capacity(out_usize);
+        let mut max_taps = 1usize;
+        for o in 0..out_len {
+            let x_orig = resize_transform_coord(o as f64, in_len, out_len, scale, coord_mode)?;
+            let lo = ((x_orig - scaled_support).floor() as i64).max(0);
+            let hi = ((x_orig + scaled_support).ceil() as i64).min(in_len - 1);
+            let mut taps = Vec::new();
+            let mut w_sum = 0.0f64;
+            for p in lo..=hi {
+                let d = (x_orig - p as f64) * scale;
+                let w = if is_cubic {
+                    resize_cubic_weight(d, cubic_a)
+                } else {
+                    resize_linear_weight(d)
+                };
+                if w.abs() > 1e-12 {
+                    taps.push((p, w));
+                    w_sum += w;
+                }
+            }
+            if taps.is_empty() || w_sum.abs() <= 1e-12 {
+                let clamped = (x_orig.round() as i64).clamp(0, in_len - 1);
+                taps.clear();
+                taps.push((clamped, 1.0));
+            } else {
+                for (_, w) in &mut taps {
+                    *w /= w_sum;
+                }
+            }
+            if taps.len() > MAX_RESIZE_ANTIALIAS_TAPS {
+                bail!(
+                    "ONNX Resize antialias tap count {} exceeds MAX_RESIZE_ANTIALIAS_TAPS \
+                     ({MAX_RESIZE_ANTIALIAS_TAPS})",
+                    taps.len()
+                );
+            }
+            max_taps = max_taps.max(taps.len());
+            per_out.push(taps);
+        }
+        let mut tap_indices = vec![vec![0i64; out_usize]; max_taps];
+        let mut tap_weights = vec![vec![0.0f32; out_usize]; max_taps];
+        for (o, taps) in per_out.into_iter().enumerate() {
+            for (t, (idx_v, w)) in taps.into_iter().enumerate() {
+                tap_indices[t][o] = idx_v;
+                tap_weights[t][o] = w as f32;
+            }
+        }
+        return Ok((tap_indices, tap_weights));
+    }
+
+    if is_cubic {
+        let mut tap_indices: Vec<Vec<i64>> =
+            (0..4).map(|_| Vec::with_capacity(out_usize)).collect();
+        let mut tap_weights: Vec<Vec<f32>> =
+            (0..4).map(|_| Vec::with_capacity(out_usize)).collect();
+        for o in 0..out_len {
+            let x_orig = resize_transform_coord(o as f64, in_len, out_len, scale, coord_mode)?;
+            let base = x_orig.floor() as i64;
+            for (t, offset) in [-1i64, 0, 1, 2].into_iter().enumerate() {
+                let raw = base + offset;
+                let idx_v = raw.clamp(0, in_len - 1);
+                let w = resize_cubic_weight(x_orig - raw as f64, cubic_a);
+                tap_indices[t].push(idx_v);
+                tap_weights[t].push(w as f32);
+            }
+        }
+        return Ok((tap_indices, tap_weights));
+    }
+
+    let mut idx_lo = Vec::with_capacity(out_usize);
+    let mut idx_hi = Vec::with_capacity(out_usize);
+    let mut w_lo = Vec::with_capacity(out_usize);
+    let mut w_hi = Vec::with_capacity(out_usize);
+    for o in 0..out_len {
+        let x_orig = resize_transform_coord(o as f64, in_len, out_len, scale, coord_mode)?;
+        let clamped = x_orig.clamp(0.0, (in_len - 1) as f64);
+        let lo = clamped.floor() as i64;
+        let hi = (lo + 1).min(in_len - 1);
+        let alpha = (clamped - lo as f64) as f32;
+        idx_lo.push(lo);
+        idx_hi.push(hi);
+        w_lo.push(1.0 - alpha);
+        w_hi.push(alpha);
+    }
+    Ok((vec![idx_lo, idx_hi], vec![w_lo, w_hi]))
+}
+
 fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
@@ -3577,40 +5044,49 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
 
     let mode_raw = attr_str(node, "mode");
     let mode = mode_raw.as_deref().unwrap_or("nearest");
-    if mode == "cubic" {
-        bail!("ONNX Resize node {idx} does not support cubic interpolation mode");
-    }
-    let is_linear = match mode {
-        "nearest" => false,
-        "linear" => true,
+    let (is_linear, is_cubic) = match mode {
+        "nearest" => (false, false),
+        "linear" => (true, false),
+        "cubic" => (false, true),
         other => bail!("ONNX Resize node {idx} does not support mode=`{other}`"),
     };
-    if is_linear && !x_ty.dtype.is_float() {
+    if (is_linear || is_cubic) && !x_ty.dtype.is_float() {
         bail!(
-            "ONNX Resize node {idx} linear mode requires floating-point dtype, got {}",
+            "ONNX Resize node {idx} {mode} mode requires floating-point dtype, got {}",
             x_ty.dtype
         );
     }
-    if attr_ints(node, "axes").is_some_and(|a| !a.is_empty()) {
-        bail!("ONNX Resize node {idx} does not support `axes` attribute");
-    }
-    if attr_i64(node, "antialias").unwrap_or(0) != 0 {
-        bail!("ONNX Resize node {idx} does not support antialias != 0");
-    }
+    let cubic_a = f64::from(attr_f32(node, "cubic_coeff_a").unwrap_or(-0.75));
+    let antialias = attr_i64(node, "antialias").unwrap_or(0) != 0;
     if attr_i64(node, "exclude_outside").unwrap_or(0) != 0 {
         bail!("ONNX Resize node {idx} does not support exclude_outside != 0");
     }
     if attr_f32(node, "extrapolation_value").is_some_and(|v| !v.is_finite() || v != 0.0) {
         bail!("ONNX Resize node {idx} does not support non-zero extrapolation_value");
     }
-    if let Some(policy) = attr_str(node, "keep_aspect_ratio_policy")
-        && policy != "stretch"
-    {
-        bail!(
-            "ONNX Resize node {idx} does not support keep_aspect_ratio_policy=`{policy}` \
-             (only `stretch` is supported)"
-        );
+    let policy_raw = attr_str(node, "keep_aspect_ratio_policy");
+    let policy = policy_raw.as_deref().unwrap_or("stretch");
+    if !matches!(policy, "stretch" | "not_larger" | "not_smaller") {
+        bail!("ONNX Resize node {idx} does not support keep_aspect_ratio_policy=`{policy}`");
     }
+
+    let active_axes: Vec<usize> = if let Some(raw_axes) = attr_ints(node, "axes")
+        && !raw_axes.is_empty()
+    {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(raw_axes.len());
+        for &a in raw_axes {
+            let ax = checked_axis(a, rank, "Resize", idx)?;
+            if !seen.insert(ax) {
+                bail!("ONNX Resize node {idx} has invalid or duplicate `axes` {raw_axes:?}");
+            }
+            out.push(ax);
+        }
+        out
+    } else {
+        (0..rank).collect()
+    };
+
     let coord_mode_raw = attr_str(node, "coordinate_transformation_mode");
     let coord_mode = coord_mode_raw.as_deref().unwrap_or("half_pixel");
     if !matches!(
@@ -3629,6 +5105,7 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
     let nearest_mode_raw = attr_str(node, "nearest_mode");
     let nearest_mode = nearest_mode_raw.as_deref().unwrap_or("round_prefer_floor");
     if !is_linear
+        && !is_cubic
         && !matches!(
             nearest_mode,
             "round_prefer_floor" | "round_prefer_ceil" | "floor" | "ceil"
@@ -3651,39 +5128,74 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
         (optional_input(node, 2), optional_input(node, 3))
     };
 
-    let (out_dims, scales): (Vec<i64>, Vec<f64>) = if let Some(sz_name) = sizes_opt {
+    let mut out_dims = in_dims.clone();
+    let mut scales = vec![1.0f64; rank];
+    if let Some(sz_name) = sizes_opt {
         let sz = ctx.const_ints.get(sz_name).cloned().ok_or_else(|| {
             anyhow!("ONNX Resize node {idx} requires constant static `sizes` input")
         })?;
-        if sz.len() != rank || sz.iter().any(|&d| d <= 0 || d > MAX_RESIZE_AXIS_LEN) {
-            bail!("ONNX Resize node {idx} has invalid or oversized sizes {sz:?} for rank {rank}");
+        if sz.len() != active_axes.len() || sz.iter().any(|&d| d <= 0 || d > MAX_RESIZE_AXIS_LEN) {
+            bail!(
+                "ONNX Resize node {idx} has invalid or oversized sizes {sz:?} for axes \
+                 {active_axes:?}"
+            );
         }
-        let sc: Vec<f64> = (0..rank)
-            .map(|d| (sz[d] as f64) / (in_dims[d] as f64))
-            .collect();
-        (sz, sc)
+        match policy {
+            "stretch" => {
+                for (k, &ax) in active_axes.iter().enumerate() {
+                    out_dims[ax] = sz[k];
+                    scales[ax] = (sz[k] as f64) / (in_dims[ax] as f64);
+                }
+            }
+            "not_larger" | "not_smaller" => {
+                let mut chosen = if policy == "not_larger" {
+                    f64::INFINITY
+                } else {
+                    0.0
+                };
+                for (k, &ax) in active_axes.iter().enumerate() {
+                    let s = (sz[k] as f64) / (in_dims[ax] as f64);
+                    chosen = if policy == "not_larger" {
+                        chosen.min(s)
+                    } else {
+                        chosen.max(s)
+                    };
+                }
+                for &ax in &active_axes {
+                    let dim = ((in_dims[ax] as f64) * chosen).round();
+                    if !dim.is_finite() || dim < 1.0 || dim > (MAX_RESIZE_AXIS_LEN as f64) {
+                        bail!(
+                            "ONNX Resize node {idx} aspect-preserved dim {dim} on axis {ax} out \
+                             of supported range [1, {MAX_RESIZE_AXIS_LEN}]"
+                        );
+                    }
+                    out_dims[ax] = dim as i64;
+                    scales[ax] = chosen;
+                }
+            }
+            _ => unreachable!(),
+        }
     } else if let Some(sc_name) = scales_opt {
         let sc = ctx.const_floats.get(sc_name).cloned().ok_or_else(|| {
             anyhow!("ONNX Resize node {idx} requires constant static `scales` input")
         })?;
-        if sc.len() != rank || sc.iter().any(|&s| !s.is_finite() || s <= 0.0) {
-            bail!("ONNX Resize node {idx} has invalid scales {sc:?} for rank {rank}");
+        if sc.len() != active_axes.len() || sc.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+            bail!("ONNX Resize node {idx} has invalid scales {sc:?} for axes {active_axes:?}");
         }
-        let mut od = Vec::with_capacity(rank);
-        for d in 0..rank {
-            let scaled = ((in_dims[d] as f64) * sc[d]).floor();
+        for (k, &ax) in active_axes.iter().enumerate() {
+            let scaled = ((in_dims[ax] as f64) * sc[k]).floor();
             if !scaled.is_finite() || scaled < 1.0 || scaled > (MAX_RESIZE_AXIS_LEN as f64) {
                 bail!(
-                    "ONNX Resize node {idx} scaled dim {scaled} on axis {d} out of supported \
+                    "ONNX Resize node {idx} scaled dim {scaled} on axis {ax} out of supported \
                      range [1, {MAX_RESIZE_AXIS_LEN}]"
                 );
             }
-            od.push(scaled as i64);
+            out_dims[ax] = scaled as i64;
+            scales[ax] = sc[k];
         }
-        (od, sc)
     } else {
         bail!("ONNX Resize node {idx} requires either `scales` or `sizes` input");
-    };
+    }
     let total_out_elems = out_dims
         .iter()
         .try_fold(1i64, |acc, &d| acc.checked_mul(d))
@@ -3761,7 +5273,7 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
         let idx_ty = TensorType::new(vec![Dim::Static(out_len)], DType::I64);
         let w1d_ty = TensorType::new(vec![Dim::Static(out_len)], dtype.clone());
 
-        let t_out_ssa = if !is_linear {
+        let t_out_ssa = if !is_linear && !is_cubic {
             let mut indices = Vec::with_capacity(out_len as usize);
             for o in 0..out_len {
                 let x_orig = resize_transform_coord(o as f64, in_len, out_len, scale, coord_mode)?;
@@ -3781,62 +5293,48 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
             )?;
             g_ssa
         } else {
-            let mut idx_lo = Vec::with_capacity(out_len as usize);
-            let mut idx_hi = Vec::with_capacity(out_len as usize);
-            let mut w_lo = Vec::with_capacity(out_len as usize);
-            let mut w_hi = Vec::with_capacity(out_len as usize);
-            for o in 0..out_len {
-                let x_orig = resize_transform_coord(o as f64, in_len, out_len, scale, coord_mode)?;
-                let clamped = x_orig.clamp(0.0, (in_len - 1) as f64);
-                let lo = clamped.floor() as i64;
-                let hi = (lo + 1).min(in_len - 1);
-                let alpha = (clamped - lo as f64) as f32;
-                idx_lo.push(lo);
-                idx_hi.push(hi);
-                w_lo.push(1.0 - alpha);
-                w_hi.push(alpha);
+            let (tap_indices, tap_weights) = build_resize_filter_taps(
+                in_len, out_len, scale, coord_mode, is_cubic, cubic_a, antialias,
+            )?;
+            let n_taps = tap_indices.len();
+            let mut acc_ssa: Option<String> = None;
+            for (t, (idxs, ws)) in tap_indices.into_iter().zip(tap_weights).enumerate() {
+                let idx_ssa = emit_1d_i64_resource(ctx, &format!("rsz_t{t}_idx"), &idxs)?;
+                let w_ssa = emit_1d_f32_resource(ctx, &format!("rsz_t{t}_w"), ws, &dtype)?;
+                let g_ssa = ctx.fresh_tmp(&format!("rsz_t{t}_v"));
+                writeln!(
+                    ctx.mlir,
+                    "    %{g_ssa} = \"stablehlo.gather\"(%{t_in_ssa}, %{idx_ssa}) \
+                     {{slice_sizes = [{}]}} : ({t_in_ty}, {idx_ty}) -> {t_out_ty}",
+                    fmt_i64_list(&slice_sizes),
+                )?;
+                let w_bc = ctx.emit_broadcast_channel(&w_ssa, &w1d_ty, &t_out_shape, 0)?;
+                let is_final_op = t + 1 == n_taps && is_last && ax == 0;
+                let prod_ssa = if acc_ssa.is_none() && is_final_op {
+                    out_ssa.clone()
+                } else {
+                    ctx.fresh_tmp(&format!("rsz_t{t}_m"))
+                };
+                writeln!(
+                    ctx.mlir,
+                    "    %{prod_ssa} = stablehlo.multiply %{g_ssa}, %{w_bc} : {t_out_ty}"
+                )?;
+                acc_ssa = Some(if let Some(prev) = acc_ssa {
+                    let sum_ssa = if is_final_op {
+                        out_ssa.clone()
+                    } else {
+                        ctx.fresh_tmp(&format!("rsz_t{t}_s"))
+                    };
+                    writeln!(
+                        ctx.mlir,
+                        "    %{sum_ssa} = stablehlo.add %{prev}, %{prod_ssa} : {t_out_ty}"
+                    )?;
+                    sum_ssa
+                } else {
+                    prod_ssa
+                });
             }
-            let lo_idx_ssa = emit_1d_i64_resource(ctx, "rsz_lo_idx", &idx_lo)?;
-            let hi_idx_ssa = emit_1d_i64_resource(ctx, "rsz_hi_idx", &idx_hi)?;
-            let w_lo_ssa = emit_1d_f32_resource(ctx, "rsz_wlo", w_lo, &dtype)?;
-            let w_hi_ssa = emit_1d_f32_resource(ctx, "rsz_whi", w_hi, &dtype)?;
-
-            let v_lo = ctx.fresh_tmp("rsz_vlo");
-            let v_hi = ctx.fresh_tmp("rsz_vhi");
-            writeln!(
-                ctx.mlir,
-                "    %{v_lo} = \"stablehlo.gather\"(%{t_in_ssa}, %{lo_idx_ssa}) \
-                 {{slice_sizes = [{}]}} : ({t_in_ty}, {idx_ty}) -> {t_out_ty}",
-                fmt_i64_list(&slice_sizes),
-            )?;
-            writeln!(
-                ctx.mlir,
-                "    %{v_hi} = \"stablehlo.gather\"(%{t_in_ssa}, %{hi_idx_ssa}) \
-                 {{slice_sizes = [{}]}} : ({t_in_ty}, {idx_ty}) -> {t_out_ty}",
-                fmt_i64_list(&slice_sizes),
-            )?;
-            let w_lo_bc = ctx.emit_broadcast_channel(&w_lo_ssa, &w1d_ty, &t_out_shape, 0)?;
-            let w_hi_bc = ctx.emit_broadcast_channel(&w_hi_ssa, &w1d_ty, &t_out_shape, 0)?;
-            let m_lo = ctx.fresh_tmp("rsz_mlo");
-            let m_hi = ctx.fresh_tmp("rsz_mhi");
-            let sum_ssa = if is_last && ax == 0 {
-                out_ssa.clone()
-            } else {
-                ctx.fresh_tmp("rsz_lin")
-            };
-            writeln!(
-                ctx.mlir,
-                "    %{m_lo} = stablehlo.multiply %{v_lo}, %{w_lo_bc} : {t_out_ty}"
-            )?;
-            writeln!(
-                ctx.mlir,
-                "    %{m_hi} = stablehlo.multiply %{v_hi}, %{w_hi_bc} : {t_out_ty}"
-            )?;
-            writeln!(
-                ctx.mlir,
-                "    %{sum_ssa} = stablehlo.add %{m_lo}, %{m_hi} : {t_out_ty}"
-            )?;
-            sum_ssa
+            acc_ssa.ok_or_else(|| anyhow!("ONNX Resize node {idx} produced zero filter taps"))?
         };
 
         cur_dims[ax] = out_len;
@@ -3874,7 +5372,10 @@ fn lower_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result
     let in0_ssa = ctx.ssa_of(in0)?;
     let in0_ty = ctx.type_of(in0)?;
     let rank = in0_ty.shape.len();
-    let axis = norm_axis(attr_i64(node, "axis").unwrap_or(-1), rank);
+    if rank == 0 {
+        bail!("ONNX Softmax node {idx} requires rank >= 1");
+    }
+    let axis = checked_axis(attr_i64(node, "axis").unwrap_or(-1), rank, "Softmax", idx)?;
 
     let reduced_shape: Vec<Dim> = in0_ty
         .shape
@@ -3932,6 +5433,89 @@ fn lower_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result
     writeln!(
         ctx.mlir,
         "    %{out_ssa} = stablehlo.divide %{ex}, %{bc} : {in0_ty}"
+    )?;
+    ctx.types.insert(out_orig.to_string(), in0_ty);
+    Ok(())
+}
+
+fn lower_log_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let out_orig = first_output(node, idx)?;
+    let out_ssa = ctx.bind_ssa(out_orig);
+    let in0 = input_at(node, 0, "input")?;
+    let in0_ssa = ctx.ssa_of(in0)?;
+    let in0_ty = ctx.type_of(in0)?;
+    let rank = in0_ty.shape.len();
+    if rank == 0 {
+        bail!("ONNX LogSoftmax node {idx} requires rank >= 1");
+    }
+    let axis = checked_axis(
+        attr_i64(node, "axis").unwrap_or(-1),
+        rank,
+        "LogSoftmax",
+        idx,
+    )?;
+
+    let reduced_shape: Vec<Dim> = in0_ty
+        .shape
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != axis)
+        .map(|(_, d)| d.clone())
+        .collect();
+    let reduced_ty = TensorType::new(reduced_shape, in0_ty.dtype.clone());
+    let scalar_ty = TensorType::new(Vec::new(), in0_ty.dtype.clone());
+    let bc_dims: String = (0..rank)
+        .filter(|&i| i != axis)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let neg_inf = ctx.emit_scalar_const(-3.402823e38_f64, &in0_ty.dtype, &[])?;
+    let z = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &[])?;
+    let max_v = ctx.fresh_tmp("lsm_max");
+    let max_bc = ctx.fresh_tmp("lsm_max_bc");
+    let shifted = ctx.fresh_tmp("lsm_shifted");
+    let ex = ctx.fresh_tmp("lsm_ex");
+    let sum = ctx.fresh_tmp("lsm_sum");
+    let log_sum = ctx.fresh_tmp("lsm_log");
+    let bc = ctx.fresh_tmp("lsm_bc");
+    writeln!(
+        ctx.mlir,
+        "    %{max_v} = stablehlo.reduce %{in0_ssa}, %{neg_inf} \
+         {{dimensions = [{axis}], reducer = \"stablehlo.maximum\"}} \
+         : ({in0_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{max_bc} = stablehlo.broadcast_in_dim %{max_v}, dims = [{bc_dims}] \
+         : ({reduced_ty}) -> {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{shifted} = stablehlo.subtract %{in0_ssa}, %{max_bc} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{ex} = stablehlo.exponential %{shifted} : {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{sum} = stablehlo.reduce %{ex}, %{z} \
+         {{dimensions = [{axis}], reducer = \"stablehlo.add\"}} \
+         : ({in0_ty}, {scalar_ty}) -> {reduced_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{log_sum} = stablehlo.log %{sum} : {reduced_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{bc} = stablehlo.broadcast_in_dim %{log_sum}, dims = [{bc_dims}] \
+         : ({reduced_ty}) -> {in0_ty}"
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{out_ssa} = stablehlo.subtract %{shifted}, %{bc} : {in0_ty}"
     )?;
     ctx.types.insert(out_orig.to_string(), in0_ty);
     Ok(())
@@ -4242,59 +5826,1617 @@ fn lower_topk(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum EinsumLabel {
+    Ellipsis(usize),
+    Named(u8),
+}
+
+impl std::fmt::Display for EinsumLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ellipsis(k) => write!(f, "...[{k}]"),
+            Self::Named(b) => write!(f, "{}", *b as char),
+        }
+    }
+}
+
+impl EinsumLabel {
+    fn is_ellipsis(self) -> bool {
+        matches!(self, Self::Ellipsis(_))
+    }
+}
+
+fn expand_einsum_subscript(
+    sub: &str,
+    rank: Option<usize>,
+    ellipsis_len: usize,
+    idx: usize,
+) -> Result<(Vec<EinsumLabel>, usize)> {
+    if let Some(pos) = sub.find("...") {
+        let before = &sub[..pos];
+        let after = &sub[pos + 3..];
+        if after.contains("...") {
+            bail!("ONNX Einsum node {idx} subscript `{sub}` contains multiple ellipses");
+        }
+        let explicit = before.len() + after.len();
+        let e_len = if let Some(r) = rank {
+            if r < explicit {
+                bail!("ONNX Einsum node {idx} subscript `{sub}` exceeds input rank {r}");
+            }
+            r - explicit
+        } else {
+            ellipsis_len
+        };
+        let mut out = Vec::with_capacity(explicit + e_len);
+        for b in before.bytes() {
+            if !b.is_ascii_alphabetic() {
+                bail!(
+                    "ONNX Einsum node {idx} invalid subscript character `{}`",
+                    b as char
+                );
+            }
+            out.push(EinsumLabel::Named(b));
+        }
+        for k in 0..e_len {
+            out.push(EinsumLabel::Ellipsis(k));
+        }
+        for b in after.bytes() {
+            if !b.is_ascii_alphabetic() {
+                bail!(
+                    "ONNX Einsum node {idx} invalid subscript character `{}`",
+                    b as char
+                );
+            }
+            out.push(EinsumLabel::Named(b));
+        }
+        Ok((out, e_len))
+    } else {
+        if let Some(r) = rank
+            && sub.len() != r
+        {
+            bail!(
+                "ONNX Einsum node {idx} subscript `{sub}` length {} does not match rank {r}",
+                sub.len()
+            );
+        }
+        let mut out = Vec::with_capacity(sub.len());
+        for b in sub.bytes() {
+            if !b.is_ascii_alphabetic() {
+                bail!(
+                    "ONNX Einsum node {idx} invalid subscript character `{}`",
+                    b as char
+                );
+            }
+            out.push(EinsumLabel::Named(b));
+        }
+        Ok((out, 0))
+    }
+}
+
+fn einsum_reduce_unused(
+    ctx: &mut LowerCtx,
+    ssa: String,
+    ty: TensorType,
+    labels: Vec<EinsumLabel>,
+    keep: &HashSet<EinsumLabel>,
+) -> Result<(String, TensorType, Vec<EinsumLabel>)> {
+    let mut reduce_axes = Vec::new();
+    let mut new_shape = Vec::new();
+    let mut new_labels = Vec::new();
+    for (i, &lbl) in labels.iter().enumerate() {
+        if keep.contains(&lbl) {
+            new_shape.push(ty.shape[i].clone());
+            new_labels.push(lbl);
+        } else {
+            reduce_axes.push(i as i64);
+        }
+    }
+    if reduce_axes.is_empty() {
+        return Ok((ssa, ty, labels));
+    }
+    let out_ty = TensorType::new(new_shape, ty.dtype.clone());
+    let scalar_ty = TensorType::new(Vec::new(), ty.dtype.clone());
+    let zero = ctx.emit_scalar_const(0.0, &ty.dtype, &[])?;
+    let red = ctx.fresh_tmp("ein_red");
+    writeln!(
+        ctx.mlir,
+        "    %{red} = stablehlo.reduce %{ssa}, %{zero} \
+         {{dimensions = [{}], reducer = \"stablehlo.add\"}} : ({ty}, {scalar_ty}) -> {out_ty}",
+        fmt_i64_list(&reduce_axes)
+    )?;
+    Ok((red, out_ty, new_labels))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn einsum_contract_pair(
+    ctx: &mut LowerCtx,
+    lhs_ssa: String,
+    lhs_ty: TensorType,
+    lhs_labels: Vec<EinsumLabel>,
+    rhs_ssa: String,
+    rhs_ty: TensorType,
+    rhs_labels: Vec<EinsumLabel>,
+    out_labels: &[EinsumLabel],
+    final_ssa: Option<&str>,
+    idx: usize,
+) -> Result<(String, TensorType)> {
+    if lhs_ty.dtype != rhs_ty.dtype {
+        bail!(
+            "ONNX Einsum node {idx} operand dtype mismatch: {} vs {}",
+            lhs_ty.dtype,
+            rhs_ty.dtype
+        );
+    }
+    let out_set: HashSet<EinsumLabel> = out_labels.iter().copied().collect();
+    let rhs_set: HashSet<EinsumLabel> = rhs_labels.iter().copied().collect();
+    let lhs_set: HashSet<EinsumLabel> = lhs_labels.iter().copied().collect();
+
+    let lhs_keep: HashSet<EinsumLabel> = out_set.union(&rhs_set).copied().collect();
+    let rhs_keep: HashSet<EinsumLabel> = out_set.union(&lhs_set).copied().collect();
+    let (lhs_ssa, lhs_ty, lhs_labels) =
+        einsum_reduce_unused(ctx, lhs_ssa, lhs_ty, lhs_labels, &lhs_keep)?;
+    let (rhs_ssa, rhs_ty, rhs_labels) =
+        einsum_reduce_unused(ctx, rhs_ssa, rhs_ty, rhs_labels, &rhs_keep)?;
+
+    let lhs_pos: HashMap<EinsumLabel, usize> = lhs_labels
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, i))
+        .collect();
+    let rhs_pos: HashMap<EinsumLabel, usize> = rhs_labels
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, i))
+        .collect();
+
+    let mut lhs_batch = Vec::new();
+    let mut rhs_batch = Vec::new();
+    let mut lhs_contract = Vec::new();
+    let mut rhs_contract = Vec::new();
+    let mut dot_labels = Vec::new();
+    let mut dot_shape = Vec::new();
+
+    for &l in &lhs_labels {
+        if let Some(&rp) = rhs_pos.get(&l) {
+            let lp = lhs_pos[&l];
+            if let (Dim::Static(a), Dim::Static(b)) = (&lhs_ty.shape[lp], &rhs_ty.shape[rp])
+                && a != b
+            {
+                bail!("ONNX Einsum node {idx} mismatched dim for label `{l}`: {a} vs {b}");
+            }
+            if out_set.contains(&l) {
+                lhs_batch.push(lp as i64);
+                rhs_batch.push(rp as i64);
+                dot_labels.push(l);
+                dot_shape.push(lhs_ty.shape[lp].clone());
+            } else {
+                lhs_contract.push(lp as i64);
+                rhs_contract.push(rp as i64);
+            }
+        }
+    }
+    for (i, &l) in lhs_labels.iter().enumerate() {
+        if !rhs_pos.contains_key(&l) {
+            dot_labels.push(l);
+            dot_shape.push(lhs_ty.shape[i].clone());
+        }
+    }
+    for (i, &l) in rhs_labels.iter().enumerate() {
+        if !lhs_pos.contains_key(&l) {
+            dot_labels.push(l);
+            dot_shape.push(rhs_ty.shape[i].clone());
+        }
+    }
+
+    let dot_ty = TensorType::new(dot_shape, lhs_ty.dtype.clone());
+    let needs_transpose = dot_labels.as_slice() != out_labels;
+    let dot_ssa = if !needs_transpose && let Some(target) = final_ssa {
+        target.to_string()
+    } else {
+        ctx.fresh_tmp("ein_dot")
+    };
+    let batch_clause = if lhs_batch.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "batching_dims = [{}] x [{}], ",
+            fmt_i64_list(&lhs_batch),
+            fmt_i64_list(&rhs_batch)
+        )
+    };
+    writeln!(
+        ctx.mlir,
+        "    %{dot_ssa} = stablehlo.dot_general %{lhs_ssa}, %{rhs_ssa}, \
+         {batch_clause}contracting_dims = [{}] x [{}] : ({lhs_ty}, {rhs_ty}) -> {dot_ty}",
+        fmt_i64_list(&lhs_contract),
+        fmt_i64_list(&rhs_contract)
+    )?;
+
+    if !needs_transpose {
+        return Ok((dot_ssa, dot_ty));
+    }
+    let dot_pos: HashMap<EinsumLabel, usize> = dot_labels
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, i))
+        .collect();
+    let mut perm = Vec::with_capacity(out_labels.len());
+    let mut out_shape = Vec::with_capacity(out_labels.len());
+    for &l in out_labels {
+        let p = *dot_pos
+            .get(&l)
+            .ok_or_else(|| anyhow!("ONNX Einsum node {idx} output label missing"))?;
+        perm.push(p as i64);
+        out_shape.push(dot_ty.shape[p].clone());
+    }
+    let out_ty = TensorType::new(out_shape, dot_ty.dtype.clone());
+    let tr_ssa = match final_ssa {
+        Some(target) => target.to_string(),
+        None => ctx.fresh_tmp("ein_tr"),
+    };
+    writeln!(
+        ctx.mlir,
+        "    %{tr_ssa} = stablehlo.transpose %{dot_ssa}, dims = [{}] : ({dot_ty}) -> {out_ty}",
+        fmt_i64_list(&perm)
+    )?;
+    Ok((tr_ssa, out_ty))
+}
+
 fn lower_einsum(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
-    let in0 = input_at(node, 0, "Inputs[0]")?;
-    let in0_ssa = ctx.ssa_of(in0)?;
-    let in0_ty = ctx.type_of(in0)?;
+    if node.input.is_empty() {
+        bail!("ONNX Einsum node {idx} requires at least one input");
+    }
     let eq = attr_str(node, "equation")
         .unwrap_or_else(|| "ij,jk->ik".to_string())
         .replace(' ', "");
-    if let Some(in1) = optional_input(node, 1) {
-        let in1_ssa = ctx.ssa_of(in1)?;
-        let in1_ty = ctx.type_of(in1)?;
-        let (lhs_c, rhs_c) = match eq.as_str() {
-            "ij,jk->ik" => (1, 0),
-            "ik,jk->ij" => (1, 1),
-            other => bail!("ONNX Einsum node {idx} unsupported equation `{other}`"),
+    let (lhs_str, rhs_opt) = match eq.split_once("->") {
+        Some((l, r)) => (l, Some(r)),
+        None => (eq.as_str(), None),
+    };
+    let raw_in_subs: Vec<&str> = lhs_str.split(',').collect();
+    if raw_in_subs.len() != node.input.len() {
+        bail!(
+            "ONNX Einsum node {idx} equation `{eq}` expects {} inputs, got {}",
+            raw_in_subs.len(),
+            node.input.len()
+        );
+    }
+
+    let mut inputs: Vec<(String, TensorType, Vec<EinsumLabel>, usize)> =
+        Vec::with_capacity(node.input.len());
+    let mut ellipsis_len = 0usize;
+    for (i, inp_name) in node.input.iter().enumerate() {
+        let ssa = ctx.ssa_of(inp_name)?;
+        let ty = ctx.type_of(inp_name)?;
+        let (labels, e_len) =
+            expand_einsum_subscript(raw_in_subs[i], Some(ty.shape.len()), 0, idx)?;
+        let mut uniq = HashSet::new();
+        for &l in &labels {
+            if !uniq.insert(l) {
+                bail!(
+                    "ONNX Einsum node {idx} repeated label `{l}` within input {i} is not supported"
+                );
+            }
+        }
+        ellipsis_len = ellipsis_len.max(e_len);
+        inputs.push((ssa, ty, labels, e_len));
+    }
+
+    // Right-align mismatched ellipsis ranks per ONNX/NumPy broadcasting semantics.
+    for (_, _, labels, e_len) in &mut inputs {
+        if *e_len > 0 && *e_len < ellipsis_len {
+            let offset = ellipsis_len - *e_len;
+            for l in labels.iter_mut() {
+                if let EinsumLabel::Ellipsis(k) = l {
+                    *l = EinsumLabel::Ellipsis(*k + offset);
+                }
+            }
+        }
+    }
+
+    let out_labels: Vec<EinsumLabel> = if let Some(rhs_str) = rhs_opt {
+        let (out_l, _) = expand_einsum_subscript(rhs_str, None, ellipsis_len, idx)?;
+        let mut seen = HashSet::new();
+        for &l in &out_l {
+            if !seen.insert(l) {
+                bail!("ONNX Einsum node {idx} equation `{eq}` repeats output label `{l}`");
+            }
+        }
+        out_l
+    } else {
+        let mut counts: HashMap<EinsumLabel, usize> = HashMap::new();
+        for (_, _, lbls, _) in &inputs {
+            for &l in lbls {
+                *counts.entry(l).or_insert(0) += 1;
+            }
+        }
+        let mut implicit: Vec<EinsumLabel> = counts
+            .into_iter()
+            .filter_map(|(l, c)| (c == 1 || l.is_ellipsis()).then_some(l))
+            .collect();
+        implicit.sort_unstable();
+        implicit
+    };
+
+    let all_in_labels: HashSet<EinsumLabel> = inputs
+        .iter()
+        .flat_map(|(_, _, l, _)| l.iter().copied())
+        .collect();
+    for &l in &out_labels {
+        if !all_in_labels.contains(&l) {
+            bail!("ONNX Einsum node {idx} equation `{eq}` output label `{l}` not in inputs");
+        }
+    }
+
+    if inputs.len() == 1 {
+        let (in_ssa, in_ty, in_labels, _) = inputs.remove(0);
+        let out_set: HashSet<EinsumLabel> = out_labels.iter().copied().collect();
+        let (cur_ssa, cur_ty, cur_labels) =
+            einsum_reduce_unused(ctx, in_ssa, in_ty, in_labels, &out_set)?;
+        if cur_labels == out_labels {
+            writeln!(
+                ctx.mlir,
+                "    %{out_ssa} = stablehlo.reshape %{cur_ssa} : ({cur_ty}) -> {cur_ty}"
+            )?;
+            ctx.types.insert(out_orig.to_string(), cur_ty);
+        } else {
+            let pos: HashMap<EinsumLabel, usize> = cur_labels
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (l, i))
+                .collect();
+            let mut perm = Vec::with_capacity(out_labels.len());
+            let mut out_shape = Vec::with_capacity(out_labels.len());
+            for &l in &out_labels {
+                let p = pos[&l];
+                perm.push(p as i64);
+                out_shape.push(cur_ty.shape[p].clone());
+            }
+            let out_ty = TensorType::new(out_shape, cur_ty.dtype.clone());
+            writeln!(
+                ctx.mlir,
+                "    %{out_ssa} = stablehlo.transpose %{cur_ssa}, dims = [{}] \
+                 : ({cur_ty}) -> {out_ty}",
+                fmt_i64_list(&perm)
+            )?;
+            ctx.types.insert(out_orig.to_string(), out_ty);
+        }
+        return Ok(());
+    }
+
+    let mut iter = inputs.into_iter();
+    let (mut acc_ssa, mut acc_ty, mut acc_labels, _) = iter
+        .next()
+        .ok_or_else(|| anyhow!("ONNX Einsum node {idx} missing first operand"))?;
+    let rest: Vec<_> = iter.collect();
+    for (step, (rhs_ssa, rhs_ty, rhs_labels, _)) in rest.iter().enumerate() {
+        let is_last = step + 1 == rest.len();
+        let step_out_labels: Vec<EinsumLabel> = if is_last {
+            out_labels.clone()
+        } else {
+            let mut needed: HashSet<EinsumLabel> = out_labels.iter().copied().collect();
+            for (_, _, rem_l, _) in &rest[step + 1..] {
+                needed.extend(rem_l.iter().copied());
+            }
+            let mut next_l = Vec::new();
+            for &l in acc_labels.iter().chain(rhs_labels.iter()) {
+                if needed.contains(&l) && !next_l.contains(&l) {
+                    next_l.push(l);
+                }
+            }
+            next_l
         };
-        if in0_ty.shape.len() != 2 || in1_ty.shape.len() != 2 {
+        let (next_ssa, next_ty) = einsum_contract_pair(
+            ctx,
+            acc_ssa,
+            acc_ty,
+            acc_labels,
+            rhs_ssa.clone(),
+            rhs_ty.clone(),
+            rhs_labels.clone(),
+            &step_out_labels,
+            is_last.then_some(out_ssa.as_str()),
+            idx,
+        )?;
+        acc_ssa = next_ssa;
+        acc_ty = next_ty;
+        acc_labels = step_out_labels;
+    }
+    ctx.types.insert(out_orig.to_string(), acc_ty);
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecurrentKind {
+    Rnn,
+    Gru,
+    Lstm,
+}
+
+impl RecurrentKind {
+    fn gates(self) -> i64 {
+        match self {
+            Self::Rnn => 1,
+            Self::Gru => 3,
+            Self::Lstm => 4,
+        }
+    }
+}
+
+fn slice_leading_dir(
+    ctx: &mut LowerCtx,
+    src_ssa: &str,
+    src_ty: &TensorType,
+    dir: i64,
+    prefix: &str,
+) -> Result<(String, TensorType)> {
+    let mut slice_ranges = vec![format!("{dir}:{}", dir + 1)];
+    let mut sliced_shape = vec![Dim::Static(1)];
+    let mut out_shape = Vec::with_capacity(src_ty.shape.len().saturating_sub(1));
+    for d in &src_ty.shape[1..] {
+        let Dim::Static(sz) = *d else {
+            bail!("ONNX recurrent weight/state tensor requires static shape, got {src_ty}");
+        };
+        slice_ranges.push(format!("0:{sz}"));
+        sliced_shape.push(Dim::Static(sz));
+        out_shape.push(Dim::Static(sz));
+    }
+    let sliced_ty = TensorType::new(sliced_shape, src_ty.dtype.clone());
+    let out_ty = TensorType::new(out_shape, src_ty.dtype.clone());
+    let sl = ctx.fresh_tmp(&format!("{prefix}_sl"));
+    let rs = ctx.fresh_tmp(prefix);
+    writeln!(
+        ctx.mlir,
+        "    %{sl} = stablehlo.slice %{src_ssa} [{}] : ({src_ty}) -> {sliced_ty}",
+        slice_ranges.join(", ")
+    )?;
+    writeln!(
+        ctx.mlir,
+        "    %{rs} = stablehlo.reshape %{sl} : ({sliced_ty}) -> {out_ty}"
+    )?;
+    Ok((rs, out_ty))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slice_2d_cols(
+    ctx: &mut LowerCtx,
+    src_ssa: &str,
+    rows: i64,
+    total_cols: i64,
+    start: i64,
+    end: i64,
+    dtype: &DType,
+    prefix: &str,
+) -> Result<String> {
+    let src_ty = TensorType::new(
+        vec![Dim::Static(rows), Dim::Static(total_cols)],
+        dtype.clone(),
+    );
+    let dst_ty = TensorType::new(
+        vec![Dim::Static(rows), Dim::Static(end - start)],
+        dtype.clone(),
+    );
+    let tmp = ctx.fresh_tmp(prefix);
+    writeln!(
+        ctx.mlir,
+        "    %{tmp} = stablehlo.slice %{src_ssa} [0:{rows}, {start}:{end}] \
+         : ({src_ty}) -> {dst_ty}"
+    )?;
+    Ok(tmp)
+}
+
+fn lower_recurrent(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    let kind = match node.op_type.as_str() {
+        "RNN" => RecurrentKind::Rnn,
+        "GRU" => RecurrentKind::Gru,
+        "LSTM" => RecurrentKind::Lstm,
+        other => bail!("Unsupported recurrent op `{other}` at node {idx}"),
+    };
+    let gates = kind.gates();
+
+    let x_name = input_at(node, 0, "X")?;
+    let w_name = input_at(node, 1, "W")?;
+    let r_name = input_at(node, 2, "R")?;
+    let b_opt = optional_input(node, 3);
+    let seq_lens_opt = optional_input(node, 4);
+    let init_h_opt = optional_input(node, 5);
+    let init_c_opt = if kind == RecurrentKind::Lstm {
+        optional_input(node, 6)
+    } else {
+        None
+    };
+    let peephole_opt = if kind == RecurrentKind::Lstm {
+        optional_input(node, 7)
+    } else {
+        None
+    };
+
+    let x_ssa_raw = ctx.ssa_of(x_name)?;
+    let x_ty_raw = ctx.type_of(x_name)?;
+    let w_ssa = ctx.ssa_of(w_name)?;
+    let w_ty = ctx.type_of(w_name)?;
+    let r_ssa = ctx.ssa_of(r_name)?;
+    let r_ty = ctx.type_of(r_name)?;
+    let dtype = x_ty_raw.dtype.clone();
+
+    let layout = attr_i64(node, "layout").unwrap_or(0);
+    if layout != 0 && layout != 1 {
+        bail!(
+            "ONNX {} node {idx} unsupported layout={layout}",
+            node.op_type
+        );
+    }
+    let dir_raw = attr_str(node, "direction");
+    let direction = dir_raw.as_deref().unwrap_or("forward");
+    let num_dirs: i64 = match direction {
+        "forward" | "reverse" => 1,
+        "bidirectional" => 2,
+        other => bail!(
+            "ONNX {} node {idx} unsupported direction=`{other}`",
+            node.op_type
+        ),
+    };
+    let linear_before_reset = attr_i64(node, "linear_before_reset").unwrap_or(0) != 0;
+    for unsupported in [
+        "activations",
+        "activation_alpha",
+        "activation_beta",
+        "clip",
+        "input_forget",
+    ] {
+        if let Some(attr) = node.attribute.iter().find(|a| a.name == unsupported) {
+            let is_noop_input_forget = unsupported == "input_forget" && attr.i.unwrap_or(0) == 0;
+            if !is_noop_input_forget {
+                bail!(
+                    "ONNX {} node {idx} does not support attribute `{unsupported}`",
+                    node.op_type
+                );
+            }
+        }
+    }
+
+    let x_dims_raw = static_dims_of(&x_ty_raw.shape).ok_or_else(|| {
+        anyhow!(
+            "ONNX {} node {idx} requires static 3D X shape, got {x_ty_raw}",
+            node.op_type
+        )
+    })?;
+    if x_dims_raw.len() != 3 || x_dims_raw.iter().any(|&d| d <= 0) {
+        bail!(
+            "ONNX {} node {idx} requires positive 3D X shape, got {x_dims_raw:?}",
+            node.op_type
+        );
+    }
+    let (seq_len, batch_size, input_size) = if layout == 0 {
+        (x_dims_raw[0], x_dims_raw[1], x_dims_raw[2])
+    } else {
+        (x_dims_raw[1], x_dims_raw[0], x_dims_raw[2])
+    };
+
+    let r_dims = static_dims_of(&r_ty.shape).ok_or_else(|| {
+        anyhow!(
+            "ONNX {} node {idx} requires static 3D R shape, got {r_ty}",
+            node.op_type
+        )
+    })?;
+    if r_dims.len() != 3 {
+        bail!(
+            "ONNX {} node {idx} requires 3D R tensor, got {r_ty}",
+            node.op_type
+        );
+    }
+    let hidden_size = attr_i64(node, "hidden_size").unwrap_or(r_dims[2]);
+    let gate_dim = gates.checked_mul(hidden_size).ok_or_else(|| {
+        anyhow!(
+            "ONNX {} node {idx} gates*hidden_size overflow for hidden_size={hidden_size}",
+            node.op_type
+        )
+    })?;
+    if hidden_size <= 0 || r_dims != [num_dirs, gate_dim, hidden_size] {
+        bail!(
+            "ONNX {} node {idx} R shape {r_dims:?} incompatible with num_dirs={num_dirs}, \
+             hidden_size={hidden_size}",
+            node.op_type
+        );
+    }
+    let w_dims = static_dims_of(&w_ty.shape).ok_or_else(|| {
+        anyhow!(
+            "ONNX {} node {idx} requires static 3D W shape, got {w_ty}",
+            node.op_type
+        )
+    })?;
+    if w_dims != [num_dirs, gate_dim, input_size] {
+        bail!(
+            "ONNX {} node {idx} W shape {w_dims:?} != [{num_dirs}, {gate_dim}, {input_size}]",
+            node.op_type
+        );
+    }
+    if w_ty.dtype != dtype || r_ty.dtype != dtype {
+        bail!(
+            "ONNX {} node {idx} weight dtype mismatch (X={dtype}, W={}, R={})",
+            node.op_type,
+            w_ty.dtype,
+            r_ty.dtype
+        );
+    }
+
+    let x_tbi_ty = TensorType::new(
+        vec![
+            Dim::Static(seq_len),
+            Dim::Static(batch_size),
+            Dim::Static(input_size),
+        ],
+        dtype.clone(),
+    );
+    let x_tbi_ssa = if layout == 1 {
+        let tmp = ctx.fresh_tmp("rnn_x_tbi");
+        writeln!(
+            ctx.mlir,
+            "    %{tmp} = stablehlo.transpose %{x_ssa_raw}, dims = [1, 0, 2] \
+             : ({x_ty_raw}) -> {x_tbi_ty}"
+        )?;
+        tmp
+    } else {
+        x_ssa_raw
+    };
+
+    let expected_hc_shape = if layout == 0 {
+        [num_dirs, batch_size, hidden_size]
+    } else {
+        [batch_size, num_dirs, hidden_size]
+    };
+    let init_h_dbh = if let Some(h_name) = init_h_opt {
+        let ssa = ctx.ssa_of(h_name)?;
+        let ty = ctx.type_of(h_name)?;
+        if ty.dtype != dtype || static_dims_of(&ty.shape).as_deref() != Some(&expected_hc_shape) {
             bail!(
-                "ONNX Einsum node {idx} equation `{eq}` requires 2D inputs, got {} and {}",
-                in0_ty.shape.len(),
-                in1_ty.shape.len()
+                "ONNX {} node {idx} initial_h shape/dtype {ty} != {expected_hc_shape:?} {dtype}",
+                node.op_type
             );
         }
-        let out_n = if rhs_c == 0 {
-            in1_ty.shape[1].clone()
+        let dbh_ty = TensorType::new(
+            vec![
+                Dim::Static(num_dirs),
+                Dim::Static(batch_size),
+                Dim::Static(hidden_size),
+            ],
+            dtype.clone(),
+        );
+        if layout == 1 {
+            let tmp = ctx.fresh_tmp("rnn_h0_dbh");
+            writeln!(
+                ctx.mlir,
+                "    %{tmp} = stablehlo.transpose %{ssa}, dims = [1, 0, 2] : ({ty}) -> {dbh_ty}"
+            )?;
+            Some((tmp, dbh_ty))
         } else {
-            in1_ty.shape[0].clone()
-        };
-        let out_shape = vec![in0_ty.shape[0].clone(), out_n];
-        let out_ty = TensorType::new(out_shape, in0_ty.dtype.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.dot_general %{in0_ssa}, %{in1_ssa}, \
-             contracting_dims = [{lhs_c}] x [{rhs_c}] : ({in0_ty}, {in1_ty}) -> {out_ty}"
-        )?;
-        ctx.types.insert(out_orig.to_string(), out_ty);
-    } else if eq == "ij->ji" || eq == "ji->ij" {
-        if in0_ty.shape.len() != 2 {
-            bail!("ONNX Einsum node {idx} equation `{eq}` requires a 2D input");
+            Some((ssa, ty))
         }
-        let perm = [1i64, 0i64];
-        let out_shape = vec![in0_ty.shape[1].clone(), in0_ty.shape[0].clone()];
-        let out_ty = TensorType::new(out_shape, in0_ty.dtype.clone());
+    } else {
+        None
+    };
+
+    let init_c_dbh = if let Some(c_name) = init_c_opt {
+        let ssa = ctx.ssa_of(c_name)?;
+        let ty = ctx.type_of(c_name)?;
+        if ty.dtype != dtype || static_dims_of(&ty.shape).as_deref() != Some(&expected_hc_shape) {
+            bail!(
+                "ONNX {} node {idx} initial_c shape/dtype {ty} != {expected_hc_shape:?} {dtype}",
+                node.op_type
+            );
+        }
+        let dbh_ty = TensorType::new(
+            vec![
+                Dim::Static(num_dirs),
+                Dim::Static(batch_size),
+                Dim::Static(hidden_size),
+            ],
+            dtype.clone(),
+        );
+        if layout == 1 {
+            let tmp = ctx.fresh_tmp("rnn_c0_dbh");
+            writeln!(
+                ctx.mlir,
+                "    %{tmp} = stablehlo.transpose %{ssa}, dims = [1, 0, 2] : ({ty}) -> {dbh_ty}"
+            )?;
+            Some((tmp, dbh_ty))
+        } else {
+            Some((ssa, ty))
+        }
+    } else {
+        None
+    };
+
+    let seq_lens_bc = if let Some(sl_name) = seq_lens_opt {
+        let sl_ssa = ctx.ssa_of(sl_name)?;
+        let sl_ty = ctx.type_of(sl_name)?;
+        if static_dims_of(&sl_ty.shape).as_deref() != Some(&[batch_size])
+            || !matches!(sl_ty.dtype, DType::I32 | DType::I64)
+        {
+            bail!(
+                "ONNX {} node {idx} sequence_lens shape/dtype {sl_ty} must be [{batch_size}] \
+                 i32/i64",
+                node.op_type
+            );
+        }
+        let (sl_i64, sl_i64_ty) = ensure_i64_tensor(ctx, &sl_ssa, &sl_ty, "rnn_sl")?;
+        let bh_i64_shape = vec![Dim::Static(batch_size), Dim::Static(hidden_size)];
+        let sl_bh = ctx.emit_broadcast_channel(&sl_i64, &sl_i64_ty, &bh_i64_shape, 0)?;
+        Some(sl_bh)
+    } else {
+        None
+    };
+
+    let y_out_name = node
+        .output
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let yh_out_name = node
+        .output
+        .get(1)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
+    let yc_out_name = if kind == RecurrentKind::Lstm {
+        node.output
+            .get(2)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let want_y = y_out_name.is_some();
+
+    let gh = gate_dim;
+    let bh_shape = vec![Dim::Static(batch_size), Dim::Static(hidden_size)];
+    let bh_ty = TensorType::new(bh_shape.clone(), dtype.clone());
+    let bh_i64_ty = TensorType::new(bh_shape.clone(), DType::I64);
+    let bh_i1_ty = TensorType::new(bh_shape.clone(), DType::I1);
+    let bgh_shape = vec![Dim::Static(batch_size), Dim::Static(gh)];
+    let bgh_ty = TensorType::new(bgh_shape.clone(), dtype.clone());
+    let tbgh_shape = vec![
+        Dim::Static(seq_len),
+        Dim::Static(batch_size),
+        Dim::Static(gh),
+    ];
+    let tbgh_ty = TensorType::new(tbgh_shape.clone(), dtype.clone());
+    let one_bgh_ty = TensorType::new(
+        vec![Dim::Static(1), Dim::Static(batch_size), Dim::Static(gh)],
+        dtype.clone(),
+    );
+    let tbh_shape = vec![
+        Dim::Static(seq_len),
+        Dim::Static(batch_size),
+        Dim::Static(hidden_size),
+    ];
+    let tbh_ty = TensorType::new(tbh_shape.clone(), dtype.clone());
+    let one_bh_ty = TensorType::new(
+        vec![
+            Dim::Static(1),
+            Dim::Static(batch_size),
+            Dim::Static(hidden_size),
+        ],
+        dtype.clone(),
+    );
+    let i64_ty = TensorType::new(Vec::new(), DType::I64);
+    let i32_ty = TensorType::new(Vec::new(), DType::I32);
+    let i1_ty = TensorType::new(Vec::new(), DType::I1);
+
+    let limit_c = ctx.emit_scalar_const(seq_len as f64, &DType::I64, &[])?;
+    let last_c = ctx.emit_scalar_const((seq_len - 1) as f64, &DType::I64, &[])?;
+    let one_i64 = ctx.emit_scalar_const(1.0, &DType::I64, &[])?;
+    let zero_i32 = ctx.emit_scalar_const(0.0, &DType::I32, &[])?;
+    let one_bh = if kind == RecurrentKind::Gru {
+        Some(ctx.emit_scalar_const(1.0, &dtype, &bh_shape)?)
+    } else {
+        None
+    };
+
+    let mut dir_ys = Vec::with_capacity(num_dirs as usize);
+    let mut dir_yhs = Vec::with_capacity(num_dirs as usize);
+    let mut dir_ycs = Vec::with_capacity(num_dirs as usize);
+
+    for d in 0..num_dirs {
+        let is_reverse = direction == "reverse" || (direction == "bidirectional" && d == 1);
+        let (w_d, w_d_ty) = slice_leading_dir(ctx, &w_ssa, &w_ty, d, "rnn_wd")?;
+        let (r_d, r_d_ty) = slice_leading_dir(ctx, &r_ssa, &r_ty, d, "rnn_rd")?;
+
+        let (wb_d_opt, rb_d_opt) = if let Some(b_name) = b_opt {
+            let b_ssa = ctx.ssa_of(b_name)?;
+            let b_ty = ctx.type_of(b_name)?;
+            let expected_b = [num_dirs, 2 * gh];
+            if b_ty.dtype != dtype || static_dims_of(&b_ty.shape).as_deref() != Some(&expected_b) {
+                bail!(
+                    "ONNX {} node {idx} bias B shape/dtype {b_ty} != {expected_b:?} {dtype}",
+                    node.op_type
+                );
+            }
+            let (b_d, b_d_ty) = slice_leading_dir(ctx, &b_ssa, &b_ty, d, "rnn_bd")?;
+            let half_ty = TensorType::new(vec![Dim::Static(gh)], dtype.clone());
+            let wb = ctx.fresh_tmp("rnn_wb");
+            let rb = ctx.fresh_tmp("rnn_rb");
+            writeln!(
+                ctx.mlir,
+                "    %{wb} = stablehlo.slice %{b_d} [0:{gh}] : ({b_d_ty}) -> {half_ty}"
+            )?;
+            writeln!(
+                ctx.mlir,
+                "    %{rb} = stablehlo.slice %{b_d} [{gh}:{}] : ({b_d_ty}) -> {half_ty}",
+                2 * gh
+            )?;
+            (Some((wb, half_ty.clone())), Some((rb, half_ty)))
+        } else {
+            (None, None)
+        };
+
+        let peep_d_opt = if let Some(p_name) = peephole_opt {
+            let p_ssa = ctx.ssa_of(p_name)?;
+            let p_ty = ctx.type_of(p_name)?;
+            let expected_p = [num_dirs, 3 * hidden_size];
+            if p_ty.dtype != dtype || static_dims_of(&p_ty.shape).as_deref() != Some(&expected_p) {
+                bail!(
+                    "ONNX {} node {idx} peephole P shape/dtype {p_ty} != {expected_p:?} {dtype}",
+                    node.op_type
+                );
+            }
+            let (p_d, p_d_ty) = slice_leading_dir(ctx, &p_ssa, &p_ty, d, "lstm_pd")?;
+            let h1_ty = TensorType::new(vec![Dim::Static(hidden_size)], dtype.clone());
+            let pi = ctx.fresh_tmp("lstm_pi");
+            let po = ctx.fresh_tmp("lstm_po");
+            let pf = ctx.fresh_tmp("lstm_pf");
+            writeln!(
+                ctx.mlir,
+                "    %{pi} = stablehlo.slice %{p_d} [0:{hidden_size}] : ({p_d_ty}) -> {h1_ty}"
+            )?;
+            writeln!(
+                ctx.mlir,
+                "    %{po} = stablehlo.slice %{p_d} [{hidden_size}:{}] : ({p_d_ty}) -> {h1_ty}",
+                2 * hidden_size
+            )?;
+            writeln!(
+                ctx.mlir,
+                "    %{pf} = stablehlo.slice %{p_d} [{}:{}] : ({p_d_ty}) -> {h1_ty}",
+                2 * hidden_size,
+                3 * hidden_size
+            )?;
+            let pi_bc = ctx.emit_broadcast(&pi, &h1_ty, &bh_shape)?;
+            let po_bc = ctx.emit_broadcast(&po, &h1_ty, &bh_shape)?;
+            let pf_bc = ctx.emit_broadcast(&pf, &h1_ty, &bh_shape)?;
+            Some((pi_bc, po_bc, pf_bc))
+        } else {
+            None
+        };
+
+        // Precompute X_proj = X @ W_d^T (+ Wb_d) of shape [T, B, gates*H]
+        let x_proj_raw = ctx.fresh_tmp("rnn_xproj");
         writeln!(
             ctx.mlir,
-            "    %{out_ssa} = stablehlo.transpose %{in0_ssa}, dims = [{}] \
-             : ({in0_ty}) -> {out_ty}",
-            fmt_i64_list(&perm)
+            "    %{x_proj_raw} = stablehlo.dot_general %{x_tbi_ssa}, %{w_d}, \
+             contracting_dims = [2] x [1] : ({x_tbi_ty}, {w_d_ty}) -> {tbgh_ty}"
         )?;
-        ctx.types.insert(out_orig.to_string(), out_ty);
-    } else {
-        bail!("ONNX Einsum node {idx} unsupported equation `{eq}`");
+        let x_proj = if let Some((wb_ssa, wb_ty)) = wb_d_opt {
+            let wb_bc = ctx.emit_broadcast(&wb_ssa, &wb_ty, &tbgh_shape)?;
+            let tmp = ctx.fresh_tmp("rnn_xproj_b");
+            writeln!(
+                ctx.mlir,
+                "    %{tmp} = stablehlo.add %{x_proj_raw}, %{wb_bc} : {tbgh_ty}"
+            )?;
+            tmp
+        } else {
+            x_proj_raw
+        };
+
+        // Precompute Rb broadcast to [B, gates*H] (and split for GRU linear_before_reset == 0)
+        let rb_bgh_opt = if let Some((rb_ssa, rb_ty)) = rb_d_opt {
+            Some(ctx.emit_broadcast(&rb_ssa, &rb_ty, &bgh_shape)?)
+        } else {
+            None
+        };
+
+        // For GRU with linear_before_reset == 0, pre-slice R_zr ([2H, H]) and R_h ([H, H]).
+        let gru_r_parts = if kind == RecurrentKind::Gru && !linear_before_reset {
+            let r_zr_ty = TensorType::new(
+                vec![Dim::Static(2 * hidden_size), Dim::Static(hidden_size)],
+                dtype.clone(),
+            );
+            let r_h_ty = TensorType::new(
+                vec![Dim::Static(hidden_size), Dim::Static(hidden_size)],
+                dtype.clone(),
+            );
+            let r_zr = ctx.fresh_tmp("gru_rzr");
+            let r_h = ctx.fresh_tmp("gru_rh");
+            writeln!(
+                ctx.mlir,
+                "    %{r_zr} = stablehlo.slice %{r_d} [0:{}, 0:{hidden_size}] \
+                 : ({r_d_ty}) -> {r_zr_ty}",
+                2 * hidden_size
+            )?;
+            writeln!(
+                ctx.mlir,
+                "    %{r_h} = stablehlo.slice %{r_d} [{}:{}, 0:{hidden_size}] \
+                 : ({r_d_ty}) -> {r_h_ty}",
+                2 * hidden_size,
+                3 * hidden_size
+            )?;
+            Some((r_zr, r_zr_ty, r_h, r_h_ty))
+        } else {
+            None
+        };
+
+        let h0_d = if let Some((ref h_ssa, ref h_ty)) = init_h_dbh {
+            slice_leading_dir(ctx, h_ssa, h_ty, d, "rnn_h0d")?.0
+        } else {
+            ctx.emit_scalar_const(0.0, &dtype, &bh_shape)?
+        };
+        let c0_d = if kind == RecurrentKind::Lstm {
+            if let Some((ref c_ssa, ref c_ty)) = init_c_dbh {
+                Some(slice_leading_dir(ctx, c_ssa, c_ty, d, "lstm_c0d")?.0)
+            } else {
+                Some(ctx.emit_scalar_const(0.0, &dtype, &bh_shape)?)
+            }
+        } else {
+            None
+        };
+
+        let iter_init = ctx.emit_scalar_const(0.0, &DType::I64, &[])?;
+        let mut state_inits = vec![iter_init, h0_d];
+        let mut state_tys = vec![i64_ty.clone(), bh_ty.clone()];
+        if let Some(c0) = c0_d {
+            state_inits.push(c0);
+            state_tys.push(bh_ty.clone());
+        }
+        if want_y {
+            let y_init = ctx.emit_scalar_const(0.0, &dtype, &tbh_shape)?;
+            state_inits.push(y_init);
+            state_tys.push(tbh_ty.clone());
+        }
+
+        let n_st = state_tys.len();
+        let mut c_args = Vec::with_capacity(n_st);
+        let mut b_args = Vec::with_capacity(n_st);
+        let mut w_res = Vec::with_capacity(n_st);
+        for s in 0..n_st {
+            c_args.push(ctx.fresh_tmp(&format!("rnn_c{s}")));
+            b_args.push(ctx.fresh_tmp(&format!("rnn_b{s}")));
+            w_res.push(ctx.fresh_tmp(&format!("rnn_w{s}")));
+        }
+
+        let fmt_bargs = |args: &[String]| -> String {
+            args.iter()
+                .zip(&state_tys)
+                .map(|(a, t)| format!("%{a}: {t}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let state_inits_csv = state_inits
+            .iter()
+            .map(|s| format!("%{s}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let state_tys_csv = state_tys
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let w_res_csv = w_res
+            .iter()
+            .map(|s| format!("%{s}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let cond_lt = ctx.fresh_tmp("rnn_lt");
+        writeln!(
+            ctx.mlir,
+            "    {w_res_csv} = \"stablehlo.while\"({state_inits_csv}) ({{\n\
+             ^bb0({}):\n\
+                 %{cond_lt} = stablehlo.compare %{}, %{limit_c}, LT \
+             : ({i64_ty}, {i64_ty}) -> {i1_ty}\n\
+                 stablehlo.return %{cond_lt} : {i1_ty}\n\
+             }}, {{\n\
+             ^bb0({}):",
+            fmt_bargs(&c_args),
+            c_args[0],
+            fmt_bargs(&b_args)
+        )?;
+
+        let b_iter = b_args[0].clone();
+        let b_h = b_args[1].clone();
+        let t_i64 = if is_reverse {
+            let rp = ctx.fresh_tmp("rnn_rpos");
+            writeln!(
+                ctx.mlir,
+                "      %{rp} = stablehlo.subtract %{last_c}, %{b_iter} : {i64_ty}"
+            )?;
+            rp
+        } else {
+            b_iter.clone()
+        };
+        let t_i32 = ctx.fresh_tmp("rnn_ti32");
+        let x_sl = ctx.fresh_tmp("rnn_xsl");
+        let x_t = ctx.fresh_tmp("rnn_xt");
+        writeln!(
+            ctx.mlir,
+            "      %{t_i32} = stablehlo.convert %{t_i64} : ({i64_ty}) -> {i32_ty}\n\
+             %{x_sl} = \"stablehlo.dynamic_slice\"(%{x_proj}, %{t_i32}, %{zero_i32}, %{zero_i32}) \
+             {{slice_sizes = [1, {batch_size}, {gh}]}} \
+             : ({tbgh_ty}, {i32_ty}, {i32_ty}, {i32_ty}) -> {one_bgh_ty}\n\
+             %{x_t} = stablehlo.reshape %{x_sl} : ({one_bgh_ty}) -> {bgh_ty}"
+        )?;
+
+        let (h_raw, c_raw_opt) = match kind {
+            RecurrentKind::Rnn => {
+                let h_proj = ctx.fresh_tmp("rnn_hproj");
+                writeln!(
+                    ctx.mlir,
+                    "      %{h_proj} = stablehlo.dot_general %{b_h}, %{r_d}, \
+                     contracting_dims = [1] x [1] : ({bh_ty}, {r_d_ty}) -> {bh_ty}"
+                )?;
+                let sum0 = ctx.fresh_tmp("rnn_sum0");
+                writeln!(
+                    ctx.mlir,
+                    "      %{sum0} = stablehlo.add %{x_t}, %{h_proj} : {bh_ty}"
+                )?;
+                let pre = if let Some(ref rb_b) = rb_bgh_opt {
+                    let s = ctx.fresh_tmp("rnn_pre");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{s} = stablehlo.add %{sum0}, %{rb_b} : {bh_ty}"
+                    )?;
+                    s
+                } else {
+                    sum0
+                };
+                let h_act = ctx.fresh_tmp("rnn_h");
+                writeln!(ctx.mlir, "      %{h_act} = stablehlo.tanh %{pre} : {bh_ty}")?;
+                (h_act, None)
+            }
+            RecurrentKind::Gru => {
+                let x_z =
+                    slice_2d_cols(ctx, &x_t, batch_size, gh, 0, hidden_size, &dtype, "gru_xz")?;
+                let x_r = slice_2d_cols(
+                    ctx,
+                    &x_t,
+                    batch_size,
+                    gh,
+                    hidden_size,
+                    2 * hidden_size,
+                    &dtype,
+                    "gru_xr",
+                )?;
+                let x_h = slice_2d_cols(
+                    ctx,
+                    &x_t,
+                    batch_size,
+                    gh,
+                    2 * hidden_size,
+                    3 * hidden_size,
+                    &dtype,
+                    "gru_xh",
+                )?;
+                let (h_z, h_r, h_h_term) = if linear_before_reset {
+                    let h_proj_raw = ctx.fresh_tmp("gru_hproj");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{h_proj_raw} = stablehlo.dot_general %{b_h}, %{r_d}, \
+                         contracting_dims = [1] x [1] : ({bh_ty}, {r_d_ty}) -> {bgh_ty}"
+                    )?;
+                    let h_proj = if let Some(ref rb_b) = rb_bgh_opt {
+                        let tmp = ctx.fresh_tmp("gru_hproj_b");
+                        writeln!(
+                            ctx.mlir,
+                            "      %{tmp} = stablehlo.add %{h_proj_raw}, %{rb_b} : {bgh_ty}"
+                        )?;
+                        tmp
+                    } else {
+                        h_proj_raw
+                    };
+                    let hz = slice_2d_cols(
+                        ctx,
+                        &h_proj,
+                        batch_size,
+                        gh,
+                        0,
+                        hidden_size,
+                        &dtype,
+                        "gru_hz",
+                    )?;
+                    let hr = slice_2d_cols(
+                        ctx,
+                        &h_proj,
+                        batch_size,
+                        gh,
+                        hidden_size,
+                        2 * hidden_size,
+                        &dtype,
+                        "gru_hr",
+                    )?;
+                    let hh = slice_2d_cols(
+                        ctx,
+                        &h_proj,
+                        batch_size,
+                        gh,
+                        2 * hidden_size,
+                        3 * hidden_size,
+                        &dtype,
+                        "gru_hh",
+                    )?;
+                    (hz, hr, Some(hh))
+                } else {
+                    let (ref r_zr, ref r_zr_ty, _, _) = *gru_r_parts
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("GRU missing r_zr"))?;
+                    let b2h_ty = TensorType::new(
+                        vec![Dim::Static(batch_size), Dim::Static(2 * hidden_size)],
+                        dtype.clone(),
+                    );
+                    let h_zr_raw = ctx.fresh_tmp("gru_hzr");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{h_zr_raw} = stablehlo.dot_general %{b_h}, %{r_zr}, \
+                         contracting_dims = [1] x [1] : ({bh_ty}, {r_zr_ty}) -> {b2h_ty}"
+                    )?;
+                    let h_zr = if let Some(ref rb_b) = rb_bgh_opt {
+                        let rb_zr = slice_2d_cols(
+                            ctx,
+                            rb_b,
+                            batch_size,
+                            gh,
+                            0,
+                            2 * hidden_size,
+                            &dtype,
+                            "gru_rbzr",
+                        )?;
+                        let tmp = ctx.fresh_tmp("gru_hzr_b");
+                        writeln!(
+                            ctx.mlir,
+                            "      %{tmp} = stablehlo.add %{h_zr_raw}, %{rb_zr} : {b2h_ty}"
+                        )?;
+                        tmp
+                    } else {
+                        h_zr_raw
+                    };
+                    let hz = slice_2d_cols(
+                        ctx,
+                        &h_zr,
+                        batch_size,
+                        2 * hidden_size,
+                        0,
+                        hidden_size,
+                        &dtype,
+                        "gru_hz",
+                    )?;
+                    let hr = slice_2d_cols(
+                        ctx,
+                        &h_zr,
+                        batch_size,
+                        2 * hidden_size,
+                        hidden_size,
+                        2 * hidden_size,
+                        &dtype,
+                        "gru_hr",
+                    )?;
+                    (hz, hr, None)
+                };
+
+                let z_pre = ctx.fresh_tmp("gru_zpre");
+                let r_pre = ctx.fresh_tmp("gru_rpre");
+                let z_g = ctx.fresh_tmp("gru_z");
+                let r_g = ctx.fresh_tmp("gru_r");
+                writeln!(
+                    ctx.mlir,
+                    "      %{z_pre} = stablehlo.add %{x_z}, %{h_z} : {bh_ty}\n\
+                     %{r_pre} = stablehlo.add %{x_r}, %{h_r} : {bh_ty}\n\
+                     %{z_g} = stablehlo.logistic %{z_pre} : {bh_ty}\n\
+                     %{r_g} = stablehlo.logistic %{r_pre} : {bh_ty}"
+                )?;
+
+                let h_cand_term = if let Some(hh) = h_h_term {
+                    let mul = ctx.fresh_tmp("gru_rhh");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{mul} = stablehlo.multiply %{r_g}, %{hh} : {bh_ty}"
+                    )?;
+                    mul
+                } else {
+                    let (_, _, ref r_h, ref r_h_ty) = *gru_r_parts
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("GRU missing r_h"))?;
+                    let rh_in = ctx.fresh_tmp("gru_rhin");
+                    let rh_proj = ctx.fresh_tmp("gru_rhp");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{rh_in} = stablehlo.multiply %{r_g}, %{b_h} : {bh_ty}\n\
+                         %{rh_proj} = stablehlo.dot_general %{rh_in}, %{r_h}, \
+                         contracting_dims = [1] x [1] : ({bh_ty}, {r_h_ty}) -> {bh_ty}"
+                    )?;
+                    if let Some(ref rb_b) = rb_bgh_opt {
+                        let rb_h = slice_2d_cols(
+                            ctx,
+                            rb_b,
+                            batch_size,
+                            gh,
+                            2 * hidden_size,
+                            3 * hidden_size,
+                            &dtype,
+                            "gru_rbh",
+                        )?;
+                        let tmp = ctx.fresh_tmp("gru_rhp_b");
+                        writeln!(
+                            ctx.mlir,
+                            "      %{tmp} = stablehlo.add %{rh_proj}, %{rb_h} : {bh_ty}"
+                        )?;
+                        tmp
+                    } else {
+                        rh_proj
+                    }
+                };
+
+                let one_c = one_bh
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("GRU missing one const"))?;
+                let h_pre = ctx.fresh_tmp("gru_hpre");
+                let h_tilde = ctx.fresh_tmp("gru_htilde");
+                let one_mz = ctx.fresh_tmp("gru_1mz");
+                let term1 = ctx.fresh_tmp("gru_t1");
+                let term2 = ctx.fresh_tmp("gru_t2");
+                let h_out = ctx.fresh_tmp("gru_h");
+                writeln!(
+                    ctx.mlir,
+                    "      %{h_pre} = stablehlo.add %{x_h}, %{h_cand_term} : {bh_ty}\n\
+                     %{h_tilde} = stablehlo.tanh %{h_pre} : {bh_ty}\n\
+                     %{one_mz} = stablehlo.subtract %{one_c}, %{z_g} : {bh_ty}\n\
+                     %{term1} = stablehlo.multiply %{one_mz}, %{h_tilde} : {bh_ty}\n\
+                     %{term2} = stablehlo.multiply %{z_g}, %{b_h} : {bh_ty}\n\
+                     %{h_out} = stablehlo.add %{term1}, %{term2} : {bh_ty}"
+                )?;
+                (h_out, None)
+            }
+            RecurrentKind::Lstm => {
+                let b_c = b_args[2].clone();
+                let h_proj = ctx.fresh_tmp("lstm_hproj");
+                writeln!(
+                    ctx.mlir,
+                    "      %{h_proj} = stablehlo.dot_general %{b_h}, %{r_d}, \
+                     contracting_dims = [1] x [1] : ({bh_ty}, {r_d_ty}) -> {bgh_ty}"
+                )?;
+                let sum0 = ctx.fresh_tmp("lstm_sum0");
+                writeln!(
+                    ctx.mlir,
+                    "      %{sum0} = stablehlo.add %{x_t}, %{h_proj} : {bgh_ty}"
+                )?;
+                let gates_pre = if let Some(ref rb_b) = rb_bgh_opt {
+                    let s = ctx.fresh_tmp("lstm_gpre");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{s} = stablehlo.add %{sum0}, %{rb_b} : {bgh_ty}"
+                    )?;
+                    s
+                } else {
+                    sum0
+                };
+                // ONNX LSTM gate order: i, o, f, c.
+                let mut i_pre = slice_2d_cols(
+                    ctx,
+                    &gates_pre,
+                    batch_size,
+                    gh,
+                    0,
+                    hidden_size,
+                    &dtype,
+                    "lstm_ip",
+                )?;
+                let mut o_pre = slice_2d_cols(
+                    ctx,
+                    &gates_pre,
+                    batch_size,
+                    gh,
+                    hidden_size,
+                    2 * hidden_size,
+                    &dtype,
+                    "lstm_op",
+                )?;
+                let mut f_pre = slice_2d_cols(
+                    ctx,
+                    &gates_pre,
+                    batch_size,
+                    gh,
+                    2 * hidden_size,
+                    3 * hidden_size,
+                    &dtype,
+                    "lstm_fp",
+                )?;
+                let c_pre = slice_2d_cols(
+                    ctx,
+                    &gates_pre,
+                    batch_size,
+                    gh,
+                    3 * hidden_size,
+                    4 * hidden_size,
+                    &dtype,
+                    "lstm_cp",
+                )?;
+                if let Some((ref pi_bc, _, ref pf_bc)) = peep_d_opt {
+                    let pi_c = ctx.fresh_tmp("lstm_pic");
+                    let i_p2 = ctx.fresh_tmp("lstm_ip2");
+                    let pf_c = ctx.fresh_tmp("lstm_pfc");
+                    let f_p2 = ctx.fresh_tmp("lstm_fp2");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{pi_c} = stablehlo.multiply %{pi_bc}, %{b_c} : {bh_ty}\n\
+                         %{i_p2} = stablehlo.add %{i_pre}, %{pi_c} : {bh_ty}\n\
+                         %{pf_c} = stablehlo.multiply %{pf_bc}, %{b_c} : {bh_ty}\n\
+                         %{f_p2} = stablehlo.add %{f_pre}, %{pf_c} : {bh_ty}"
+                    )?;
+                    i_pre = i_p2;
+                    f_pre = f_p2;
+                }
+                let i_g = ctx.fresh_tmp("lstm_i");
+                let f_g = ctx.fresh_tmp("lstm_f");
+                let c_cand = ctx.fresh_tmp("lstm_cc");
+                let fc = ctx.fresh_tmp("lstm_fc");
+                let ic = ctx.fresh_tmp("lstm_ic");
+                let c_new = ctx.fresh_tmp("lstm_c");
+                writeln!(
+                    ctx.mlir,
+                    "      %{i_g} = stablehlo.logistic %{i_pre} : {bh_ty}\n\
+                     %{f_g} = stablehlo.logistic %{f_pre} : {bh_ty}\n\
+                     %{c_cand} = stablehlo.tanh %{c_pre} : {bh_ty}\n\
+                     %{fc} = stablehlo.multiply %{f_g}, %{b_c} : {bh_ty}\n\
+                     %{ic} = stablehlo.multiply %{i_g}, %{c_cand} : {bh_ty}\n\
+                     %{c_new} = stablehlo.add %{fc}, %{ic} : {bh_ty}"
+                )?;
+                if let Some((_, ref po_bc, _)) = peep_d_opt {
+                    let po_c = ctx.fresh_tmp("lstm_poc");
+                    let o_p2 = ctx.fresh_tmp("lstm_op2");
+                    writeln!(
+                        ctx.mlir,
+                        "      %{po_c} = stablehlo.multiply %{po_bc}, %{c_new} : {bh_ty}\n\
+                         %{o_p2} = stablehlo.add %{o_pre}, %{po_c} : {bh_ty}"
+                    )?;
+                    o_pre = o_p2;
+                }
+                let o_g = ctx.fresh_tmp("lstm_o");
+                let tc = ctx.fresh_tmp("lstm_tc");
+                let h_new = ctx.fresh_tmp("lstm_h");
+                writeln!(
+                    ctx.mlir,
+                    "      %{o_g} = stablehlo.logistic %{o_pre} : {bh_ty}\n\
+                     %{tc} = stablehlo.tanh %{c_new} : {bh_ty}\n\
+                     %{h_new} = stablehlo.multiply %{o_g}, %{tc} : {bh_ty}"
+                )?;
+                (h_new, Some(c_new))
+            }
+        };
+
+        let (h_next, c_next_opt, active_mask_opt) = if let Some(ref sl_bh) = seq_lens_bc {
+            let t_bc = ctx.fresh_tmp("rnn_tbc");
+            let active = ctx.fresh_tmp("rnn_act");
+            let h_sel = ctx.fresh_tmp("rnn_hsel");
+            writeln!(
+                ctx.mlir,
+                "      %{t_bc} = stablehlo.broadcast_in_dim %{t_i64}, dims = [] \
+                 : ({i64_ty}) -> {bh_i64_ty}\n\
+                 %{active} = stablehlo.compare %{t_bc}, %{sl_bh}, LT \
+                 : ({bh_i64_ty}, {bh_i64_ty}) -> {bh_i1_ty}\n\
+                 %{h_sel} = stablehlo.select %{active}, %{h_raw}, %{b_h} \
+                 : ({bh_i1_ty}, {bh_ty}, {bh_ty}) -> {bh_ty}"
+            )?;
+            let c_sel_opt = if let Some(c_raw) = c_raw_opt {
+                let b_c = &b_args[2];
+                let c_sel = ctx.fresh_tmp("lstm_csel");
+                writeln!(
+                    ctx.mlir,
+                    "      %{c_sel} = stablehlo.select %{active}, %{c_raw}, %{b_c} \
+                     : ({bh_i1_ty}, {bh_ty}, {bh_ty}) -> {bh_ty}"
+                )?;
+                Some(c_sel)
+            } else {
+                None
+            };
+            (h_sel, c_sel_opt, Some(active))
+        } else {
+            (h_raw, c_raw_opt, None)
+        };
+
+        let next_iter = ctx.fresh_tmp("rnn_niter");
+        writeln!(
+            ctx.mlir,
+            "      %{next_iter} = stablehlo.add %{b_iter}, %{one_i64} : {i64_ty}"
+        )?;
+
+        let mut ret_vals = vec![format!("%{next_iter}"), format!("%{h_next}")];
+        if let Some(c_next) = c_next_opt {
+            ret_vals.push(format!("%{c_next}"));
+        }
+        if want_y {
+            let y_idx = n_st - 1;
+            let b_y = &b_args[y_idx];
+            // Per ONNX spec, padded timesteps (t >= sequence_lens[b]) output 0.0 in Y.
+            let y_step = if let Some(ref active) = active_mask_opt {
+                let zero_bh = ctx.fresh_tmp("rnn_yzero");
+                let masked = ctx.fresh_tmp("rnn_ymask");
+                writeln!(
+                    ctx.mlir,
+                    "      %{zero_bh} = stablehlo.constant dense<0.0> : {bh_ty}\n\
+                     %{masked} = stablehlo.select %{active}, %{h_next}, %{zero_bh} \
+                     : ({bh_i1_ty}, {bh_ty}, {bh_ty}) -> {bh_ty}"
+                )?;
+                masked
+            } else {
+                h_next.clone()
+            };
+            let h_3d = ctx.fresh_tmp("rnn_h3d");
+            let y_next = ctx.fresh_tmp("rnn_ynext");
+            writeln!(
+                ctx.mlir,
+                "      %{h_3d} = stablehlo.reshape %{y_step} : ({bh_ty}) -> {one_bh_ty}\n\
+                 %{y_next} = \"stablehlo.dynamic_update_slice\"(\
+                 %{b_y}, %{h_3d}, %{t_i32}, %{zero_i32}, %{zero_i32}) \
+                 : ({tbh_ty}, {one_bh_ty}, {i32_ty}, {i32_ty}, {i32_ty}) -> {tbh_ty}"
+            )?;
+            ret_vals.push(format!("%{y_next}"));
+        }
+
+        writeln!(
+            ctx.mlir,
+            "      stablehlo.return {} : {state_tys_csv}\n\
+             }}) : ({state_tys_csv}) -> ({state_tys_csv})",
+            ret_vals.join(", ")
+        )?;
+
+        dir_yhs.push(w_res[1].clone());
+        if kind == RecurrentKind::Lstm {
+            dir_ycs.push(w_res[2].clone());
+        }
+        if want_y {
+            dir_ys.push(w_res[n_st - 1].clone());
+        }
+    }
+
+    // Emit Y: [T, D, B, H] (layout 0) or [B, T, D, H] (layout 1).
+    if let Some(y_orig) = y_out_name {
+        let y_ssa = ctx.bind_ssa(y_orig);
+        let t1bh_ty = TensorType::new(
+            vec![
+                Dim::Static(seq_len),
+                Dim::Static(1),
+                Dim::Static(batch_size),
+                Dim::Static(hidden_size),
+            ],
+            dtype.clone(),
+        );
+        let tdbh_ty = TensorType::new(
+            vec![
+                Dim::Static(seq_len),
+                Dim::Static(num_dirs),
+                Dim::Static(batch_size),
+                Dim::Static(hidden_size),
+            ],
+            dtype.clone(),
+        );
+        let y_tdbh = if num_dirs == 1 {
+            let dst = if layout == 0 {
+                y_ssa.clone()
+            } else {
+                ctx.fresh_tmp("rnn_y4d")
+            };
+            writeln!(
+                ctx.mlir,
+                "    %{dst} = stablehlo.reshape %{} : ({tbh_ty}) -> {tdbh_ty}",
+                dir_ys[0]
+            )?;
+            dst
+        } else {
+            let y0 = ctx.fresh_tmp("rnn_y0");
+            let y1 = ctx.fresh_tmp("rnn_y1");
+            let dst = if layout == 0 {
+                y_ssa.clone()
+            } else {
+                ctx.fresh_tmp("rnn_ycat")
+            };
+            writeln!(
+                ctx.mlir,
+                "    %{y0} = stablehlo.reshape %{} : ({tbh_ty}) -> {t1bh_ty}\n\
+                 %{y1} = stablehlo.reshape %{} : ({tbh_ty}) -> {t1bh_ty}\n\
+                 %{dst} = stablehlo.concatenate %{y0}, %{y1}, dim = 1 \
+                 : ({t1bh_ty}, {t1bh_ty}) -> {tdbh_ty}",
+                dir_ys[0], dir_ys[1]
+            )?;
+            dst
+        };
+        let final_y_ty = if layout == 1 {
+            let btdbh_ty = TensorType::new(
+                vec![
+                    Dim::Static(batch_size),
+                    Dim::Static(seq_len),
+                    Dim::Static(num_dirs),
+                    Dim::Static(hidden_size),
+                ],
+                dtype.clone(),
+            );
+            writeln!(
+                ctx.mlir,
+                "    %{y_ssa} = stablehlo.transpose %{y_tdbh}, dims = [2, 0, 1, 3] \
+                 : ({tdbh_ty}) -> {btdbh_ty}"
+            )?;
+            btdbh_ty
+        } else {
+            tdbh_ty
+        };
+        ctx.types.insert(y_orig.to_string(), final_y_ty);
+    }
+
+    let emit_final_state =
+        |ctx: &mut LowerCtx, out_name: &str, dir_states: &[String], tag: &str| -> Result<()> {
+            let out_ssa = ctx.bind_ssa(out_name);
+            let dbh_ty = TensorType::new(
+                vec![
+                    Dim::Static(num_dirs),
+                    Dim::Static(batch_size),
+                    Dim::Static(hidden_size),
+                ],
+                dtype.clone(),
+            );
+            let st_dbh = if num_dirs == 1 {
+                let dst = if layout == 0 {
+                    out_ssa.clone()
+                } else {
+                    ctx.fresh_tmp(&format!("{tag}_3d"))
+                };
+                writeln!(
+                    ctx.mlir,
+                    "    %{dst} = stablehlo.reshape %{} : ({bh_ty}) -> {dbh_ty}",
+                    dir_states[0]
+                )?;
+                dst
+            } else {
+                let s0 = ctx.fresh_tmp(&format!("{tag}_0"));
+                let s1 = ctx.fresh_tmp(&format!("{tag}_1"));
+                let dst = if layout == 0 {
+                    out_ssa.clone()
+                } else {
+                    ctx.fresh_tmp(&format!("{tag}_cat"))
+                };
+                writeln!(
+                    ctx.mlir,
+                    "    %{s0} = stablehlo.reshape %{} : ({bh_ty}) -> {one_bh_ty}\n\
+                 %{s1} = stablehlo.reshape %{} : ({bh_ty}) -> {one_bh_ty}\n\
+                 %{dst} = stablehlo.concatenate %{s0}, %{s1}, dim = 0 \
+                 : ({one_bh_ty}, {one_bh_ty}) -> {dbh_ty}",
+                    dir_states[0], dir_states[1]
+                )?;
+                dst
+            };
+            let final_ty = if layout == 1 {
+                let bdh_ty = TensorType::new(
+                    vec![
+                        Dim::Static(batch_size),
+                        Dim::Static(num_dirs),
+                        Dim::Static(hidden_size),
+                    ],
+                    dtype.clone(),
+                );
+                writeln!(
+                    ctx.mlir,
+                    "    %{out_ssa} = stablehlo.transpose %{st_dbh}, dims = [1, 0, 2] \
+                 : ({dbh_ty}) -> {bdh_ty}"
+                )?;
+                bdh_ty
+            } else {
+                dbh_ty
+            };
+            ctx.types.insert(out_name.to_string(), final_ty);
+            Ok(())
+        };
+
+    if let Some(yh_orig) = yh_out_name {
+        emit_final_state(ctx, yh_orig, &dir_yhs, "rnn_yh")?;
+    }
+    if let Some(yc_orig) = yc_out_name {
+        emit_final_state(ctx, yc_orig, &dir_ycs, "lstm_yc")?;
     }
     Ok(())
 }
@@ -4322,13 +7464,22 @@ fn lower_broadcast_in_dim(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) 
     Ok(())
 }
 
-fn lower_scatter(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
-    if node.op_type != "scatter" {
-        bail!(
-            "ONNX {} node {idx} is not supported (only direct `scatter` lowering is supported)",
+fn map_scatter_reduction(node: &OnnxNodeProto, idx: usize) -> Result<&'static str> {
+    let raw = attr_str(node, "reduction");
+    match raw.as_deref().unwrap_or("none") {
+        "none" => Ok("overwrite"),
+        "add" => Ok("stablehlo.add"),
+        "mul" => Ok("stablehlo.multiply"),
+        "max" => Ok("stablehlo.maximum"),
+        "min" => Ok("stablehlo.minimum"),
+        other => bail!(
+            "ONNX {} node {idx} unsupported reduction=`{other}`",
             node.op_type
-        );
+        ),
     }
+}
+
+fn lower_scatter(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
     let data = input_at(node, 0, "data")?;
@@ -4340,11 +7491,87 @@ fn lower_scatter(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result
     let data_ty = ctx.type_of(data)?;
     let idx_ty = ctx.type_of(indices)?;
     let upd_ty = ctx.type_of(updates)?;
-    writeln!(
-        ctx.mlir,
-        "    %{out_ssa} = stablehlo.scatter %{data_ssa}, %{idx_ssa}, %{upd_ssa} \
-         : ({data_ty}, {idx_ty}, {upd_ty}) -> {data_ty}"
-    )?;
+
+    match node.op_type.as_str() {
+        "scatter" => {
+            writeln!(
+                ctx.mlir,
+                "    %{out_ssa} = stablehlo.scatter %{data_ssa}, %{idx_ssa}, %{upd_ssa} \
+                 : ({data_ty}, {idx_ty}, {upd_ty}) -> {data_ty}"
+            )?;
+        }
+        "ScatterElements" => {
+            let rank = data_ty.shape.len();
+            if rank == 0 || idx_ty.shape.len() != rank || upd_ty.shape != idx_ty.shape {
+                bail!(
+                    "ONNX ScatterElements node {idx} requires matching non-zero ranks and \
+                     indices/updates shapes (data={data_ty}, indices={idx_ty}, updates={upd_ty})"
+                );
+            }
+            let axis = checked_axis(
+                attr_i64(node, "axis").unwrap_or(0),
+                rank,
+                "ScatterElements",
+                idx,
+            )?;
+            let reduction = map_scatter_reduction(node, idx)?;
+            let (idx_norm, _) =
+                normalize_indices_along_axis(ctx, &idx_ssa, &idx_ty, &data_ty.shape[axis], "se")?;
+            let (coords_ssa, coords_ty) =
+                build_element_coords(ctx, &idx_norm, &idx_ty.shape, axis, "se")?;
+            let all_dims: Vec<i64> = (0..rank as i64).collect();
+            let dims_str = fmt_i64_list(&all_dims);
+            writeln!(
+                ctx.mlir,
+                "    %{out_ssa} = stablehlo.scatter %{data_ssa}, %{coords_ssa}, %{upd_ssa} \
+                 {{axis = {axis}, index_vector_dim = {rank}, \
+                 inserted_window_dims = [{dims_str}], \
+                 scatter_dims_to_operand_dims = [{dims_str}], \
+                 update_window_dims = [], reduction = \"{reduction}\"}} \
+                 : ({data_ty}, {coords_ty}, {upd_ty}) -> {data_ty}"
+            )?;
+        }
+        "ScatterND" => {
+            let r = data_ty.shape.len();
+            let q = idx_ty.shape.len();
+            if r == 0 || q == 0 {
+                bail!(
+                    "ONNX ScatterND node {idx} requires rank >= 1 for data ({r}) and indices ({q})"
+                );
+            }
+            let Some(Dim::Static(k_i64)) = idx_ty.shape.last() else {
+                bail!("ONNX ScatterND node {idx} requires static last dimension on indices");
+            };
+            if *k_i64 <= 0 || (*k_i64 as usize) > r {
+                bail!("ONNX ScatterND node {idx} indices last dim {k_i64} out of range 1..={r}");
+            }
+            let k = *k_i64 as usize;
+            let mut expected_upd = idx_ty.shape[..q - 1].to_vec();
+            expected_upd.extend_from_slice(&data_ty.shape[k..]);
+            if upd_ty.shape != expected_upd {
+                bail!(
+                    "ONNX ScatterND node {idx} updates shape {upd_ty} != expected {expected_upd:?}"
+                );
+            }
+            let reduction = map_scatter_reduction(node, idx)?;
+            let (idx_norm, idx_norm_ty) =
+                normalize_nd_indices(ctx, &idx_ssa, &idx_ty, &data_ty.shape[..k], "snd")?;
+            let inserted: Vec<i64> = (0..k as i64).collect();
+            let upd_win: Vec<i64> = ((q - 1) as i64..(q - 1 + r - k) as i64).collect();
+            let ins_str = fmt_i64_list(&inserted);
+            writeln!(
+                ctx.mlir,
+                "    %{out_ssa} = stablehlo.scatter %{data_ssa}, %{idx_norm}, %{upd_ssa} \
+                 {{index_vector_dim = {}, inserted_window_dims = [{ins_str}], \
+                 scatter_dims_to_operand_dims = [{ins_str}], \
+                 update_window_dims = [{}], reduction = \"{reduction}\"}} \
+                 : ({data_ty}, {idx_norm_ty}, {upd_ty}) -> {data_ty}",
+                q - 1,
+                fmt_i64_list(&upd_win)
+            )?;
+        }
+        other => bail!("ONNX {other} node {idx} unsupported scatter op"),
+    }
     ctx.types.insert(out_orig.to_string(), data_ty);
     Ok(())
 }
@@ -7015,5 +10242,908 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn pb_f32(buf: &mut Vec<u8>, field: u32, v: f32) {
+        pb_tag(buf, field, 5);
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn enc_attr_f32(name: &str, val: f32) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_str(&mut a, 1, name);
+        pb_f32(&mut a, 2, val);
+        pb_i64(&mut a, 20, 1); // FLOAT
+        a
+    }
+
+    fn enc_attr_str(name: &str, val: &str) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_str(&mut a, 1, name);
+        pb_str(&mut a, 4, val);
+        pb_i64(&mut a, 20, 3); // STRING
+        a
+    }
+
+    fn enc_attr_ints(name: &str, vals: &[i64]) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_str(&mut a, 1, name);
+        for &v in vals {
+            pb_i64(&mut a, 8, v);
+        }
+        pb_i64(&mut a, 20, 7); // INTS
+        a
+    }
+
+    fn enc_tensor_f32(name: &str, dims: &[i64], vals: &[f32]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims {
+            pb_i64(&mut t, 1, d);
+        }
+        pb_i64(&mut t, 2, 1); // FLOAT
+        pb_str(&mut t, 8, name);
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        pb_bytes(&mut t, 9, &raw);
+        t
+    }
+
+    fn enc_tensor_i64(name: &str, dims: &[i64], vals: &[i64]) -> Vec<u8> {
+        let mut t = Vec::new();
+        for &d in dims {
+            pb_i64(&mut t, 1, d);
+        }
+        pb_i64(&mut t, 2, 7); // INT64
+        pb_str(&mut t, 8, name);
+        let mut raw = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        pb_bytes(&mut t, 9, &raw);
+        t
+    }
+
+    #[test]
+    fn test_missing_normalization_operators() {
+        // 1. RMSNormalization
+        let rms_model = enc_model(
+            "rms_norm",
+            &[enc_value_info("x", 1, &[2, 4, 8])],
+            &[enc_value_info("y", 1, &[2, 4, 8])],
+            &[enc_tensor_f32("scale", &[8], &[1.0; 8])],
+            &[enc_node(
+                "RMSNormalization",
+                "rms0",
+                &["x", "scale"],
+                &["y"],
+                &[enc_attr_i64("axis", -1), enc_attr_f32("epsilon", 1e-6)],
+            )],
+        );
+        let rms_mod = import_onnx_proto_bytes(&rms_model).expect("import RMSNormalization");
+        assert!(rms_mod.verify_strict().is_ok());
+        let rms_mlir = crate::print_mlir(&rms_mod);
+        assert!(rms_mlir.contains("stablehlo.rsqrt"));
+
+        // 2. InstanceNormalization (4D and 2D)
+        let in4_model = enc_model(
+            "inst_norm_4d",
+            &[enc_value_info("x", 1, &[2, 4, 3, 3])],
+            &[enc_value_info("y", 1, &[2, 4, 3, 3])],
+            &[
+                enc_tensor_f32("scale", &[4], &[1.0; 4]),
+                enc_tensor_f32("bias", &[4], &[0.0; 4]),
+            ],
+            &[enc_node(
+                "InstanceNormalization",
+                "in0",
+                &["x", "scale", "bias"],
+                &["y"],
+                &[enc_attr_f32("epsilon", 1e-5)],
+            )],
+        );
+        let in4_mod = import_onnx_proto_bytes(&in4_model).expect("import InstanceNorm 4D");
+        assert!(in4_mod.verify_strict().is_ok());
+
+        let in2_model = enc_model(
+            "inst_norm_2d",
+            &[enc_value_info("x", 1, &[2, 4])],
+            &[enc_value_info("y", 1, &[2, 4])],
+            &[
+                enc_tensor_f32("scale", &[4], &[1.0; 4]),
+                enc_tensor_f32("bias", &[4], &[0.5; 4]),
+            ],
+            &[enc_node(
+                "InstanceNormalization",
+                "in1",
+                &["x", "scale", "bias"],
+                &["y"],
+                &[],
+            )],
+        );
+        let in2_mod = import_onnx_proto_bytes(&in2_model).expect("import InstanceNorm 2D");
+        assert!(in2_mod.verify_strict().is_ok());
+
+        // 3. GroupNormalization (opset 21 [C] and opset 18 [G])
+        let gn21_model = enc_model(
+            "group_norm_21",
+            &[enc_value_info("x", 1, &[2, 8, 4, 4])],
+            &[enc_value_info("y", 1, &[2, 8, 4, 4])],
+            &[
+                enc_tensor_f32("scale", &[8], &[1.0; 8]),
+                enc_tensor_f32("bias", &[8], &[0.0; 8]),
+            ],
+            &[enc_node(
+                "GroupNormalization",
+                "gn0",
+                &["x", "scale", "bias"],
+                &["y"],
+                &[enc_attr_i64("num_groups", 4), enc_attr_f32("epsilon", 1e-5)],
+            )],
+        );
+        let gn21_mod = import_onnx_proto_bytes(&gn21_model).expect("import GroupNorm opset21");
+        assert!(gn21_mod.verify_strict().is_ok());
+
+        let gn18_model = enc_model(
+            "group_norm_18",
+            &[enc_value_info("x", 1, &[2, 8, 4, 4])],
+            &[enc_value_info("y", 1, &[2, 8, 4, 4])],
+            &[
+                enc_tensor_f32("scale", &[4], &[1.0; 4]),
+                enc_tensor_f32("bias", &[4], &[0.0; 4]),
+            ],
+            &[enc_node(
+                "GroupNormalization",
+                "gn1",
+                &["x", "scale", "bias"],
+                &["y"],
+                &[enc_attr_i64("num_groups", 4)],
+            )],
+        );
+        let gn18_mod = import_onnx_proto_bytes(&gn18_model).expect("import GroupNorm opset18");
+        assert!(gn18_mod.verify_strict().is_ok());
+    }
+
+    #[test]
+    fn test_missing_activations_math_and_boolean_operators() {
+        let act_model = enc_model(
+            "acts_math",
+            &[enc_value_info("x", 1, &[2, 4])],
+            &[enc_value_info("y", 1, &[2, 4])],
+            &[],
+            &[
+                enc_node(
+                    "LeakyRelu",
+                    "n0",
+                    &["x"],
+                    &["h0"],
+                    &[enc_attr_f32("alpha", 0.2)],
+                ),
+                enc_node("Elu", "n1", &["h0"], &["h1"], &[enc_attr_f32("alpha", 1.0)]),
+                enc_node("HardSigmoid", "n2", &["h1"], &["h2"], &[]),
+                enc_node("HardSwish", "n3", &["h2"], &["h3"], &[]),
+                enc_node("Floor", "n4", &["h3"], &["h4"], &[]),
+                enc_node("Ceil", "n5", &["h4"], &["h5"], &[]),
+                enc_node(
+                    "LogSoftmax",
+                    "n6",
+                    &["h5"],
+                    &["y"],
+                    &[enc_attr_i64("axis", -1)],
+                ),
+            ],
+        );
+        let act_mod = import_onnx_proto_bytes(&act_model).expect("import activations & math");
+        assert!(act_mod.verify_strict().is_ok());
+        let has_floor = act_mod.live_ops().into_iter().any(|id| {
+            matches!(
+                crate::stablehlo::StableHloOp::from_op(&act_mod.ops[id]),
+                Some(crate::stablehlo::StableHloOp::Floor { .. })
+            )
+        });
+        let has_ceil = act_mod.live_ops().into_iter().any(|id| {
+            matches!(
+                crate::stablehlo::StableHloOp::from_op(&act_mod.ops[id]),
+                Some(crate::stablehlo::StableHloOp::Ceil { .. })
+            )
+        });
+        assert!(has_floor && has_ceil);
+
+        // Boolean logic: Not, And, Or, Xor (ONNX BOOL = 9)
+        let bool_model = enc_model(
+            "bool_ops",
+            &[
+                enc_value_info("a", 9, &[2, 4]),
+                enc_value_info("b", 9, &[1, 4]),
+            ],
+            &[enc_value_info("y", 9, &[2, 4])],
+            &[],
+            &[
+                enc_node("Not", "b0", &["a"], &["na"], &[]),
+                enc_node("And", "b1", &["na", "b"], &["ab"], &[]),
+                enc_node("Or", "b2", &["ab", "a"], &["oa"], &[]),
+                enc_node("Xor", "b3", &["oa", "b"], &["y"], &[]),
+            ],
+        );
+        let bool_mod = import_onnx_proto_bytes(&bool_model).expect("import boolean ops");
+        assert!(bool_mod.verify_strict().is_ok());
+        let mut saw = [false; 4];
+        for id in bool_mod.live_ops() {
+            match crate::stablehlo::StableHloOp::from_op(&bool_mod.ops[id]) {
+                Some(crate::stablehlo::StableHloOp::Not { .. }) => saw[0] = true,
+                Some(crate::stablehlo::StableHloOp::And { .. }) => saw[1] = true,
+                Some(crate::stablehlo::StableHloOp::Or { .. }) => saw[2] = true,
+                Some(crate::stablehlo::StableHloOp::Xor { .. }) => saw[3] = true,
+                _ => {}
+            }
+        }
+        assert!(saw.iter().all(|&b| b), "expected Not, And, Or, Xor ops");
+    }
+
+    #[test]
+    fn test_masking_indexing_and_nonzero_diagnostic() {
+        // 1. Trilu (upper with k=1, lower without k)
+        let trilu_model = enc_model(
+            "trilu_test",
+            &[enc_value_info("x", 1, &[2, 4, 4])],
+            &[
+                enc_value_info("u", 1, &[2, 4, 4]),
+                enc_value_info("l", 1, &[2, 4, 4]),
+            ],
+            &[enc_tensor_i64("k", &[], &[1])],
+            &[
+                enc_node(
+                    "Trilu",
+                    "t0",
+                    &["x", "k"],
+                    &["u"],
+                    &[enc_attr_i64("upper", 1)],
+                ),
+                enc_node("Trilu", "t1", &["x"], &["l"], &[enc_attr_i64("upper", 0)]),
+            ],
+        );
+        let trilu_mod = import_onnx_proto_bytes(&trilu_model).expect("import Trilu");
+        assert!(trilu_mod.verify_strict().is_ok());
+
+        // 2. ArgMax & ArgMin
+        let arg_model = enc_model(
+            "arg_test",
+            &[enc_value_info("x", 1, &[2, 4, 8])],
+            &[
+                enc_value_info("imax", 7, &[2, 4, 1]),
+                enc_value_info("imin", 7, &[2, 8]),
+            ],
+            &[],
+            &[
+                enc_node(
+                    "ArgMax",
+                    "a0",
+                    &["x"],
+                    &["imax"],
+                    &[enc_attr_i64("axis", -1), enc_attr_i64("keepdims", 1)],
+                ),
+                enc_node(
+                    "ArgMin",
+                    "a1",
+                    &["x"],
+                    &["imin"],
+                    &[
+                        enc_attr_i64("axis", 1),
+                        enc_attr_i64("keepdims", 0),
+                        enc_attr_i64("select_last_index", 1),
+                    ],
+                ),
+            ],
+        );
+        let arg_mod = import_onnx_proto_bytes(&arg_model).expect("import ArgMax/ArgMin");
+        assert!(arg_mod.verify_strict().is_ok());
+
+        // 3. GatherElements
+        let ge_model = enc_model(
+            "gather_elements",
+            &[
+                enc_value_info("data", 1, &[3, 4]),
+                enc_value_info("idx", 7, &[3, 2]),
+            ],
+            &[enc_value_info("y", 1, &[3, 2])],
+            &[],
+            &[enc_node(
+                "GatherElements",
+                "ge0",
+                &["data", "idx"],
+                &["y"],
+                &[enc_attr_i64("axis", 1)],
+            )],
+        );
+        let ge_mod = import_onnx_proto_bytes(&ge_model).expect("import GatherElements");
+        assert!(ge_mod.verify_strict().is_ok());
+
+        // 4. GatherND (batch_dims=0 and batch_dims=1)
+        let gnd0_model = enc_model(
+            "gather_nd_0",
+            &[
+                enc_value_info("data", 1, &[2, 3, 4]),
+                enc_value_info("idx", 7, &[5, 2]),
+            ],
+            &[enc_value_info("y", 1, &[5, 4])],
+            &[],
+            &[enc_node("GatherND", "gnd0", &["data", "idx"], &["y"], &[])],
+        );
+        let gnd0_mod = import_onnx_proto_bytes(&gnd0_model).expect("import GatherND b=0");
+        assert!(gnd0_mod.verify_strict().is_ok());
+
+        let gnd1_model = enc_model(
+            "gather_nd_1",
+            &[
+                enc_value_info("data", 1, &[2, 3, 4]),
+                enc_value_info("idx", 7, &[2, 5, 1]),
+            ],
+            &[enc_value_info("y", 1, &[2, 5, 4])],
+            &[],
+            &[enc_node(
+                "GatherND",
+                "gnd1",
+                &["data", "idx"],
+                &["y"],
+                &[enc_attr_i64("batch_dims", 1)],
+            )],
+        );
+        let gnd1_mod = import_onnx_proto_bytes(&gnd1_model).expect("import GatherND b=1");
+        assert!(gnd1_mod.verify_strict().is_ok());
+
+        // 5. OneHot
+        let oh_model = enc_model(
+            "one_hot",
+            &[enc_value_info("idx", 7, &[2, 3])],
+            &[enc_value_info("y", 1, &[2, 3, 5])],
+            &[
+                enc_tensor_i64("depth", &[], &[5]),
+                enc_tensor_f32("vals", &[2], &[0.0, 1.0]),
+            ],
+            &[enc_node(
+                "OneHot",
+                "oh0",
+                &["idx", "depth", "vals"],
+                &["y"],
+                &[enc_attr_i64("axis", -1)],
+            )],
+        );
+        let oh_mod = import_onnx_proto_bytes(&oh_model).expect("import OneHot");
+        assert!(oh_mod.verify_strict().is_ok());
+
+        // 6. CumSum (forward + exclusive reverse)
+        let cs_model = enc_model(
+            "cumsum_test",
+            &[enc_value_info("x", 1, &[2, 4])],
+            &[
+                enc_value_info("y0", 1, &[2, 4]),
+                enc_value_info("y1", 1, &[2, 4]),
+            ],
+            &[enc_tensor_i64("ax", &[], &[1])],
+            &[
+                enc_node("CumSum", "cs0", &["x", "ax"], &["y0"], &[]),
+                enc_node(
+                    "CumSum",
+                    "cs1",
+                    &["x", "ax"],
+                    &["y1"],
+                    &[enc_attr_i64("exclusive", 1), enc_attr_i64("reverse", 1)],
+                ),
+            ],
+        );
+        let cs_mod = import_onnx_proto_bytes(&cs_model).expect("import CumSum");
+        assert!(cs_mod.verify_strict().is_ok());
+
+        // 7. NonZero fails with clear diagnostic
+        let nz_model = enc_model(
+            "nonzero_test",
+            &[enc_value_info("x", 1, &[2, 4])],
+            &[enc_value_info("y", 7, &[2, -1])],
+            &[],
+            &[enc_node("NonZero", "nz0", &["x"], &["y"], &[])],
+        );
+        let err = import_onnx_proto_bytes(&nz_model).expect_err("NonZero must fail cleanly");
+        assert!(
+            err.to_string().contains("NonZero") && err.to_string().contains("dynamic"),
+            "unexpected NonZero error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_scatter_elements_and_scatter_nd() {
+        let se_model = enc_model(
+            "scatter_elements",
+            &[
+                enc_value_info("data", 1, &[3, 4]),
+                enc_value_info("idx", 7, &[3, 2]),
+                enc_value_info("upd", 1, &[3, 2]),
+            ],
+            &[enc_value_info("y", 1, &[3, 4])],
+            &[],
+            &[enc_node(
+                "ScatterElements",
+                "se0",
+                &["data", "idx", "upd"],
+                &["y"],
+                &[enc_attr_i64("axis", 1), enc_attr_str("reduction", "add")],
+            )],
+        );
+        let se_mod = import_onnx_proto_bytes(&se_model).expect("import ScatterElements");
+        assert!(se_mod.verify_strict().is_ok());
+        assert!(crate::print_mlir(&se_mod).contains("stablehlo.scatter"));
+
+        let snd_model = enc_model(
+            "scatter_nd",
+            &[
+                enc_value_info("data", 1, &[2, 3, 4]),
+                enc_value_info("idx", 7, &[5, 2]),
+                enc_value_info("upd", 1, &[5, 4]),
+            ],
+            &[enc_value_info("y", 1, &[2, 3, 4])],
+            &[],
+            &[enc_node(
+                "ScatterND",
+                "snd0",
+                &["data", "idx", "upd"],
+                &["y"],
+                &[enc_attr_str("reduction", "max")],
+            )],
+        );
+        let snd_mod = import_onnx_proto_bytes(&snd_model).expect("import ScatterND");
+        assert!(snd_mod.verify_strict().is_ok());
+        assert!(crate::print_mlir(&snd_mod).contains("stablehlo.scatter"));
+    }
+
+    #[test]
+    fn test_generalized_einsum_3d_4d_and_transposes() {
+        // 4D batched attention: bhid,bhjd->bhij and bhij,bhjd->bhid
+        let attn_model = enc_model(
+            "einsum_attn",
+            &[
+                enc_value_info("q", 1, &[2, 4, 8, 16]),
+                enc_value_info("k", 1, &[2, 4, 8, 16]),
+                enc_value_info("v", 1, &[2, 4, 8, 16]),
+            ],
+            &[enc_value_info("out", 1, &[2, 4, 8, 16])],
+            &[],
+            &[
+                enc_node(
+                    "Einsum",
+                    "e0",
+                    &["q", "k"],
+                    &["scores"],
+                    &[enc_attr_str("equation", "bhid,bhjd->bhij")],
+                ),
+                enc_node(
+                    "Einsum",
+                    "e1",
+                    &["scores", "v"],
+                    &["out"],
+                    &[enc_attr_str("equation", "bhij,bhjd->bhid")],
+                ),
+            ],
+        );
+        let attn_mod = import_onnx_proto_bytes(&attn_model).expect("import 4D Einsum attention");
+        assert!(attn_mod.verify_strict().is_ok());
+
+        // 3D batched contraction with output permutation + multi-axis transpose + ellipsis
+        let misc_model = enc_model(
+            "einsum_misc",
+            &[
+                enc_value_info("a", 1, &[2, 3, 4]),
+                enc_value_info("b", 1, &[2, 4, 5]),
+            ],
+            &[
+                enc_value_info("c", 1, &[3, 5, 2]),
+                enc_value_info("t", 1, &[4, 2, 3]),
+                enc_value_info("el", 1, &[2, 3, 5]),
+            ],
+            &[],
+            &[
+                enc_node(
+                    "Einsum",
+                    "e2",
+                    &["a", "b"],
+                    &["c"],
+                    &[enc_attr_str("equation", "bij,bjk->ikb")],
+                ),
+                enc_node(
+                    "Einsum",
+                    "e3",
+                    &["a"],
+                    &["t"],
+                    &[enc_attr_str("equation", "bij->jbi")],
+                ),
+                enc_node(
+                    "Einsum",
+                    "e4",
+                    &["a", "b"],
+                    &["el"],
+                    &[enc_attr_str("equation", "...ij,...jk->...ik")],
+                ),
+            ],
+        );
+        let misc_mod = import_onnx_proto_bytes(&misc_model).expect("import 3D/transpose Einsum");
+        assert!(misc_mod.verify_strict().is_ok());
+    }
+
+    #[test]
+    fn test_resize_cubic_axes_antialias_and_aspect_ratio_policy() {
+        // 1. Cubic interpolation with opset-18 axes=[2, 3]
+        let cubic_axes_model = enc_model(
+            "resize_cubic_axes",
+            &[enc_value_info("x", 1, &[1, 3, 4, 4])],
+            &[enc_value_info("y", 1, &[1, 3, 8, 8])],
+            &[enc_tensor_f32("scales", &[2], &[2.0, 2.0])],
+            &[enc_node(
+                "Resize",
+                "r0",
+                &["x", "", "scales"],
+                &["y"],
+                &[
+                    enc_attr_str("mode", "cubic"),
+                    enc_attr_ints("axes", &[2, 3]),
+                    enc_attr_f32("cubic_coeff_a", -0.5),
+                ],
+            )],
+        );
+        let m0 = import_onnx_proto_bytes(&cubic_axes_model).expect("import cubic Resize with axes");
+        assert!(m0.verify_strict().is_ok());
+
+        // 2. Antialias=1 downsampling with linear and cubic modes
+        let aa_model = enc_model(
+            "resize_aa",
+            &[enc_value_info("x", 1, &[1, 2, 8, 8])],
+            &[
+                enc_value_info("y_lin", 1, &[1, 2, 4, 4]),
+                enc_value_info("y_cub", 1, &[1, 2, 4, 4]),
+            ],
+            &[enc_tensor_f32("sc", &[2], &[0.5, 0.5])],
+            &[
+                enc_node(
+                    "Resize",
+                    "r1",
+                    &["x", "", "sc"],
+                    &["y_lin"],
+                    &[
+                        enc_attr_str("mode", "linear"),
+                        enc_attr_ints("axes", &[-2, -1]),
+                        enc_attr_i64("antialias", 1),
+                    ],
+                ),
+                enc_node(
+                    "Resize",
+                    "r2",
+                    &["x", "", "sc"],
+                    &["y_cub"],
+                    &[
+                        enc_attr_str("mode", "cubic"),
+                        enc_attr_ints("axes", &[2, 3]),
+                        enc_attr_i64("antialias", 1),
+                    ],
+                ),
+            ],
+        );
+        let m1 = import_onnx_proto_bytes(&aa_model).expect("import antialias Resize");
+        assert!(m1.verify_strict().is_ok());
+
+        // 3. keep_aspect_ratio_policy = "not_larger" and "not_smaller"
+        // Input [1, 1, 4, 8], target sizes=[8, 8] on axes=[2, 3]:
+        // - not_larger: scale=min(2.0, 1.0)=1.0 -> [1, 1, 4, 8]
+        // - not_smaller: scale=max(2.0, 1.0)=2.0 -> [1, 1, 8, 16]
+        let aspect_model = enc_model(
+            "resize_aspect",
+            &[enc_value_info("x", 1, &[1, 1, 4, 8])],
+            &[
+                enc_value_info("y_nl", 1, &[1, 1, 4, 8]),
+                enc_value_info("y_ns", 1, &[1, 1, 8, 16]),
+            ],
+            &[enc_tensor_i64("sizes", &[2], &[8, 8])],
+            &[
+                enc_node(
+                    "Resize",
+                    "r3",
+                    &["x", "", "", "sizes"],
+                    &["y_nl"],
+                    &[
+                        enc_attr_str("mode", "linear"),
+                        enc_attr_ints("axes", &[2, 3]),
+                        enc_attr_str("keep_aspect_ratio_policy", "not_larger"),
+                    ],
+                ),
+                enc_node(
+                    "Resize",
+                    "r4",
+                    &["x", "", "", "sizes"],
+                    &["y_ns"],
+                    &[
+                        enc_attr_str("mode", "linear"),
+                        enc_attr_ints("axes", &[2, 3]),
+                        enc_attr_str("keep_aspect_ratio_policy", "not_smaller"),
+                    ],
+                ),
+            ],
+        );
+        let m2 = import_onnx_proto_bytes(&aspect_model).expect("import aspect-policy Resize");
+        assert!(m2.verify_strict().is_ok());
+    }
+
+    #[test]
+    fn test_recurrent_layers_lstm_gru_rnn() {
+        // 1. Bidirectional LSTM with bias, initial_h, initial_c, peepholes
+        let lstm_model = enc_model(
+            "lstm_bidir",
+            &[enc_value_info("x", 1, &[5, 2, 4])],
+            &[
+                enc_value_info("y", 1, &[5, 2, 2, 6]),
+                enc_value_info("yh", 1, &[2, 2, 6]),
+                enc_value_info("yc", 1, &[2, 2, 6]),
+            ],
+            &[
+                enc_tensor_f32("w", &[2, 24, 4], &[0.1; 192]),
+                enc_tensor_f32("r", &[2, 24, 6], &[0.1; 288]),
+                enc_tensor_f32("b", &[2, 48], &[0.0; 96]),
+                enc_tensor_f32("h0", &[2, 2, 6], &[0.0; 24]),
+                enc_tensor_f32("c0", &[2, 2, 6], &[0.0; 24]),
+                enc_tensor_f32("p", &[2, 18], &[0.01; 36]),
+            ],
+            &[enc_node(
+                "LSTM",
+                "lstm0",
+                &["x", "w", "r", "b", "", "h0", "c0", "p"],
+                &["y", "yh", "yc"],
+                &[
+                    enc_attr_i64("hidden_size", 6),
+                    enc_attr_str("direction", "bidirectional"),
+                ],
+            )],
+        );
+        let lstm_mod = import_onnx_proto_bytes(&lstm_model).expect("import bidirectional LSTM");
+        assert!(lstm_mod.verify_strict().is_ok());
+        assert!(crate::print_mlir(&lstm_mod).contains("stablehlo.while"));
+
+        // 2. GRU with linear_before_reset=0 and linear_before_reset=1
+        for lbr in [0i64, 1i64] {
+            let gru_model = enc_model(
+                "gru_test",
+                &[enc_value_info("x", 1, &[4, 2, 3])],
+                &[
+                    enc_value_info("y", 1, &[4, 1, 2, 5]),
+                    enc_value_info("yh", 1, &[1, 2, 5]),
+                ],
+                &[
+                    enc_tensor_f32("w", &[1, 15, 3], &[0.1; 45]),
+                    enc_tensor_f32("r", &[1, 15, 5], &[0.1; 75]),
+                    enc_tensor_f32("b", &[1, 30], &[0.0; 30]),
+                ],
+                &[enc_node(
+                    "GRU",
+                    "gru0",
+                    &["x", "w", "r", "b"],
+                    &["y", "yh"],
+                    &[
+                        enc_attr_i64("hidden_size", 5),
+                        enc_attr_i64("linear_before_reset", lbr),
+                        enc_attr_str("direction", "reverse"),
+                    ],
+                )],
+            );
+            let gru_mod = import_onnx_proto_bytes(&gru_model).expect("import GRU");
+            assert!(gru_mod.verify_strict().is_ok());
+        }
+
+        // 3. RNN with layout=1 (batch-first) and sequence_lens
+        let rnn_model = enc_model(
+            "rnn_layout1",
+            &[enc_value_info("x", 1, &[2, 4, 3])],
+            &[
+                enc_value_info("y", 1, &[2, 4, 1, 5]),
+                enc_value_info("yh", 1, &[2, 1, 5]),
+            ],
+            &[
+                enc_tensor_f32("w", &[1, 5, 3], &[0.1; 15]),
+                enc_tensor_f32("r", &[1, 5, 5], &[0.1; 25]),
+                enc_tensor_f32("b", &[1, 10], &[0.0; 10]),
+                enc_tensor_i64("sl", &[2], &[4, 2]),
+            ],
+            &[enc_node(
+                "RNN",
+                "rnn0",
+                &["x", "w", "r", "b", "sl"],
+                &["y", "yh"],
+                &[enc_attr_i64("hidden_size", 5), enc_attr_i64("layout", 1)],
+            )],
+        );
+        let rnn_mod = import_onnx_proto_bytes(&rnn_model).expect("import RNN layout=1");
+        assert!(rnn_mod.verify_strict().is_ok());
+        // Padded timesteps (t >= sequence_lens[b]) must be zero-masked in Y.
+        let rnn_mlir = crate::print_mlir(&rnn_mod);
+        assert!(
+            rnn_mlir.contains("rnn_ymask"),
+            "expected Y zero-masking select for sequence_lens in RNN MLIR"
+        );
+    }
+
+    #[test]
+    fn test_pr289_hardening_guards() {
+        // 1. Resize antialias tap cap
+        let aa_huge = enc_model(
+            "resize_aa_cap",
+            &[enc_value_info("x", 1, &[1, 1, 256, 256])],
+            &[enc_value_info("y", 1, &[1, 1, 2, 2])],
+            &[enc_tensor_f32("scales", &[4], &[1.0, 1.0, 0.01, 0.01])],
+            &[enc_node(
+                "Resize",
+                "rsz_huge",
+                &["x", "", "scales"],
+                &["y"],
+                &[enc_attr_str("mode", "linear"), enc_attr_i64("antialias", 1)],
+            )],
+        );
+        let aa_err = import_onnx_proto_bytes(&aa_huge)
+            .expect_err("oversized antialias kernel must fail")
+            .to_string();
+        assert!(
+            aa_err.contains("MAX_RESIZE_ANTIALIAS_TAPS"),
+            "unexpected aa_err: {aa_err}"
+        );
+
+        // 2. Einsum >10 ellipsis dims and mismatched ellipsis ranks (right-aligned)
+        let shape_a: Vec<i64> = vec![1; 11].into_iter().chain([2, 3]).collect();
+        let shape_b: Vec<i64> = vec![1; 9].into_iter().chain([3, 4]).collect();
+        let shape_y: Vec<i64> = vec![1; 11].into_iter().chain([2, 4]).collect();
+        let ein_big = enc_model(
+            "einsum_ellipsis_11",
+            &[
+                enc_value_info("a", 1, &shape_a),
+                enc_value_info("b", 1, &shape_b),
+            ],
+            &[enc_value_info("y", 1, &shape_y)],
+            &[],
+            &[enc_node(
+                "Einsum",
+                "ein0",
+                &["a", "b"],
+                &["y"],
+                &[enc_attr_str("equation", "...ij,...jk->...ik")],
+            )],
+        );
+        let ein_mod = import_onnx_proto_bytes(&ein_big).expect("import >10-dim ellipsis Einsum");
+        assert!(ein_mod.verify_strict().is_ok());
+
+        // 3. Out-of-bounds axis rejection across new ops
+        let bad_lsm = enc_model(
+            "bad_lsm",
+            &[enc_value_info("x", 1, &[2, 3])],
+            &[enc_value_info("y", 1, &[2, 3])],
+            &[],
+            &[enc_node(
+                "LogSoftmax",
+                "lsm0",
+                &["x"],
+                &["y"],
+                &[enc_attr_i64("axis", 5)],
+            )],
+        );
+        assert!(
+            import_onnx_proto_bytes(&bad_lsm)
+                .unwrap_err()
+                .to_string()
+                .contains("out of bounds")
+        );
+
+        let bad_oh = enc_model(
+            "bad_oh",
+            &[enc_value_info("idx", 7, &[2])],
+            &[enc_value_info("y", 1, &[2, 3])],
+            &[
+                enc_tensor_i64("depth", &[], &[3]),
+                enc_tensor_f32("vals", &[2], &[0.0, 1.0]),
+            ],
+            &[enc_node(
+                "OneHot",
+                "oh0",
+                &["idx", "depth", "vals"],
+                &["y"],
+                &[enc_attr_i64("axis", 3)],
+            )],
+        );
+        assert!(
+            import_onnx_proto_bytes(&bad_oh)
+                .unwrap_err()
+                .to_string()
+                .contains("out of bounds")
+        );
+
+        // 4. Symbolic/dynamic normalized axis rejected in RMSNormalization
+        let enc_sym_vi = |name: &str| {
+            let mut dim_p = Vec::new();
+            pb_str(&mut dim_p, 2, "N");
+            let mut dim_s = Vec::new();
+            pb_i64(&mut dim_s, 1, 4);
+            let mut shape = Vec::new();
+            pb_bytes(&mut shape, 1, &dim_s);
+            pb_bytes(&mut shape, 1, &dim_p);
+            let mut tt = Vec::new();
+            pb_i64(&mut tt, 1, 1);
+            pb_bytes(&mut tt, 2, &shape);
+            let mut ty = Vec::new();
+            pb_bytes(&mut ty, 1, &tt);
+            let mut vi = Vec::new();
+            pb_str(&mut vi, 1, name);
+            pb_bytes(&mut vi, 2, &ty);
+            vi
+        };
+        let bad_rms = enc_model(
+            "bad_rms_sym",
+            &[enc_sym_vi("x")],
+            &[enc_sym_vi("y")],
+            &[enc_tensor_f32("scale", &[4], &[1.0; 4])],
+            &[enc_node(
+                "RMSNormalization",
+                "rms0",
+                &["x", "scale"],
+                &["y"],
+                &[enc_attr_i64("axis", -1)],
+            )],
+        );
+        assert!(
+            import_onnx_proto_bytes(&bad_rms)
+                .unwrap_err()
+                .to_string()
+                .contains("static positive normalized axis")
+        );
+
+        // 5. Unsupported RNN attribute rejected
+        let bad_rnn = enc_model(
+            "bad_rnn_clip",
+            &[enc_value_info("x", 1, &[2, 1, 3])],
+            &[enc_value_info("y", 1, &[2, 1, 1, 4])],
+            &[
+                enc_tensor_f32("w", &[1, 4, 3], &[0.1; 12]),
+                enc_tensor_f32("r", &[1, 4, 4], &[0.1; 16]),
+            ],
+            &[enc_node(
+                "RNN",
+                "rnn_clip",
+                &["x", "w", "r"],
+                &["y"],
+                &[
+                    enc_attr_i64("hidden_size", 4),
+                    enc_attr_i64("input_forget", 1),
+                ],
+            )],
+        );
+        assert!(
+            import_onnx_proto_bytes(&bad_rnn)
+                .unwrap_err()
+                .to_string()
+                .contains("input_forget")
+        );
+
+        // 6. GatherND batch dims mismatch rejected
+        let bad_gnd = enc_model(
+            "bad_gnd",
+            &[
+                enc_value_info("d", 1, &[2, 4, 3]),
+                enc_value_info("i", 7, &[3, 1]),
+            ],
+            &[enc_value_info("y", 1, &[2, 3])],
+            &[],
+            &[enc_node(
+                "GatherND",
+                "gnd0",
+                &["d", "i"],
+                &["y"],
+                &[enc_attr_i64("batch_dims", 1)],
+            )],
+        );
+        assert!(
+            import_onnx_proto_bytes(&bad_gnd)
+                .unwrap_err()
+                .to_string()
+                .contains("batch dims mismatch")
+        );
     }
 }

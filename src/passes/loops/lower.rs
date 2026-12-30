@@ -3010,6 +3010,9 @@ fn lower_elementwise_expr(
         ("maximum", [a, b]) => LoopExpr::binary(BinaryLoopOp::Max, a.clone(), b.clone()),
         ("minimum", [a, b]) => LoopExpr::binary(BinaryLoopOp::Min, a.clone(), b.clone()),
         ("power", [a, b]) => LoopExpr::binary(BinaryLoopOp::Pow, a.clone(), b.clone()),
+        ("and", [a, b]) => LoopExpr::binary(BinaryLoopOp::BitAnd, a.clone(), b.clone()),
+        ("or", [a, b]) => LoopExpr::binary(BinaryLoopOp::BitOr, a.clone(), b.clone()),
+        ("xor", [a, b]) => LoopExpr::binary(BinaryLoopOp::BitXor, a.clone(), b.clone()),
         ("clamp", [lo, x, hi]) => LoopExpr::binary(
             BinaryLoopOp::Min,
             LoopExpr::binary(BinaryLoopOp::Max, x.clone(), lo.clone()),
@@ -3039,6 +3042,7 @@ fn lower_elementwise_expr(
         ("ceil", [a]) => LoopExpr::unary(UnaryLoopOp::Ceil, a.clone()),
         ("round_nearest_even", [a]) => LoopExpr::unary(UnaryLoopOp::RoundNearestEven, a.clone()),
         ("sign", [a]) => LoopExpr::unary(UnaryLoopOp::Sign, a.clone()),
+        ("not", [a]) => LoopExpr::unary(UnaryLoopOp::BitNot, a.clone()),
         ("fused_gelu", [a]) => gelu_expr(a.clone()),
         ("fma" | "fused_fma", [a, b, c]) => LoopExpr::binary(
             BinaryLoopOp::Add,

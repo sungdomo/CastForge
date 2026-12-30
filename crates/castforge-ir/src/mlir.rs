@@ -2935,11 +2935,12 @@ impl Module {
                 if op.name.dialect == "stablehlo" {
                     let expected_arity = match op.name.name.as_str() {
                         "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine" | "cosine"
-                        | "abs" | "negate" | "logistic" | "round_nearest_even" | "transpose"
-                        | "reshape" | "broadcast_in_dim" | "convert" | "slice"
-                        | "uniform_dequantize" => Some(1),
+                        | "abs" | "negate" | "logistic" | "round_nearest_even" | "floor"
+                        | "ceil" | "not" | "transpose" | "reshape" | "broadcast_in_dim"
+                        | "convert" | "slice" | "uniform_dequantize" => Some(1),
                         "add" | "subtract" | "multiply" | "divide" | "maximum" | "minimum"
-                        | "power" | "dot_general" | "convolution" | "compare" | "gather" => Some(2),
+                        | "power" | "and" | "or" | "xor" | "dot_general" | "convolution"
+                        | "compare" | "gather" => Some(2),
                         "scatter" => Some(3),
                         _ => None,
                     };
@@ -3082,7 +3083,8 @@ impl Module {
 
         match op.name.name.as_str() {
             "reshape" | "convert" | "exponential" | "tanh" | "rsqrt" | "sqrt" | "log" | "sine"
-            | "cosine" | "abs" | "negate" | "logistic" | "round_nearest_even" => {
+            | "cosine" | "abs" | "negate" | "logistic" | "round_nearest_even" | "floor"
+            | "ceil" | "not" => {
                 let op_name = op.name.full_name();
                 let (&src_id, &res_id) = match (op.operands.first(), op.results.first()) {
                     (Some(s), Some(r)) if op.operands.len() == 1 => (s, r),
