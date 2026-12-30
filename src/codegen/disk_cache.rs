@@ -3126,7 +3126,7 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_get_path_16mib_and_fast_vs_deep_inspect() {
+    fn test_streaming_get_bytes_16mib_and_fast_vs_deep_inspect() {
         let dir = temp_cache_dir("stream_16mib");
         let cache = DiskArtifactCache::new(&dir);
         let key = "c".repeat(64);
@@ -3134,9 +3134,8 @@ mod tests {
         payload[..4].copy_from_slice(b"\x7fELF");
 
         let art_path = cache.put_atomic(&key, "so", &payload, true).expect("put");
-        #[allow(deprecated)]
-        let hit = cache.get_path(&key, "so");
-        assert_eq!(hit, Some(art_path.clone()));
+        let hit = cache.get_bytes(&key, "so").expect("get_bytes 16mib");
+        assert_eq!(hit.as_deref(), Some(payload.as_slice()));
         assert_eq!(
             sha256_file_hex(&art_path).expect("sha256_file_hex"),
             sha256_hex(&payload)
@@ -3171,15 +3170,57 @@ mod tests {
         assert_eq!(deep_corrupt.entry_count, 0);
         assert_eq!(deep_corrupt.corrupt_entries, 1);
 
-        // get_path streams SHA-256, rejects the corrupt entry, and evicts it.
-        #[allow(deprecated)]
-        let corrupt_hit = cache.get_path(&key, "so");
+        // get_bytes verifies SHA-256, rejects the corrupt entry, and evicts it.
+        let corrupt_hit = cache
+            .get_bytes(&key, "so")
+            .expect("get_bytes after corruption");
         assert_eq!(corrupt_hit, None);
         assert!(!art_path.exists(), "corrupt entry must be evicted");
         assert!(
             !cache.sidecar_path(&key, "so").exists(),
             "corrupt sidecar must be evicted"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_deprecated_get_path_compatibility() {
+        let dir = temp_cache_dir("deprecated_get_path_compat");
+        let cache = DiskArtifactCache::new(dir.join("cache"));
+        let key = "d".repeat(64);
+        let mut payload = b"\x7fELF".to_vec();
+        payload.extend_from_slice(b"compat_payload");
+
+        let art_path = cache.put_atomic(&key, "so", &payload, true).expect("put");
+        assert_eq!(cache.get_path(&key, "so"), Some(art_path.clone()));
+
+        // Path traversal keys return None.
+        assert_eq!(cache.get_path("../escape", "so"), None);
+        assert_eq!(cache.get_path("/tmp/evil", "so"), None);
+
+        // Symlinked entries return None on Unix.
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside.so");
+            fs::write(&outside, &payload).expect("write outside");
+            let link = cache.artifact_path("sym_key", "so");
+            std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+            assert_eq!(cache.get_path("sym_key", "so"), None);
+        }
+
+        // Corrupt regular entries return None and are evicted along with their sidecar.
+        let mut tampered = payload.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        fs::write(&art_path, &tampered).expect("write tampered artifact");
+        assert_eq!(cache.get_path(&key, "so"), None);
+        assert!(!art_path.exists(), "corrupt entry must be evicted");
+        assert!(
+            !cache.sidecar_path(&key, "so").exists(),
+            "corrupt sidecar must be evicted"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

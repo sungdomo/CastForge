@@ -751,9 +751,6 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
     assert!(cache.put_atomic("../escape", "so", b"x", true).is_err());
     assert!(cache.put_atomic("/tmp/evil", "so", b"x", true).is_err());
     assert!(cache.put_atomic("valid_key", "so/bad", b"x", true).is_err());
-    #[allow(deprecated)]
-    let bad_path = cache.get_path("../escape", "so");
-    assert!(bad_path.is_none());
     assert!(cache.get_bytes("../escape", "so").is_err());
     let stored = cache
         .put_atomic("good_key", "so", b"binary", true)
@@ -768,9 +765,6 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
         fs::write(&outside, b"evil").expect("write outside");
         let link = cache.artifact_path("sym_key", "so");
         std::os::unix::fs::symlink(&outside, &link).expect("symlink");
-        #[allow(deprecated)]
-        let sym_path = cache.get_path("sym_key", "so");
-        assert!(sym_path.is_none());
         assert!(cache.get_bytes("sym_key", "so").is_err());
     }
 
@@ -2115,8 +2109,7 @@ fn test_corrupt_and_truncated_so_and_bench_evicted_and_recovered() {
         .and_then(|s| s.to_str())
         .expect("so stem")
         .to_string();
-    #[allow(deprecated)]
-    let truncated_hit = cache.get_path(&key, "so");
+    let truncated_hit = cache.get_bytes(&key, "so").expect("get_bytes truncated");
     assert!(
         truncated_hit.is_none(),
         "truncated .so must be rejected as cache miss"
@@ -2139,8 +2132,7 @@ fn test_corrupt_and_truncated_so_and_bench_evicted_and_recovered() {
     let recovered_so =
         compile_native_artifact(&mod_add, &cfg, &opts).expect("recover from tampered so");
     assert_eq!(recovered_so.len(), good_so.len());
-    #[allow(deprecated)]
-    let recovered_hit = cache.get_path(&key, "so");
+    let recovered_hit = cache.get_bytes(&key, "so").expect("get_bytes recovered");
     assert!(recovered_hit.is_some());
 
     // 2. Test `DiskArtifactCache::evict` is idempotent when files are already absent.
@@ -2180,15 +2172,16 @@ fn test_corrupt_and_truncated_so_and_bench_evicted_and_recovered() {
                 .expect("recover from truncated bench");
         assert!(res2.numerics_verified);
 
-        // Replace `.bench` with a valid-sidecar ELF header + garbage body so `get_path` hits
+        // Replace `.bench` with a valid-sidecar ELF header + garbage body so `get_bytes` hits
         // but execution fails -> single-retry execution recovery evicts and recompiles cleanly!
         let mut fake_elf = b"\x7fELF".to_vec();
         fake_elf.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33]);
         cache
             .put_atomic(&bench_key, "bench", &fake_elf, true)
             .expect("poison bench with valid sidecar");
-        #[allow(deprecated)]
-        let poisoned_bench_hit = cache.get_path(&bench_key, "bench");
+        let poisoned_bench_hit = cache
+            .get_bytes(&bench_key, "bench")
+            .expect("get_bytes poisoned bench");
         assert!(
             poisoned_bench_hit.is_some(),
             "poisoned bench with ELF magic + valid sidecar must pass integrity pre-check"
@@ -2233,7 +2226,7 @@ fn test_session_dlopen_failure_on_cached_path_evicts_and_recovers_once() {
     unsafe { castforge_session_destroy(sess1) };
 
     // Step 2: Poison the cached `.so` with valid ELF magic + matching SHA-256 sidecar so
-    // `DiskArtifactCache::get_path` returns `CachedPath`, but `dlopen` fails!
+    // `DiskArtifactCache::get_bytes` returns `Ok(Some(_))`, but `dlopen` fails!
     let so_path = fs::read_dir(&cache_dir)
         .expect("read cache dir")
         .filter_map(|e| e.ok().map(|x| x.path()))
@@ -2250,8 +2243,7 @@ fn test_session_dlopen_failure_on_cached_path_evicts_and_recovers_once() {
     cache
         .put_atomic(&key, "so", &poisoned_elf, true)
         .expect("write poisoned so with valid sidecar");
-    #[allow(deprecated)]
-    let poisoned_so_hit = cache.get_path(&key, "so");
+    let poisoned_so_hit = cache.get_bytes(&key, "so").expect("get_bytes poisoned so");
     assert!(
         poisoned_so_hit.is_some(),
         "poisoned .so must pass sidecar pre-check so dlopen failure path is exercised"
@@ -2717,7 +2709,7 @@ fn test_cli_cache_status_fast_default_vs_verify_detects_body_corruption() {
 }
 
 #[test]
-#[ignore = "microbenchmark for 16 MiB get_path/put_atomic and 144 MiB inspect latency"]
+#[ignore = "microbenchmark for 16 MiB get_bytes/put_atomic and 144 MiB inspect latency"]
 fn bench_disk_cache_16mib_and_144mib() {
     use castforge::codegen::sha256_file_hex;
     use std::time::Instant;
@@ -2739,10 +2731,9 @@ fn bench_disk_cache_16mib_and_144mib() {
     let put_ms = t_put.elapsed().as_secs_f64() * 1000.0;
 
     let t_get = Instant::now();
-    #[allow(deprecated)]
-    let hit = cache.get_path("bench_key_00", "so");
+    let hit = cache.get_bytes("bench_key_00", "so").expect("get_bytes 0");
     let get_ms = t_get.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(hit, Some(p0.clone()));
+    assert_eq!(hit.as_ref().map(Vec::len), Some(payload.len()));
 
     let t_stream = Instant::now();
     let digest = sha256_file_hex(&p0).expect("sha256_file_hex");
@@ -2767,7 +2758,7 @@ fn bench_disk_cache_16mib_and_144mib() {
     assert_eq!(deep_report.corrupt_entries, 0);
 
     println!(
-        "16 MiB put_atomic: {put_ms:.3} ms | get_path: {get_ms:.3} ms | \
+        "16 MiB put_atomic: {put_ms:.3} ms | get_bytes: {get_ms:.3} ms | \
          sha256_file_hex: {stream_ms:.3} ms"
     );
     println!(
