@@ -529,20 +529,6 @@ mod imp {
     //   - `CONTEXT_CACHE`    -> `CPU_ADAPTER_LOCK`
     static CPU_ADAPTER_LOCK: Mutex<()> = Mutex::new(());
 
-    #[cfg(test)]
-    fn get_or_try_init_context<T, F>(cell: &Mutex<Option<Arc<T>>>, init: F) -> Result<Arc<T>>
-    where
-        F: FnOnce() -> Result<T>,
-    {
-        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ctx) = guard.as_ref() {
-            return Ok(Arc::clone(ctx));
-        }
-        let initialized = Arc::new(init()?);
-        *guard = Some(Arc::clone(&initialized));
-        Ok(initialized)
-    }
-
     const EMPTY_STORAGE_BYTES: [u8; 4] = [0u8; 4];
 
     struct TimestampResources {
@@ -2076,52 +2062,6 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        #[test]
-        fn test_retryable_context_init_does_not_cache_errors() {
-            let cell: Mutex<Option<Arc<usize>>> = Mutex::new(None);
-            let attempts = AtomicUsize::new(0);
-
-            let first = get_or_try_init_context(&cell, || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                bail!("transient adapter error")
-            });
-            assert!(first.is_err());
-            assert_eq!(attempts.load(Ordering::SeqCst), 1);
-
-            let second = get_or_try_init_context(&cell, || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                Ok(42usize)
-            })
-            .expect("second attempt should succeed");
-            assert_eq!(*second, 42);
-            assert_eq!(attempts.load(Ordering::SeqCst), 2);
-
-            let third = get_or_try_init_context(&cell, || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                Ok(99usize)
-            })
-            .expect("third attempt should reuse cached context");
-            assert_eq!(*third, 42);
-            assert_eq!(attempts.load(Ordering::SeqCst), 2);
-            assert!(Arc::ptr_eq(&second, &third));
-        }
-
-        #[test]
-        fn test_retryable_context_init_recovers_from_poisoned_mutex() {
-            let cell = Arc::new(Mutex::new(None::<Arc<usize>>));
-            let cell_clone = Arc::clone(&cell);
-            let handle = std::thread::spawn(move || {
-                let _guard = cell_clone.lock().expect("lock mutex");
-                panic!("simulate panic while holding context lock");
-            });
-            assert!(handle.join().is_err());
-
-            let recovered = get_or_try_init_context(&cell, || Ok(7usize))
-                .expect("should recover from poisoned mutex");
-            assert_eq!(*recovered, 7);
-        }
 
         #[test]
         fn encode_f32_borrows_directly_on_le_and_reuses_scratch_for_ints() {

@@ -1248,42 +1248,6 @@ impl JitBenchmarkResult {
     }
 }
 
-/// Strictly parses comma-separated 8-digit IEEE-754 hexadecimal bit patterns emitted after
-/// `OUTPUTS:` by a native JIT benchmark binary.
-#[cfg(test)]
-fn parse_jit_outputs_hex(rest: &str, expected_len: usize) -> Result<Vec<f32>> {
-    let trimmed = rest.trim();
-    if trimmed.is_empty() {
-        if expected_len == 0 {
-            return Ok(Vec::new());
-        }
-        bail!("JIT output element count mismatch: expected {expected_len}, got 0");
-    }
-
-    let mut outputs = Vec::with_capacity(expected_len);
-    for (idx, raw_tok) in trimmed.split(',').enumerate() {
-        let tok = raw_tok.trim();
-        if tok.len() != 8 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bail!(
-                "Malformed JIT output hex token at index {idx}: `{tok}` \
-                 (expected 8 hexadecimal digits)"
-            );
-        }
-        let bits = u32::from_str_radix(tok, 16).map_err(|e| {
-            anyhow!("Failed to parse JIT output hex token `{tok}` at index {idx}: {e}")
-        })?;
-        outputs.push(f32::from_bits(bits));
-    }
-
-    if outputs.len() != expected_len {
-        bail!(
-            "JIT output element count mismatch: expected {expected_len}, got {}",
-            outputs.len()
-        );
-    }
-    Ok(outputs)
-}
-
 #[derive(Debug, Clone, Copy)]
 struct LatencySummary {
     min_ns: f64,
@@ -3786,54 +3750,6 @@ mod tests {
         assert!(lines[2].contains("--loop-order mkn"));
         assert!(lines[2].contains("--reg-tile 2x4"));
         assert!(lines[5].contains("jit-ok"));
-    }
-
-    #[test]
-    fn test_parse_jit_outputs_hex_roundtrip_and_errors() {
-        let samples = [
-            0.0_f32,
-            -0.0_f32,
-            1.25_f32,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NAN,
-            f32::from_bits(0x0000_0001), // subnormal
-        ];
-        let encoded = samples
-            .iter()
-            .map(|v| format!("{:08x}", v.to_bits()))
-            .collect::<Vec<_>>()
-            .join(",");
-        let parsed = parse_jit_outputs_hex(&encoded, samples.len()).expect("roundtrip hex");
-        assert_eq!(parsed.len(), samples.len());
-        for (expected, actual) in samples.iter().zip(parsed.iter()) {
-            assert_eq!(expected.to_bits(), actual.to_bits());
-        }
-
-        let err_malformed = parse_jit_outputs_hex("3f800000,not_hex!", 2)
-            .expect_err("malformed hex token must fail");
-        assert!(
-            err_malformed
-                .to_string()
-                .contains("Malformed JIT output hex token at index 1"),
-            "{err_malformed}"
-        );
-
-        let err_empty_tok =
-            parse_jit_outputs_hex("3f800000,,3f800000", 3).expect_err("empty token must fail");
-        assert!(
-            err_empty_tok
-                .to_string()
-                .contains("Malformed JIT output hex token at index 1"),
-            "{err_empty_tok}"
-        );
-
-        let err_count =
-            parse_jit_outputs_hex("3f800000,40000000", 3).expect_err("count mismatch must fail");
-        assert!(
-            err_count.to_string().contains("expected 3, got 2"),
-            "{err_count}"
-        );
     }
 
     #[test]

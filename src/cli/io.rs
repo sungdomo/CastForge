@@ -15,32 +15,6 @@ pub(crate) fn read_input_bytes(input: Option<&PathBuf>) -> Result<Vec<u8>> {
     read_input_bytes_with(input, is_tty, &mut stdin.lock())
 }
 
-#[cfg(test)]
-fn read_input_text_with<R: Read>(
-    input: Option<&PathBuf>,
-    stdin_is_terminal: bool,
-    reader: &mut R,
-) -> Result<String> {
-    match input {
-        Some(path) if path.as_os_str() != "-" => {
-            fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))
-        }
-        other => {
-            if other.is_none() && stdin_is_terminal {
-                anyhow::bail!(
-                    "No input file specified and stdin is an interactive terminal \
-                     (pass a file path or `-` to read from stdin)"
-                );
-            }
-            let mut buf = String::new();
-            reader
-                .read_to_string(&mut buf)
-                .context("Failed to read from stdin")?;
-            Ok(buf)
-        }
-    }
-}
-
 fn read_input_bytes_with<R: Read>(
     input: Option<&PathBuf>,
     stdin_is_terminal: bool,
@@ -68,19 +42,9 @@ fn read_input_bytes_with<R: Read>(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_input_bytes_with, read_input_text_with};
+    use super::read_input_bytes_with;
     use std::io::Cursor;
     use std::path::PathBuf;
-
-    #[test]
-    fn test_read_input_text_rejects_missing_input_on_terminal() {
-        let mut cursor = Cursor::new(b"ignored".as_slice());
-        let err = read_input_text_with(None, true, &mut cursor)
-            .expect_err("omitted input on terminal should fail");
-        let msg = err.to_string();
-        assert!(msg.contains("interactive terminal"), "unexpected: {msg}");
-        assert!(msg.contains("`-`"), "unexpected: {msg}");
-    }
 
     #[test]
     fn test_read_input_bytes_rejects_missing_input_on_terminal() {
@@ -95,11 +59,6 @@ mod tests {
     #[test]
     fn test_read_input_explicit_dash_reads_even_on_terminal() {
         let dash = PathBuf::from("-");
-        let mut text_cursor = Cursor::new(b"module @m {}".as_slice());
-        let text = read_input_text_with(Some(&dash), true, &mut text_cursor)
-            .expect("explicit `-` text read on terminal should succeed");
-        assert_eq!(text, "module @m {}");
-
         let mut bin_cursor = Cursor::new(b"\x00\x01GGUF".as_slice());
         let bytes = read_input_bytes_with(Some(&dash), true, &mut bin_cursor)
             .expect("explicit `-` binary read on terminal should succeed");
@@ -108,11 +67,6 @@ mod tests {
 
     #[test]
     fn test_read_input_piped_stdin_reads_without_path() {
-        let mut text_cursor = Cursor::new(b"module @piped {}".as_slice());
-        let text = read_input_text_with(None, false, &mut text_cursor)
-            .expect("piped text read should succeed");
-        assert_eq!(text, "module @piped {}");
-
         let mut bin_cursor = Cursor::new(b"\x93NUMPY".as_slice());
         let bytes = read_input_bytes_with(None, false, &mut bin_cursor)
             .expect("piped binary read should succeed");
