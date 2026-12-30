@@ -1,9 +1,13 @@
 //! Pure-Rust KServe Open Inference Protocol v2 REST request, response, metadata, and error types.
 
 use crate::{ServingError, ServingResult};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
+use serde::ser::{Error as _, SerializeSeq};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::fmt;
 
 /// Canonical KServe v2 datatype tag for 32-bit IEEE floating-point tensors.
 pub const KSERVE_DATATYPE_FP32: &str = "FP32";
@@ -99,7 +103,12 @@ impl KServeDataType {
         tensor_name: &str,
         expected_elems: usize,
     ) -> ServingResult<Vec<u8>> {
-        let mut out = Vec::with_capacity(expected_elems.saturating_mul(self.byte_size()));
+        const MAX_STREAMING_PREALLOC_BYTES: usize = 4096;
+        let mut out = Vec::with_capacity(
+            expected_elems
+                .saturating_mul(self.byte_size())
+                .min(MAX_STREAMING_PREALLOC_BYTES),
+        );
         let mut count = 0usize;
         encode_json_data_inner(
             self,
@@ -114,6 +123,53 @@ impl KServeDataType {
             return Err(ServingError::invalid_arg(format!(
                 "element count mismatch for input `{tensor_name}`: expected {expected_elems}, \
                  got {count}"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Streams a raw KServe v2 JSON `data` array directly into contiguous little-endian bytes
+    /// without materializing an intermediate `serde_json::Value` tree.
+    pub(crate) fn encode_json_raw_data(
+        self,
+        raw: &RawValue,
+        tensor_name: &str,
+        expected_elems: usize,
+    ) -> ServingResult<Vec<u8>> {
+        const MAX_STREAMING_PREALLOC_BYTES: usize = 4096;
+        let mut out = Vec::with_capacity(
+            expected_elems
+                .saturating_mul(self.byte_size())
+                .min(MAX_STREAMING_PREALLOC_BYTES),
+        );
+        let mut state = StreamingEncodeState {
+            dtype: self,
+            tensor_name,
+            max_elements: expected_elems,
+            count: 0,
+            out: &mut out,
+            error: None,
+        };
+        let mut de = serde_json::Deserializer::from_str(raw.get());
+        let seed = JsonTensorArraySeed { state: &mut state };
+        if let Err(err) = seed.deserialize(&mut de) {
+            if let Some(domain_err) = state.error.take() {
+                return Err(domain_err);
+            }
+            return Err(ServingError::invalid_arg(format!(
+                "invalid JSON data for input `{tensor_name}`: {err}"
+            )));
+        }
+        if let Err(err) = de.end() {
+            return Err(ServingError::invalid_arg(format!(
+                "invalid JSON data for input `{tensor_name}`: {err}"
+            )));
+        }
+        if state.count != expected_elems {
+            return Err(ServingError::invalid_arg(format!(
+                "element count mismatch for input `{tensor_name}`: expected {expected_elems}, \
+                 got {}",
+                state.count
             )));
         }
         Ok(out)
@@ -419,8 +475,388 @@ pub struct InferenceResponse {
     pub outputs: Vec<ResponseOutput>,
 }
 
-fn parse_binary_data_size(req_input: &RequestInput) -> ServingResult<Option<usize>> {
-    let Some(params) = &req_input.parameters else {
+/// Parsed or deferred `data` field inside a [`StreamingRequestInput`].
+#[derive(Debug)]
+pub(crate) enum StreamingInputData<'a> {
+    /// Already streamed directly into little-endian bytes during single-pass JSON parsing.
+    Encoded(Vec<u8>),
+    /// Deferred raw JSON slice used only when `"data"` precedes `"name"`, `"shape"`, or
+    /// `"datatype"` in the JSON object (or when those fields are invalid and need metadata
+    /// validation first).
+    Deferred(&'a RawValue),
+}
+
+struct OptionalJsonTensorArraySeed<'a, 'b> {
+    state: &'a mut StreamingEncodeState<'b>,
+}
+
+impl<'de> DeserializeSeed<'de> for OptionalJsonTensorArraySeed<'_, '_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptionalJsonTensorArraySeed<'_, '_> {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON array or null")
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(false)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        JsonTensorArraySeed { state: self.state }.deserialize(deserializer)?;
+        Ok(true)
+    }
+}
+
+/// Internal borrowed KServe v2 input tensor entry that streams `data` directly into little-endian
+/// bytes in a single pass whenever `"name"`, `"shape"`, and `"datatype"` precede `"data"`.
+#[derive(Debug)]
+pub(crate) struct StreamingRequestInput<'a> {
+    pub name: String,
+    pub shape: Vec<i64>,
+    pub datatype: String,
+    pub parameters: Option<Map<String, Value>>,
+    pub data: Option<StreamingInputData<'a>>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for StreamingRequestInput<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InputVisitor<'a>(std::marker::PhantomData<&'a ()>);
+
+        impl<'de: 'a, 'a> Visitor<'de> for InputVisitor<'a> {
+            type Value = StreamingRequestInput<'a>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a KServe v2 inference request input object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut name: Option<String> = None;
+                let mut shape: Option<Vec<i64>> = None;
+                let mut datatype: Option<String> = None;
+                let mut parameters: Option<Map<String, Value>> = None;
+                let mut data: Option<StreamingInputData<'a>> = None;
+                let mut saw_data = false;
+
+                #[derive(Deserialize)]
+                #[serde(field_identifier, rename_all = "lowercase")]
+                enum InputField {
+                    Name,
+                    Shape,
+                    Datatype,
+                    Parameters,
+                    Data,
+                    #[serde(other)]
+                    Other,
+                }
+
+                const MAX_STREAMING_PREALLOC_BYTES: usize = 4096;
+
+                while let Some(key) = map.next_key::<InputField>()? {
+                    match key {
+                        InputField::Name => {
+                            if name.is_some() {
+                                return Err(de::Error::duplicate_field("name"));
+                            }
+                            name = Some(map.next_value()?);
+                        }
+                        InputField::Shape => {
+                            if shape.is_some() {
+                                return Err(de::Error::duplicate_field("shape"));
+                            }
+                            shape = Some(map.next_value()?);
+                        }
+                        InputField::Datatype => {
+                            if datatype.is_some() {
+                                return Err(de::Error::duplicate_field("datatype"));
+                            }
+                            datatype = Some(map.next_value()?);
+                        }
+                        InputField::Parameters => {
+                            if parameters.is_some() {
+                                return Err(de::Error::duplicate_field("parameters"));
+                            }
+                            parameters = map.next_value()?;
+                        }
+                        InputField::Data => {
+                            if saw_data {
+                                return Err(de::Error::duplicate_field("data"));
+                            }
+                            saw_data = true;
+                            let has_binary_param = parameters
+                                .as_ref()
+                                .is_some_and(|p| p.contains_key("binary_data_size"));
+                            let fast_params = if has_binary_param {
+                                None
+                            } else {
+                                match (&name, &shape, &datatype) {
+                                    (Some(n), Some(s), Some(dt)) => {
+                                        KServeDataType::parse(dt).ok().and_then(|dtype| {
+                                            checked_shape_elements(s)
+                                                .map(|elems| (n.as_str(), dtype, elems))
+                                        })
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some((tensor_name, dtype, expected_elems)) = fast_params {
+                                let mut out = Vec::with_capacity(
+                                    expected_elems
+                                        .saturating_mul(dtype.byte_size())
+                                        .min(MAX_STREAMING_PREALLOC_BYTES),
+                                );
+                                let mut state = StreamingEncodeState {
+                                    dtype,
+                                    tensor_name,
+                                    max_elements: expected_elems,
+                                    count: 0,
+                                    out: &mut out,
+                                    error: None,
+                                };
+                                let present = map.next_value_seed(OptionalJsonTensorArraySeed {
+                                    state: &mut state,
+                                })?;
+                                if present {
+                                    if state.count != expected_elems {
+                                        return Err(de::Error::custom(format!(
+                                            "element count mismatch for input `{tensor_name}`: \
+                                             expected {expected_elems}, got {}",
+                                            state.count
+                                        )));
+                                    }
+                                    data = Some(StreamingInputData::Encoded(out));
+                                }
+                            } else {
+                                let raw: &'de RawValue = map.next_value()?;
+                                if raw.get() != "null" {
+                                    data = Some(StreamingInputData::Deferred(raw));
+                                }
+                            }
+                        }
+                        InputField::Other => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let name = name.ok_or_else(|| de::Error::missing_field("name"))?;
+                let shape = shape.ok_or_else(|| de::Error::missing_field("shape"))?;
+                let datatype = datatype.ok_or_else(|| de::Error::missing_field("datatype"))?;
+                Ok(StreamingRequestInput {
+                    name,
+                    shape,
+                    datatype,
+                    parameters,
+                    data,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(InputVisitor(std::marker::PhantomData))
+    }
+}
+
+fn checked_shape_elements(shape: &[i64]) -> Option<usize> {
+    let mut total: usize = 1;
+    for &dim in shape {
+        let dim_usize = usize::try_from(dim).ok()?;
+        total = total.checked_mul(dim_usize)?;
+    }
+    Some(total)
+}
+
+/// Internal borrowed KServe v2 inference request used by `handle_infer` to avoid DOM allocation.
+#[derive(Debug, Deserialize)]
+pub(crate) struct StreamingInferenceRequest<'a> {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub parameters: Option<Map<String, Value>>,
+    #[serde(borrow)]
+    pub inputs: Vec<StreamingRequestInput<'a>>,
+    #[serde(default)]
+    pub outputs: Option<Vec<RequestOutput>>,
+}
+
+/// Streaming serializer for contiguous little-endian tensor bytes that writes JSON elements
+/// directly through [`SerializeSeq`] without building `Vec<Value>`.
+pub(crate) struct StreamingTensorData<'a> {
+    dtype: KServeDataType,
+    bytes: &'a [u8],
+    expected_elems: usize,
+}
+
+impl<'a> StreamingTensorData<'a> {
+    /// Validates `bytes.len()` against `dtype` and `expected_elems`, returning a zero-copy
+    /// streaming serializer over `bytes`.
+    pub(crate) fn new(
+        dtype: KServeDataType,
+        bytes: &'a [u8],
+        tensor_name: &str,
+        expected_elems: usize,
+    ) -> ServingResult<Self> {
+        let expected_bytes = expected_elems
+            .checked_mul(dtype.byte_size())
+            .ok_or_else(|| {
+                ServingError::protocol(format!(
+                    "output `{tensor_name}` byte length overflow for {expected_elems} element(s)"
+                ))
+            })?;
+        if bytes.len() != expected_bytes {
+            return Err(ServingError::protocol(format!(
+                "output `{tensor_name}` byte length mismatch: expected {expected_bytes} byte(s), \
+                 got {}",
+                bytes.len()
+            )));
+        }
+        Ok(Self {
+            dtype,
+            bytes,
+            expected_elems,
+        })
+    }
+}
+
+impl Serialize for StreamingTensorData<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.expected_elems))?;
+        match self.dtype {
+            KServeDataType::Bool => {
+                for &b in self.bytes {
+                    seq.serialize_element(&(b != 0))?;
+                }
+            }
+            KServeDataType::Int8 => {
+                for &b in self.bytes {
+                    seq.serialize_element(&(b as i8))?;
+                }
+            }
+            KServeDataType::Int16 => {
+                for &c in self.bytes.as_chunks::<2>().0 {
+                    seq.serialize_element(&i16::from_le_bytes(c))?;
+                }
+            }
+            KServeDataType::Int32 => {
+                for &c in self.bytes.as_chunks::<4>().0 {
+                    seq.serialize_element(&i32::from_le_bytes(c))?;
+                }
+            }
+            KServeDataType::Int64 => {
+                for &c in self.bytes.as_chunks::<8>().0 {
+                    seq.serialize_element(&i64::from_le_bytes(c))?;
+                }
+            }
+            KServeDataType::Uint8 => {
+                for &b in self.bytes {
+                    seq.serialize_element(&b)?;
+                }
+            }
+            KServeDataType::Uint16 => {
+                for &c in self.bytes.as_chunks::<2>().0 {
+                    seq.serialize_element(&u16::from_le_bytes(c))?;
+                }
+            }
+            KServeDataType::Uint32 => {
+                for &c in self.bytes.as_chunks::<4>().0 {
+                    seq.serialize_element(&u32::from_le_bytes(c))?;
+                }
+            }
+            KServeDataType::Uint64 => {
+                for &c in self.bytes.as_chunks::<8>().0 {
+                    seq.serialize_element(&u64::from_le_bytes(c))?;
+                }
+            }
+            KServeDataType::Fp16 => {
+                for &c in self.bytes.as_chunks::<2>().0 {
+                    let v = f16_bits_to_f32(u16::from_le_bytes(c));
+                    if !v.is_finite() {
+                        return Err(S::Error::custom(
+                            "inference produced non-finite output value(s)",
+                        ));
+                    }
+                    seq.serialize_element(&v)?;
+                }
+            }
+            KServeDataType::Bf16 => {
+                for &c in self.bytes.as_chunks::<2>().0 {
+                    let v = f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16);
+                    if !v.is_finite() {
+                        return Err(S::Error::custom(
+                            "inference produced non-finite output value(s)",
+                        ));
+                    }
+                    seq.serialize_element(&v)?;
+                }
+            }
+            KServeDataType::Fp32 => {
+                for &c in self.bytes.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(c);
+                    if !v.is_finite() {
+                        return Err(S::Error::custom(
+                            "inference produced non-finite output value(s)",
+                        ));
+                    }
+                    seq.serialize_element(&v)?;
+                }
+            }
+            KServeDataType::Fp64 => {
+                for &c in self.bytes.as_chunks::<8>().0 {
+                    let v = f64::from_le_bytes(c);
+                    if !v.is_finite() {
+                        return Err(S::Error::custom(
+                            "inference produced non-finite output value(s)",
+                        ));
+                    }
+                    seq.serialize_element(&v)?;
+                }
+            }
+        }
+        seq.end()
+    }
+}
+
+/// Internal borrowed KServe v2 output entry serialized directly from raw bytes (or omitted `data`
+/// when `parameters.binary_data_size` is set for binary responses).
+#[derive(Serialize)]
+pub(crate) struct StreamingResponseOutput<'a> {
+    pub name: &'a str,
+    pub shape: &'a [i64],
+    pub datatype: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<StreamingTensorData<'a>>,
+}
+
+/// Internal borrowed KServe v2 inference response serialized without `Value` materialization.
+#[derive(Serialize)]
+pub(crate) struct StreamingInferenceResponse<'a> {
+    pub model_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<&'a Map<String, Value>>,
+    pub outputs: Vec<StreamingResponseOutput<'a>>,
+}
+
+fn parse_binary_data_size_from_params(
+    parameters: Option<&Map<String, Value>>,
+    input_name: &str,
+) -> ServingResult<Option<usize>> {
+    let Some(params) = parameters else {
         return Ok(None);
     };
     let Some(raw) = params.get("binary_data_size") else {
@@ -428,17 +864,20 @@ fn parse_binary_data_size(req_input: &RequestInput) -> ServingResult<Option<usiz
     };
     let Some(size_u64) = raw.as_u64() else {
         return Err(ServingError::invalid_arg(format!(
-            "invalid `parameters.binary_data_size` for input `{}`: expected non-negative integer",
-            req_input.name
+            "invalid `parameters.binary_data_size` for input `{input_name}`: \
+             expected non-negative integer"
         )));
     };
     let size = usize::try_from(size_u64).map_err(|_| {
         ServingError::invalid_arg(format!(
-            "`parameters.binary_data_size` ({size_u64}) overflows usize for input `{}`",
-            req_input.name
+            "`parameters.binary_data_size` ({size_u64}) overflows usize for input `{input_name}`"
         ))
     })?;
     Ok(Some(size))
+}
+
+fn parse_binary_data_size(req_input: &RequestInput) -> ServingResult<Option<usize>> {
+    parse_binary_data_size_from_params(req_input.parameters.as_ref(), &req_input.name)
 }
 
 /// Parses an optional boolean parameter from a KServe v2 `parameters` map.
@@ -458,6 +897,231 @@ pub fn parse_bool_parameter(
             "invalid `parameters.{key}` for {context}: expected boolean"
         ))
     })
+}
+
+/// Selected output tensor index and whether it should be encoded with the KServe v2
+/// `binary_data` extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectedOutputSpec {
+    pub index: usize,
+    pub binary: bool,
+}
+
+/// Validates optional `request.outputs` names and per-output `binary_data` parameters, rejecting
+/// unknown or duplicate entries, and returns ordered [`SelectedOutputSpec`] entries.
+pub(crate) fn resolve_requested_outputs_with_binary(
+    requested: Option<&[RequestOutput]>,
+    metadata: &ModelMetadataResponse,
+    default_binary_output: bool,
+) -> ServingResult<Vec<SelectedOutputSpec>> {
+    let Some(requested) = requested else {
+        return Ok((0..metadata.outputs.len())
+            .map(|index| SelectedOutputSpec {
+                index,
+                binary: default_binary_output,
+            })
+            .collect());
+    };
+    let mut seen = HashSet::with_capacity(requested.len());
+    let mut selected = Vec::with_capacity(requested.len());
+    for req_out in requested {
+        if !seen.insert(req_out.name.as_str()) {
+            return Err(ServingError::invalid_arg(format!(
+                "duplicate output tensor `{}` in inference request",
+                req_out.name
+            )));
+        }
+        let Some(pos) = metadata
+            .outputs
+            .iter()
+            .position(|spec| spec.name == req_out.name)
+        else {
+            return Err(ServingError::invalid_arg(format!(
+                "unknown output tensor `{}` for model `{}`",
+                req_out.name, metadata.name
+            )));
+        };
+        let per_out_binary = parse_bool_parameter(
+            req_out.parameters.as_ref(),
+            "binary_data",
+            &format!("output `{}`", req_out.name),
+        )?
+        .unwrap_or(default_binary_output);
+        selected.push(SelectedOutputSpec {
+            index: pos,
+            binary: per_out_binary,
+        });
+    }
+    Ok(selected)
+}
+
+/// Validates optional `request.outputs` names and rejects unknown or duplicate entries, returning
+/// the ordered indices into `metadata.outputs` that should be serialized.
+#[cfg(test)]
+pub(crate) fn resolve_requested_outputs(
+    requested: Option<&[RequestOutput]>,
+    metadata: &ModelMetadataResponse,
+) -> ServingResult<Vec<usize>> {
+    resolve_requested_outputs_with_binary(requested, metadata, false)
+        .map(|specs| specs.into_iter().map(|spec| spec.index).collect())
+}
+
+/// Validates a borrowed [`StreamingInferenceRequest`] against `metadata`, resolving requested
+/// [`SelectedOutputSpec`] entries and extracting ordered little-endian input byte buffers.
+///
+/// When `binary_payload` is `Some(bytes)`, inputs declaring `parameters.binary_data_size` slice
+/// contiguous little-endian bytes from `bytes` in the order inputs appear in `request.inputs`.
+pub(crate) fn validate_and_extract_streaming_inputs(
+    request: StreamingInferenceRequest<'_>,
+    metadata: &ModelMetadataResponse,
+    binary_payload: Option<&[u8]>,
+) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>)> {
+    let default_binary_output = parse_bool_parameter(
+        request.parameters.as_ref(),
+        "binary_data_output",
+        "inference request",
+    )?
+    .unwrap_or(false);
+    let selected_outputs = resolve_requested_outputs_with_binary(
+        request.outputs.as_deref(),
+        metadata,
+        default_binary_output,
+    )?;
+
+    let expected_count = metadata.inputs.len();
+    if request.inputs.len() != expected_count {
+        return Err(ServingError::invalid_arg(format!(
+            "expected {expected_count} input tensor(s) for model `{}`, got {}",
+            metadata.name,
+            request.inputs.len()
+        )));
+    }
+
+    let mut ordered: Vec<Option<Vec<u8>>> = vec![None; expected_count];
+    let mut seen_names = HashSet::with_capacity(expected_count);
+    let mut binary_offset = 0usize;
+
+    for req_input in request.inputs {
+        if !seen_names.insert(req_input.name.clone()) {
+            return Err(ServingError::invalid_arg(format!(
+                "duplicate input tensor `{}` in request",
+                req_input.name
+            )));
+        }
+        let Some(pos) = metadata
+            .inputs
+            .iter()
+            .position(|spec| spec.name == req_input.name)
+        else {
+            return Err(ServingError::invalid_arg(format!(
+                "unknown input tensor `{}` for model `{}`",
+                req_input.name, metadata.name
+            )));
+        };
+
+        let spec = &metadata.inputs[pos];
+        if req_input.datatype != spec.datatype {
+            return Err(ServingError::invalid_arg(format!(
+                "unsupported datatype `{}` for input `{}`: expected `{}`",
+                req_input.datatype, req_input.name, spec.datatype
+            )));
+        }
+        let dtype = KServeDataType::parse(&spec.datatype)?;
+        if req_input.shape != spec.shape {
+            return Err(ServingError::invalid_arg(format!(
+                "shape mismatch for input `{}`: expected {:?}, got {:?}",
+                req_input.name, spec.shape, req_input.shape
+            )));
+        }
+
+        let expected_elems = spec.num_elements()?;
+        let binary_size =
+            parse_binary_data_size_from_params(req_input.parameters.as_ref(), &req_input.name)?;
+        let bytes = match (req_input.data, binary_size) {
+            (Some(_), Some(_)) => {
+                return Err(ServingError::invalid_arg(format!(
+                    "input `{}` cannot specify both JSON `data` and `parameters.binary_data_size`",
+                    req_input.name
+                )));
+            }
+            (None, None) => {
+                return Err(ServingError::invalid_arg(format!(
+                    "input `{}` must provide either JSON `data` or `parameters.binary_data_size`",
+                    req_input.name
+                )));
+            }
+            (Some(StreamingInputData::Encoded(buf)), None) => buf,
+            (Some(StreamingInputData::Deferred(raw)), None) => {
+                dtype.encode_json_raw_data(raw, &req_input.name, expected_elems)?
+            }
+            (None, Some(declared_size)) => {
+                let Some(payload) = binary_payload else {
+                    return Err(ServingError::invalid_arg(format!(
+                        "input `{}` sets `parameters.binary_data_size` without \
+                         `Inference-Header-Content-Length` header",
+                        req_input.name
+                    )));
+                };
+                let expected_bytes =
+                    expected_elems
+                        .checked_mul(dtype.byte_size())
+                        .ok_or_else(|| {
+                            ServingError::invalid_arg(format!(
+                                "input `{}` byte length overflow for {expected_elems} element(s)",
+                                req_input.name
+                            ))
+                        })?;
+                if declared_size != expected_bytes {
+                    return Err(ServingError::invalid_arg(format!(
+                        "binary_data_size mismatch for input `{}`: expected {expected_bytes} \
+                         byte(s), got {declared_size}",
+                        req_input.name
+                    )));
+                }
+                let end = binary_offset.checked_add(declared_size).ok_or_else(|| {
+                    ServingError::invalid_arg(format!(
+                        "binary payload offset overflow for input `{}`",
+                        req_input.name
+                    ))
+                })?;
+                if end > payload.len() {
+                    return Err(ServingError::invalid_arg(format!(
+                        "truncated binary payload for input `{}`: expected {declared_size} \
+                         byte(s), only {} remaining",
+                        req_input.name,
+                        payload.len().saturating_sub(binary_offset)
+                    )));
+                }
+                let slice = payload[binary_offset..end].to_vec();
+                binary_offset = end;
+                slice
+            }
+        };
+        ordered[pos] = Some(bytes);
+    }
+
+    if let Some(payload) = binary_payload
+        && binary_offset != payload.len()
+    {
+        return Err(ServingError::invalid_arg(format!(
+            "trailing binary payload has {} unconsumed byte(s)",
+            payload.len() - binary_offset
+        )));
+    }
+
+    let mut result = Vec::with_capacity(expected_count);
+    for (idx, maybe_buf) in ordered.into_iter().enumerate() {
+        match maybe_buf {
+            Some(buf) => result.push(buf),
+            None => {
+                return Err(ServingError::invalid_arg(format!(
+                    "missing required input tensor `{}` for model `{}`",
+                    metadata.inputs[idx].name, metadata.name
+                )));
+            }
+        }
+    }
+    Ok((result, selected_outputs))
 }
 
 /// Validates a KServe v2 [`InferenceRequest`] against `metadata` and extracts ordered
@@ -718,6 +1382,446 @@ pub fn validate_and_extract_f32_inputs(
 }
 
 const MAX_DATA_NESTING_DEPTH: usize = 64;
+
+struct StreamingEncodeState<'a> {
+    dtype: KServeDataType,
+    tensor_name: &'a str,
+    max_elements: usize,
+    count: usize,
+    out: &'a mut Vec<u8>,
+    error: Option<ServingError>,
+}
+
+impl StreamingEncodeState<'_> {
+    fn fail<E: de::Error>(&mut self, msg: String) -> E {
+        let err = E::custom(&msg);
+        self.error = Some(ServingError::invalid_arg(msg));
+        err
+    }
+
+    fn check_capacity<E: de::Error>(&mut self) -> Result<(), E> {
+        if self.count >= self.max_elements {
+            return Err(self.fail(format!(
+                "too many elements for input `{}`: expected {}",
+                self.tensor_name, self.max_elements
+            )));
+        }
+        Ok(())
+    }
+
+    fn fail_wrong_scalar_type<E: de::Error>(&mut self) -> E {
+        let dtype_name = self.dtype.as_str();
+        let msg = match self.dtype {
+            KServeDataType::Bool => format!(
+                "input `{}` data must contain only JSON booleans for `BOOL`",
+                self.tensor_name
+            ),
+            KServeDataType::Int8
+            | KServeDataType::Int16
+            | KServeDataType::Int32
+            | KServeDataType::Int64 => format!(
+                "input `{}` data must contain only integers for `{dtype_name}`",
+                self.tensor_name
+            ),
+            KServeDataType::Uint8
+            | KServeDataType::Uint16
+            | KServeDataType::Uint32
+            | KServeDataType::Uint64 => format!(
+                "input `{}` data must contain only unsigned integers for `{dtype_name}`",
+                self.tensor_name
+            ),
+            KServeDataType::Fp16
+            | KServeDataType::Bf16
+            | KServeDataType::Fp32
+            | KServeDataType::Fp64 => format!(
+                "input `{}` data must contain only finite JSON numbers for `{dtype_name}`",
+                self.tensor_name
+            ),
+        };
+        self.fail(msg)
+    }
+
+    fn encode_signed_int<E: de::Error>(&mut self, v: i64) -> Result<(), E> {
+        match self.dtype {
+            KServeDataType::Int8 => {
+                let narrowed = i8::try_from(v).map_err(|_| {
+                    self.fail(format!(
+                        "value `{v}` out of range for `INT8` input `{}`",
+                        self.tensor_name
+                    ))
+                })?;
+                self.out.push(narrowed as u8);
+            }
+            KServeDataType::Int16 => {
+                let narrowed = i16::try_from(v).map_err(|_| {
+                    self.fail(format!(
+                        "value `{v}` out of range for `INT16` input `{}`",
+                        self.tensor_name
+                    ))
+                })?;
+                self.out.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            KServeDataType::Int32 => {
+                let narrowed = i32::try_from(v).map_err(|_| {
+                    self.fail(format!(
+                        "value `{v}` out of range for `INT32` input `{}`",
+                        self.tensor_name
+                    ))
+                })?;
+                self.out.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            KServeDataType::Int64 => {
+                self.out.extend_from_slice(&v.to_le_bytes());
+            }
+            _ => return Err(self.fail_wrong_scalar_type()),
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    fn encode_unsigned_int<E: de::Error>(&mut self, v: u64) -> Result<(), E> {
+        match self.dtype {
+            KServeDataType::Uint8 => {
+                let narrowed = u8::try_from(v).map_err(|_| {
+                    self.fail(format!(
+                        "value `{v}` out of range for `UINT8` input `{}`",
+                        self.tensor_name
+                    ))
+                })?;
+                self.out.push(narrowed);
+            }
+            KServeDataType::Uint16 => {
+                let narrowed = u16::try_from(v).map_err(|_| {
+                    self.fail(format!(
+                        "value `{v}` out of range for `UINT16` input `{}`",
+                        self.tensor_name
+                    ))
+                })?;
+                self.out.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            KServeDataType::Uint32 => {
+                let narrowed = u32::try_from(v).map_err(|_| {
+                    self.fail(format!(
+                        "value `{v}` out of range for `UINT32` input `{}`",
+                        self.tensor_name
+                    ))
+                })?;
+                self.out.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            KServeDataType::Uint64 => {
+                self.out.extend_from_slice(&v.to_le_bytes());
+            }
+            _ => return Err(self.fail_wrong_scalar_type()),
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    fn encode_float<E: de::Error>(&mut self, raw: f64) -> Result<(), E> {
+        if !raw.is_finite() {
+            return Err(self.fail(format!(
+                "non-finite {} value `{raw}` in input `{}`",
+                self.dtype.as_str(),
+                self.tensor_name
+            )));
+        }
+        match self.dtype {
+            KServeDataType::Fp32 => {
+                let val = raw as f32;
+                if !val.is_finite() {
+                    return Err(self.fail(format!(
+                        "non-finite f32 value `{raw}` in input `{}`",
+                        self.tensor_name
+                    )));
+                }
+                self.out.extend_from_slice(&val.to_le_bytes());
+            }
+            KServeDataType::Fp64 => {
+                self.out.extend_from_slice(&raw.to_le_bytes());
+            }
+            KServeDataType::Fp16 => {
+                let val = raw as f32;
+                if !val.is_finite() {
+                    return Err(self.fail(format!(
+                        "non-finite f16 value `{raw}` in input `{}`",
+                        self.tensor_name
+                    )));
+                }
+                let bits = f32_to_f16_bits(val);
+                if (bits & 0x7c00) == 0x7c00 {
+                    return Err(self.fail(format!(
+                        "value `{raw}` overflows finite `FP16` range in input `{}`",
+                        self.tensor_name
+                    )));
+                }
+                self.out.extend_from_slice(&bits.to_le_bytes());
+            }
+            KServeDataType::Bf16 => {
+                let val = raw as f32;
+                if !val.is_finite() {
+                    return Err(self.fail(format!(
+                        "non-finite bf16 value `{raw}` in input `{}`",
+                        self.tensor_name
+                    )));
+                }
+                let bits = (val.to_bits() >> 16) as u16;
+                if (bits & 0x7f80) == 0x7f80 {
+                    return Err(self.fail(format!(
+                        "value `{raw}` overflows finite `BF16` range in input `{}`",
+                        self.tensor_name
+                    )));
+                }
+                self.out.extend_from_slice(&bits.to_le_bytes());
+            }
+            _ => return Err(self.fail_wrong_scalar_type()),
+        }
+        self.count += 1;
+        Ok(())
+    }
+
+    fn push_bool<E: de::Error>(&mut self, v: bool) -> Result<(), E> {
+        self.check_capacity()?;
+        if self.dtype != KServeDataType::Bool {
+            return Err(self.fail_wrong_scalar_type());
+        }
+        self.out.push(u8::from(v));
+        self.count += 1;
+        Ok(())
+    }
+
+    fn push_i64<E: de::Error>(&mut self, v: i64) -> Result<(), E> {
+        self.check_capacity()?;
+        match self.dtype {
+            KServeDataType::Int8
+            | KServeDataType::Int16
+            | KServeDataType::Int32
+            | KServeDataType::Int64 => self.encode_signed_int(v),
+            KServeDataType::Uint8
+            | KServeDataType::Uint16
+            | KServeDataType::Uint32
+            | KServeDataType::Uint64 => {
+                let Ok(unsigned) = u64::try_from(v) else {
+                    return Err(self.fail(format!(
+                        "value `{v}` is not a valid in-range unsigned integer for `{}` input `{}`",
+                        self.dtype.as_str(),
+                        self.tensor_name
+                    )));
+                };
+                self.encode_unsigned_int(unsigned)
+            }
+            KServeDataType::Fp16
+            | KServeDataType::Bf16
+            | KServeDataType::Fp32
+            | KServeDataType::Fp64 => self.encode_float(v as f64),
+            KServeDataType::Bool => Err(self.fail_wrong_scalar_type()),
+        }
+    }
+
+    fn push_u64<E: de::Error>(&mut self, v: u64) -> Result<(), E> {
+        self.check_capacity()?;
+        match self.dtype {
+            KServeDataType::Int8
+            | KServeDataType::Int16
+            | KServeDataType::Int32
+            | KServeDataType::Int64 => {
+                let Ok(signed) = i64::try_from(v) else {
+                    return Err(self.fail(format!(
+                        "value `{v}` is not a valid in-range integer for `{}` input `{}`",
+                        self.dtype.as_str(),
+                        self.tensor_name
+                    )));
+                };
+                self.encode_signed_int(signed)
+            }
+            KServeDataType::Uint8
+            | KServeDataType::Uint16
+            | KServeDataType::Uint32
+            | KServeDataType::Uint64 => self.encode_unsigned_int(v),
+            KServeDataType::Fp16
+            | KServeDataType::Bf16
+            | KServeDataType::Fp32
+            | KServeDataType::Fp64 => self.encode_float(v as f64),
+            KServeDataType::Bool => Err(self.fail_wrong_scalar_type()),
+        }
+    }
+
+    fn push_f64<E: de::Error>(&mut self, v: f64) -> Result<(), E> {
+        self.check_capacity()?;
+        match self.dtype {
+            KServeDataType::Fp16
+            | KServeDataType::Bf16
+            | KServeDataType::Fp32
+            | KServeDataType::Fp64 => self.encode_float(v),
+            KServeDataType::Int8
+            | KServeDataType::Int16
+            | KServeDataType::Int32
+            | KServeDataType::Int64 => Err(self.fail(format!(
+                "value `{v}` is not a valid in-range integer for `{}` input `{}`",
+                self.dtype.as_str(),
+                self.tensor_name
+            ))),
+            KServeDataType::Uint8
+            | KServeDataType::Uint16
+            | KServeDataType::Uint32
+            | KServeDataType::Uint64 => Err(self.fail(format!(
+                "value `{v}` is not a valid in-range unsigned integer for `{}` input `{}`",
+                self.dtype.as_str(),
+                self.tensor_name
+            ))),
+            KServeDataType::Bool => Err(self.fail_wrong_scalar_type()),
+        }
+    }
+}
+
+struct JsonTensorArraySeed<'a, 'b> {
+    state: &'a mut StreamingEncodeState<'b>,
+}
+
+impl<'de> DeserializeSeed<'de> for JsonTensorArraySeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonTensorArraySeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a KServe v2 JSON tensor array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq
+            .next_element_seed(JsonTensorElemSeed {
+                state: self.state,
+                depth: 0,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _v: bool) -> Result<Self::Value, E> {
+        Err(self.state.fail(format!(
+            "input `{}` data must be a JSON array",
+            self.state.tensor_name
+        )))
+    }
+
+    fn visit_i64<E: de::Error>(self, _v: i64) -> Result<Self::Value, E> {
+        Err(self.state.fail(format!(
+            "input `{}` data must be a JSON array",
+            self.state.tensor_name
+        )))
+    }
+
+    fn visit_u64<E: de::Error>(self, _v: u64) -> Result<Self::Value, E> {
+        Err(self.state.fail(format!(
+            "input `{}` data must be a JSON array",
+            self.state.tensor_name
+        )))
+    }
+
+    fn visit_f64<E: de::Error>(self, _v: f64) -> Result<Self::Value, E> {
+        Err(self.state.fail(format!(
+            "input `{}` data must be a JSON array",
+            self.state.tensor_name
+        )))
+    }
+
+    fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+        Err(self.state.fail(format!(
+            "input `{}` data must be a JSON array",
+            self.state.tensor_name
+        )))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Err(self.state.fail(format!(
+            "input `{}` data must be a JSON array",
+            self.state.tensor_name
+        )))
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, _map: A) -> Result<Self::Value, A::Error> {
+        Err(self.state.fail(format!(
+            "input `{}` data must be a JSON array",
+            self.state.tensor_name
+        )))
+    }
+}
+
+struct JsonTensorElemSeed<'a, 'b> {
+    state: &'a mut StreamingEncodeState<'b>,
+    depth: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for JsonTensorElemSeed<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for JsonTensorElemSeed<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a KServe v2 JSON tensor element or nested array")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let next_depth = self.depth + 1;
+        if next_depth > MAX_DATA_NESTING_DEPTH {
+            return Err(self.state.fail(format!(
+                "input `{}` data nesting depth exceeds limit ({MAX_DATA_NESTING_DEPTH})",
+                self.state.tensor_name
+            )));
+        }
+        while seq
+            .next_element_seed(JsonTensorElemSeed {
+                state: self.state,
+                depth: next_depth,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        self.state.push_bool(v)
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.state.push_i64(v)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.state.push_u64(v)
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        self.state.push_f64(v)
+    }
+
+    fn visit_str<E: de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+        self.state.check_capacity()?;
+        Err(self.state.fail_wrong_scalar_type())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.state.check_capacity()?;
+        Err(self.state.fail_wrong_scalar_type())
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, _map: A) -> Result<Self::Value, A::Error> {
+        self.state.check_capacity()?;
+        Err(self.state.fail_wrong_scalar_type())
+    }
+}
 
 fn encode_json_data_inner(
     dtype: KServeDataType,
@@ -1331,6 +2435,312 @@ mod tests {
     }
 
     #[test]
+    fn test_streaming_encode_and_serialize_parity_across_all_datatypes() {
+        let cases: &[(KServeDataType, &str, usize)] = &[
+            (KServeDataType::Bool, "[true, false, [true]]", 3),
+            (KServeDataType::Int8, "[[-128, 0], [127]]", 3),
+            (KServeDataType::Int16, "[-32768, 0, 32767]", 3),
+            (KServeDataType::Int32, "[[-2147483648], 42, 2147483647]", 3),
+            (
+                KServeDataType::Int64,
+                "[-9223372036854775808, 0, 9223372036854775807]",
+                3,
+            ),
+            (KServeDataType::Uint8, "[0, 128, 255]", 3),
+            (KServeDataType::Uint16, "[0, 65535]", 2),
+            (KServeDataType::Uint32, "[0, 4294967295]", 2),
+            (KServeDataType::Uint64, "[0, 18446744073709551615]", 2),
+            (KServeDataType::Fp16, "[[1.5, -2.0], [0, 3]]", 4),
+            (KServeDataType::Bf16, "[[1.5, -2.0], [0, -4]]", 4),
+            (KServeDataType::Fp32, "[[1.25, -3.5], [0, 7]]", 4),
+            (KServeDataType::Fp64, "[[1.25, -3.5], [0, 9]]", 4),
+        ];
+
+        for &(dtype, raw_json, expected_elems) in cases {
+            let value: Value = serde_json::from_str(raw_json).expect("parse value");
+            let raw: Box<RawValue> = serde_json::from_str(raw_json).expect("parse raw value");
+
+            let dom_bytes = dtype
+                .encode_json_data(&value, "t", expected_elems)
+                .expect("dom encode");
+            let stream_bytes = dtype
+                .encode_json_raw_data(&raw, "t", expected_elems)
+                .expect("stream encode");
+            assert_eq!(
+                stream_bytes,
+                dom_bytes,
+                "encoded bytes mismatch for {}",
+                dtype.as_str()
+            );
+
+            let dom_decoded = dtype
+                .decode_bytes_to_json(&dom_bytes, "t", expected_elems)
+                .expect("dom decode");
+            let dom_serialized = serde_json::to_vec(&dom_decoded).expect("serialize dom");
+
+            let stream_data = StreamingTensorData::new(dtype, &stream_bytes, "t", expected_elems)
+                .expect("stream data");
+            let stream_serialized = serde_json::to_vec(&stream_data).expect("serialize stream");
+            assert_eq!(
+                stream_serialized,
+                dom_serialized,
+                "serialized JSON mismatch for {}",
+                dtype.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn test_streaming_encode_validation_nesting_bounds_and_non_finite() {
+        // Depth 64 nested inside top-level array is allowed; depth 65 is rejected.
+        let ok_nested = format!("{}1.0{}", "[".repeat(65), "]".repeat(65));
+        let ok_raw: Box<RawValue> = serde_json::from_str(&ok_nested).expect("parse ok nested");
+        let ok_bytes = KServeDataType::Fp32
+            .encode_json_raw_data(&ok_raw, "deep", 1)
+            .expect("depth 64 allowed");
+        assert_eq!(ok_bytes, 1.0f32.to_le_bytes());
+
+        let too_deep = format!("{}1.0{}", "[".repeat(66), "]".repeat(66));
+        let too_deep_raw: Box<RawValue> =
+            serde_json::from_str(&too_deep).expect("parse deep nested");
+        let err = KServeDataType::Fp32
+            .encode_json_raw_data(&too_deep_raw, "deep", 1)
+            .expect_err("depth 65 rejected");
+        assert!(err.to_string().contains("nesting depth exceeds limit"));
+
+        // Non-array top-level data rejected.
+        for bad_top in ["42", "true", "\"hi\"", "null", "{}"] {
+            let raw: Box<RawValue> = serde_json::from_str(bad_top).expect("parse raw");
+            let err = KServeDataType::Fp32
+                .encode_json_raw_data(&raw, "x", 1)
+                .expect_err("non-array rejected");
+            assert!(err.to_string().contains("must be a JSON array"));
+        }
+
+        // Element count checks.
+        let too_few: Box<RawValue> = serde_json::from_str("[1, 2]").expect("raw");
+        assert!(
+            KServeDataType::Int32
+                .encode_json_raw_data(&too_few, "x", 3)
+                .expect_err("too few")
+                .to_string()
+                .contains("element count mismatch")
+        );
+        let too_many: Box<RawValue> = serde_json::from_str("[1, 2, 3, 4]").expect("raw");
+        assert!(
+            KServeDataType::Int32
+                .encode_json_raw_data(&too_many, "x", 3)
+                .expect_err("too many")
+                .to_string()
+                .contains("too many elements")
+        );
+
+        // Integer & bool & float range checks.
+        let bad_cases: &[(KServeDataType, &str)] = &[
+            (KServeDataType::Bool, "[1]"),
+            (KServeDataType::Int8, "[128]"),
+            (KServeDataType::Int8, "[-129]"),
+            (KServeDataType::Int64, "[18446744073709551615]"),
+            (KServeDataType::Int32, "[1.5]"),
+            (KServeDataType::Uint8, "[-1]"),
+            (KServeDataType::Uint8, "[256]"),
+            (KServeDataType::Uint64, "[-1]"),
+            (KServeDataType::Uint32, "[1.5]"),
+            (KServeDataType::Fp32, "[1e39]"),
+            (KServeDataType::Fp16, "[100000.0]"),
+            (KServeDataType::Bf16, "[1e39]"),
+            (KServeDataType::Fp32, "[\"bad\"]"),
+            (KServeDataType::Fp32, "[null]"),
+        ];
+        for &(dtype, raw_json) in bad_cases {
+            let raw: Box<RawValue> = serde_json::from_str(raw_json).expect("raw");
+            assert!(
+                dtype.encode_json_raw_data(&raw, "x", 1).is_err(),
+                "expected error for {} with {raw_json}",
+                dtype.as_str()
+            );
+        }
+
+        // Non-finite streaming output serialization rejected for FP16, BF16, FP32, FP64.
+        let non_finite_cases: &[(KServeDataType, Vec<u8>)] = &[
+            (KServeDataType::Fp16, 0x7e00u16.to_le_bytes().to_vec()),
+            (KServeDataType::Fp16, 0x7c00u16.to_le_bytes().to_vec()),
+            (KServeDataType::Bf16, 0x7fc0u16.to_le_bytes().to_vec()),
+            (KServeDataType::Bf16, 0x7f80u16.to_le_bytes().to_vec()),
+            (KServeDataType::Fp32, f32::NAN.to_le_bytes().to_vec()),
+            (
+                KServeDataType::Fp32,
+                f32::NEG_INFINITY.to_le_bytes().to_vec(),
+            ),
+            (KServeDataType::Fp64, f64::NAN.to_le_bytes().to_vec()),
+            (KServeDataType::Fp64, f64::INFINITY.to_le_bytes().to_vec()),
+        ];
+        for (dtype, bytes) in non_finite_cases {
+            let data = StreamingTensorData::new(*dtype, bytes, "out", 1).expect("valid len");
+            let err = serde_json::to_vec(&data).expect_err("non-finite must fail");
+            assert!(
+                err.to_string().contains("non-finite"),
+                "unexpected error for {}: {err}",
+                dtype.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_requested_outputs_validates_unknown_and_duplicates() {
+        let meta = ModelMetadataResponse {
+            name: "multi".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![],
+            outputs: vec![
+                TensorMetadata {
+                    name: "first".to_string(),
+                    datatype: "FP32".to_string(),
+                    shape: vec![1],
+                },
+                TensorMetadata {
+                    name: "second".to_string(),
+                    datatype: "FP32".to_string(),
+                    shape: vec![1],
+                },
+            ],
+        };
+
+        assert_eq!(
+            resolve_requested_outputs(None, &meta).expect("all"),
+            vec![0, 1]
+        );
+        let reordered = vec![
+            RequestOutput {
+                name: "second".to_string(),
+                parameters: None,
+            },
+            RequestOutput {
+                name: "first".to_string(),
+                parameters: None,
+            },
+        ];
+        assert_eq!(
+            resolve_requested_outputs(Some(&reordered), &meta).expect("reordered"),
+            vec![1, 0]
+        );
+
+        let unknown = vec![RequestOutput {
+            name: "missing".to_string(),
+            parameters: None,
+        }];
+        assert!(
+            resolve_requested_outputs(Some(&unknown), &meta)
+                .expect_err("unknown")
+                .to_string()
+                .contains("unknown output tensor")
+        );
+
+        let duplicate = vec![
+            RequestOutput {
+                name: "first".to_string(),
+                parameters: None,
+            },
+            RequestOutput {
+                name: "first".to_string(),
+                parameters: None,
+            },
+        ];
+        assert!(
+            resolve_requested_outputs(Some(&duplicate), &meta)
+                .expect_err("duplicate")
+                .to_string()
+                .contains("duplicate output tensor")
+        );
+    }
+
+    #[test]
+    fn test_streaming_request_deserializes_both_canonical_and_deferred_key_orders() {
+        let meta = sample_metadata();
+
+        // Canonical key order ("name", "shape", "datatype", "data") takes single-pass fast path.
+        let canonical = serde_json::to_vec(&InferenceRequest {
+            id: Some("canon".to_string()),
+            parameters: None,
+            inputs: vec![
+                RequestInput {
+                    name: "b".to_string(),
+                    shape: vec![2, 2],
+                    datatype: "FP32".to_string(),
+                    parameters: None,
+                    data: Some(json!([[10.0, 20.0], [30.0, 40.0]])),
+                },
+                RequestInput {
+                    name: "a".to_string(),
+                    shape: vec![2, 2],
+                    datatype: "FP32".to_string(),
+                    parameters: None,
+                    data: Some(json!([1, 2, 3, 4])),
+                },
+            ],
+            outputs: Some(vec![RequestOutput {
+                name: "out".to_string(),
+                parameters: None,
+            }]),
+        })
+        .expect("serialize canonical");
+        let parsed: StreamingInferenceRequest<'_> =
+            serde_json::from_slice(&canonical).expect("parse canonical");
+        assert!(matches!(
+            parsed.inputs[0].data,
+            Some(StreamingInputData::Encoded(_))
+        ));
+        assert!(matches!(
+            parsed.inputs[1].data,
+            Some(StreamingInputData::Encoded(_))
+        ));
+        let (canon_bytes, canon_outputs) =
+            validate_and_extract_streaming_inputs(parsed, &meta, None).expect("validate canonical");
+        assert_eq!(
+            canon_outputs,
+            vec![SelectedOutputSpec {
+                index: 0,
+                binary: false,
+            }]
+        );
+
+        // Out-of-order keys ("data" before "name"/"shape"/"datatype") takes Deferred fallback.
+        let deferred = br#"{
+            "inputs": [
+                {"data": [1, 2, 3, 4], "datatype": "FP32", "shape": [2, 2], "name": "a"},
+                {
+                    "data": [[10.0, 20.0], [30.0, 40.0]],
+                    "name": "b",
+                    "shape": [2, 2],
+                    "datatype": "FP32"
+                }
+            ]
+        }"#;
+        let parsed_def: StreamingInferenceRequest<'_> =
+            serde_json::from_slice(deferred).expect("parse deferred");
+        assert!(matches!(
+            parsed_def.inputs[0].data,
+            Some(StreamingInputData::Deferred(_))
+        ));
+        assert!(matches!(
+            parsed_def.inputs[1].data,
+            Some(StreamingInputData::Deferred(_))
+        ));
+        let (def_bytes, def_outputs) =
+            validate_and_extract_streaming_inputs(parsed_def, &meta, None)
+                .expect("validate deferred");
+        assert_eq!(
+            def_outputs,
+            vec![SelectedOutputSpec {
+                index: 0,
+                binary: false,
+            }]
+        );
+        assert_eq!(def_bytes, canon_bytes);
+    }
+
+    #[test]
     fn test_validate_and_extract_binary_and_mixed_inputs() {
         let meta = sample_metadata();
 
@@ -1557,5 +2967,36 @@ mod tests {
         );
         params.insert("binary_data_output".to_string(), json!("yes"));
         assert!(parse_bool_parameter(Some(&params), "binary_data_output", "req").is_err());
+    }
+
+    #[test]
+    fn test_streaming_input_rejects_huge_shape_without_oom_and_accepts_escaped_keys() {
+        // Malicious tiny payload claiming a giant shape must fail cleanly without OOM.
+        let oom_payload = r#"{"name":"x","shape":[1000000000],"datatype":"FP64","data":[1.0]}"#;
+        let err = serde_json::from_str::<StreamingRequestInput<'_>>(oom_payload)
+            .expect_err("giant shape with 1 element must fail");
+        assert!(err.to_string().contains("element count mismatch"));
+
+        // RFC 8259 Unicode-escaped keys must deserialize identically to plain keys.
+        let escaped_payload =
+            r#"{"\u006eame":"x","shape":[2],"datatype":"FP32","\u0064ata":[1.5,2.5]}"#;
+        let parsed: StreamingRequestInput<'_> =
+            serde_json::from_str(escaped_payload).expect("escaped keys should deserialize");
+        assert_eq!(parsed.name, "x");
+        assert_eq!(parsed.shape, vec![2]);
+        assert!(matches!(
+            parsed.data,
+            Some(StreamingInputData::Encoded(ref b)) if b.len() == 8
+        ));
+
+        // binary_data input (no `data` field) coexists cleanly with streaming JSON.
+        let binary_payload = concat!(
+            r#"{"name":"x","shape":[2],"datatype":"FP32","#,
+            r#""parameters":{"binary_data_size":8}}"#
+        );
+        let parsed_bin: StreamingRequestInput<'_> =
+            serde_json::from_str(binary_payload).expect("binary_data input should deserialize");
+        assert_eq!(parsed_bin.name, "x");
+        assert!(parsed_bin.data.is_none());
     }
 }
