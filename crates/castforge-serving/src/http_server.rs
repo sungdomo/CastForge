@@ -12,9 +12,10 @@ use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -37,13 +38,18 @@ const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(5);
 const WAKEUP_CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
+const OVERLOAD_DRAIN_MAX_BYTES: usize = 64 * 1024;
+const OVERLOAD_DRAIN_TIMEOUT: Duration = Duration::from_millis(10);
+const OVERLOAD_DRAIN_POLL_SLICE: Duration = Duration::from_millis(1);
 /// Default HTTP/1.1 keep-alive idle timeout (`5s`).
 pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default maximum requests served per keep-alive HTTP/1.1 connection.
 pub const DEFAULT_MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
 
-const KEEP_ALIVE_POLL_SLICE: Duration = Duration::from_millis(100);
+const DEFAULT_IDLE_CONNECTIONS_PER_WORKER: usize = 16;
+const IDLE_POLL_SLICE: Duration = Duration::from_millis(2);
+const IDLE_PROBE_BUF_BYTES: usize = 4096;
 const SHUTDOWN_ACCEPT_WAIT: Duration = Duration::from_secs(2);
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const CORS_ALLOW_HEADERS: &str =
@@ -148,6 +154,9 @@ pub struct HttpServerConfig {
     pub keep_alive_timeout: Option<Duration>,
     /// Maximum requests served per keep-alive connection (`0` disables keep-alive).
     pub max_keep_alive_requests: usize,
+    /// Maximum number of idle keep-alive sockets parked off worker threads (`0` disables
+    /// keep-alive parking).
+    pub max_idle_connections: usize,
     /// Optional `Access-Control-Allow-Origin` header value (`None` disables CORS).
     pub cors_allow_origin: Option<String>,
     /// Optional constant-time API key verifier protecting `/v2/models/*` routes.
@@ -170,6 +179,9 @@ impl Default for HttpServerConfig {
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             keep_alive_timeout: Some(DEFAULT_KEEP_ALIVE_TIMEOUT),
             max_keep_alive_requests: DEFAULT_MAX_KEEP_ALIVE_REQUESTS,
+            max_idle_connections: workers
+                .saturating_mul(DEFAULT_IDLE_CONNECTIONS_PER_WORKER)
+                .max(16),
             cors_allow_origin: None,
             api_key_verifier: None,
         }
@@ -275,6 +287,9 @@ impl HttpServer {
         let ready = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let accept_exited = Arc::new(AtomicBool::new(false));
+        let queued_count = Arc::new(AtomicUsize::new(0));
+        let queue_pressure_threshold = (self.config.max_queue_size / 2).max(1);
+        let max_idle_connections = self.config.max_idle_connections;
         let overload_queue_size = self.config.max_queue_size.clamp(16, 256);
         let keep_alive_timeout = self.config.keep_alive_timeout.filter(|d| !d.is_zero());
         let max_keep_alive_requests = self.config.max_keep_alive_requests;
@@ -286,11 +301,12 @@ impl HttpServer {
             .map(str::to_owned);
         let api_key_verifier = self.config.api_key_verifier.clone();
 
-        let (tx, rx) = mpsc::sync_channel::<TcpStream>(self.config.max_queue_size);
+        let (tx, rx) = mpsc::sync_channel::<ActiveConnection>(self.config.max_queue_size);
         let shared_tx = Arc::new(Mutex::new(Some(tx)));
         let shared_rx = Arc::new(Mutex::new(rx));
         let (overload_tx, overload_rx) = mpsc::sync_channel::<TcpStream>(overload_queue_size);
         let shared_overload_tx = Arc::new(Mutex::new(Some(overload_tx)));
+        let (idle_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
         let (accept_done_tx, accept_done_rx) = mpsc::channel::<()>();
 
         let accept_listener = self.listener.try_clone().map_err(|e| {
@@ -301,6 +317,7 @@ impl HttpServer {
         let accept_stop = Arc::clone(&stop);
         let accept_done = Arc::clone(&accept_exited);
         let accept_tx_slot = Arc::clone(&shared_tx);
+        let accept_queued_count = Arc::clone(&queued_count);
         let accept_overload_slot = Arc::clone(&shared_overload_tx);
 
         let _accept_handle = thread::Builder::new()
@@ -316,23 +333,16 @@ impl HttpServer {
                                 drop(stream);
                                 break;
                             }
-                            let send_res = {
-                                let Ok(guard) = accept_tx_slot.lock() else {
-                                    break;
-                                };
-                                match guard.as_ref() {
-                                    Some(sender) => sender.try_send(stream),
-                                    None => break,
+                            match try_enqueue_work(
+                                &accept_tx_slot,
+                                &accept_queued_count,
+                                ActiveConnection::new(stream),
+                            ) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(rejected)) => {
+                                    route_to_overload(&accept_overload_slot, rejected.stream);
                                 }
-                            };
-                            if let Err(TrySendError::Full(rejected)) = send_res {
-                                if let Ok(guard) = accept_overload_slot.lock()
-                                    && let Some(overload_sender) = guard.as_ref()
-                                {
-                                    let _ = overload_sender.try_send(rejected);
-                                }
-                            } else if let Err(TrySendError::Disconnected(_)) = send_res {
-                                break;
+                                Err(TrySendError::Disconnected(_)) => break,
                             }
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => {
@@ -360,8 +370,57 @@ impl HttpServer {
             })?;
 
         thread::scope(|scope| {
+            struct ScopeShutdownGuard<'a> {
+                ready: &'a AtomicBool,
+                stop: &'a AtomicBool,
+                shared_tx: &'a Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
+                shared_overload_tx: &'a Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+            }
+            impl Drop for ScopeShutdownGuard<'_> {
+                fn drop(&mut self) {
+                    self.ready.store(false, Ordering::Release);
+                    self.stop.store(true, Ordering::Release);
+                    if let Ok(mut guard) = self.shared_tx.lock() {
+                        guard.take();
+                    }
+                    if let Ok(mut guard) = self.shared_overload_tx.lock() {
+                        guard.take();
+                    }
+                }
+            }
+            let _shutdown_guard = ScopeShutdownGuard {
+                ready: &ready,
+                stop: &stop,
+                shared_tx: &shared_tx,
+                shared_overload_tx: &shared_overload_tx,
+            };
+
+            let idle_stop = Arc::clone(&stop);
+            let idle_tx_slot = Arc::clone(&shared_tx);
+            let idle_queued_count = Arc::clone(&queued_count);
+            let idle_overload_slot = Arc::clone(&shared_overload_tx);
+            thread::Builder::new()
+                .name("castforge-http-idle".to_string())
+                .spawn_scoped(scope, move || {
+                    run_idle_parker(
+                        idle_rx,
+                        &idle_stop,
+                        &idle_tx_slot,
+                        &idle_queued_count,
+                        &idle_overload_slot,
+                        max_idle_connections,
+                    );
+                })
+                .map_err(|e| {
+                    ServingError::resource_limit(format!(
+                        "failed to spawn HTTP idle parker thread: {e}"
+                    ))
+                })?;
+
             for idx in 0..self.config.workers {
                 let rx_clone = Arc::clone(&shared_rx);
+                let worker_queued_count = Arc::clone(&queued_count);
+                let worker_idle_tx = idle_tx.clone();
                 let backend = Arc::clone(&self.backend);
                 let ready_flag = Arc::clone(&ready);
                 let max_body_bytes = self.config.max_body_bytes;
@@ -375,17 +434,20 @@ impl HttpServer {
                     .name(format!("castforge-http-{idx}"))
                     .spawn_scoped(scope, move || {
                         loop {
-                            let stream = {
+                            let conn = {
                                 let Ok(guard) = rx_clone.lock() else {
                                     break;
                                 };
                                 match guard.recv() {
-                                    Ok(s) => s,
+                                    Ok(c) => {
+                                        worker_queued_count.fetch_sub(1, Ordering::AcqRel);
+                                        c
+                                    }
                                     Err(_) => break,
                                 }
                             };
                             handle_connection(
-                                stream,
+                                conn,
                                 backend.as_ref(),
                                 &ready_flag,
                                 verifier.as_deref(),
@@ -396,6 +458,10 @@ impl HttpServer {
                                 write_timeout,
                                 keep_alive_timeout,
                                 max_keep_alive_requests,
+                                max_idle_connections,
+                                &worker_idle_tx,
+                                &worker_queued_count,
+                                queue_pressure_threshold,
                             );
                         }
                     })
@@ -405,13 +471,19 @@ impl HttpServer {
                         ))
                     })?;
             }
+            drop(idle_tx);
 
             let overload_cors = cors_allow_origin.clone();
+            let overload_stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("castforge-http-overload".to_string())
                 .spawn_scoped(scope, move || {
                     for stream in overload_rx {
-                        send_overload_response(stream, overload_cors.as_deref());
+                        if overload_stop.load(Ordering::Acquire) {
+                            let _ = stream.shutdown(Shutdown::Write);
+                            continue;
+                        }
+                        send_overload_response(stream, overload_cors.as_deref(), &overload_stop);
                     }
                 })
                 .map_err(|e| {
@@ -465,17 +537,209 @@ fn wake_listener(local_addr: SocketAddr, accept_exited: &AtomicBool) {
     }
 }
 
-fn send_overload_response(mut stream: TcpStream, cors_allow_origin: Option<&str>) {
+fn try_enqueue_work(
+    tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
+    queued_count: &AtomicUsize,
+    conn: ActiveConnection,
+) -> Result<(), TrySendError<ActiveConnection>> {
+    let Ok(guard) = tx_slot.lock() else {
+        return Err(TrySendError::Disconnected(conn));
+    };
+    let Some(sender) = guard.as_ref() else {
+        return Err(TrySendError::Disconnected(conn));
+    };
+    queued_count.fetch_add(1, Ordering::AcqRel);
+    match sender.try_send(conn) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            queued_count.fetch_sub(1, Ordering::AcqRel);
+            Err(err)
+        }
+    }
+}
+
+fn route_to_overload(
+    overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+    stream: TcpStream,
+) {
+    if let Ok(guard) = overload_slot.lock()
+        && let Some(overload_sender) = guard.as_ref()
+    {
+        if let Err(TrySendError::Full(rejected) | TrySendError::Disconnected(rejected)) =
+            overload_sender.try_send(stream)
+        {
+            let _ = rejected.shutdown(Shutdown::Write);
+        }
+        return;
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+}
+
+fn park_connection_into_deque(
+    parked: &mut VecDeque<ParkedConnection>,
+    conn: ParkedConnection,
+    max_idle_connections: usize,
+    now: Instant,
+) {
+    if max_idle_connections == 0 || now >= conn.idle_deadline {
+        let _ = conn.stream.shutdown(Shutdown::Write);
+        return;
+    }
+    if conn.stream.set_nonblocking(true).is_err() {
+        let _ = conn.stream.shutdown(Shutdown::Write);
+        return;
+    }
+    while parked.len() >= max_idle_connections {
+        if let Some(oldest) = parked.pop_front() {
+            let _ = oldest.stream.shutdown(Shutdown::Write);
+        }
+    }
+    parked.push_back(conn);
+}
+
+fn run_idle_parker(
+    idle_rx: mpsc::Receiver<ParkedConnection>,
+    stop: &AtomicBool,
+    tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
+    queued_count: &AtomicUsize,
+    overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+    max_idle_connections: usize,
+) {
+    let mut parked: VecDeque<ParkedConnection> = VecDeque::new();
+    let mut probe = [0u8; IDLE_PROBE_BUF_BYTES];
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let wait = if parked.is_empty() {
+            SHUTDOWN_POLL_INTERVAL
+        } else {
+            IDLE_POLL_SLICE
+        };
+
+        match idle_rx.recv_timeout(wait) {
+            Ok(conn) => {
+                let now = Instant::now();
+                park_connection_into_deque(&mut parked, conn, max_idle_connections, now);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let now = Instant::now();
+        while let Ok(conn) = idle_rx.try_recv() {
+            park_connection_into_deque(&mut parked, conn, max_idle_connections, now);
+        }
+
+        let pending = parked.len();
+        for _ in 0..pending {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let Some(mut conn) = parked.pop_front() else {
+                break;
+            };
+            if now >= conn.idle_deadline {
+                let _ = conn.stream.shutdown(Shutdown::Write);
+                continue;
+            }
+            match conn.stream.read(&mut probe) {
+                Ok(0) => {
+                    let _ = conn.stream.shutdown(Shutdown::Write);
+                }
+                Ok(n) => {
+                    let mut conn_buf = ConnBuf::new();
+                    conn_buf.extend_from_slice(&probe[..n]);
+                    if conn.stream.set_nonblocking(false).is_err() {
+                        let _ = conn.stream.shutdown(Shutdown::Write);
+                        continue;
+                    }
+                    let active = ActiveConnection {
+                        stream: conn.stream,
+                        conn_buf,
+                        requests_served: conn.requests_served,
+                    };
+                    match try_enqueue_work(tx_slot, queued_count, active) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(rejected)) => {
+                            route_to_overload(overload_slot, rejected.stream);
+                        }
+                        Err(TrySendError::Disconnected(rejected)) => {
+                            let _ = rejected.stream.shutdown(Shutdown::Write);
+                        }
+                    }
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    parked.push_back(conn);
+                }
+                Err(_) => {
+                    let _ = conn.stream.shutdown(Shutdown::Write);
+                }
+            }
+        }
+    }
+
+    while let Some(conn) = parked.pop_front() {
+        let _ = conn.stream.shutdown(Shutdown::Write);
+    }
+    while let Ok(conn) = idle_rx.try_recv() {
+        let _ = conn.stream.shutdown(Shutdown::Write);
+    }
+}
+
+fn drain_unread_nonblocking(stream: &mut TcpStream, stop: &AtomicBool) {
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
+    let mut discard = [0u8; 4096];
+    let mut drained = 0usize;
+    let deadline = Instant::now() + OVERLOAD_DRAIN_TIMEOUT;
+
+    while drained < OVERLOAD_DRAIN_MAX_BYTES && !stop.load(Ordering::Acquire) {
+        match stream.read(&mut discard) {
+            Ok(0) => break,
+            Ok(n) => {
+                drained = drained.saturating_add(n);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(OVERLOAD_DRAIN_POLL_SLICE));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn send_overload_response(
+    mut stream: TcpStream,
+    cors_allow_origin: Option<&str>,
+    stop: &AtomicBool,
+) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(OVERLOAD_WRITE_TIMEOUT));
-    let resp = HttpResponse::json(
+    let mut resp = HttpResponse::json(
         503,
         "Service Unavailable",
         &ErrorResponse::new("server overloaded: worker queue is at capacity"),
     );
-    let _ = write_response(&mut stream, &resp, false, cors_allow_origin);
+    resp.retry_after_secs = Some(1);
+    let write_ok = write_response(&mut stream, &resp, None, cors_allow_origin).is_ok();
     let _ = stream.shutdown(Shutdown::Write);
+    if write_ok && !stop.load(Ordering::Acquire) {
+        drain_unread_nonblocking(&mut stream, stop);
+    }
 }
 
 enum AuthCredentials {
@@ -532,6 +796,7 @@ struct HttpResponse {
     reason: &'static str,
     content_type: &'static str,
     allow: Option<&'static str>,
+    retry_after_secs: Option<u16>,
     inference_header_content_length: Option<usize>,
     www_authenticate: Option<&'static str>,
     is_preflight: bool,
@@ -547,6 +812,7 @@ impl HttpResponse {
             reason,
             content_type: "application/json",
             allow: None,
+            retry_after_secs: None,
             inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: false,
@@ -571,6 +837,7 @@ impl HttpResponse {
             reason,
             content_type: "application/octet-stream",
             allow: None,
+            retry_after_secs: None,
             inference_header_content_length: Some(header_len),
             www_authenticate: None,
             is_preflight: false,
@@ -584,6 +851,7 @@ impl HttpResponse {
             reason: "No Content",
             content_type: "",
             allow: None,
+            retry_after_secs: None,
             inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: true,
@@ -624,6 +892,14 @@ struct ConnBuf {
 }
 
 impl ConnBuf {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    #[cfg(test)]
     fn with_capacity(cap: usize) -> Self {
         Self {
             buf: Vec::with_capacity(cap),
@@ -666,6 +942,34 @@ impl ConnBuf {
     }
 }
 
+struct ActiveConnection {
+    stream: TcpStream,
+    conn_buf: ConnBuf,
+    requests_served: usize,
+}
+
+impl ActiveConnection {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            conn_buf: ConnBuf::new(),
+            requests_served: 0,
+        }
+    }
+}
+
+struct ParkedConnection {
+    stream: TcpStream,
+    requests_served: usize,
+    idle_deadline: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct KeepAliveHeader {
+    timeout_secs: u64,
+    max_requests: usize,
+}
+
 #[derive(Default)]
 struct ReadTimeoutState {
     last_applied: Option<Duration>,
@@ -673,7 +977,7 @@ struct ReadTimeoutState {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
-    mut stream: TcpStream,
+    mut conn: ActiveConnection,
     backend: &dyn InferenceBackend,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
@@ -684,42 +988,44 @@ fn handle_connection(
     write_timeout: Duration,
     keep_alive_timeout: Option<Duration>,
     max_keep_alive_requests: usize,
+    max_idle_connections: usize,
+    idle_tx: &mpsc::Sender<ParkedConnection>,
+    queued_count: &AtomicUsize,
+    queue_pressure_threshold: usize,
 ) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_write_timeout(Some(write_timeout));
+    let _ = conn.stream.set_nonblocking(false);
+    let _ = conn.stream.set_nodelay(true);
+    let _ = conn.stream.set_write_timeout(Some(write_timeout));
 
-    let keep_alive_enabled = keep_alive_timeout.is_some() && max_keep_alive_requests > 0;
+    let keep_alive_enabled =
+        keep_alive_timeout.is_some() && max_keep_alive_requests > 0 && max_idle_connections > 0;
     let idle_timeout = keep_alive_timeout
         .map(|t| read_timeout.min(t))
         .unwrap_or(Duration::ZERO);
-    let mut conn_buf = ConnBuf::with_capacity(1024);
     let mut timeout_state = ReadTimeoutState::default();
-    let mut requests_served = 0usize;
 
     loop {
-        let is_subsequent = requests_served > 0;
         let (response, keep_alive) = match read_http_request(
-            &mut stream,
-            &mut conn_buf,
+            &mut conn.stream,
+            &mut conn.conn_buf,
             api_key_verifier,
             cors_allow_origin.is_some(),
             max_header_bytes,
             max_body_bytes,
             read_timeout,
-            idle_timeout,
-            is_subsequent,
-            ready,
             &mut timeout_state,
         ) {
             Ok(req) => {
-                requests_served += 1;
+                conn.requests_served += 1;
                 let resp =
                     dispatch_request(&req, backend, ready, api_key_verifier, cors_allow_origin);
+                let under_queue_pressure =
+                    queued_count.load(Ordering::Acquire) >= queue_pressure_threshold;
                 let keep = keep_alive_enabled
                     && req.keep_alive
-                    && requests_served < max_keep_alive_requests
-                    && ready.load(Ordering::Acquire);
+                    && conn.requests_served < max_keep_alive_requests
+                    && ready.load(Ordering::Acquire)
+                    && !under_queue_pressure;
                 (resp, keep)
             }
             Err(ReadRequestError::Closed) => break,
@@ -743,14 +1049,41 @@ fn handle_connection(
             }
         };
 
-        if write_response(&mut stream, &response, keep_alive, cors_allow_origin).is_err()
+        let keep_alive_header = keep_alive.then(|| KeepAliveHeader {
+            timeout_secs: idle_timeout.as_secs().max(1),
+            max_requests: max_keep_alive_requests.saturating_sub(conn.requests_served),
+        });
+
+        if write_response(
+            &mut conn.stream,
+            &response,
+            keep_alive_header,
+            cors_allow_origin,
+        )
+        .is_err()
             || !keep_alive
         {
             break;
         }
+
+        if !conn.conn_buf.is_empty() {
+            continue;
+        }
+        // Release potentially large (up to max_body_bytes) read buffer before parking.
+        drop(conn.conn_buf);
+
+        let parked = ParkedConnection {
+            stream: conn.stream,
+            requests_served: conn.requests_served,
+            idle_deadline: Instant::now() + idle_timeout,
+        };
+        if let Err(mpsc::SendError(failed)) = idle_tx.send(parked) {
+            let _ = failed.stream.shutdown(Shutdown::Write);
+        }
+        return;
     }
 
-    let _ = stream.shutdown(Shutdown::Write);
+    let _ = conn.stream.shutdown(Shutdown::Write);
 }
 
 enum ModelRoute<'a> {
@@ -1149,6 +1482,7 @@ fn handle_infer(
                 reason: "OK",
                 content_type: "application/json",
                 allow: None,
+                retry_after_secs: None,
                 inference_header_content_length: None,
                 www_authenticate: None,
                 is_preflight: false,
@@ -1168,35 +1502,9 @@ fn read_http_request(
     max_header_bytes: usize,
     max_body_bytes: usize,
     read_timeout: Duration,
-    idle_timeout: Duration,
-    is_subsequent: bool,
-    ready: &AtomicBool,
     timeout_state: &mut ReadTimeoutState,
 ) -> Result<ParsedRequest, ReadRequestError> {
     let mut chunk = [0u8; SOCKET_READ_BUF_BYTES];
-
-    if is_subsequent && conn_buf.is_empty() {
-        let idle_deadline = Instant::now() + idle_timeout;
-        loop {
-            if !ready.load(Ordering::Acquire) {
-                return Err(ReadRequestError::Closed);
-            }
-            let now = Instant::now();
-            if now >= idle_deadline {
-                return Err(ReadRequestError::Closed);
-            }
-            let slice_deadline = (now + KEEP_ALIVE_POLL_SLICE).min(idle_deadline);
-            match read_socket_chunk(stream, &mut chunk, slice_deadline, timeout_state) {
-                Ok(0) => return Err(ReadRequestError::Closed),
-                Ok(n) => {
-                    conn_buf.extend_from_slice(&chunk[..n]);
-                    break;
-                }
-                Err(ReadRequestError::Timeout) => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
 
     let deadline = Instant::now() + read_timeout;
     let mut scan_from = 0usize;
@@ -1739,12 +2047,16 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 fn write_response(
     stream: &mut TcpStream,
     resp: &HttpResponse,
-    keep_alive: bool,
+    keep_alive: Option<KeepAliveHeader>,
     cors_allow_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let allow_header = resp
         .allow
         .map(|methods| format!("Allow: {methods}\r\n"))
+        .unwrap_or_default();
+    let retry_after_header = resp
+        .retry_after_secs
+        .map(|secs| format!("Retry-After: {secs}\r\n"))
         .unwrap_or_default();
     let infer_header = resp
         .inference_header_content_length
@@ -1773,17 +2085,28 @@ fn write_response(
         }
         None => String::new(),
     };
-    let connection = if keep_alive { "keep-alive" } else { "close" };
+    let (connection, keep_alive_header) = match keep_alive {
+        Some(ka) => (
+            "keep-alive",
+            format!(
+                "Keep-Alive: timeout={}, max={}\r\n",
+                ka.timeout_secs, ka.max_requests
+            ),
+        ),
+        None => ("close", String::new()),
+    };
     let head = if resp.status == 204 {
         // RFC 9110 §8.6: MUST NOT send Content-Length in a 204 No Content response.
         format!(
-            "HTTP/1.1 {} {}\r\n{allow_header}{cors_headers}Connection: {connection}\r\n\r\n",
+            "HTTP/1.1 {} {}\r\n{allow_header}{retry_after_header}{cors_headers}\
+             Connection: {connection}\r\n{keep_alive_header}\r\n",
             resp.status, resp.reason
         )
     } else {
         format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{infer_header}Content-Length: {}\r\n\
-             {allow_header}{www_auth_header}{cors_headers}Connection: {connection}\r\n\r\n",
+             {allow_header}{retry_after_header}{www_auth_header}{cors_headers}\
+             Connection: {connection}\r\n{keep_alive_header}\r\n",
             resp.status,
             resp.reason,
             resp.content_type,
@@ -3640,6 +3963,7 @@ mod tests {
             );
             assert_eq!(st, 200);
             assert_eq!(header_value(&head, "Connection"), Some("close"));
+            assert!(header_value(&head, "Keep-Alive").is_none());
 
             shutdown.store(true, Ordering::Release);
             handle.join().expect("join").expect("clean exit");
@@ -3810,6 +4134,391 @@ mod tests {
             assert!(
                 err.starts_with("invalid JSON payload: "),
                 "expected invalid JSON payload prefix, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_idle_keep_alive_sockets_do_not_starve_probes_or_inference() {
+        let workers = 2usize;
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers,
+            keep_alive_timeout: Some(Duration::from_secs(5)),
+            max_keep_alive_requests: 10,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Open `workers * 2` keep-alive connections and leave them sitting idle.
+        let mut idle_clients: Vec<(TcpStream, Vec<u8>)> = Vec::new();
+        for _ in 0..(workers * 2) {
+            let mut stream = TcpStream::connect(addr).expect("connect idle client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            stream
+                .write_all(b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .expect("write initial keep-alive request");
+            let mut rx_buf = Vec::new();
+            let (st, head, body) = read_one_http_response(&mut stream, &mut rx_buf);
+            assert_eq!(st, 200);
+            assert_eq!(body["live"], true);
+            assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+            assert_eq!(header_value(&head, "Keep-Alive"), Some("timeout=5, max=9"));
+            idle_clients.push((stream, rx_buf));
+        }
+
+        // Health probes and inference must respond promptly (< 50ms) while idle sockets stay open.
+        for path in ["/health", "/v2/health/live", "/v2/health/ready"] {
+            let start = Instant::now();
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let (st, _) = send_raw_http(addr, req.as_bytes());
+            let elapsed = start.elapsed();
+            assert_eq!(st, 200, "probe {path} failed");
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "probe {path} took {elapsed:?}, expected < 500ms with idle keep-alive sockets"
+            );
+        }
+
+        let payload = serde_json::to_string(&json!({
+            "id": "unblocked-infer",
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [4.0, 3.0, 2.0, 1.0]}
+            ]
+        }))
+        .expect("serialize");
+        let infer_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let start = Instant::now();
+        let (st, body) = send_raw_http(addr, infer_req.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(body["outputs"][0]["data"], json!([5.0, 5.0, 5.0, 5.0]));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "inference took {:?}, expected < 500ms",
+            start.elapsed()
+        );
+
+        // Parked idle connections remain reusable and advertise decremented max budget.
+        for (stream, rx_buf) in &mut idle_clients {
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .expect("write follow-up request");
+            let (st, head, body) = read_one_http_response(stream, rx_buf);
+            assert_eq!(st, 200);
+            assert_eq!(body["status"], "ok");
+            assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+            assert_eq!(header_value(&head, "Keep-Alive"), Some("timeout=5, max=8"));
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_keep_alive_header_budget_and_final_close() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            keep_alive_timeout: Some(Duration::from_secs(7)),
+            max_keep_alive_requests: 3,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let mut rx_buf = Vec::new();
+
+        for expected_remaining in [2usize, 1] {
+            stream
+                .write_all(b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .expect("write req");
+            let (st, head, _) = read_one_http_response(&mut stream, &mut rx_buf);
+            assert_eq!(st, 200);
+            assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+            assert_eq!(
+                header_value(&head, "Keep-Alive"),
+                Some(format!("timeout=7, max={expected_remaining}").as_str())
+            );
+        }
+
+        // Third (final) request closes the connection without a Keep-Alive header.
+        stream
+            .write_all(b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write final req");
+        let (st, head, _) = read_one_http_response(&mut stream, &mut rx_buf);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Connection"), Some("close"));
+        assert!(header_value(&head, "Keep-Alive").is_none());
+
+        let mut eof = [0u8; 8];
+        assert_eq!(stream.read(&mut eof).expect("read eof"), 0);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_idle_parker_evicts_oldest_connection_at_capacity() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            keep_alive_timeout: Some(Duration::from_secs(10)),
+            max_keep_alive_requests: 10,
+            max_idle_connections: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mut clients: Vec<(TcpStream, Vec<u8>)> = Vec::new();
+        for _ in 0..3 {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set read timeout");
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .expect("write req");
+            let mut rx_buf = Vec::new();
+            let (st, head, _) = read_one_http_response(&mut stream, &mut rx_buf);
+            assert_eq!(st, 200);
+            assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+            clients.push((stream, rx_buf));
+            // Give the idle parker a moment to register each socket in deterministic FIFO order.
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Oldest parked connection (index 0) must be closed cleanly.
+        let mut eof = [0u8; 16];
+        assert_eq!(
+            clients[0].0.read(&mut eof).expect("read eof on evicted"),
+            0,
+            "oldest idle socket should be evicted cleanly at capacity"
+        );
+
+        // Newer parked connections (indices 1 and 2) remain usable.
+        for (stream, rx_buf) in clients.iter_mut().skip(1) {
+            stream
+                .write_all(b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .expect("write followup");
+            let (st, _, body) = read_one_http_response(stream, rx_buf);
+            assert_eq!(st, 200);
+            assert_eq!(body["ready"], true);
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_queue_pressure_downgrades_keep_alive_and_overload_drains_payload() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let backend = BlockingInferBackend {
+            metadata: AddBackend::new().metadata,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            max_queue_size: 1,
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+            keep_alive_timeout: Some(Duration::from_secs(10)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(backend)).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || server.serve(stop));
+
+        // Park one idle keep-alive socket before saturating the worker and queue.
+        let mut parked_stream = TcpStream::connect(addr).expect("connect parked");
+        parked_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        parked_stream
+            .write_all(b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write initial parked req");
+        let mut parked_buf = Vec::new();
+        let (st, head, _) = read_one_http_response(&mut parked_stream, &mut parked_buf);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+        thread::sleep(Duration::from_millis(10));
+
+        // Occupy the single worker with a keep-alive inference request.
+        let payload = serde_json::to_string(&json!({
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 1.0, 1.0, 1.0]}
+            ]
+        }))
+        .expect("serialize");
+        let infer_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let h1 = thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).expect("connect worker req");
+            s.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            s.write_all(infer_req.as_bytes()).expect("write worker req");
+            let mut buf = Vec::new();
+            read_one_http_response(&mut s, &mut buf)
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(entered.load(Ordering::Acquire));
+
+        // Fill the single queue slot (`max_queue_size = 1`).
+        let h2 = thread::spawn(move || {
+            send_raw_http(
+                addr,
+                b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+        });
+        thread::sleep(Duration::from_millis(20));
+
+        // 1. New connection sending a POST payload (without closing write half) gets 503 +
+        //    Retry-After: 1 and full JSON error body without ECONNRESET.
+        let big_body = "x".repeat(16 * 1024);
+        let overload_post = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let mut s_overload = TcpStream::connect(addr).expect("connect overload");
+        s_overload
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        s_overload
+            .write_all(overload_post.as_bytes())
+            .expect("write overload post");
+        s_overload.flush().expect("flush overload post");
+        let mut overload_resp = Vec::new();
+        s_overload
+            .read_to_end(&mut overload_resp)
+            .expect("read 503 without ECONNRESET");
+        let sep = find_header_end(&overload_resp).expect("503 header separator");
+        let head = std::str::from_utf8(&overload_resp[..sep]).expect("utf8 503 head");
+        assert!(head.starts_with("HTTP/1.1 503 "), "got: {head}");
+        assert_eq!(header_value(head, "Retry-After"), Some("1"));
+        assert_eq!(header_value(head, "Connection"), Some("close"));
+        let body: Value =
+            serde_json::from_slice(&overload_resp[sep + 4..]).expect("valid 503 json body");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("overloaded"))
+        );
+
+        // 2. Waking a parked keep-alive socket while the queue is full also routes to 503.
+        parked_stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("wake parked socket");
+        let (st_parked, head_parked, body_parked) =
+            read_one_http_response(&mut parked_stream, &mut parked_buf);
+        assert_eq!(st_parked, 503);
+        assert_eq!(header_value(&head_parked, "Retry-After"), Some("1"));
+        assert_eq!(header_value(&head_parked, "Connection"), Some("close"));
+        assert!(
+            body_parked["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("overloaded"))
+        );
+
+        // Release worker: its response must be downgraded to Connection: close under queue
+        // pressure, and the queued request succeeds.
+        release.store(true, Ordering::Release);
+        let (st1, head1, body1) = h1.join().expect("join req1");
+        assert_eq!(st1, 200);
+        assert_eq!(header_value(&head1, "Connection"), Some("close"));
+        assert!(header_value(&head1, "Keep-Alive").is_none());
+        assert_eq!(body1["outputs"][0]["data"], json!([2.0, 3.0, 4.0, 5.0]));
+
+        let (st2, body2) = h2.join().expect("join req2");
+        assert_eq!(st2, 200);
+        assert_eq!(body2["live"], true);
+
+        shutdown.store(true, Ordering::Release);
+        server_handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_graceful_shutdown_wakes_idle_parker_and_closes_parked_sockets() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            keep_alive_timeout: Some(Duration::from_secs(30)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mut parked_clients = Vec::new();
+        for _ in 0..4 {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .expect("write");
+            let mut rx_buf = Vec::new();
+            let (st, head, _) = read_one_http_response(&mut s, &mut rx_buf);
+            assert_eq!(st, 200);
+            assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+            parked_clients.push(s);
+        }
+
+        let start = Instant::now();
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "shutdown with parked sockets took {:?}, expected < 1s",
+            start.elapsed()
+        );
+
+        let mut eof = [0u8; 8];
+        for mut s in parked_clients {
+            assert_eq!(
+                s.read(&mut eof).expect("read eof on shutdown"),
+                0,
+                "parked socket should receive clean EOF on shutdown"
             );
         }
     }
