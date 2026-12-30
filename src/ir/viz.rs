@@ -3195,7 +3195,6 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
             id="mlirJumpBtn"
             type="button"
             class="mini-btn mlir-jump-btn"
-            aria-label="Jump to linked graph node"
             disabled
           >Jump to node</button>
         </div>
@@ -3634,7 +3633,7 @@ function updateMlirActionBar() {{
     targetEl.removeAttribute('title');
     jumpBtn.dataset.nodeId = '';
     jumpBtn.disabled = true;
-    jumpBtn.setAttribute('aria-label', 'Jump to linked graph node');
+    jumpBtn.removeAttribute('aria-label');
   }};
   const activeId = hoveredMlirNodeId || focusedMlirNodeId || selectedNodeId;
   if (!activeId || FRAMES.length === 0) {{
@@ -7161,6 +7160,7 @@ mod tests {
             "function updateMlirActionBar()",
             "bar.classList.add('is-idle');",
             "jumpBtn.disabled = true;",
+            "jumpBtn.removeAttribute('aria-label');",
             "document.createElement('span')",
             "track.className = 'mlir-code-track';",
             "hoveredMlirNodeId || focusedMlirNodeId",
@@ -7179,6 +7179,10 @@ mod tests {
         assert!(
             !html.contains(".mlir-linkable:hover::after"),
             "overlapping ::after jump badge must be removed from .mlir-linkable"
+        );
+        assert!(
+            !html.contains("Jump to linked graph node"),
+            "idle #mlirJumpBtn must not override visible label with mismatched aria-label"
         );
     }
 

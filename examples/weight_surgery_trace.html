@@ -1744,7 +1744,6 @@
             id="mlirJumpBtn"
             type="button"
             class="mini-btn mlir-jump-btn"
-            aria-label="Jump to linked graph node"
             disabled
           >Jump to node</button>
         </div>
@@ -2183,7 +2182,7 @@ function updateMlirActionBar() {
     targetEl.removeAttribute('title');
     jumpBtn.dataset.nodeId = '';
     jumpBtn.disabled = true;
-    jumpBtn.setAttribute('aria-label', 'Jump to linked graph node');
+    jumpBtn.removeAttribute('aria-label');
   };
   const activeId = hoveredMlirNodeId || focusedMlirNodeId || selectedNodeId;
   if (!activeId || FRAMES.length === 0) {
