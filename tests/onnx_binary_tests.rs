@@ -5120,3 +5120,735 @@ fn test_pr289_floor_ceil_and_bitwise_logical_eval_and_codegen() {
         "unexpected WGSL bitwise output:\n{bit_wgsl}"
     );
 }
+
+fn run_c_gather_parity(
+    c_src: &str,
+    tag: &str,
+    fn_name: &str,
+    data: &[f32],
+    idx_i64: Option<&[i64]>,
+    idx_f32: Option<&[f32]>,
+    out_len: usize,
+) -> Vec<f32> {
+    let dir = std::env::temp_dir().join(format!("cf_gather_c_{tag}_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let c_path = dir.join("harness.c");
+    let bin_path = dir.join("harness");
+
+    let data_init: String = data
+        .iter()
+        .map(|v| format!("{v:.6}f"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (idx_decl, idx_arg) = if let Some(ii) = idx_i64 {
+        let init: String = ii
+            .iter()
+            .map(|v| format!("{v}LL"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (format!("int64_t idx[{}] = {{{init}}};", ii.len()), "idx")
+    } else if let Some(ff) = idx_f32 {
+        let init: String = ff
+            .iter()
+            .map(|v| format!("{v:.6}f"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (format!("float idx[{}] = {{{init}}};", ff.len()), "idx")
+    } else {
+        panic!("expected idx_i64 or idx_f32");
+    };
+
+    let (patched_src, call_name) = if fn_name == "main" {
+        (
+            c_src
+                .replacen("void main(", "void cf_entry(", 1)
+                .replace("    main(", "    cf_entry("),
+            "cf_entry",
+        )
+    } else {
+        (c_src.to_string(), fn_name)
+    };
+    let harness = format!(
+        "{patched_src}\n\
+         #include <stdio.h>\n\
+         int main(void) {{\n\
+             float data[{}] = {{{data_init}}};\n\
+             {idx_decl}\n\
+             float out[{out_len}] = {{0}};\n\
+             {call_name}(data, {idx_arg}, out);\n\
+             for (int i = 0; i < {out_len}; ++i) printf(\"%.6f\\n\", out[i]);\n\
+             return 0;\n\
+         }}\n",
+        data.len()
+    );
+    std::fs::write(&c_path, harness).expect("write C gather harness");
+    let cc_out = Command::new("cc")
+        .args([
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Wno-unknown-pragmas",
+        ])
+        .arg(&c_path)
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "C compile failed for {tag}:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let run_out = Command::new(&bin_path)
+        .output()
+        .expect("run C gather binary");
+    assert!(run_out.status.success(), "C run failed for {tag}");
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8_lossy(&run_out.stdout)
+        .lines()
+        .map(|l| l.trim().parse::<f32>().expect("parse C float output"))
+        .collect()
+}
+
+fn run_rust_gather_parity(
+    rs_src: &str,
+    tag: &str,
+    fn_name: &str,
+    data: &[f32],
+    idx_i64: Option<&[i64]>,
+    idx_f32: Option<&[f32]>,
+) -> Vec<f32> {
+    let dir = std::env::temp_dir().join(format!("cf_gather_rs_{tag}_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let rs_path = dir.join("harness.rs");
+    let bin_path = dir.join("harness");
+
+    let data_init: String = data
+        .iter()
+        .map(|v| format!("{v:.6}_f32"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let idx_decl = if let Some(ii) = idx_i64 {
+        let init: String = ii
+            .iter()
+            .map(|v| format!("{v}_i64"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("let idx: [i64; {}] = [{init}];", ii.len())
+    } else if let Some(ff) = idx_f32 {
+        let init: String = ff
+            .iter()
+            .map(|v| format!("{v:.6}_f32"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("let idx: [f32; {}] = [{init}];", ff.len())
+    } else {
+        panic!("expected idx_i64 or idx_f32");
+    };
+
+    let (patched_src, call_name) = if fn_name == "main" {
+        (
+            rs_src.replacen("pub fn main(", "pub fn cf_entry(", 1),
+            "cf_entry",
+        )
+    } else {
+        (rs_src.to_string(), fn_name)
+    };
+    let harness = format!(
+        "#![allow(unused_variables, unused_mut, unused_parens, clippy::all)]\n\
+         {patched_src}\n\
+         fn main() {{\n\
+             let data: [f32; {}] = [{data_init}];\n\
+             {idx_decl}\n\
+             let out = {call_name}(&data, &idx);\n\
+             for v in out {{ println!(\"{{v:.6}}\"); }}\n\
+         }}\n",
+        data.len()
+    );
+    std::fs::write(&rs_path, harness).expect("write Rust gather harness");
+    let rc_out = Command::new("rustc")
+        .args(["--edition", "2021", "-O"])
+        .arg(&rs_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        rc_out.status.success(),
+        "rustc failed for {tag}:\n{}",
+        String::from_utf8_lossy(&rc_out.stderr)
+    );
+    let run_out = Command::new(&bin_path)
+        .output()
+        .expect("run Rust gather binary");
+    assert!(run_out.status.success(), "Rust run failed for {tag}");
+    let _ = std::fs::remove_dir_all(&dir);
+    String::from_utf8_lossy(&run_out.stdout)
+        .lines()
+        .map(|l| l.trim().parse::<f32>().expect("parse Rust float output"))
+        .collect()
+}
+
+#[test]
+fn test_gather_elements_and_gather_nd_full_backend_parity() {
+    use castforge::codegen::{
+        TargetConfig, emit_c_from_loop_ir, emit_c_module, emit_rust_from_loop_ir, emit_rust_module,
+        emit_wgsl_module, evaluate_module, try_lower_to_loop_ir,
+    };
+    use castforge::ir::{import_onnx_bytes, parse_mlir};
+    use castforge::passes::{AutodiffPass, Pass};
+
+    let data_3x4: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+
+    // 1. ONNX GatherElements (axis = 1, with negative indices)
+    let ge_ax1_bytes = enc_model(
+        "ge_ax1",
+        &[
+            enc_value_info("data", 1, &[3, 4]),
+            enc_value_info("idx", 7, &[3, 2]),
+        ],
+        &[enc_value_info("y", 1, &[3, 2])],
+        &[],
+        &[enc_node(
+            "GatherElements",
+            "ge1",
+            &["data", "idx"],
+            &["y"],
+            &[enc_attr_i64("axis", 1)],
+        )],
+    );
+    let ge_ax1_mod = import_onnx_bytes(&ge_ax1_bytes).expect("import GatherElements axis=1");
+    assert!(ge_ax1_mod.verify_strict().is_ok());
+    // idx = [[3, -4], [-1, 1], [0, -2]] -> col indices [[3, 0], [3, 1], [0, 2]]
+    // data rows: [1,2,3,4], [5,6,7,8], [9,10,11,12] -> [4, 1, 8, 6, 9, 11]
+    let ge_ax1_idx_i64 = vec![3i64, -4, -1, 1, 0, -2];
+    let ge_ax1_idx_f32: Vec<f32> = ge_ax1_idx_i64.iter().map(|&v| v as f32).collect();
+    let ge_ax1_expected = vec![4.0, 1.0, 8.0, 6.0, 9.0, 11.0];
+    let eval_out = evaluate_module(&ge_ax1_mod, &[data_3x4.clone(), ge_ax1_idx_f32])
+        .expect("eval GatherElements axis=1");
+    assert_eq!(eval_out[0], ge_ax1_expected);
+    let cfg = TargetConfig::default();
+    let lm = try_lower_to_loop_ir(&ge_ax1_mod, &cfg).expect("loop_ir GatherElements axis=1");
+    let c_src = emit_c_from_loop_ir(&lm).expect("C LoopIR GatherElements axis=1");
+    let rs_src = emit_rust_from_loop_ir(&lm).expect("Rust LoopIR GatherElements axis=1");
+    let wgsl_src = emit_wgsl_module(&ge_ax1_mod).expect("WGSL GatherElements axis=1");
+    assert!(wgsl_src.contains("clamp("));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_src,
+            "ge_ax1",
+            "main",
+            &data_3x4,
+            Some(&ge_ax1_idx_i64),
+            None,
+            6
+        ),
+        ge_ax1_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_src,
+            "ge_ax1",
+            "main",
+            &data_3x4,
+            Some(&ge_ax1_idx_i64),
+            None,
+        ),
+        ge_ax1_expected
+    );
+
+    // 2. ONNX GatherElements (axis = 0, with negative indices)
+    let ge_ax0_bytes = enc_model(
+        "ge_ax0",
+        &[
+            enc_value_info("data", 1, &[3, 4]),
+            enc_value_info("idx", 7, &[2, 4]),
+        ],
+        &[enc_value_info("y", 1, &[2, 4])],
+        &[],
+        &[enc_node(
+            "GatherElements",
+            "ge0",
+            &["data", "idx"],
+            &["y"],
+            &[enc_attr_i64("axis", 0)],
+        )],
+    );
+    let ge_ax0_mod = import_onnx_bytes(&ge_ax0_bytes).expect("import GatherElements axis=0");
+    assert!(ge_ax0_mod.verify_strict().is_ok());
+    // row indices: [[2, -1, 0, 1], [-3, 1, -2, 2]] -> [[2, 2, 0, 1], [0, 1, 1, 2]]
+    let ge_ax0_idx_i64 = vec![2i64, -1, 0, 1, -3, 1, -2, 2];
+    let ge_ax0_idx_f32: Vec<f32> = ge_ax0_idx_i64.iter().map(|&v| v as f32).collect();
+    let ge_ax0_expected = vec![9.0, 10.0, 3.0, 8.0, 1.0, 6.0, 7.0, 12.0];
+    let eval_out = evaluate_module(&ge_ax0_mod, &[data_3x4.clone(), ge_ax0_idx_f32])
+        .expect("eval GatherElements axis=0");
+    assert_eq!(eval_out[0], ge_ax0_expected);
+    let c_src = emit_c_module(&ge_ax0_mod).expect("C GatherElements axis=0");
+    let rs_src = emit_rust_module(&ge_ax0_mod).expect("Rust GatherElements axis=0");
+    let wgsl_src = emit_wgsl_module(&ge_ax0_mod).expect("WGSL GatherElements axis=0");
+    assert!(wgsl_src.contains("clamp("));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_src,
+            "ge_ax0",
+            "main",
+            &data_3x4,
+            Some(&ge_ax0_idx_i64),
+            None,
+            8
+        ),
+        ge_ax0_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_src,
+            "ge_ax0",
+            "main",
+            &data_3x4,
+            Some(&ge_ax0_idx_i64),
+            None,
+        ),
+        ge_ax0_expected
+    );
+
+    // 3. ONNX GatherND (batch_dims = 0, vector slices, negative indices)
+    let data_2x3x4: Vec<f32> = (1..=24).map(|v| v as f32).collect();
+    let gnd0_vec_bytes = enc_model(
+        "gnd0_vec",
+        &[
+            enc_value_info("data", 1, &[2, 3, 4]),
+            enc_value_info("idx", 7, &[3, 2]),
+        ],
+        &[enc_value_info("y", 1, &[3, 4])],
+        &[],
+        &[enc_node("GatherND", "gnd0v", &["data", "idx"], &["y"], &[])],
+    );
+    let gnd0_vec_mod = import_onnx_bytes(&gnd0_vec_bytes).expect("import GatherND b=0 vec");
+    assert!(gnd0_vec_mod.verify_strict().is_ok());
+    // idx = [[0, 2], [-1, 0], [1, -1]] -> slices (0,2,*), (1,0,*), (1,2,*)
+    let gnd0_vec_idx_i64 = vec![0i64, 2, -1, 0, 1, -1];
+    let gnd0_vec_idx_f32: Vec<f32> = gnd0_vec_idx_i64.iter().map(|&v| v as f32).collect();
+    let gnd0_vec_expected = vec![
+        9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 21.0, 22.0, 23.0, 24.0,
+    ];
+    let eval_out = evaluate_module(&gnd0_vec_mod, &[data_2x3x4.clone(), gnd0_vec_idx_f32])
+        .expect("eval GatherND b=0 vec");
+    assert_eq!(eval_out[0], gnd0_vec_expected);
+    let c_src = emit_c_module(&gnd0_vec_mod).expect("C GatherND b=0 vec");
+    let rs_src = emit_rust_module(&gnd0_vec_mod).expect("Rust GatherND b=0 vec");
+    let wgsl_src = emit_wgsl_module(&gnd0_vec_mod).expect("WGSL GatherND b=0 vec");
+    assert!(wgsl_src.contains("clamp("));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_src,
+            "gnd0_vec",
+            "main",
+            &data_2x3x4,
+            Some(&gnd0_vec_idx_i64),
+            None,
+            12,
+        ),
+        gnd0_vec_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_src,
+            "gnd0_vec",
+            "main",
+            &data_2x3x4,
+            Some(&gnd0_vec_idx_i64),
+            None,
+        ),
+        gnd0_vec_expected
+    );
+
+    // 4. ONNX GatherND (batch_dims = 0, scalar slices)
+    let gnd0_sc_bytes = enc_model(
+        "gnd0_sc",
+        &[
+            enc_value_info("data", 1, &[2, 3, 4]),
+            enc_value_info("idx", 7, &[3, 3]),
+        ],
+        &[enc_value_info("y", 1, &[3])],
+        &[],
+        &[enc_node("GatherND", "gnd0s", &["data", "idx"], &["y"], &[])],
+    );
+    let gnd0_sc_mod = import_onnx_bytes(&gnd0_sc_bytes).expect("import GatherND b=0 scalar");
+    assert!(gnd0_sc_mod.verify_strict().is_ok());
+    // idx = [[0, 1, 2], [1, 2, -1], [-1, -3, 0]] -> data[0,1,2]=7, data[1,2,3]=24, data[1,0,0]=13
+    let gnd0_sc_idx_i64 = vec![0i64, 1, 2, 1, 2, -1, -1, -3, 0];
+    let gnd0_sc_idx_f32: Vec<f32> = gnd0_sc_idx_i64.iter().map(|&v| v as f32).collect();
+    let gnd0_sc_expected = vec![7.0, 24.0, 13.0];
+    let eval_out = evaluate_module(&gnd0_sc_mod, &[data_2x3x4.clone(), gnd0_sc_idx_f32])
+        .expect("eval GatherND b=0 scalar");
+    assert_eq!(eval_out[0], gnd0_sc_expected);
+    let c_src = emit_c_module(&gnd0_sc_mod).expect("C GatherND b=0 scalar");
+    let rs_src = emit_rust_module(&gnd0_sc_mod).expect("Rust GatherND b=0 scalar");
+    let wgsl_src = emit_wgsl_module(&gnd0_sc_mod).expect("WGSL GatherND b=0 scalar");
+    assert!(wgsl_src.contains("clamp("));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_src,
+            "gnd0_sc",
+            "main",
+            &data_2x3x4,
+            Some(&gnd0_sc_idx_i64),
+            None,
+            3,
+        ),
+        gnd0_sc_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_src,
+            "gnd0_sc",
+            "main",
+            &data_2x3x4,
+            Some(&gnd0_sc_idx_i64),
+            None,
+        ),
+        gnd0_sc_expected
+    );
+
+    // 5. ONNX GatherND (batch_dims = 1, vector slices, negative indices)
+    let gnd1_vec_bytes = enc_model(
+        "gnd1_vec",
+        &[
+            enc_value_info("data", 1, &[2, 3, 4]),
+            enc_value_info("idx", 7, &[2, 2, 1]),
+        ],
+        &[enc_value_info("y", 1, &[2, 2, 4])],
+        &[],
+        &[enc_node(
+            "GatherND",
+            "gnd1v",
+            &["data", "idx"],
+            &["y"],
+            &[enc_attr_i64("batch_dims", 1)],
+        )],
+    );
+    let gnd1_vec_mod = import_onnx_bytes(&gnd1_vec_bytes).expect("import GatherND b=1 vec");
+    assert!(gnd1_vec_mod.verify_strict().is_ok());
+    // batch 0: idx [2, -3] -> rows (0,2,*), (0,0,*)
+    // batch 1: idx [-1, 1] -> rows (1,2,*), (1,1,*)
+    let gnd1_vec_idx_i64 = vec![2i64, -3, -1, 1];
+    let gnd1_vec_idx_f32: Vec<f32> = gnd1_vec_idx_i64.iter().map(|&v| v as f32).collect();
+    let gnd1_vec_expected = vec![
+        9.0, 10.0, 11.0, 12.0, 1.0, 2.0, 3.0, 4.0, 21.0, 22.0, 23.0, 24.0, 17.0, 18.0, 19.0, 20.0,
+    ];
+    let eval_out = evaluate_module(&gnd1_vec_mod, &[data_2x3x4.clone(), gnd1_vec_idx_f32])
+        .expect("eval GatherND b=1 vec");
+    assert_eq!(eval_out[0], gnd1_vec_expected);
+    let c_src = emit_c_module(&gnd1_vec_mod).expect("C GatherND b=1 vec");
+    let rs_src = emit_rust_module(&gnd1_vec_mod).expect("Rust GatherND b=1 vec");
+    let wgsl_src = emit_wgsl_module(&gnd1_vec_mod).expect("WGSL GatherND b=1 vec");
+    assert!(wgsl_src.contains("clamp("));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_src,
+            "gnd1_vec",
+            "main",
+            &data_2x3x4,
+            Some(&gnd1_vec_idx_i64),
+            None,
+            16,
+        ),
+        gnd1_vec_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_src,
+            "gnd1_vec",
+            "main",
+            &data_2x3x4,
+            Some(&gnd1_vec_idx_i64),
+            None,
+        ),
+        gnd1_vec_expected
+    );
+
+    // 6. ONNX GatherND (batch_dims = 1, scalar slices)
+    let gnd1_sc_bytes = enc_model(
+        "gnd1_sc",
+        &[
+            enc_value_info("data", 1, &[2, 3, 4]),
+            enc_value_info("idx", 7, &[2, 2, 2]),
+        ],
+        &[enc_value_info("y", 1, &[2, 2])],
+        &[],
+        &[enc_node(
+            "GatherND",
+            "gnd1s",
+            &["data", "idx"],
+            &["y"],
+            &[enc_attr_i64("batch_dims", 1)],
+        )],
+    );
+    let gnd1_sc_mod = import_onnx_bytes(&gnd1_sc_bytes).expect("import GatherND b=1 scalar");
+    assert!(gnd1_sc_mod.verify_strict().is_ok());
+    // batch 0: (0,1,3)=8, (0,2,0)=9; batch 1: (1,0,2)=15, (1,2,3)=24
+    let gnd1_sc_idx_i64 = vec![1i64, -1, 2, 0, 0, 2, -1, -1];
+    let gnd1_sc_idx_f32: Vec<f32> = gnd1_sc_idx_i64.iter().map(|&v| v as f32).collect();
+    let gnd1_sc_expected = vec![8.0, 9.0, 15.0, 24.0];
+    let eval_out = evaluate_module(&gnd1_sc_mod, &[data_2x3x4.clone(), gnd1_sc_idx_f32])
+        .expect("eval GatherND b=1 scalar");
+    assert_eq!(eval_out[0], gnd1_sc_expected);
+    let c_src = emit_c_module(&gnd1_sc_mod).expect("C GatherND b=1 scalar");
+    let rs_src = emit_rust_module(&gnd1_sc_mod).expect("Rust GatherND b=1 scalar");
+    let wgsl_src = emit_wgsl_module(&gnd1_sc_mod).expect("WGSL GatherND b=1 scalar");
+    assert!(wgsl_src.contains("clamp("));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_src,
+            "gnd1_sc",
+            "main",
+            &data_2x3x4,
+            Some(&gnd1_sc_idx_i64),
+            None,
+            4,
+        ),
+        gnd1_sc_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_src,
+            "gnd1_sc",
+            "main",
+            &data_2x3x4,
+            Some(&gnd1_sc_idx_i64),
+            None,
+        ),
+        gnd1_sc_expected
+    );
+
+    // 7. General f32-signature stablehlo.gather (exercises direct C99, Rust, and WGSL codegen
+    //    paths with non-trailing offset_dims, slice_sizes > 1, batching dims, and OOB clamping)
+    let direct_mlir = r#"
+module @direct_general_gather {
+  func.func @forward(%d: tensor<2x3x4xf32>, %i: tensor<2x2x1xf32>) -> tensor<2x2x2xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [2],
+      collapsed_slice_dims = [1],
+      operand_batching_dims = [0],
+      start_indices_batching_dims = [0],
+      start_index_map = [1],
+      index_vector_dim = 2,
+      slice_sizes = [1, 1, 2]
+      : (tensor<2x3x4xf32>, tensor<2x2x1xf32>) -> tensor<2x2x2xf32>
+    func.return %y : tensor<2x2x2xf32>
+  }
+}
+"#;
+    let direct_mod = parse_mlir(direct_mlir).expect("parse direct general gather");
+    assert!(direct_mod.verify_strict().is_ok());
+    // OOB indices: -5 clamps to 0, 99 clamps to 2
+    let direct_idx = vec![-5.0_f32, 99.0, 1.0, 2.0];
+    // (0,0,0..2)=[1,2], (0,2,0..2)=[9,10], (1,1,0..2)=[17,18], (1,2,0..2)=[21,22]
+    let direct_expected = vec![1.0, 2.0, 9.0, 10.0, 17.0, 18.0, 21.0, 22.0];
+    let eval_out = evaluate_module(&direct_mod, &[data_2x3x4.clone(), direct_idx.clone()])
+        .expect("eval direct general gather");
+    assert_eq!(eval_out[0], direct_expected);
+    let c_src = emit_c_module(&direct_mod).expect("C direct general gather");
+    let rs_src = emit_rust_module(&direct_mod).expect("Rust direct general gather");
+    let wgsl_src = emit_wgsl_module(&direct_mod).expect("WGSL direct general gather");
+    assert!(wgsl_src.contains("clamp("));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_src,
+            "direct_gen",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&direct_idx),
+            8
+        ),
+        direct_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_src,
+            "direct_gen",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&direct_idx),
+        ),
+        direct_expected
+    );
+
+    // 8. Multi-function module exercises direct StableHloOp::Gather codegen paths
+    //    across C99, Rust, and WGSL
+    let wgsl_direct_mlir = r#"
+module @wgsl_direct_gather {
+  func.func @helper(%d: tensor<2x3x4xf32>, %i: tensor<2x2x1xf32>) -> tensor<2x2x2xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [2],
+      collapsed_slice_dims = [1],
+      operand_batching_dims = [0],
+      start_indices_batching_dims = [0],
+      start_index_map = [1],
+      index_vector_dim = 2,
+      slice_sizes = [1, 1, 2]
+      : (tensor<2x3x4xf32>, tensor<2x2x1xf32>) -> tensor<2x2x2xf32>
+    func.return %y : tensor<2x2x2xf32>
+  }
+  func.func @forward(%d: tensor<2x3x4xf32>, %i: tensor<2x2x1xf32>) -> tensor<2x2x2xf32> {
+    %r = func.call @helper(%d, %i)
+      : (tensor<2x3x4xf32>, tensor<2x2x1xf32>) -> tensor<2x2x2xf32>
+    func.return %r : tensor<2x2x2xf32>
+  }
+}
+"#;
+    let wgsl_direct_mod = parse_mlir(wgsl_direct_mlir).expect("parse wgsl direct gather");
+    assert!(wgsl_direct_mod.verify_strict().is_ok());
+    let c_direct_src = emit_c_module(&wgsl_direct_mod).expect("emit C direct gather");
+    let rs_direct_src = emit_rust_module(&wgsl_direct_mod).expect("emit Rust direct gather");
+    let wgsl_direct_src = emit_wgsl_module(&wgsl_direct_mod).expect("emit WGSL direct gather");
+    assert!(wgsl_direct_src.contains("clamp(i32(round(") && wgsl_direct_src.contains("op_idx"));
+    assert_eq!(
+        run_c_gather_parity(
+            &c_direct_src,
+            "direct_mf",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&direct_idx),
+            8,
+        ),
+        direct_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &rs_direct_src,
+            "direct_mf",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&direct_idx),
+        ),
+        direct_expected
+    );
+
+    // 9. Asymmetric non-trailing offset_dims = [1] on tensor<2x2x3xf32> output
+    //    (tested via both LoopIR single-function and direct multi-function codegen)
+    let nontrail_idx = vec![0.0_f32, 2.0, -3.0, 1.0, 99.0, 0.0];
+    let nontrail_expected = vec![
+        1.0, 9.0, 1.0, 2.0, 10.0, 2.0, 17.0, 21.0, 13.0, 18.0, 22.0, 14.0,
+    ];
+    let nontrail_single_mlir = r#"
+module @nontrail_gather_single {
+  func.func @forward(%d: tensor<2x3x4xf32>, %i: tensor<2x3x1xf32>) -> tensor<2x2x3xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1],
+      collapsed_slice_dims = [1],
+      operand_batching_dims = [0],
+      start_indices_batching_dims = [0],
+      start_index_map = [1],
+      index_vector_dim = 2,
+      slice_sizes = [1, 1, 2]
+      : (tensor<2x3x4xf32>, tensor<2x3x1xf32>) -> tensor<2x2x3xf32>
+    func.return %y : tensor<2x2x3xf32>
+  }
+}
+"#;
+    let nontrail_single_mod =
+        parse_mlir(nontrail_single_mlir).expect("parse non-trailing gather single");
+    assert!(nontrail_single_mod.verify_strict().is_ok());
+    let eval_out = evaluate_module(
+        &nontrail_single_mod,
+        &[data_2x3x4.clone(), nontrail_idx.clone()],
+    )
+    .expect("eval non-trailing gather");
+    assert_eq!(eval_out[0], nontrail_expected);
+    let nt_lm = try_lower_to_loop_ir(&nontrail_single_mod, &cfg).expect("loop_ir non-trailing");
+    let nt_c_loop = emit_c_from_loop_ir(&nt_lm).expect("C LoopIR non-trailing");
+    let nt_rs_loop = emit_rust_from_loop_ir(&nt_lm).expect("Rust LoopIR non-trailing");
+    assert_eq!(
+        run_c_gather_parity(
+            &nt_c_loop,
+            "nontrail_loop",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&nontrail_idx),
+            12,
+        ),
+        nontrail_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &nt_rs_loop,
+            "nontrail_loop",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&nontrail_idx),
+        ),
+        nontrail_expected
+    );
+
+    let nontrail_mf_mlir = r#"
+module @nontrail_gather_mf {
+  func.func @helper(%d: tensor<2x3x4xf32>, %i: tensor<2x3x1xf32>) -> tensor<2x2x3xf32> {
+    %y = stablehlo.gather %d, %i,
+      offset_dims = [1],
+      collapsed_slice_dims = [1],
+      operand_batching_dims = [0],
+      start_indices_batching_dims = [0],
+      start_index_map = [1],
+      index_vector_dim = 2,
+      slice_sizes = [1, 1, 2]
+      : (tensor<2x3x4xf32>, tensor<2x3x1xf32>) -> tensor<2x2x3xf32>
+    func.return %y : tensor<2x2x3xf32>
+  }
+  func.func @forward(%d: tensor<2x3x4xf32>, %i: tensor<2x3x1xf32>) -> tensor<2x2x3xf32> {
+    %r = func.call @helper(%d, %i)
+      : (tensor<2x3x4xf32>, tensor<2x3x1xf32>) -> tensor<2x2x3xf32>
+    func.return %r : tensor<2x2x3xf32>
+  }
+}
+"#;
+    let nontrail_mf_mod = parse_mlir(nontrail_mf_mlir).expect("parse non-trailing gather mf");
+    assert!(nontrail_mf_mod.verify_strict().is_ok());
+    let nt_c_mf = emit_c_module(&nontrail_mf_mod).expect("C direct non-trailing");
+    let nt_rs_mf = emit_rust_module(&nontrail_mf_mod).expect("Rust direct non-trailing");
+    let nt_wgsl_mf = emit_wgsl_module(&nontrail_mf_mod).expect("WGSL direct non-trailing");
+    assert!(nt_wgsl_mf.contains("clamp(i32(round(") && nt_wgsl_mf.contains("op_idx"));
+    assert_eq!(
+        run_c_gather_parity(
+            &nt_c_mf,
+            "nontrail_mf",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&nontrail_idx),
+            12,
+        ),
+        nontrail_expected
+    );
+    assert_eq!(
+        run_rust_gather_parity(
+            &nt_rs_mf,
+            "nontrail_mf",
+            "forward",
+            &data_2x3x4,
+            None,
+            Some(&nontrail_idx),
+        ),
+        nontrail_expected
+    );
+
+    // 10. Autodiff explicitly rejects multi-dimensional stablehlo.gather
+    let mut ad_bad_mod = direct_mod;
+    let mut ad = AutodiffPass::default();
+    let ad_err = ad
+        .run(&mut ad_bad_mod)
+        .expect_err("autodiff must reject multi-dimensional stablehlo.gather");
+    assert!(
+        ad_err.to_string().contains("multi-dimensional"),
+        "unexpected autodiff error: {ad_err}"
+    );
+}

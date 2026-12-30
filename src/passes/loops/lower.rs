@@ -666,8 +666,7 @@ fn lower_single_op(
             return lower_reduce_window(ctx, body);
         }
         ("stablehlo", "gather") if ctx.op.operands.len() >= 2 => {
-            lower_gather(ctx, body);
-            return Ok(());
+            return lower_gather(ctx, body);
         }
         ("stablehlo", "scatter") if ctx.op.operands.len() >= 3 => {
             lower_scatter(ctx, body);
@@ -2906,28 +2905,113 @@ fn lower_reduce_window(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Resu
     Ok(())
 }
 
-fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
+fn lower_gather(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
     let tbl = ctx.ident(ctx.op.operands[0]);
     let idx_buf = ctx.ident(ctx.op.operands[1]);
-    let tbl_dims = ctx.dims_of(ctx.op.operands[0]);
-    let rows = (*tbl_dims.first().unwrap_or(&1)).max(1);
-    let n_idx = tensor_len(ctx.module, ctx.op.operands[1]).max(1);
-    let cols = (ctx.len / n_idx).max(1);
+    let spec = crate::stablehlo::ResolvedGatherSpec::from_module_op(ctx.module, ctx.op)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if ctx.len == 0 {
+        return Ok(());
+    }
 
-    let clamped_row = IndexExpr::clamp(
-        IndexExpr::load_int(idx_buf, IndexExpr::var("row")),
-        0,
-        (rows.saturating_sub(1)) as i64,
-    );
-    let tbl_idx = clamped_row * IndexExpr::u(cols) + IndexExpr::var("col");
-    let out_idx = IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col");
-    let col_loop = vec_col_assign_for(
+    if let Some((rows, cols, n_idx)) = spec.is_contiguous_axis0_row_lookup() {
+        let clamped_row = IndexExpr::clamp(
+            IndexExpr::load_int(idx_buf, IndexExpr::var("row")),
+            0,
+            (rows.saturating_sub(1)) as i64,
+        );
+        let tbl_idx = clamped_row * IndexExpr::u(cols) + IndexExpr::var("col");
+        let out_idx = IndexExpr::var("row") * IndexExpr::u(cols) + IndexExpr::var("col");
+        let col_loop = vec_col_assign_for(
+            ctx,
+            cols,
+            out_idx,
+            apply_prologue_op(ctx.op, LoopExpr::load(tbl, tbl_idx)),
+        );
+        body.push(par_for("row", n_idx, ctx.cfg.parallel, vec![col_loop]));
+        return Ok(());
+    }
+
+    let tbl_len = tensor_len(ctx.module, ctx.op.operands[0]);
+    let idx_len = tensor_len(ctx.module, ctx.op.operands[1]);
+    if tbl_len == 0 {
+        anyhow::bail!("stablehlo.gather: operand table cannot be empty for non-empty result");
+    }
+    if !spec.start_index_map.is_empty() && idx_len == 0 {
+        anyhow::bail!("stablehlo.gather: start_indices cannot be empty");
+    }
+
+    let out_coord = |r: usize| -> IndexExpr {
+        let stride = spec.result_strides[r];
+        let dim = spec.result_shape[r];
+        let base = if stride == 1 {
+            IndexExpr::var("idx")
+        } else {
+            IndexExpr::var("idx") / IndexExpr::u(stride)
+        };
+        if r == 0 {
+            base
+        } else {
+            base % IndexExpr::u(dim)
+        }
+    };
+    let add_term = |acc: &mut Option<IndexExpr>, term: IndexExpr, stride: usize| {
+        let scaled = if stride == 1 {
+            term
+        } else {
+            term * IndexExpr::u(stride)
+        };
+        *acc = Some(match acc.take() {
+            None => scaled,
+            Some(prev) => prev + scaled,
+        });
+    };
+
+    let mut si_base: Option<IndexExpr> = None;
+    for (&rd, &sd) in spec.result_batch_dims.iter().zip(spec.si_batch_dims.iter()) {
+        add_term(&mut si_base, out_coord(rd), spec.start_indices_strides[sd]);
+    }
+    let si_base_expr = si_base.unwrap_or_else(|| IndexExpr::c(0));
+    let ivd_stride = if spec.index_vector_dim == spec.start_indices_shape.len() {
+        0
+    } else {
+        spec.start_indices_strides[spec.index_vector_dim]
+    };
+
+    let mut op_flat: Option<IndexExpr> = None;
+    for (d, plan) in spec.operand_dim_plans.iter().enumerate() {
+        let mut dim_expr: Option<IndexExpr> = None;
+        if let Some(rd) = plan.batch_result_dim {
+            add_term(&mut dim_expr, out_coord(rd), 1);
+        }
+        if let Some((j, max_start)) = plan.start_index_pos {
+            let off = j * ivd_stride;
+            let si_idx = if off == 0 {
+                si_base_expr.clone()
+            } else {
+                si_base_expr.clone() + IndexExpr::u(off)
+            };
+            let clamped = IndexExpr::clamp(
+                IndexExpr::load_int(idx_buf.clone(), si_idx),
+                0,
+                max_start as i64,
+            );
+            add_term(&mut dim_expr, clamped, 1);
+        }
+        if let Some(rd) = plan.offset_result_dim {
+            add_term(&mut dim_expr, out_coord(rd), 1);
+        }
+        if let Some(coord) = dim_expr {
+            add_term(&mut op_flat, coord, spec.operand_strides[d]);
+        }
+    }
+    let tbl_idx = op_flat.unwrap_or_else(|| IndexExpr::c(0));
+    body.push(pointwise_for(
         ctx,
-        cols,
-        out_idx,
+        IndexExpr::var("idx"),
         apply_prologue_op(ctx.op, LoopExpr::load(tbl, tbl_idx)),
-    );
-    body.push(par_for("row", n_idx, ctx.cfg.parallel, vec![col_loop]));
+    ));
+    Ok(())
 }
 
 fn lower_scatter(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
