@@ -580,3 +580,205 @@ module {
     assert_eq!(resp_f64["outputs"][0]["datatype"], "FP64");
     assert_eq!(resp_f64["outputs"][0]["data"], json!([1.75, 1.0]));
 }
+
+fn send_http_raw(addr: SocketAddr, raw_request: &[u8]) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).expect("connect to castforge serve");
+    stream.write_all(raw_request).expect("write HTTP request");
+    stream.flush().expect("flush HTTP request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("read HTTP response");
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let head = std::str::from_utf8(&buf[..sep]).expect("UTF-8 HTTP response headers");
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("HTTP status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("parse HTTP status code");
+    (status, head.to_string(), buf[sep + 4..].to_vec())
+}
+
+fn response_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.eq_ignore_ascii_case(name).then(|| v.trim())
+    })
+}
+
+#[test]
+fn test_castforge_serve_binary_data_extension_e2e() {
+    let dir = fresh_temp_dir("binary_ext");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_add_artifact(&dir);
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            so_path.to_str().expect("utf8 path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve");
+
+    let stdout = child.stdout.take().expect("capture child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read server startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // 1. GET /v2 advertises `"binary_data"` extension
+    let (st, v2_meta) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, 200);
+    assert_eq!(v2_meta["extensions"], json!(["binary_data"]));
+
+    // Fetch model metadata to get exact input/output tensor names
+    let (st, model_meta) = send_http(
+        addr,
+        b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let in0 = model_meta["inputs"][0]["name"]
+        .as_str()
+        .expect("in0")
+        .to_string();
+    let in1 = model_meta["inputs"][1]["name"]
+        .as_str()
+        .expect("in1")
+        .to_string();
+
+    // 2. All-binary FP32 request + binary output (tritonclient.http framing)
+    let a_vals = [1.25f32, -2.5, 3.75, 4.0];
+    let b_vals = [0.75f32, 2.5, -1.75, 6.0];
+    let a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let json_hdr = serde_json::to_vec(&json!({
+        "id": "triton-bin-1",
+        "parameters": {"binary_data_output": true},
+        "inputs": [
+            {
+                "name": in0,
+                "shape": [4],
+                "datatype": "FP32",
+                "parameters": {"binary_data_size": 16}
+            },
+            {
+                "name": in1,
+                "shape": [4],
+                "datatype": "FP32",
+                "parameters": {"binary_data_size": 16}
+            }
+        ]
+    }))
+    .expect("serialize header");
+    let mut raw_req = format!(
+        "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Inference-Header-Content-Length: {}\r\n\
+         Content-Length: {}\r\n\r\n",
+        json_hdr.len(),
+        json_hdr.len() + a_bytes.len() + b_bytes.len()
+    )
+    .into_bytes();
+    raw_req.extend_from_slice(&json_hdr);
+    raw_req.extend_from_slice(&a_bytes);
+    raw_req.extend_from_slice(&b_bytes);
+
+    let (st, head, raw_body) = send_http_raw(addr, &raw_req);
+    assert_eq!(st, 200);
+    assert_eq!(
+        response_header(&head, "Content-Type"),
+        Some("application/octet-stream")
+    );
+    let resp_hdr_len: usize = response_header(&head, "Inference-Header-Content-Length")
+        .expect("Inference-Header-Content-Length header")
+        .parse()
+        .expect("parse header len");
+    let resp_content_len: usize = response_header(&head, "Content-Length")
+        .expect("Content-Length header")
+        .parse()
+        .expect("parse content len");
+    assert_eq!(resp_content_len, raw_body.len());
+    assert_eq!(raw_body.len(), resp_hdr_len + 16);
+
+    let resp_json: Value =
+        serde_json::from_slice(&raw_body[..resp_hdr_len]).expect("parse response json header");
+    assert_eq!(resp_json["id"], "triton-bin-1");
+    assert!(resp_json["outputs"][0].get("data").is_none());
+    assert_eq!(
+        resp_json["outputs"][0]["parameters"]["binary_data_size"],
+        16
+    );
+    let got: Vec<f32> = raw_body[resp_hdr_len..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
+    assert_eq!(got, vec![2.0, 0.0, 2.0, 10.0]);
+
+    // 3. Mixed JSON + binary inputs with JSON output
+    let mixed_hdr = serde_json::to_vec(&json!({
+        "inputs": [
+            {"name": in0, "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+            {
+                "name": in1,
+                "shape": [4],
+                "datatype": "FP32",
+                "parameters": {"binary_data_size": 16}
+            }
+        ]
+    }))
+    .expect("serialize mixed header");
+    let mut mixed_req = format!(
+        "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Inference-Header-Content-Length: {}\r\n\
+         Content-Length: {}\r\n\r\n",
+        mixed_hdr.len(),
+        mixed_hdr.len() + b_bytes.len()
+    )
+    .into_bytes();
+    mixed_req.extend_from_slice(&mixed_hdr);
+    mixed_req.extend_from_slice(&b_bytes);
+    let (st, head, raw_body) = send_http_raw(addr, &mixed_req);
+    assert_eq!(st, 200);
+    assert_eq!(
+        response_header(&head, "Content-Type"),
+        Some("application/json")
+    );
+    assert!(response_header(&head, "Inference-Header-Content-Length").is_none());
+    let resp_json: Value = serde_json::from_slice(&raw_body).expect("json response");
+    assert_eq!(
+        resp_json["outputs"][0]["data"],
+        json!([1.75, 4.5, 1.25, 10.0])
+    );
+
+    // 4. Invalid binary framing (missing Inference-Header-Content-Length) -> 400
+    let missing_hdr_req = format!(
+        "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Length: {}\r\n\r\n",
+        json_hdr.len()
+    );
+    let mut missing_hdr_bytes = missing_hdr_req.into_bytes();
+    missing_hdr_bytes.extend_from_slice(&json_hdr);
+    let (st, err) = send_http(addr, &missing_hdr_bytes);
+    assert_eq!(st, 400);
+    assert!(err["error"].as_str().is_some());
+}
