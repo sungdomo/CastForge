@@ -309,15 +309,15 @@ pub fn build_translator_chain_with_input(
                 let output_tensor_type =
                     p.parse_opt(&["output_tensor_type"], GgmlType::parse_export_target)?;
                 p.finish()?;
-                chain.push(Box::new(GgufExportTranslator {
-                    options: GgufExportOptions {
-                        target_type: None,
-                        preset,
-                        pure,
-                        leave_output_tensor,
-                        output_tensor_type,
-                    },
-                }));
+                let options = GgufExportOptions {
+                    target_type: None,
+                    preset,
+                    pure,
+                    leave_output_tensor,
+                    output_tensor_type,
+                };
+                options.validate()?;
+                chain.push(Box::new(GgufExportTranslator { options }));
                 last_out = "bytes";
             }
             "export-safetensors" => {

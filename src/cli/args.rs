@@ -1000,11 +1000,19 @@ pub struct ExportArgs {
     /// Force uniform GGUF quantization without 1D or unaligned-row fallbacks (fails if any
     /// tensor's inner dimension is not divisible by the target block size, or if combined with a
     /// mixed-precision preset such as Q4_K_M)
-    #[arg(long = "gguf-pure")]
+    #[arg(
+        long = "gguf-pure",
+        requires = "gguf_type",
+        conflicts_with_all = ["gguf_leave_output_tensor", "gguf_output_tensor_type"]
+    )]
     pub gguf_pure: bool,
 
     /// Keep the output/head tensor (`output.weight` / `lm_head.weight`) unquantized in GGUF
-    #[arg(long = "gguf-leave-output-tensor")]
+    #[arg(
+        long = "gguf-leave-output-tensor",
+        requires = "gguf_type",
+        conflicts_with = "gguf_output_tensor_type"
+    )]
     pub gguf_leave_output_tensor: bool,
 
     /// Explicit GGML type override for the output/head tensor when exporting to GGUF

@@ -14,10 +14,12 @@ pub mod safetensors;
 pub use detect::{detect_export_format, detect_import_format};
 
 pub use gguf::{
-    GgmlType, GgufExportOptions, GgufExportPreset, GgufExportTranslator, GgufImportTranslator,
-    GgufMetadataValue, GgufValueType, SUPPORTED_GGUF_EXPORT_PRESETS, SUPPORTED_GGUF_EXPORT_TYPES,
-    decode_ggml_blocks, encode_ggml_blocks, export_gguf_bytes, export_gguf_bytes_with_options,
-    export_gguf_bytes_with_target, export_gguf_file, export_gguf_file_with_options,
+    GgmlType, GgufExportOptions, GgufExportPreset, GgufExportReport, GgufExportTranslator,
+    GgufFallbackReason, GgufFallbackTensor, GgufImportTranslator, GgufMetadataValue,
+    GgufOutputTensorDisposition, GgufValueType, SUPPORTED_GGUF_EXPORT_PRESETS,
+    SUPPORTED_GGUF_EXPORT_TYPES, decode_ggml_blocks, encode_ggml_blocks, export_gguf_bytes,
+    export_gguf_bytes_with_options, export_gguf_bytes_with_report, export_gguf_bytes_with_target,
+    export_gguf_file, export_gguf_file_with_options, export_gguf_file_with_report,
     export_gguf_file_with_target, export_gguf_writer, import_gguf_bytes, import_gguf_file,
 };
 pub use hf_config::{

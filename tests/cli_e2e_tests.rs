@@ -8937,3 +8937,234 @@ module @bench_parity {
     let _ = fs::remove_file(&slow_wrapped_path);
     let _ = fs::remove_file(&db_path);
 }
+
+#[test]
+fn test_cli_gguf_option_validation_and_fallback_reporting() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType, import_gguf_bytes};
+
+    // 1. Clap rejects contradictory and incomplete GGUF flags before loading any input file.
+    let missing_in = unique_tmp_path("gguf_missing_input", "safetensors");
+    let missing_in_s = missing_in.to_str().expect("missing input utf8");
+    let out_dummy = unique_tmp_path("gguf_dummy_out", "gguf");
+    let out_dummy_s = out_dummy.to_str().expect("dummy out utf8");
+
+    for (args, expected_terms) in [
+        (
+            vec![
+                "export",
+                missing_in_s,
+                "-o",
+                out_dummy_s,
+                "--gguf-type",
+                "q4_k",
+                "--gguf-leave-output-tensor",
+                "--gguf-output-tensor-type",
+                "f16",
+            ],
+            vec!["cannot be used with", "--gguf-output-tensor-type"],
+        ),
+        (
+            vec![
+                "export",
+                missing_in_s,
+                "-o",
+                out_dummy_s,
+                "--gguf-type",
+                "q4_k",
+                "--gguf-pure",
+                "--gguf-leave-output-tensor",
+            ],
+            vec!["cannot be used with", "--gguf-leave-output-tensor"],
+        ),
+        (
+            vec![
+                "export",
+                missing_in_s,
+                "-o",
+                out_dummy_s,
+                "--gguf-type",
+                "q4_k",
+                "--gguf-pure",
+                "--gguf-output-tensor-type",
+                "f16",
+            ],
+            vec!["cannot be used with", "--gguf-output-tensor-type"],
+        ),
+        (
+            vec!["export", missing_in_s, "-o", out_dummy_s, "--gguf-pure"],
+            vec!["required", "--gguf-type"],
+        ),
+        (
+            vec![
+                "export",
+                missing_in_s,
+                "-o",
+                out_dummy_s,
+                "--gguf-leave-output-tensor",
+            ],
+            vec!["required", "--gguf-type"],
+        ),
+    ] {
+        let res = run_cli(&args, None);
+        assert!(
+            !res.status.success(),
+            "expected Clap parse failure for {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        for term in expected_terms {
+            assert!(
+                stderr.contains(term),
+                "expected `{term}` in stderr for {args:?}, got:\n{stderr}"
+            );
+        }
+    }
+
+    // 2. `castforge chain` enforces the same shared GgufExportOptions validation rules.
+    for (stage, expected) in [
+        (
+            "import-safetensors,export-gguf(type=q4_k,leave_output_tensor=true,\
+             output_tensor_type=f16)",
+            "leave-output-tensor",
+        ),
+        (
+            "import-safetensors,export-gguf(type=q4_k,pure=true,leave_output_tensor=true)",
+            "pure",
+        ),
+        (
+            "import-safetensors,export-gguf(type=q4_k,pure=true,output_tensor_type=f16)",
+            "pure",
+        ),
+        ("import-safetensors,export-gguf(pure=true)", "requires"),
+        (
+            "import-safetensors,export-gguf(leave_output_tensor=true)",
+            "requires",
+        ),
+    ] {
+        let res = run_cli(
+            &["chain", missing_in_s, "-s", stage, "-o", out_dummy_s],
+            None,
+        );
+        assert!(!res.status.success(), "expected chain failure for {stage}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains(expected),
+            "expected `{expected}` in chain stderr for {stage}, got:\n{stderr}"
+        );
+    }
+
+    // 3. Non-pure GGUF export prints a concise fallback summary to stderr and keeps stdout clean.
+    let mut store = TensorStore::new();
+    let aligned_vals: Vec<f32> = (0..512).map(|i| (i as f32) * 0.001).collect();
+    store.insert(TensorEntry::from_f32(
+        "blk.0.attn_q.weight",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        aligned_vals.clone(),
+    ));
+    store.insert(TensorEntry::from_f32(
+        "blk.0.attn_norm.weight",
+        TensorType::new(vec![Dim::Static(256)], DType::F32),
+        vec![1.0; 256],
+    ));
+    store.insert(TensorEntry::from_f32(
+        "blk.0.unaligned.weight",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(100)], DType::F32),
+        vec![0.25; 200],
+    ));
+    store.insert(TensorEntry::from_f32(
+        "output.weight",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        aligned_vals,
+    ));
+    let st_path = unique_tmp_path("gguf_fallback_report", "safetensors");
+    store
+        .save_safetensors_file(&st_path)
+        .expect("save safetensors");
+    let st_s = st_path.to_str().expect("st utf8");
+
+    let out_q4km = unique_tmp_path("gguf_fallback_q4km", "gguf");
+    let out_q4km_s = out_q4km.to_str().expect("q4km utf8");
+    let res_q4km = run_cli(
+        &["export", st_s, "-o", out_q4km_s, "--gguf-type", "Q4_K_M"],
+        None,
+    );
+    assert!(
+        res_q4km.status.success(),
+        "Q4_K_M export failed: {}",
+        String::from_utf8_lossy(&res_q4km.stderr)
+    );
+    assert!(
+        res_q4km.stdout.is_empty(),
+        "stdout should stay clean on export"
+    );
+    let stderr_q4km = String::from_utf8_lossy(&res_q4km.stderr);
+    for expected in [
+        "quantized 2/4 GGUF tensor(s)",
+        "2 fell back:",
+        "blk.0.attn_norm.weight -> F32 (1D/0D tensor)",
+        "blk.0.unaligned.weight -> F16 (inner dim 100 not divisible by block size 256)",
+    ] {
+        assert!(
+            stderr_q4km.contains(expected),
+            "expected `{expected}` in stderr, got:\n{stderr_q4km}"
+        );
+    }
+    let _ = fs::remove_file(&out_q4km);
+
+    // 4. --gguf-leave-output-tensor also reports the unquantized output tensor on stderr.
+    let out_leave = unique_tmp_path("gguf_fallback_leave", "gguf");
+    let out_leave_s = out_leave.to_str().expect("leave utf8");
+    let res_leave = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_leave_s,
+            "--gguf-type",
+            "Q4_K_M",
+            "--gguf-leave-output-tensor",
+        ],
+        None,
+    );
+    assert!(res_leave.status.success());
+    assert!(res_leave.stdout.is_empty());
+    let stderr_leave = String::from_utf8_lossy(&res_leave.stderr);
+    assert!(
+        stderr_leave.contains("quantized 1/4 GGUF tensor(s)")
+            && stderr_leave.contains("left unquantized: [output.weight (F32)]"),
+        "expected left-unquantized note in stderr, got:\n{stderr_leave}"
+    );
+    let _ = fs::remove_file(&out_leave);
+
+    // 5. Standalone --gguf-output-tensor-type f16 remains valid and produces clean stderr.
+    let out_head = unique_tmp_path("gguf_standalone_head", "gguf");
+    let out_head_s = out_head.to_str().expect("head utf8");
+    let res_head = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_head_s,
+            "--gguf-output-tensor-type",
+            "f16",
+        ],
+        None,
+    );
+    assert!(
+        res_head.status.success(),
+        "standalone --gguf-output-tensor-type failed: {}",
+        String::from_utf8_lossy(&res_head.stderr)
+    );
+    assert!(res_head.stderr.is_empty());
+    let imp_head = import_gguf_bytes(&fs::read(&out_head).expect("read head")).expect("import");
+    assert_eq!(
+        imp_head
+            .tensor_store
+            .get("output.weight")
+            .expect("output.weight")
+            .ty
+            .dtype,
+        DType::F16
+    );
+    let _ = fs::remove_file(&out_head);
+    let _ = fs::remove_file(&st_path);
+}
