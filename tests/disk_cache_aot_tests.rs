@@ -2663,6 +2663,117 @@ fn test_cli_bench_no_cache_and_cache_subcommands_and_doctor() {
     assert!(unrelated.is_file(), "clear must leave unrelated files");
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_cache_status_fast_default_vs_verify_detects_body_corruption() {
+    let dir = fresh_temp_dir("cli_cache_status_verify");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let cache = DiskArtifactCache::new(&cache_dir);
+    let mut payload = b"\x7fELF".to_vec();
+    payload.extend_from_slice(&[0x42u8; 4096]);
+    let art_path = cache
+        .put_atomic("verify_flag_key", "so", &payload, true)
+        .expect("put valid entry");
+
+    // Corrupt a byte deep inside the payload while keeping ELF magic and file length intact.
+    let mut corrupted = payload;
+    if let Some(last) = corrupted.last_mut() {
+        *last ^= 0xff;
+    }
+    fs::write(&art_path, &corrupted).expect("write body-corrupted artifact");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // Default `castforge cache status` uses fast metadata+magic inspection.
+    let fast_out = Command::new(bin)
+        .args(["cache", "status", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache status fast");
+    assert!(fast_out.status.success());
+    let fast_json: serde_json::Value =
+        serde_json::from_slice(&fast_out.stdout).expect("fast status json");
+    assert_eq!(fast_json["entry_count"], 1);
+    assert_eq!(fast_json["corrupt_entries"], 0);
+
+    // `castforge cache status --verify` streams SHA-256 and detects the corruption.
+    let verify_out = Command::new(bin)
+        .args(["cache", "status", "--verify", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache status --verify");
+    assert!(verify_out.status.success());
+    let verify_json: serde_json::Value =
+        serde_json::from_slice(&verify_out.stdout).expect("verify status json");
+    assert_eq!(verify_json["entry_count"], 0);
+    assert_eq!(verify_json["corrupt_entries"], 1);
+    assert!(
+        art_path.is_file(),
+        "cache status --verify must remain strictly read-only"
+    );
+}
+
+#[test]
+#[ignore = "microbenchmark for 16 MiB get_path/put_atomic and 144 MiB inspect latency"]
+fn bench_disk_cache_16mib_and_144mib() {
+    use castforge::codegen::sha256_file_hex;
+    use std::time::Instant;
+
+    let dir = fresh_temp_dir("bench_16m_144m");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache = DiskArtifactCache::new(&dir);
+
+    let mut payload = vec![0x5au8; 16 * 1024 * 1024];
+    payload[..4].copy_from_slice(b"\x7fELF");
+    for (idx, chunk) in payload[4..].chunks_mut(4096).enumerate() {
+        chunk[0] = (idx & 0xff) as u8;
+    }
+
+    let t_put = Instant::now();
+    let p0 = cache
+        .put_atomic("bench_key_00", "so", &payload, true)
+        .expect("put 0");
+    let put_ms = t_put.elapsed().as_secs_f64() * 1000.0;
+
+    let t_get = Instant::now();
+    #[allow(deprecated)]
+    let hit = cache.get_path("bench_key_00", "so");
+    let get_ms = t_get.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(hit, Some(p0.clone()));
+
+    let t_stream = Instant::now();
+    let digest = sha256_file_hex(&p0).expect("sha256_file_hex");
+    let stream_ms = t_stream.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(digest.len(), 64);
+
+    for i in 1..9 {
+        let key = format!("bench_key_{i:02}");
+        cache.put_atomic(&key, "so", &payload, true).expect("put");
+    }
+
+    let t_inspect_fast = Instant::now();
+    let fast_report = cache.inspect().expect("fast inspect");
+    let inspect_fast_ms = t_inspect_fast.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(fast_report.entry_count, 9);
+    assert_eq!(fast_report.corrupt_entries, 0);
+
+    let t_inspect_deep = Instant::now();
+    let deep_report = cache.inspect_with_verify(true).expect("deep inspect");
+    let inspect_deep_ms = t_inspect_deep.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(deep_report.entry_count, 9);
+    assert_eq!(deep_report.corrupt_entries, 0);
+
+    println!(
+        "16 MiB put_atomic: {put_ms:.3} ms | get_path: {get_ms:.3} ms | \
+         sha256_file_hex: {stream_ms:.3} ms"
+    );
+    println!(
+        "144 MiB (9x16 MiB) inspect fast: {inspect_fast_ms:.3} ms | \
+         inspect --verify: {inspect_deep_ms:.3} ms"
+    );
+}
+
 #[cfg(all(unix, feature = "cli"))]
 #[test]
 fn test_aot_bench_artifact_baseline_comparison_and_regression_gate() {

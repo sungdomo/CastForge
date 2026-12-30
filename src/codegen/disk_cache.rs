@@ -23,6 +23,8 @@ const KEY_LOCK_MAX_RETRIES: usize = 200;
 const KEY_LOCK_RETRY_SLEEP: Duration = Duration::from_millis(10);
 const MAX_INTEGRITY_SIDECAR_BYTES: u64 = 4096;
 const HASH_CHUNK_BYTES: usize = 4096;
+const STREAM_HASH_CHUNK_BYTES: usize = 64 * 1024;
+const BINARY_MAGIC_PROBE_BYTES: usize = 64;
 const FULL_EXTERNAL_HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_EXTERNAL_HASH_SLICE_BYTES: u64 = 64 * 1024 * 1024;
 const EXTERNAL_SAMPLE_BYTES: usize = 4096;
@@ -32,6 +34,23 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher.finalize_hex()
+}
+
+/// Computes the lowercase hex SHA-256 digest of the file at `path` by streaming
+/// fixed 64 KiB chunks without allocating a full-file buffer in memory.
+pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
+    let (mut file, _) = open_regular_file(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; STREAM_HASH_CHUNK_BYTES];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hasher.finalize_hex())
 }
 
 fn validate_cache_key(key: &str) -> Result<()> {
@@ -309,53 +328,529 @@ impl Sha256 {
         }
     }
 
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, word) in w.iter_mut().take(16).enumerate() {
-            let off = i * 4;
-            *word =
-                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+    fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        if blocks.is_empty() {
+            return;
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("ssse3")
+            && std::is_x86_feature_detected!("sse4.1")
+        {
+            // SAFETY: CPU support for SHA-NI, SSSE3, and SSE4.1 was checked above.
+            unsafe {
+                Self::compress_blocks_sha_ni(state, blocks);
+            }
+            return;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2") {
+            // SAFETY: CPU support for BMI1 and BMI2 was checked above.
+            unsafe {
+                Self::compress_blocks_bmi2(state, blocks);
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            // SAFETY: CPU support for ARMv8 SHA2 instructions was checked above.
+            unsafe {
+                Self::compress_blocks_aarch64_sha2(state, blocks);
+            }
+            return;
+        }
+        Self::compress_blocks_scalar(state, blocks);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "bmi1,bmi2")]
+    unsafe fn compress_blocks_bmi2(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        Self::compress_blocks_scalar_inner(state, blocks);
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "sha,ssse3,sse4.1")]
+    unsafe fn compress_blocks_sha_ni(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86 as arch;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64 as arch;
+
+        macro_rules! sha256_rounds4 {
+            ($s0:expr, $s1:expr, $msg:expr, $k_off:expr) => {{
+                let k_vec = arch::_mm_loadu_si128(Self::K.as_ptr().add($k_off).cast());
+                let wk = arch::_mm_add_epi32($msg, k_vec);
+                $s1 = arch::_mm_sha256rnds2_epu32($s1, $s0, wk);
+                let wk = arch::_mm_shuffle_epi32(wk, 0x0E);
+                $s0 = arch::_mm_sha256rnds2_epu32($s0, $s1, wk);
+            }};
         }
 
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for (&k_i, &w_i) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(k_i)
-                .wrapping_add(w_i);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
+        macro_rules! sha256_schedule {
+            ($m0:expr, $m1:expr, $m2:expr, $m3:expr) => {{
+                $m0 = arch::_mm_sha256msg1_epu32($m0, $m1);
+                let tmp = arch::_mm_alignr_epi8($m3, $m2, 4);
+                $m0 = arch::_mm_add_epi32($m0, tmp);
+                $m0 = arch::_mm_sha256msg2_epu32($m0, $m3);
+            }};
         }
 
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+        unsafe {
+            let mut state0 = arch::_mm_set_epi32(
+                state[0] as i32,
+                state[1] as i32,
+                state[4] as i32,
+                state[5] as i32,
+            );
+            let mut state1 = arch::_mm_set_epi32(
+                state[2] as i32,
+                state[3] as i32,
+                state[6] as i32,
+                state[7] as i32,
+            );
+            let shuf_mask = arch::_mm_set_epi64x(
+                0x0c0d_0e0f_0809_0a0b_u64 as i64,
+                0x0405_0607_0001_0203_u64 as i64,
+            );
+
+            for block in blocks {
+                let abef_save = state0;
+                let cdgh_save = state1;
+
+                let ptr = block.as_ptr();
+                let mut m0 = arch::_mm_shuffle_epi8(arch::_mm_loadu_si128(ptr.cast()), shuf_mask);
+                let mut m1 =
+                    arch::_mm_shuffle_epi8(arch::_mm_loadu_si128(ptr.add(16).cast()), shuf_mask);
+                let mut m2 =
+                    arch::_mm_shuffle_epi8(arch::_mm_loadu_si128(ptr.add(32).cast()), shuf_mask);
+                let mut m3 =
+                    arch::_mm_shuffle_epi8(arch::_mm_loadu_si128(ptr.add(48).cast()), shuf_mask);
+
+                // Rounds 0..16
+                sha256_rounds4!(state0, state1, m0, 0);
+                sha256_rounds4!(state0, state1, m1, 4);
+                sha256_rounds4!(state0, state1, m2, 8);
+                sha256_rounds4!(state0, state1, m3, 12);
+
+                // Rounds 16..32
+                sha256_schedule!(m0, m1, m2, m3);
+                sha256_rounds4!(state0, state1, m0, 16);
+                sha256_schedule!(m1, m2, m3, m0);
+                sha256_rounds4!(state0, state1, m1, 20);
+                sha256_schedule!(m2, m3, m0, m1);
+                sha256_rounds4!(state0, state1, m2, 24);
+                sha256_schedule!(m3, m0, m1, m2);
+                sha256_rounds4!(state0, state1, m3, 28);
+
+                // Rounds 32..48
+                sha256_schedule!(m0, m1, m2, m3);
+                sha256_rounds4!(state0, state1, m0, 32);
+                sha256_schedule!(m1, m2, m3, m0);
+                sha256_rounds4!(state0, state1, m1, 36);
+                sha256_schedule!(m2, m3, m0, m1);
+                sha256_rounds4!(state0, state1, m2, 40);
+                sha256_schedule!(m3, m0, m1, m2);
+                sha256_rounds4!(state0, state1, m3, 44);
+
+                // Rounds 48..64
+                sha256_schedule!(m0, m1, m2, m3);
+                sha256_rounds4!(state0, state1, m0, 48);
+                sha256_schedule!(m1, m2, m3, m0);
+                sha256_rounds4!(state0, state1, m1, 52);
+                sha256_schedule!(m2, m3, m0, m1);
+                sha256_rounds4!(state0, state1, m2, 56);
+                sha256_schedule!(m3, m0, m1, m2);
+                sha256_rounds4!(state0, state1, m3, 60);
+
+                state0 = arch::_mm_add_epi32(state0, abef_save);
+                state1 = arch::_mm_add_epi32(state1, cdgh_save);
+            }
+
+            let mut s0 = [0u32; 4];
+            let mut s1 = [0u32; 4];
+            arch::_mm_storeu_si128(s0.as_mut_ptr().cast(), state0);
+            arch::_mm_storeu_si128(s1.as_mut_ptr().cast(), state1);
+            state[0] = s0[3];
+            state[1] = s0[2];
+            state[2] = s1[3];
+            state[3] = s1[2];
+            state[4] = s0[1];
+            state[5] = s0[0];
+            state[6] = s1[1];
+            state[7] = s1[0];
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "sha2")]
+    unsafe fn compress_blocks_aarch64_sha2(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        use std::arch::aarch64 as arch;
+
+        macro_rules! sha256_rounds4 {
+            ($abcd:expr, $efgh:expr, $msg:expr, $k_off:expr) => {{
+                let k_vec = arch::vld1q_u32(Self::K.as_ptr().add($k_off));
+                let wk = arch::vaddq_u32($msg, k_vec);
+                let prev = $abcd;
+                $abcd = arch::vsha256hq_u32($abcd, $efgh, wk);
+                $efgh = arch::vsha256h2q_u32($efgh, prev, wk);
+            }};
+        }
+
+        macro_rules! sha256_schedule {
+            ($m0:expr, $m1:expr, $m2:expr, $m3:expr) => {{
+                $m0 = arch::vsha256su1q_u32(arch::vsha256su0q_u32($m0, $m1), $m2, $m3);
+            }};
+        }
+
+        unsafe {
+            let mut abcd = arch::vld1q_u32(state.as_ptr());
+            let mut efgh = arch::vld1q_u32(state.as_ptr().add(4));
+
+            for block in blocks {
+                let abcd_save = abcd;
+                let efgh_save = efgh;
+
+                let ptr = block.as_ptr();
+                #[cfg(target_endian = "little")]
+                let (mut m0, mut m1, mut m2, mut m3) = (
+                    arch::vreinterpretq_u32_u8(arch::vrev32q_u8(arch::vld1q_u8(ptr))),
+                    arch::vreinterpretq_u32_u8(arch::vrev32q_u8(arch::vld1q_u8(ptr.add(16)))),
+                    arch::vreinterpretq_u32_u8(arch::vrev32q_u8(arch::vld1q_u8(ptr.add(32)))),
+                    arch::vreinterpretq_u32_u8(arch::vrev32q_u8(arch::vld1q_u8(ptr.add(48)))),
+                );
+                #[cfg(target_endian = "big")]
+                let (mut m0, mut m1, mut m2, mut m3) = (
+                    arch::vreinterpretq_u32_u8(arch::vld1q_u8(ptr)),
+                    arch::vreinterpretq_u32_u8(arch::vld1q_u8(ptr.add(16))),
+                    arch::vreinterpretq_u32_u8(arch::vld1q_u8(ptr.add(32))),
+                    arch::vreinterpretq_u32_u8(arch::vld1q_u8(ptr.add(48))),
+                );
+
+                // Rounds 0..16
+                sha256_rounds4!(abcd, efgh, m0, 0);
+                sha256_rounds4!(abcd, efgh, m1, 4);
+                sha256_rounds4!(abcd, efgh, m2, 8);
+                sha256_rounds4!(abcd, efgh, m3, 12);
+
+                // Rounds 16..32
+                sha256_schedule!(m0, m1, m2, m3);
+                sha256_rounds4!(abcd, efgh, m0, 16);
+                sha256_schedule!(m1, m2, m3, m0);
+                sha256_rounds4!(abcd, efgh, m1, 20);
+                sha256_schedule!(m2, m3, m0, m1);
+                sha256_rounds4!(abcd, efgh, m2, 24);
+                sha256_schedule!(m3, m0, m1, m2);
+                sha256_rounds4!(abcd, efgh, m3, 28);
+
+                // Rounds 32..48
+                sha256_schedule!(m0, m1, m2, m3);
+                sha256_rounds4!(abcd, efgh, m0, 32);
+                sha256_schedule!(m1, m2, m3, m0);
+                sha256_rounds4!(abcd, efgh, m1, 36);
+                sha256_schedule!(m2, m3, m0, m1);
+                sha256_rounds4!(abcd, efgh, m2, 40);
+                sha256_schedule!(m3, m0, m1, m2);
+                sha256_rounds4!(abcd, efgh, m3, 44);
+
+                // Rounds 48..64
+                sha256_schedule!(m0, m1, m2, m3);
+                sha256_rounds4!(abcd, efgh, m0, 48);
+                sha256_schedule!(m1, m2, m3, m0);
+                sha256_rounds4!(abcd, efgh, m1, 52);
+                sha256_schedule!(m2, m3, m0, m1);
+                sha256_rounds4!(abcd, efgh, m2, 56);
+                sha256_schedule!(m3, m0, m1, m2);
+                sha256_rounds4!(abcd, efgh, m3, 60);
+
+                abcd = arch::vaddq_u32(abcd, abcd_save);
+                efgh = arch::vaddq_u32(efgh, efgh_save);
+            }
+
+            arch::vst1q_u32(state.as_mut_ptr(), abcd);
+            arch::vst1q_u32(state.as_mut_ptr().add(4), efgh);
+        }
+    }
+
+    fn compress_blocks_scalar(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        Self::compress_blocks_scalar_inner(state, blocks);
+    }
+
+    #[inline(always)]
+    fn compress_blocks_scalar_inner(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        macro_rules! round {
+            ($a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr, $h:expr, $kw:expr) => {{
+                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+                let ch = ($e & $f) ^ ((!$e) & $g);
+                let t1 = $h.wrapping_add(s1).wrapping_add(ch).wrapping_add($kw);
+                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+                let maj = ($a & $b) ^ ($c & ($a ^ $b));
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(s0.wrapping_add(maj));
+            }};
+        }
+
+        macro_rules! schedule_word_value {
+            ($w:expr, $i:expr) => {{
+                let w15 = $w[($i + 1) & 15];
+                let w2 = $w[($i + 14) & 15];
+                let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+                let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+                $w[$i]
+                    .wrapping_add(s0)
+                    .wrapping_add($w[($i + 9) & 15])
+                    .wrapping_add(s1)
+            }};
+        }
+
+        macro_rules! schedule_word {
+            ($w:expr, $i:expr) => {{
+                let next = schedule_word_value!($w, $i);
+                $w[$i] = next;
+                next
+            }};
+        }
+
+        macro_rules! rounds16_scheduled {
+            (
+                $a:expr, $b:expr, $c:expr, $d:expr, $e:expr, $f:expr, $g:expr, $h:expr,
+                $w:expr, $base:expr, $tail_sched:ident
+            ) => {{
+                let w0 = schedule_word!($w, 0);
+                round!(
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    Self::K[$base].wrapping_add(w0)
+                );
+                let w1 = schedule_word!($w, 1);
+                round!(
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    Self::K[$base + 1].wrapping_add(w1)
+                );
+                let w2 = schedule_word!($w, 2);
+                round!(
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    Self::K[$base + 2].wrapping_add(w2)
+                );
+                let w3 = schedule_word!($w, 3);
+                round!(
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    Self::K[$base + 3].wrapping_add(w3)
+                );
+                let w4 = schedule_word!($w, 4);
+                round!(
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    Self::K[$base + 4].wrapping_add(w4)
+                );
+                let w5 = schedule_word!($w, 5);
+                round!(
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    Self::K[$base + 5].wrapping_add(w5)
+                );
+                let w6 = schedule_word!($w, 6);
+                round!(
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    Self::K[$base + 6].wrapping_add(w6)
+                );
+                let w7 = schedule_word!($w, 7);
+                round!(
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    Self::K[$base + 7].wrapping_add(w7)
+                );
+                let w8 = schedule_word!($w, 8);
+                round!(
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    Self::K[$base + 8].wrapping_add(w8)
+                );
+                let w9 = schedule_word!($w, 9);
+                round!(
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    Self::K[$base + 9].wrapping_add(w9)
+                );
+                let w10 = schedule_word!($w, 10);
+                round!(
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    Self::K[$base + 10].wrapping_add(w10)
+                );
+                let w11 = schedule_word!($w, 11);
+                round!(
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    Self::K[$base + 11].wrapping_add(w11)
+                );
+                let w12 = schedule_word!($w, 12);
+                round!(
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    $d,
+                    Self::K[$base + 12].wrapping_add(w12)
+                );
+                let w13 = schedule_word!($w, 13);
+                round!(
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    $c,
+                    Self::K[$base + 13].wrapping_add(w13)
+                );
+                let w14 = $tail_sched!($w, 14);
+                round!(
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    $b,
+                    Self::K[$base + 14].wrapping_add(w14)
+                );
+                let w15 = $tail_sched!($w, 15);
+                round!(
+                    $b,
+                    $c,
+                    $d,
+                    $e,
+                    $f,
+                    $g,
+                    $h,
+                    $a,
+                    Self::K[$base + 15].wrapping_add(w15)
+                );
+            }};
+        }
+
+        for block in blocks {
+            let mut w = [0u32; 16];
+            let (words, _) = block.as_chunks::<4>();
+            for (word, &chunk) in w.iter_mut().zip(words.iter()) {
+                *word = u32::from_be_bytes(chunk);
+            }
+
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+
+            // Rounds 0..16
+            round!(a, b, c, d, e, f, g, h, Self::K[0].wrapping_add(w[0]));
+            round!(h, a, b, c, d, e, f, g, Self::K[1].wrapping_add(w[1]));
+            round!(g, h, a, b, c, d, e, f, Self::K[2].wrapping_add(w[2]));
+            round!(f, g, h, a, b, c, d, e, Self::K[3].wrapping_add(w[3]));
+            round!(e, f, g, h, a, b, c, d, Self::K[4].wrapping_add(w[4]));
+            round!(d, e, f, g, h, a, b, c, Self::K[5].wrapping_add(w[5]));
+            round!(c, d, e, f, g, h, a, b, Self::K[6].wrapping_add(w[6]));
+            round!(b, c, d, e, f, g, h, a, Self::K[7].wrapping_add(w[7]));
+            round!(a, b, c, d, e, f, g, h, Self::K[8].wrapping_add(w[8]));
+            round!(h, a, b, c, d, e, f, g, Self::K[9].wrapping_add(w[9]));
+            round!(g, h, a, b, c, d, e, f, Self::K[10].wrapping_add(w[10]));
+            round!(f, g, h, a, b, c, d, e, Self::K[11].wrapping_add(w[11]));
+            round!(e, f, g, h, a, b, c, d, Self::K[12].wrapping_add(w[12]));
+            round!(d, e, f, g, h, a, b, c, Self::K[13].wrapping_add(w[13]));
+            round!(c, d, e, f, g, h, a, b, Self::K[14].wrapping_add(w[14]));
+            round!(b, c, d, e, f, g, h, a, Self::K[15].wrapping_add(w[15]));
+
+            // Rounds 16..64 fully unrolled with compile-time K constants.
+            rounds16_scheduled!(a, b, c, d, e, f, g, h, w, 16, schedule_word);
+            rounds16_scheduled!(a, b, c, d, e, f, g, h, w, 32, schedule_word);
+            rounds16_scheduled!(a, b, c, d, e, f, g, h, w, 48, schedule_word_value);
+
+            state[0] = state[0].wrapping_add(a);
+            state[1] = state[1].wrapping_add(b);
+            state[2] = state[2].wrapping_add(c);
+            state[3] = state[3].wrapping_add(d);
+            state[4] = state[4].wrapping_add(e);
+            state[5] = state[5].wrapping_add(f);
+            state[6] = state[6].wrapping_add(g);
+            state[7] = state[7].wrapping_add(h);
+        }
     }
 
     fn update(&mut self, mut data: &[u8]) {
@@ -367,13 +862,13 @@ impl Sha256 {
             data = &data[take..];
             if self.buf_len == 64 {
                 let block = self.buf;
-                Self::compress(&mut self.state, &block);
+                Self::compress_blocks(&mut self.state, std::slice::from_ref(&block));
                 self.buf_len = 0;
             }
         }
         let (blocks, rem) = data.as_chunks::<64>();
-        for block in blocks {
-            Self::compress(&mut self.state, block);
+        if !blocks.is_empty() {
+            Self::compress_blocks(&mut self.state, blocks);
         }
         if !rem.is_empty() {
             self.buf[..rem.len()].copy_from_slice(rem);
@@ -394,13 +889,13 @@ impl Sha256 {
         if self.buf_len > 56 {
             self.buf[self.buf_len..64].fill(0);
             let block = self.buf;
-            Self::compress(&mut self.state, &block);
+            Self::compress_blocks(&mut self.state, std::slice::from_ref(&block));
             self.buf_len = 0;
         }
         self.buf[self.buf_len..56].fill(0);
         self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
         let block = self.buf;
-        Self::compress(&mut self.state, &block);
+        Self::compress_blocks(&mut self.state, std::slice::from_ref(&block));
 
         let mut out = String::with_capacity(64);
         for word in self.state {
@@ -1191,10 +1686,7 @@ fn validate_root_dir_metadata(root: &Path, meta: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_regular_file_bounded(
-    path: &Path,
-    max_bytes: Option<u64>,
-) -> std::io::Result<Vec<u8>> {
+fn open_regular_file(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
     let lmeta = fs::symlink_metadata(path)?;
     if !lmeta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -1247,6 +1739,14 @@ pub(crate) fn read_regular_file_bounded(
             ));
         }
     }
+    Ok((file, fmeta))
+}
+
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> std::io::Result<Vec<u8>> {
+    let (mut file, fmeta) = open_regular_file(path)?;
 
     if let Some(cap) = max_bytes {
         if fmeta.len() > cap {
@@ -1267,9 +1767,79 @@ pub(crate) fn read_regular_file_bounded(
     }
 
     let mut buf = Vec::new();
-    let mut file = file;
     file.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+fn verify_regular_file_magic(path: &Path, ext: &str, expected_len: u64) -> std::io::Result<bool> {
+    let (mut file, fmeta) = open_regular_file(path)?;
+    if fmeta.len() != expected_len || expected_len == 0 {
+        return Ok(false);
+    }
+    let mut header = [0u8; BINARY_MAGIC_PROBE_BYTES];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(has_valid_binary_magic(ext, &header[..filled]))
+}
+
+fn verify_regular_file_streaming(
+    path: &Path,
+    ext: &str,
+    expected_len: u64,
+    expected_sha256: &str,
+) -> std::io::Result<bool> {
+    let (file, fmeta) = open_regular_file(path)?;
+    if fmeta.len() != expected_len || expected_len == 0 {
+        return Ok(false);
+    }
+
+    let mut reader = file.take(expected_len.saturating_add(1));
+    let mut buf = [0u8; STREAM_HASH_CHUNK_BYTES];
+    let mut header = [0u8; BINARY_MAGIC_PROBE_BYTES];
+    let mut header_len = 0usize;
+    let mut magic_checked = false;
+    let mut total_read = 0u64;
+    let mut hasher = Sha256::new();
+
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > expected_len {
+            return Ok(false);
+        }
+        if !magic_checked {
+            let take = (header.len() - header_len).min(n);
+            header[header_len..header_len + take].copy_from_slice(&buf[..take]);
+            header_len += take;
+            if header_len == header.len() {
+                if !has_valid_binary_magic(ext, &header) {
+                    return Ok(false);
+                }
+                magic_checked = true;
+            }
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    if total_read != expected_len {
+        return Ok(false);
+    }
+    if !magic_checked && !has_valid_binary_magic(ext, &header[..header_len]) {
+        return Ok(false);
+    }
+    Ok(hasher.finalize_hex().eq_ignore_ascii_case(expected_sha256))
 }
 
 fn read_and_validate_sidecar(sidecar_path: &Path, expected_len: u64) -> Option<IntegritySidecar> {
@@ -1420,7 +1990,14 @@ impl DiskArtifactCache {
         }
         let marker = self.toolchain_version_path(compiler);
         let tag = sha256_hex(compiler.trim().as_bytes());
-        let _ = self.write_atomic_file(&tag[..16], "toolchain", &marker, trimmed.as_bytes(), false);
+        let _ = self.write_atomic_file(
+            &tag[..16],
+            "toolchain",
+            &marker,
+            trimmed.as_bytes(),
+            false,
+            false,
+        );
     }
 
     /// Validates `key` and `ext` against path traversal and returns the artifact path.
@@ -1477,6 +2054,65 @@ impl DiskArtifactCache {
             );
         }
         Self::new(parent).evict(&key, &ext)
+    }
+
+    fn verify_entry_streaming_no_evict(&self, key: &str, ext: &str) -> Result<Option<PathBuf>> {
+        if !self.validate_existing_root_dir_if_present()? {
+            return Ok(None);
+        }
+        let path = self.validated_artifact_path(key, ext)?;
+        let sidecar_path = self.validated_sidecar_path(key, ext)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => meta,
+            Ok(_) => bail!(
+                "Refusing to read non-regular or symlinked cached artifact `{}`",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to stat cached artifact `{}`", path.display())
+                });
+            }
+        };
+
+        if meta.len() == 0 {
+            return Ok(None);
+        }
+
+        let Some(sidecar) = read_and_validate_sidecar(&sidecar_path, meta.len()) else {
+            return Ok(None);
+        };
+
+        match verify_regular_file_streaming(&path, ext, sidecar.byte_len, &sidecar.sha256) {
+            Ok(true) => Ok(Some(path)),
+            Ok(false) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e)
+                .with_context(|| format!("Failed to verify cached artifact `{}`", path.display())),
+        }
+    }
+
+    fn verify_entry_path(&self, key: &str, ext: &str) -> Result<Option<PathBuf>> {
+        if let Some(valid) = self.verify_entry_streaming_no_evict(key, ext)? {
+            return Ok(Some(valid));
+        }
+
+        let lock_path = CacheKeyLock::lock_path(&self.root, key, ext);
+        if is_fresh_lock_file(&lock_path) {
+            return Ok(None);
+        }
+        let Some(_lock) = CacheKeyLock::try_acquire(&self.root, key, ext) else {
+            return Ok(None);
+        };
+        if let Some(valid) = self.verify_entry_streaming_no_evict(key, ext)? {
+            return Ok(Some(valid));
+        }
+        let path = self.validated_artifact_path(key, ext)?;
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = self.evict(key, ext);
+        }
+        Ok(None)
     }
 
     fn read_verified_entry_no_evict(
@@ -1556,16 +2192,13 @@ impl DiskArtifactCache {
     }
 
     /// Returns the path to a cached artifact if it exists as a regular non-symlink file and
-    /// passes size, binary magic header, and sidecar SHA-256 verification. Corrupt regular
-    /// entries are evicted and reported as a cache miss (`None`).
+    /// passes size, binary magic header, and streaming sidecar SHA-256 verification. Corrupt
+    /// regular entries are evicted and reported as a cache miss (`None`).
     #[deprecated(
         note = "use get_bytes() and stage verified bytes in a private temp dir before execution"
     )]
     pub fn get_path(&self, key: &str, ext: &str) -> Option<PathBuf> {
-        self.verify_and_read_entry(key, ext)
-            .ok()
-            .flatten()
-            .map(|(path, _)| path)
+        self.verify_entry_path(key, ext).ok().flatten()
     }
 
     /// Reads cached artifact bytes if present as a regular non-symlink file on disk and valid
@@ -1645,6 +2278,7 @@ impl DiskArtifactCache {
         final_path: &Path,
         bytes: &[u8],
         executable: bool,
+        sync: bool,
     ) -> Result<()> {
         let pid = std::process::id();
         let (tmp_path, mut file) = loop {
@@ -1669,7 +2303,9 @@ impl DiskArtifactCache {
 
         let write_result = (|| -> Result<()> {
             file.write_all(bytes)?;
-            file.sync_all()?;
+            if sync {
+                file.sync_all()?;
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1713,7 +2349,7 @@ impl DiskArtifactCache {
         let _lock = CacheKeyLock::acquire(&self.root, key, ext)?;
         // First-writer-wins: if another writer already published a verified entry for this key,
         // keep that matched (binary, sidecar) pair intact instead of interleaving a replacement.
-        if let Ok(Some((existing_path, _))) = self.read_verified_entry_no_evict(key, ext) {
+        if let Ok(Some(existing_path)) = self.verify_entry_streaming_no_evict(key, ext) {
             return Ok(existing_path);
         }
 
@@ -1724,24 +2360,33 @@ impl DiskArtifactCache {
         let sidecar_bytes =
             serde_json::to_vec(&sidecar).context("Failed to serialize cache integrity sidecar")?;
 
-        // Publish sidecar first so the final binary rename is the atomic commit point.
+        // Publish sidecar first so the final binary rename is the atomic commit point; sync once
+        // on the binary commit to avoid a redundant fsync on the sidecar write.
         self.write_atomic_file(
             key,
             &format!("{ext}.{INTEGRITY_SIDECAR_EXT}"),
             &sidecar_path,
             &sidecar_bytes,
             false,
+            false,
         )?;
-        if let Err(err) = self.write_atomic_file(key, ext, &final_path, bytes, executable) {
+        if let Err(err) = self.write_atomic_file(key, ext, &final_path, bytes, executable, true) {
             let _ = remove_regular_file_if_present(&sidecar_path);
             return Err(err);
         }
         Ok(final_path)
     }
 
-    /// Inspects the cache directory in strictly read-only mode, reporting valid entry count,
-    /// total bytes, and any corrupt or orphaned files.
+    /// Inspects the cache directory in strictly read-only mode using fast metadata, sidecar,
+    /// and binary magic-header checks without hashing full artifact payloads.
     pub fn inspect(&self) -> Result<DiskCacheReport> {
+        self.inspect_with_verify(false)
+    }
+
+    /// Inspects the cache directory in strictly read-only mode, reporting valid entry count,
+    /// total bytes, and any corrupt or orphaned files. When `verify_hashes` is `true`, each
+    /// cached artifact is streamed through SHA-256 verification against its companion sidecar.
+    pub fn inspect_with_verify(&self, verify_hashes: bool) -> Result<DiskCacheReport> {
         let mut report = DiskCacheReport {
             cache_dir: self.root.clone(),
             ..DiskCacheReport::default()
@@ -1810,14 +2455,14 @@ impl DiskArtifactCache {
             let valid = *art_len > 0
                 && sidecar_entry
                     .and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
-                    .and_then(|sc| {
-                        let bytes = read_regular_file_bounded(art_path, None).ok()?;
-                        let ok = bytes.len() as u64 == sc.byte_len
-                            && has_valid_binary_magic(ext, &bytes)
-                            && sha256_hex(&bytes).eq_ignore_ascii_case(&sc.sha256);
-                        ok.then_some(())
-                    })
-                    .is_some();
+                    .is_some_and(|sc| {
+                        if verify_hashes {
+                            verify_regular_file_streaming(art_path, ext, sc.byte_len, &sc.sha256)
+                                .unwrap_or(false)
+                        } else {
+                            verify_regular_file_magic(art_path, ext, sc.byte_len).unwrap_or(false)
+                        }
+                    });
             if valid {
                 report.entry_count += 1;
             } else {
@@ -1997,14 +2642,10 @@ impl DiskArtifactCache {
             let is_valid = *art_len > 0
                 && sidecar_entry
                     .and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
-                    .and_then(|sc| {
-                        let bytes = read_regular_file_bounded(art_path, None).ok()?;
-                        let ok = bytes.len() as u64 == sc.byte_len
-                            && has_valid_binary_magic(ext, &bytes)
-                            && sha256_hex(&bytes).eq_ignore_ascii_case(&sc.sha256);
-                        ok.then_some(())
-                    })
-                    .is_some();
+                    .is_some_and(|sc| {
+                        verify_regular_file_streaming(art_path, ext, sc.byte_len, &sc.sha256)
+                            .unwrap_or(false)
+                    });
 
             if is_valid && let Some((sc_path, sc_len)) = sidecar_entry {
                 valid_entries.push(ValidEntry {
@@ -2443,5 +3084,168 @@ mod tests {
         assert!(DiskArtifactCache::new(&real_dir).ensure_root_dir().is_ok());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_sha256_file_hex_matches_fips_vectors_and_streaming_chunks() {
+        let dir = temp_cache_dir("sha256_stream");
+        let vectors: &[(&[u8], &str)] = &[
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ];
+        for (idx, (input, expected)) in vectors.iter().enumerate() {
+            assert_eq!(sha256_hex(input), *expected);
+            let path = dir.join(format!("vec_{idx}.bin"));
+            fs::write(&path, input).expect("write vector");
+            let file_hex = sha256_file_hex(&path).expect("sha256_file_hex");
+            assert_eq!(file_hex, *expected);
+        }
+
+        // Multi-chunk (> 64 KiB) non-block-aligned payload.
+        let mut large = vec![0u8; STREAM_HASH_CHUNK_BYTES * 3 + 137];
+        for (i, b) in large.iter_mut().enumerate() {
+            *b = ((i * 31 + 17) & 0xff) as u8;
+        }
+        let large_path = dir.join("large.bin");
+        fs::write(&large_path, &large).expect("write large");
+        assert_eq!(
+            sha256_file_hex(&large_path).expect("sha256_file_hex large"),
+            sha256_hex(&large)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_streaming_get_path_16mib_and_fast_vs_deep_inspect() {
+        let dir = temp_cache_dir("stream_16mib");
+        let cache = DiskArtifactCache::new(&dir);
+        let key = "c".repeat(64);
+        let mut payload = vec![0x5au8; 16 * 1024 * 1024];
+        payload[..4].copy_from_slice(b"\x7fELF");
+
+        let art_path = cache.put_atomic(&key, "so", &payload, true).expect("put");
+        #[allow(deprecated)]
+        let hit = cache.get_path(&key, "so");
+        assert_eq!(hit, Some(art_path.clone()));
+        assert_eq!(
+            sha256_file_hex(&art_path).expect("sha256_file_hex"),
+            sha256_hex(&payload)
+        );
+
+        let fast_clean = cache.inspect().expect("fast inspect");
+        assert_eq!(fast_clean.entry_count, 1);
+        assert_eq!(fast_clean.corrupt_entries, 0);
+
+        let deep_clean = cache.inspect_with_verify(true).expect("deep inspect");
+        assert_eq!(deep_clean.entry_count, 1);
+        assert_eq!(deep_clean.corrupt_entries, 0);
+
+        // Flip a byte near the end: magic and size remain valid, SHA-256 no longer matches.
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(&art_path)
+                .expect("open artifact for flip");
+            file.seek(SeekFrom::End(-1)).expect("seek end");
+            file.write_all(&[0xa5]).expect("flip last byte");
+        }
+
+        // Fast inspection skips full-file hashing; deep inspection catches the body corruption.
+        let fast_corrupt = cache.inspect().expect("fast inspect after flip");
+        assert_eq!(fast_corrupt.entry_count, 1);
+        assert_eq!(fast_corrupt.corrupt_entries, 0);
+
+        let deep_corrupt = cache
+            .inspect_with_verify(true)
+            .expect("deep inspect after flip");
+        assert_eq!(deep_corrupt.entry_count, 0);
+        assert_eq!(deep_corrupt.corrupt_entries, 1);
+
+        // get_path streams SHA-256, rejects the corrupt entry, and evicts it.
+        #[allow(deprecated)]
+        let corrupt_hit = cache.get_path(&key, "so");
+        assert_eq!(corrupt_hit, None);
+        assert!(!art_path.exists(), "corrupt entry must be evicted");
+        assert!(
+            !cache.sidecar_path(&key, "so").exists(),
+            "corrupt sidecar must be evicted"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sha256_accelerated_backends_match_scalar_across_lengths() {
+        fn digest_with(data: &[u8], compress: fn(&mut [u32; 8], &[[u8; 64]])) -> [u32; 8] {
+            let mut state = Sha256::new().state;
+            let mut padded = data.to_vec();
+            let bit_len = (data.len() as u64) * 8;
+            padded.push(0x80);
+            while (padded.len() % 64) != 56 {
+                padded.push(0);
+            }
+            padded.extend_from_slice(&bit_len.to_be_bytes());
+            let (blocks, _) = padded.as_chunks::<64>();
+            compress(&mut state, blocks);
+            state
+        }
+
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 128, 4097] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let scalar = digest_with(&data, Sha256::compress_blocks_scalar);
+            let mut dispatched = Sha256::new();
+            dispatched.update(&data);
+            assert_eq!(dispatched.finalize_hex(), sha256_hex(&data));
+            let expected_hex: String = scalar.iter().map(|w| format!("{w:08x}")).collect();
+            assert_eq!(
+                sha256_hex(&data),
+                expected_hex,
+                "dispatch mismatch at len={len}"
+            );
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                if is_x86_feature_detected!("bmi1") && is_x86_feature_detected!("bmi2") {
+                    let mut st = Sha256::new().state;
+                    let mut padded = data.clone();
+                    let bit_len = (data.len() as u64) * 8;
+                    padded.push(0x80);
+                    while (padded.len() % 64) != 56 {
+                        padded.push(0);
+                    }
+                    padded.extend_from_slice(&bit_len.to_be_bytes());
+                    let (blocks, _) = padded.as_chunks::<64>();
+                    // SAFETY: guarded by runtime bmi1 && bmi2 feature detection.
+                    unsafe { Sha256::compress_blocks_bmi2(&mut st, blocks) };
+                    assert_eq!(st, scalar, "bmi2 mismatch at len={len}");
+                }
+                if is_x86_feature_detected!("sha")
+                    && is_x86_feature_detected!("ssse3")
+                    && is_x86_feature_detected!("sse4.1")
+                {
+                    let mut st = Sha256::new().state;
+                    let mut padded = data.clone();
+                    let bit_len = (data.len() as u64) * 8;
+                    padded.push(0x80);
+                    while (padded.len() % 64) != 56 {
+                        padded.push(0);
+                    }
+                    padded.extend_from_slice(&bit_len.to_be_bytes());
+                    let (blocks, _) = padded.as_chunks::<64>();
+                    // SAFETY: guarded by runtime sha && ssse3 && sse4.1 feature detection.
+                    unsafe { Sha256::compress_blocks_sha_ni(&mut st, blocks) };
+                    assert_eq!(st, scalar, "sha_ni mismatch at len={len}");
+                }
+            }
+        }
     }
 }

@@ -5195,7 +5195,7 @@ fn parse_byte_size_arg(raw: &str) -> Result<u64> {
 fn run_cache_command(args: CacheArgs) -> Result<()> {
     let resolved = resolve_cache_dir(args.cache_dir.as_deref());
     match args.command {
-        CacheCommand::Status => {
+        CacheCommand::Status { verify } => {
             let Some(dir) = resolved else {
                 if args.json {
                     let payload = serde_json::json!({
@@ -5218,7 +5218,7 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
                 }
                 return Ok(());
             };
-            let report = DiskArtifactCache::new(&dir).inspect()?;
+            let report = DiskArtifactCache::new(&dir).inspect_with_verify(verify)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else if !report.exists {
@@ -6679,6 +6679,27 @@ mod tests {
             .is_err(),
             "--no-cache must conflict with --cache-dir"
         );
+
+        let parsed_status =
+            Cli::try_parse_from(["castforge", "cache", "status"]).expect("cache status");
+        match parsed_status.command {
+            Commands::Cache(args) => match args.command {
+                CacheCommand::Status { verify } => assert!(!verify),
+                _ => panic!("expected CacheCommand::Status"),
+            },
+            _ => panic!("expected Commands::Cache"),
+        }
+
+        let parsed_status_verify =
+            Cli::try_parse_from(["castforge", "cache", "status", "--verify"])
+                .expect("cache status --verify");
+        match parsed_status_verify.command {
+            Commands::Cache(args) => match args.command {
+                CacheCommand::Status { verify } => assert!(verify),
+                _ => panic!("expected CacheCommand::Status"),
+            },
+            _ => panic!("expected Commands::Cache"),
+        }
 
         let parsed_prune = Cli::try_parse_from([
             "castforge",
