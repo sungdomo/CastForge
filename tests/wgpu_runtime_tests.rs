@@ -2290,7 +2290,66 @@ module @wgpu_extra_dtypes {
   }
 }
 "#;
-        let sess = create_wgpu_session(mlir);
+        // Default WGPU session rejects f64 tensors unless allow_lossy_narrowing is enabled.
+        {
+            let mlir_c = CString::new(mlir).expect("CString");
+            let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+            let mut rejected_sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_c.as_ptr(),
+                    &raw mut rejected_sess,
+                    &raw mut err_ptr,
+                )
+            };
+            assert_ne!(rc, 0, "default WGPU session must reject f64");
+            assert!(rejected_sess.is_null());
+            let msg = unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { castforge_free_string(err_ptr) };
+            assert!(msg.contains("f64"), "got: {msg}");
+            assert!(msg.contains("allow_lossy_narrowing: true"), "got: {msg}");
+        }
+
+        // Opting in with allow_lossy_narrowing: true allows f64 narrowing on WGPU while keeping
+        // 64-bit integer 32-bit range checks active.
+        let sess = {
+            let mlir_c = CString::new(mlir).expect("CString");
+            let cfg_c = CString::new(r#"{"execution_mode":"wgpu","allow_lossy_narrowing":true}"#)
+                .expect("CString");
+            let mut s: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_c.as_ptr(),
+                    &raw mut s,
+                    &raw mut err_ptr,
+                )
+            };
+            if rc != 0 {
+                let msg = if err_ptr.is_null() {
+                    "unknown error".to_string()
+                } else {
+                    let text = unsafe { CStr::from_ptr(err_ptr) }
+                        .to_string_lossy()
+                        .into_owned();
+                    unsafe { castforge_free_string(err_ptr) };
+                    text
+                };
+                panic!("castforge_session_create(wgpu, allow_lossy_narrowing=true) failed: {msg}");
+            }
+            s
+        };
         let i8_in = [(-10_i8) as u8, 0, 15, 50].to_vec();
         let u8_in = vec![0u8, 1, 20, 100];
         let i16_in: Vec<u8> = [-1000_i16, 0, 500, 10_000]

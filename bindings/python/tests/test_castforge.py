@@ -1920,6 +1920,135 @@ module @py_gguf_quant {
             ],
         )
 
+    def test_allow_lossy_narrowing_config_validation_and_forwarding(self) -> None:
+        default_cfg = InferenceSession._build_session_config(
+            execution_mode="interpreter",
+            config=None,
+            arch=None,
+            intra_op_num_threads=None,
+            cache_dir=None,
+        )
+        self.assertNotIn("allow_lossy_narrowing", default_cfg)
+
+        opt_cfg = InferenceSession._build_session_config(
+            execution_mode="interpreter",
+            config=None,
+            arch=None,
+            intra_op_num_threads=None,
+            cache_dir=None,
+            allow_lossy_narrowing=True,
+        )
+        self.assertEqual(
+            opt_cfg,
+            {"allow_lossy_narrowing": True, "execution_mode": "interpreter"},
+        )
+
+        for bad_val in (0, 1, "true", ["true"]):
+            with self.assertRaises(CastForgeError) as ctx:
+                InferenceSession._build_session_config(
+                    execution_mode="interpreter",
+                    config=None,
+                    arch=None,
+                    intra_op_num_threads=None,
+                    cache_dir=None,
+                    allow_lossy_narrowing=bad_val,  # type: ignore[arg-type]
+                )
+            self.assertIn("allow_lossy_narrowing", str(ctx.exception))
+
+        captured_cfgs: list[dict[str, Any]] = []
+
+        def _capture(self_sess: InferenceSession, *args: Any, **kwargs: Any) -> None:
+            _ = (self_sess, args)
+            captured_cfgs.append(dict(kwargs["cfg_dict"]))
+
+        with (
+            mock.patch.object(InferenceSession, "_init_from_mlir_text", _capture),
+            mock.patch.object(InferenceSession, "_init_from_file", _capture),
+            mock.patch.object(InferenceSession, "_init_from_bytes", _capture),
+        ):
+            self.cf.create_session(ADD_MLIR, allow_lossy_narrowing=True)
+            InferenceSession(ADD_MLIR, allow_lossy_narrowing=False, client=self.cf)
+            InferenceSession.from_file(
+                Path("/tmp/model.onnx"),
+                allow_lossy_narrowing=True,
+                client=self.cf,
+            )
+            InferenceSession.from_bytes(
+                ADD_MLIR.encode("utf-8"),
+                allow_lossy_narrowing=False,
+                client=self.cf,
+            )
+
+        self.assertEqual(
+            captured_cfgs,
+            [
+                {"allow_lossy_narrowing": True, "execution_mode": "interpreter"},
+                {"allow_lossy_narrowing": False, "execution_mode": "interpreter"},
+                {"allow_lossy_narrowing": True, "execution_mode": "interpreter"},
+                {"allow_lossy_narrowing": False, "execution_mode": "interpreter"},
+            ],
+        )
+
+    def test_interpreter_exactness_guards_f64_and_i64_boundaries(self) -> None:
+        f64_mlir = """
+module @f64_mod {
+  func.func @add_f64(%a: tensor<2xf64>, %b: tensor<2xf64>) -> tensor<2xf64> {
+    %c = stablehlo.add %a, %b : tensor<2xf64>
+    func.return %c : tensor<2xf64>
+  }
+}
+"""
+        # Default interpreter session rejects f64 with actionable error.
+        with self.assertRaises(CastForgeError) as f64_ctx:
+            self.cf.create_session(f64_mlir)
+        f64_err = str(f64_ctx.exception)
+        self.assertIn("f64", f64_err)
+        self.assertIn('execution_mode: "compiled"', f64_err)
+        self.assertIn("allow_lossy_narrowing: true", f64_err)
+
+        # Opt-in interpreter session allows f64.
+        with self.cf.create_session(f64_mlir, allow_lossy_narrowing=True) as f64_opt_sess:
+            a_f64 = _MockDLPackTensor(struct.pack("<2d", 1.5, -2.25), (2,), (2, 64, 1))
+            b_f64 = _MockDLPackTensor(struct.pack("<2d", 0.5, 1.25), (2,), (2, 64, 1))
+            outs = f64_opt_sess.run([a_f64, b_f64])
+            self.assertEqual(len(outs), 1)
+            self.assertEqual(outs[0].tolist(), [2.0, -1.0])
+
+        # Default interpreter enforces exact 24-bit integer boundary (16777216 vs 16777217).
+        i64_id_mlir = """
+module @i64_id_mod {
+  func.func @id_i64(%ids: tensor<2xi64>) -> tensor<2xi64> {
+    func.return %ids : tensor<2xi64>
+  }
+}
+"""
+        exact_in = _MockDLPackTensor(struct.pack("<2q", 16777216, -16777216), (2,), (0, 64, 1))
+        oob_in = _MockDLPackTensor(struct.pack("<2q", 16777216, 16777217), (2,), (0, 64, 1))
+
+        with self.cf.create_session(i64_id_mlir) as i64_sess:
+            ok_outs = i64_sess.run([exact_in])
+            self.assertEqual(ok_outs[0].tolist(), [16777216, -16777216])
+
+            with self.assertRaises(CastForgeError) as oob_ctx:
+                i64_sess.run([oob_in])
+            oob_err = str(oob_ctx.exception)
+            self.assertIn("input 0", oob_err)
+            self.assertIn("element 1", oob_err)
+            self.assertIn("16777217", oob_err)
+            self.assertIn('execution_mode: "compiled"', oob_err)
+            self.assertIn("allow_lossy_narrowing: true", oob_err)
+
+        # Opt-in interpreter allows narrowing beyond 2^24.
+        with self.cf.create_session(i64_id_mlir, allow_lossy_narrowing=True) as opt_i64_sess:
+            opt_outs = opt_i64_sess.run([oob_in])
+            self.assertEqual(len(opt_outs), 1)
+            self.assertEqual(opt_outs[0].tolist(), [16777216, 16777216])
+
+        # Compiled mode preserves exact 64-bit values without opt-in.
+        with self.cf.create_session(i64_id_mlir, execution_mode="compiled") as comp_sess:
+            comp_outs = comp_sess.run([oob_in])
+            self.assertEqual(comp_outs[0].tolist(), [16777216, 16777217])
+
 
 def _current_test_host_triple() -> str:
     import platform
