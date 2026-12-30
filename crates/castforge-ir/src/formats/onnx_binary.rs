@@ -219,6 +219,51 @@ impl LowerCtx {
         }
     }
 
+    fn register_dense_resource(
+        &mut self,
+        orig_name: &str,
+        entry: TensorEntry,
+        budget_ctx: &'static str,
+    ) -> Result<()> {
+        let ssa = entry.name.clone();
+        let ty = entry.ty.clone();
+        self.store.try_insert(entry).context(budget_ctx)?;
+        writeln!(
+            self.mlir,
+            "    %{ssa} = stablehlo.constant dense_resource<{ssa}> : {ty}"
+        )?;
+        self.types.insert(orig_name.to_string(), ty);
+        Ok(())
+    }
+
+    fn register_tensor_proto(
+        &mut self,
+        orig_name: &str,
+        ssa: String,
+        tensor: &OnnxTensorProto<'_>,
+        budget_ctx: &'static str,
+    ) -> Result<()> {
+        let (entry, ints) =
+            decode_tensor_entry_with_base_dir(tensor, ssa, self.base_dir.as_deref())?;
+        self.record_scalar_float(orig_name, &entry);
+        if let Some(iv) = ints {
+            self.const_ints.insert(orig_name.to_string(), iv);
+        }
+        self.register_dense_resource(orig_name, entry, budget_ctx)
+    }
+
+    fn register_initializers(
+        &mut self,
+        initializers: &[OnnxTensorProto<'_>],
+        budget_ctx: &'static str,
+    ) -> Result<()> {
+        for init in initializers {
+            let ssa = self.bind_ssa(&init.name);
+            self.register_tensor_proto(&init.name, ssa, init, budget_ctx)?;
+        }
+        Ok(())
+    }
+
     fn emit_scalar_const(&mut self, val: f64, dtype: &DType, shape: &[Dim]) -> Result<String> {
         let name = self.fresh_tmp("c");
         let ty = TensorType::new(shape.to_vec(), dtype.clone());
@@ -588,24 +633,10 @@ fn lower_onnx_graph(graph: &OnnxGraphProto, base_dir: Option<PathBuf>) -> Result
 
     // Emit initializers into body buffer first (we assemble func header after lowering so
     // graph output types inferred from nodes are guaranteed to be known).
-    for init in &graph.initializer {
-        let ssa = ctx.bind_ssa(&init.name);
-        let (entry, ints) =
-            decode_tensor_entry_with_base_dir(init, ssa.clone(), ctx.base_dir.as_deref())?;
-        let ty = entry.ty.clone();
-        ctx.record_scalar_float(&init.name, &entry);
-        if let Some(iv) = ints {
-            ctx.const_ints.insert(init.name.clone(), iv);
-        }
-        ctx.store
-            .try_insert(entry)
-            .context("ONNX initializer exceeds TensorStore memory budget")?;
-        ctx.types.insert(init.name.clone(), ty.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{ssa} = stablehlo.constant dense_resource<{ssa}> : {ty}"
-        )?;
-    }
+    ctx.register_initializers(
+        &graph.initializer,
+        "ONNX initializer exceeds TensorStore memory budget",
+    )?;
 
     for (idx, node) in graph.node.iter().enumerate() {
         lower_node(&mut ctx, node, idx)?;
@@ -768,58 +799,28 @@ fn optional_input<'a>(node: &'a OnnxNodeProto<'_>, pos: usize) -> Option<&'a str
 }
 
 fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    const BUDGET_CTX: &str = "ONNX Constant node exceeds TensorStore memory budget";
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
     if let Some(tp) = attr_tensor(node, "value") {
-        let (entry, ints) =
-            decode_tensor_entry_with_base_dir(tp, out_ssa.clone(), ctx.base_dir.as_deref())?;
-        let ty = entry.ty.clone();
-        ctx.record_scalar_float(out_orig, &entry);
-        if let Some(iv) = ints {
-            ctx.const_ints.insert(out_orig.to_string(), iv);
-        }
-        ctx.store
-            .try_insert(entry)
-            .context("ONNX Constant node exceeds TensorStore memory budget")?;
-        ctx.types.insert(out_orig.to_string(), ty.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.constant dense_resource<{out_ssa}> : {ty}"
-        )?;
-        return Ok(());
+        return ctx.register_tensor_proto(out_orig, out_ssa, tp, BUDGET_CTX);
     }
     if let Some(v) = attr_f32(node, "value_float") {
         let ty = TensorType::new(Vec::new(), DType::F32);
-        let entry = TensorEntry::from_f32(out_ssa.clone(), ty.clone(), vec![v]);
+        let entry = TensorEntry::from_f32(out_ssa, ty, vec![v]);
         ctx.const_floats
             .insert(out_orig.to_string(), vec![f64::from(v)]);
-        ctx.store
-            .try_insert(entry)
-            .context("ONNX Constant node exceeds TensorStore memory budget")?;
-        ctx.types.insert(out_orig.to_string(), ty.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.constant dense_resource<{out_ssa}> : {ty}"
-        )?;
-        return Ok(());
+        return ctx.register_dense_resource(out_orig, entry, BUDGET_CTX);
     }
     if let Some(v) = attr_i64(node, "value_int") {
         let ty = TensorType::new(Vec::new(), DType::I64);
         let entry = TensorEntry {
-            name: out_ssa.clone(),
-            ty: ty.clone(),
+            name: out_ssa,
+            ty,
             backing: TensorBacking::InMemory(v.to_le_bytes().to_vec()),
         };
         ctx.const_ints.insert(out_orig.to_string(), vec![v]);
-        ctx.store
-            .try_insert(entry)
-            .context("ONNX Constant node exceeds TensorStore memory budget")?;
-        ctx.types.insert(out_orig.to_string(), ty.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.constant dense_resource<{out_ssa}> : {ty}"
-        )?;
-        return Ok(());
+        return ctx.register_dense_resource(out_orig, entry, BUDGET_CTX);
     }
     if let Some(ints) = attr_ints(node, "value_ints") {
         let ty = TensorType::static_shape(&[ints.len() as i64], DType::I64);
@@ -828,33 +829,17 @@ fn lower_constant(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
             raw.extend_from_slice(&v.to_le_bytes());
         }
         let entry = TensorEntry {
-            name: out_ssa.clone(),
-            ty: ty.clone(),
+            name: out_ssa,
+            ty,
             backing: TensorBacking::InMemory(raw),
         };
         ctx.const_ints.insert(out_orig.to_string(), ints.to_vec());
-        ctx.store
-            .try_insert(entry)
-            .context("ONNX Constant node exceeds TensorStore memory budget")?;
-        ctx.types.insert(out_orig.to_string(), ty.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.constant dense_resource<{out_ssa}> : {ty}"
-        )?;
-        return Ok(());
+        return ctx.register_dense_resource(out_orig, entry, BUDGET_CTX);
     }
     if let Some(attr) = node.attribute.iter().find(|a| a.name == "value_floats") {
         let ty = TensorType::static_shape(&[attr.floats.len() as i64], DType::F32);
-        let entry = TensorEntry::from_f32(out_ssa.clone(), ty.clone(), attr.floats.clone());
-        ctx.store
-            .try_insert(entry)
-            .context("ONNX Constant node exceeds TensorStore memory budget")?;
-        ctx.types.insert(out_orig.to_string(), ty.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.constant dense_resource<{out_ssa}> : {ty}"
-        )?;
-        return Ok(());
+        let entry = TensorEntry::from_f32(out_ssa, ty, attr.floats.clone());
+        return ctx.register_dense_resource(out_orig, entry, BUDGET_CTX);
     }
     bail!("ONNX Constant node {idx} missing supported value attribute")
 }
@@ -5366,79 +5351,21 @@ fn lower_resize(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
 }
 
 fn lower_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
-    let out_orig = first_output(node, idx)?;
-    let out_ssa = ctx.bind_ssa(out_orig);
-    let in0 = input_at(node, 0, "input")?;
-    let in0_ssa = ctx.ssa_of(in0)?;
-    let in0_ty = ctx.type_of(in0)?;
-    let rank = in0_ty.shape.len();
-    if rank == 0 {
-        bail!("ONNX Softmax node {idx} requires rank >= 1");
-    }
-    let axis = checked_axis(attr_i64(node, "axis").unwrap_or(-1), rank, "Softmax", idx)?;
-
-    let reduced_shape: Vec<Dim> = in0_ty
-        .shape
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != axis)
-        .map(|(_, d)| d.clone())
-        .collect();
-    let reduced_ty = TensorType::new(reduced_shape, in0_ty.dtype.clone());
-    let scalar_ty = TensorType::new(Vec::new(), in0_ty.dtype.clone());
-    let bc_dims: String = (0..rank)
-        .filter(|&i| i != axis)
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let neg_inf = ctx.emit_scalar_const(-3.402823e38_f64, &in0_ty.dtype, &[])?;
-    let z = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &[])?;
-    let max_v = ctx.fresh_tmp("sm_max");
-    let max_bc = ctx.fresh_tmp("sm_max_bc");
-    let shifted = ctx.fresh_tmp("sm_shifted");
-    let ex = ctx.fresh_tmp("sm_ex");
-    let sum = ctx.fresh_tmp("sm_sum");
-    let bc = ctx.fresh_tmp("sm_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{max_v} = stablehlo.reduce %{in0_ssa}, %{neg_inf} \
-         {{dimensions = [{axis}], reducer = \"stablehlo.maximum\"}} \
-         : ({in0_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{max_bc} = stablehlo.broadcast_in_dim %{max_v}, dims = [{bc_dims}] \
-         : ({reduced_ty}) -> {in0_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{shifted} = stablehlo.subtract %{in0_ssa}, %{max_bc} : {in0_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{ex} = stablehlo.exponential %{shifted} : {in0_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{sum} = stablehlo.reduce %{ex}, %{z} \
-         {{dimensions = [{axis}], reducer = \"stablehlo.add\"}} \
-         : ({in0_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{bc} = stablehlo.broadcast_in_dim %{sum}, dims = [{bc_dims}] \
-         : ({reduced_ty}) -> {in0_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{out_ssa} = stablehlo.divide %{ex}, %{bc} : {in0_ty}"
-    )?;
-    ctx.types.insert(out_orig.to_string(), in0_ty);
-    Ok(())
+    lower_softmax_impl(ctx, node, idx, "Softmax", "sm", false)
 }
 
 fn lower_log_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
+    lower_softmax_impl(ctx, node, idx, "LogSoftmax", "lsm", true)
+}
+
+fn lower_softmax_impl(
+    ctx: &mut LowerCtx,
+    node: &OnnxNodeProto,
+    idx: usize,
+    op_name: &str,
+    prefix: &str,
+    log_space: bool,
+) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
     let in0 = input_at(node, 0, "input")?;
@@ -5446,14 +5373,9 @@ fn lower_log_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Re
     let in0_ty = ctx.type_of(in0)?;
     let rank = in0_ty.shape.len();
     if rank == 0 {
-        bail!("ONNX LogSoftmax node {idx} requires rank >= 1");
+        bail!("ONNX {op_name} node {idx} requires rank >= 1");
     }
-    let axis = checked_axis(
-        attr_i64(node, "axis").unwrap_or(-1),
-        rank,
-        "LogSoftmax",
-        idx,
-    )?;
+    let axis = checked_axis(attr_i64(node, "axis").unwrap_or(-1), rank, op_name, idx)?;
 
     let reduced_shape: Vec<Dim> = in0_ty
         .shape
@@ -5472,13 +5394,11 @@ fn lower_log_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Re
 
     let neg_inf = ctx.emit_scalar_const(-3.402823e38_f64, &in0_ty.dtype, &[])?;
     let z = ctx.emit_scalar_const(0.0, &in0_ty.dtype, &[])?;
-    let max_v = ctx.fresh_tmp("lsm_max");
-    let max_bc = ctx.fresh_tmp("lsm_max_bc");
-    let shifted = ctx.fresh_tmp("lsm_shifted");
-    let ex = ctx.fresh_tmp("lsm_ex");
-    let sum = ctx.fresh_tmp("lsm_sum");
-    let log_sum = ctx.fresh_tmp("lsm_log");
-    let bc = ctx.fresh_tmp("lsm_bc");
+    let max_v = ctx.fresh_tmp(&format!("{prefix}_max"));
+    let max_bc = ctx.fresh_tmp(&format!("{prefix}_max_bc"));
+    let shifted = ctx.fresh_tmp(&format!("{prefix}_shifted"));
+    let ex = ctx.fresh_tmp(&format!("{prefix}_ex"));
+    let sum = ctx.fresh_tmp(&format!("{prefix}_sum"));
     writeln!(
         ctx.mlir,
         "    %{max_v} = stablehlo.reduce %{in0_ssa}, %{neg_inf} \
@@ -5504,19 +5424,34 @@ fn lower_log_softmax(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Re
          {{dimensions = [{axis}], reducer = \"stablehlo.add\"}} \
          : ({in0_ty}, {scalar_ty}) -> {reduced_ty}"
     )?;
-    writeln!(
-        ctx.mlir,
-        "    %{log_sum} = stablehlo.log %{sum} : {reduced_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{bc} = stablehlo.broadcast_in_dim %{log_sum}, dims = [{bc_dims}] \
-         : ({reduced_ty}) -> {in0_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{out_ssa} = stablehlo.subtract %{shifted}, %{bc} : {in0_ty}"
-    )?;
+    if log_space {
+        let log_sum = ctx.fresh_tmp(&format!("{prefix}_log"));
+        let bc = ctx.fresh_tmp(&format!("{prefix}_bc"));
+        writeln!(
+            ctx.mlir,
+            "    %{log_sum} = stablehlo.log %{sum} : {reduced_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{bc} = stablehlo.broadcast_in_dim %{log_sum}, dims = [{bc_dims}] \
+             : ({reduced_ty}) -> {in0_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.subtract %{shifted}, %{bc} : {in0_ty}"
+        )?;
+    } else {
+        let bc = ctx.fresh_tmp(&format!("{prefix}_bc"));
+        writeln!(
+            ctx.mlir,
+            "    %{bc} = stablehlo.broadcast_in_dim %{sum}, dims = [{bc_dims}] \
+             : ({reduced_ty}) -> {in0_ty}"
+        )?;
+        writeln!(
+            ctx.mlir,
+            "    %{out_ssa} = stablehlo.divide %{ex}, %{bc} : {in0_ty}"
+        )?;
+    }
     ctx.types.insert(out_orig.to_string(), in0_ty);
     Ok(())
 }
@@ -7619,24 +7554,10 @@ fn load_subgraph_hints_and_inits(ctx: &mut LowerCtx, graph: &OnnxGraphProto) -> 
             ctx.hint_types.insert(vi.name.clone(), ty);
         }
     }
-    for init in &graph.initializer {
-        let ssa = ctx.bind_ssa(&init.name);
-        let (entry, ints) =
-            decode_tensor_entry_with_base_dir(init, ssa.clone(), ctx.base_dir.as_deref())?;
-        let ty = entry.ty.clone();
-        ctx.record_scalar_float(&init.name, &entry);
-        if let Some(iv) = ints {
-            ctx.const_ints.insert(init.name.clone(), iv);
-        }
-        ctx.store
-            .try_insert(entry)
-            .context("ONNX subgraph initializer exceeds TensorStore memory budget")?;
-        ctx.types.insert(init.name.clone(), ty.clone());
-        writeln!(
-            ctx.mlir,
-            "    %{ssa} = stablehlo.constant dense_resource<{ssa}> : {ty}"
-        )?;
-    }
+    ctx.register_initializers(
+        &graph.initializer,
+        "ONNX subgraph initializer exceeds TensorStore memory budget",
+    )?;
     Ok(())
 }
 
@@ -11145,5 +11066,126 @@ mod tests {
                 .to_string()
                 .contains("batch dims mismatch")
         );
+    }
+
+    #[test]
+    fn test_softmax_log_softmax_constants_and_initializers() {
+        let vi = enc_value_info;
+        let nd = enc_node;
+        let sm = enc_model(
+            "sm_and_lsm",
+            &[vi("x", 1, &[2, 3])],
+            &[vi("y_sm", 1, &[2, 3]), vi("y_lsm", 1, &[2, 3])],
+            &[],
+            &[
+                nd(
+                    "Softmax",
+                    "s0",
+                    &["x"],
+                    &["y_sm"],
+                    &[enc_attr_i64("axis", -1)],
+                ),
+                nd(
+                    "LogSoftmax",
+                    "ls0",
+                    &["x"],
+                    &["y_lsm"],
+                    &[enc_attr_i64("axis", -1)],
+                ),
+            ],
+        );
+        let sm_mod = import_onnx_proto_bytes(&sm).expect("Softmax/LogSoftmax import");
+        assert!(sm_mod.verify_strict().is_ok());
+        let sm_mlir = crate::print_mlir(&sm_mod);
+        assert!(sm_mlir.contains("%sm_max_") && sm_mlir.contains("stablehlo.divide"));
+        assert!(sm_mlir.contains("%lsm_log_") && sm_mlir.contains("%lsm_bc_"));
+        for op in ["Softmax", "LogSoftmax"] {
+            let bad = enc_model(
+                "r0",
+                &[vi("x", 1, &[])],
+                &[vi("y", 1, &[])],
+                &[],
+                &[nd(op, "n0", &["x"], &["y"], &[])],
+            );
+            let msg = import_onnx_proto_bytes(&bad).unwrap_err().to_string();
+            assert!(msg.contains(&format!("ONNX {op} node 0 requires rank >= 1")));
+        }
+
+        let (mut fs_a, mut sub_g) = (Vec::new(), Vec::new());
+        pb_str(&mut fs_a, 1, "value_floats");
+        pb_f32(&mut fs_a, 7, 1.5);
+        pb_f32(&mut fs_a, 7, 2.5);
+        pb_i64(&mut fs_a, 20, 6);
+        pb_str(&mut sub_g, 2, "sub");
+        pb_bytes(&mut sub_g, 5, &enc_tensor_f32("sub_w", &[2], &[3.0, 4.0]));
+        pb_bytes(&mut sub_g, 12, &vi("sub_w", 1, &[2]));
+        let enc_g = |n: &str| {
+            let mut a = Vec::new();
+            pb_str(&mut a, 1, n);
+            pb_bytes(&mut a, 6, &sub_g);
+            a
+        };
+        let outs = [
+            vi("c_t", 1, &[2]),
+            vi("c_f", 1, &[]),
+            vi("c_i", 7, &[]),
+            vi("c_is", 7, &[2]),
+            vi("c_fs", 1, &[2]),
+            vi("top_w", 1, &[2]),
+            vi("if_out", 1, &[2]),
+        ];
+        let nodes = [
+            nd(
+                "Constant",
+                "k0",
+                &[],
+                &["c_t"],
+                &[enc_attr_tensor(
+                    "value",
+                    &enc_tensor_f32("", &[2], &[1.0, 2.0]),
+                )],
+            ),
+            nd(
+                "Constant",
+                "k1",
+                &[],
+                &["c_f"],
+                &[enc_attr_f32("value_float", 2.0)],
+            ),
+            nd(
+                "Constant",
+                "k2",
+                &[],
+                &["c_i"],
+                &[enc_attr_i64("value_int", 7)],
+            ),
+            nd(
+                "Constant",
+                "k3",
+                &[],
+                &["c_is"],
+                &[enc_attr_ints("value_ints", &[3, 4])],
+            ),
+            nd("Constant", "k4", &[], &["c_fs"], &[fs_a]),
+            nd(
+                "If",
+                "if0",
+                &["cond"],
+                &["if_out"],
+                &[enc_g("then_branch"), enc_g("else_branch")],
+            ),
+        ];
+        let bytes = enc_model(
+            "ci",
+            &[vi("cond", 9, &[])],
+            &outs,
+            &[enc_tensor_f32("top_w", &[2], &[0.5, 1.5])],
+            &nodes,
+        );
+        let module = import_onnx_proto_bytes(&bytes).expect("Constant & init import");
+        assert!(module.verify_strict().is_ok());
+        for key in ["c_t", "c_f", "c_i", "c_is", "c_fs", "top_w", "sub_w"] {
+            assert!(module.tensor_store.get(key).is_some(), "missing `{key}`");
+        }
     }
 }
