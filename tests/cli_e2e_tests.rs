@@ -7412,6 +7412,260 @@ module @gguf_pure_aligned {
 }
 
 #[test]
+fn test_cli_export_gguf_mixed_presets_overrides_and_chain_parity() {
+    use castforge::ir::{
+        DType, Dim, GgmlType, GgufMetadataValue, TensorBacking, TensorEntry, TensorStore,
+        TensorType, import_gguf_bytes,
+    };
+
+    let mut store = TensorStore::new();
+    let w_vals: Vec<f32> = (0..(2 * 256)).map(|i| (i as f32 - 256.0) * 0.01).collect();
+    let norm_vals: Vec<f32> = (0..256).map(|i| 1.0 + i as f32 * 0.001).collect();
+    let ty_2d = TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32);
+    let ty_1d = TensorType::new(vec![Dim::Static(256)], DType::F32);
+
+    store.insert(TensorEntry::from_f32(
+        "output.weight",
+        ty_2d.clone(),
+        w_vals.clone(),
+    ));
+    store.insert(TensorEntry::from_f32(
+        "blk.0.attn_norm.weight",
+        ty_1d,
+        norm_vals,
+    ));
+    for layer in 0..4 {
+        for suffix in ["attn_q.weight", "attn_v.weight", "ffn_down.weight"] {
+            store.insert(TensorEntry::from_f32(
+                format!("blk.{layer}.{suffix}"),
+                ty_2d.clone(),
+                w_vals.clone(),
+            ));
+        }
+    }
+
+    let st_path = unique_tmp_path("gguf_mixed_preset_in", "safetensors");
+    store
+        .save_safetensors_file(&st_path)
+        .expect("write safetensors");
+    let st_s = st_path.to_str().expect("st path utf8");
+
+    // 1. All four mixed presets succeed (case-insensitive) and write standard general.file_type.
+    for (flag, expected_ftype, base_ty, promote_half) in [
+        ("Q4_K_M", 15u32, GgmlType::Q4_K, true),
+        ("q4_k_s", 14u32, GgmlType::Q4_K, false),
+        ("Q5_K_M", 17u32, GgmlType::Q5_K, true),
+        ("q5_k_s", 16u32, GgmlType::Q5_K, false),
+    ] {
+        let out_gguf = unique_tmp_path(&format!("gguf_mixed_{flag}"), "gguf");
+        let out_s = out_gguf.to_str().expect("out path utf8");
+        let res = run_cli(
+            &[
+                "export",
+                st_s,
+                "-f",
+                "gguf",
+                "--gguf-type",
+                flag,
+                "-o",
+                out_s,
+            ],
+            None,
+        );
+        assert!(
+            res.status.success(),
+            "export --gguf-type {flag} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let bytes = fs::read(&out_gguf).expect("read mixed gguf");
+        let _ = fs::remove_file(&out_gguf);
+        let imported = import_gguf_bytes(&bytes).expect("import mixed gguf");
+        assert_eq!(
+            imported.gguf_metadata.get("general.file_type"),
+            Some(&GgufMetadataValue::UInt32(expected_ftype))
+        );
+        assert!(matches!(
+            imported
+                .tensor_store
+                .get("output.weight")
+                .expect("output")
+                .backing,
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q6_K,
+                ..
+            }
+        ));
+        for layer in 0..4 {
+            let expected_sens = if promote_half && layer >= 2 {
+                GgmlType::Q6_K
+            } else {
+                base_ty
+            };
+            for suffix in ["attn_v.weight", "ffn_down.weight"] {
+                let name = format!("blk.{layer}.{suffix}");
+                assert!(matches!(
+                    imported.tensor_store.get(&name).expect(&name).backing,
+                    TensorBacking::QuantizedBlocks { ggml_type, .. } if ggml_type == expected_sens
+                ));
+            }
+            let q_name = format!("blk.{layer}.attn_q.weight");
+            assert!(matches!(
+                imported.tensor_store.get(&q_name).expect(&q_name).backing,
+                TensorBacking::QuantizedBlocks { ggml_type, .. } if ggml_type == base_ty
+            ));
+        }
+    }
+
+    // 2. Explicit --gguf-leave-output-tensor and --gguf-output-tensor-type override Q5_K_M output.
+    let out_leave = unique_tmp_path("gguf_mixed_leave_out", "gguf");
+    let res_leave = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_leave.to_str().expect("leave path utf8"),
+            "--gguf-type",
+            "Q5_K_M",
+            "--gguf-leave-output-tensor",
+        ],
+        None,
+    );
+    assert!(res_leave.status.success());
+    let imp_leave = import_gguf_bytes(&fs::read(&out_leave).expect("read")).expect("import");
+    let _ = fs::remove_file(&out_leave);
+    assert_eq!(
+        imp_leave
+            .tensor_store
+            .get("output.weight")
+            .expect("out")
+            .ty
+            .dtype,
+        DType::F32
+    );
+
+    let out_f16_head = unique_tmp_path("gguf_mixed_f16_out", "gguf");
+    let res_f16_head = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_f16_head.to_str().expect("f16 path utf8"),
+            "--gguf-type",
+            "Q5_K_M",
+            "--gguf-output-tensor-type",
+            "f16",
+        ],
+        None,
+    );
+    assert!(res_f16_head.status.success());
+    let imp_f16 = import_gguf_bytes(&fs::read(&out_f16_head).expect("read")).expect("import");
+    let _ = fs::remove_file(&out_f16_head);
+    assert_eq!(
+        imp_f16
+            .tensor_store
+            .get("output.weight")
+            .expect("out")
+            .ty
+            .dtype,
+        DType::F16
+    );
+
+    // 3. Chain parity: `castforge chain -s "export-gguf(type=Q4_K_M)"` matches `export`.
+    let out_cli = unique_tmp_path("gguf_mixed_parity_cli", "gguf");
+    let out_chain = unique_tmp_path("gguf_mixed_parity_chain", "gguf");
+    assert!(
+        run_cli(
+            &[
+                "export",
+                st_s,
+                "-o",
+                out_cli.to_str().expect("cli utf8"),
+                "--gguf-type",
+                "Q4_K_M",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    let res_chain = run_cli(
+        &[
+            "chain",
+            st_s,
+            "-s",
+            "import-safetensors,export-gguf(type=Q4_K_M)",
+            "-o",
+            out_chain.to_str().expect("chain utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_chain.status.success(),
+        "chain export-gguf(type=Q4_K_M) failed: {}",
+        String::from_utf8_lossy(&res_chain.stderr)
+    );
+    assert_eq!(
+        fs::read(&out_cli).expect("read cli"),
+        fs::read(&out_chain).expect("read chain")
+    );
+    let _ = fs::remove_file(&out_cli);
+    let _ = fs::remove_file(&out_chain);
+
+    // 4. Reject --gguf-pure with mixed preset and reject mixed preset for output-tensor-type.
+    let out_bad = unique_tmp_path("gguf_mixed_bad", "gguf");
+    let out_bad_s = out_bad.to_str().expect("bad path utf8");
+    let res_pure = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_bad_s,
+            "--gguf-type",
+            "Q4_K_M",
+            "--gguf-pure",
+        ],
+        None,
+    );
+    assert!(!res_pure.status.success());
+    assert!(String::from_utf8_lossy(&res_pure.stderr).contains("pure"));
+
+    let res_bad_out = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_bad_s,
+            "--gguf-output-tensor-type",
+            "Q4_K_M",
+        ],
+        None,
+    );
+    assert!(!res_bad_out.status.success());
+
+    let res_invalid = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_bad_s,
+            "--gguf-type",
+            "invalid_preset",
+        ],
+        None,
+    );
+    assert!(!res_invalid.status.success());
+    let stderr_inv = String::from_utf8_lossy(&res_invalid.stderr);
+    for expected in ["q4_k_m", "q4_k_s", "q5_k_m", "q5_k_s", "q4_k", "q8_0"] {
+        assert!(
+            stderr_inv.contains(expected),
+            "expected `{expected}` in invalid --gguf-type error, got:\n{stderr_inv}"
+        );
+    }
+
+    let _ = fs::remove_file(&st_path);
+}
+
+#[test]
 fn test_cli_verify_diagnostics_single_file_and_split_input_file() {
     // 1. Single-file parse --verify-diagnostics with expected-error@+1
     let single_src = concat!(

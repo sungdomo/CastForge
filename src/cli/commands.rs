@@ -44,10 +44,10 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
-    GgmlType, GgufExportOptions, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module,
-    OmittedResourceReason, OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy,
-    ResourcePrintReport, TensorType, collect_module_tensors, detect_export_format,
-    detect_import_format, export_gguf_file, export_gguf_file_with_options,
+    GgmlType, GgufExportOptions, GgufExportPreset, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION,
+    Module, OmittedResourceReason, OnnxExportOptions, OpId, Payload, PrintOptions,
+    ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
+    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_options,
     export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
     import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
     is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
@@ -2017,16 +2017,17 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
                 "gguf" => {
                     if has_gguf_opts {
-                        let parsed_target = gguf_type
+                        let parsed_preset = gguf_type
                             .as_deref()
-                            .map(GgmlType::parse_export_target)
+                            .map(GgufExportPreset::parse)
                             .transpose()?;
                         let parsed_output_ty = gguf_output_tensor_type
                             .as_deref()
                             .map(GgmlType::parse_export_target)
                             .transpose()?;
                         let opts = GgufExportOptions {
-                            target_type: parsed_target,
+                            target_type: None,
+                            preset: parsed_preset,
                             pure: gguf_pure,
                             leave_output_tensor: gguf_leave_output_tensor,
                             output_tensor_type: parsed_output_ty,

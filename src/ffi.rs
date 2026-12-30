@@ -6,12 +6,12 @@ use crate::codegen::{
     generate_synthetic_inputs, inspect_module, validate_thread_count, validate_workgroup_size,
 };
 use crate::ir::{
-    GgmlType, GgufExportOptions, Module, OpId, collect_module_tensors, detect_export_format,
-    detect_import_format, export_gguf_file, export_gguf_file_with_options, export_onnx_binary_file,
-    export_onnx_file, import_gguf_bytes, import_gguf_file, import_hf_config_json,
-    import_hf_model_dir, import_onnx_bytes, import_onnx_file, import_onnx_json,
-    import_safetensors_bytes, import_safetensors_file, is_mlir_bytecode, parse_mlir,
-    parse_mlir_bytecode, print_mlir,
+    GgmlType, GgufExportOptions, GgufExportPreset, Module, OpId, collect_module_tensors,
+    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_options,
+    export_onnx_binary_file, export_onnx_file, import_gguf_bytes, import_gguf_file,
+    import_hf_config_json, import_hf_model_dir, import_onnx_bytes, import_onnx_file,
+    import_onnx_json, import_safetensors_bytes, import_safetensors_file, is_mlir_bytecode,
+    parse_mlir, parse_mlir_bytecode, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
@@ -37,7 +37,7 @@ const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ExportOptionsJson {
-    #[serde(alias = "type", alias = "target_type")]
+    #[serde(alias = "type", alias = "target_type", alias = "preset")]
     gguf_type: Option<String>,
     #[serde(alias = "gguf_pure")]
     pure: Option<bool>,
@@ -56,10 +56,10 @@ impl ExportOptionsJson {
     }
 
     fn into_gguf_options(self) -> Result<GgufExportOptions, String> {
-        let target_type = self
+        let preset = self
             .gguf_type
             .as_deref()
-            .map(GgmlType::parse_export_target)
+            .map(GgufExportPreset::parse)
             .transpose()
             .map_err(|e| e.to_string())?;
         let output_tensor_type = self
@@ -69,7 +69,8 @@ impl ExportOptionsJson {
             .transpose()
             .map_err(|e| e.to_string())?;
         Ok(GgufExportOptions {
-            target_type,
+            target_type: None,
+            preset,
             pure: self.pure.unwrap_or(false),
             leave_output_tensor: self.leave_output_tensor.unwrap_or(false),
             output_tensor_type,
@@ -2116,7 +2117,7 @@ mod tests {
         let b = imported.tensor_store.get("b").expect("1D b tensor");
         assert_eq!(b.ty.dtype, crate::ir::DType::F32);
 
-        // Invalid GGUF type returns clear error listing valid types.
+        // Invalid GGUF type returns clear error listing valid types and mixed presets.
         let bad_opts = CString::new(r#"{"gguf_type":"q99_invalid"}"#).expect("bad opts");
         let mut bad_err: *mut c_char = std::ptr::null_mut();
         let rc_bad = unsafe {
@@ -2133,8 +2134,63 @@ mod tests {
         assert_ne!(rc_bad, 0);
         let msg = take_c_string(bad_err);
         assert!(
-            msg.contains("q4_k") && msg.contains("q8_0"),
-            "expected valid types in error message, got: {msg}"
+            msg.contains("q4_k")
+                && msg.contains("q8_0")
+                && msg.contains("q4_k_m")
+                && msg.contains("q5_k_m"),
+            "expected valid types and mixed presets in error message, got: {msg}"
+        );
+
+        // Mixed-precision preset Q4_K_M succeeds and records general.file_type = 15.
+        let out_q4km = tmp_dir.join("quant_q4_k_m.gguf");
+        let out_q4km_c = CString::new(out_q4km.to_str().expect("utf8 path")).expect("cstr");
+        let opts_q4km = CString::new(r#"{"gguf_type":"Q4_K_M"}"#).expect("opts q4km");
+        let mut q4km_err: *mut c_char = std::ptr::null_mut();
+        let rc_q4km = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_q4km_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opts_q4km.as_ptr(),
+                &raw mut q4km_err,
+            )
+        };
+        assert_eq!(rc_q4km, 0, "expected success for Q4_K_M FFI export");
+        assert!(q4km_err.is_null());
+        let imp_q4km = import_gguf_file(&out_q4km).expect("import q4_k_m gguf");
+        assert_eq!(
+            imp_q4km.gguf_metadata.get("general.file_type"),
+            Some(&crate::ir::GgufMetadataValue::UInt32(15))
+        );
+        assert!(matches!(
+            imp_q4km.tensor_store.get("w").expect("w").backing,
+            crate::ir::TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                ..
+            }
+        ));
+
+        // Pure mode + mixed preset is rejected cleanly via FFI.
+        let pure_mixed = CString::new(r#"{"gguf_type":"Q4_K_M","pure":true}"#).expect("pure");
+        let mut pure_err: *mut c_char = std::ptr::null_mut();
+        let rc_pure = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_q4km_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                pure_mixed.as_ptr(),
+                &raw mut pure_err,
+            )
+        };
+        assert_ne!(rc_pure, 0);
+        let pure_msg = take_c_string(pure_err);
+        assert!(
+            pure_msg.contains("pure"),
+            "expected pure-mode error, got: {pure_msg}"
         );
 
         // Non-GGUF format rejects GGUF quantization options.

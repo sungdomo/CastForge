@@ -959,14 +959,16 @@ pub struct ExportArgs {
     #[arg(long = "external-data-location")]
     pub external_data_location: Option<String>,
 
-    /// Target GGML type for GGUF export (case-insensitive: f32, f16, bf16, q4_0, q8_0, q4_k,
-    /// q5_k, q6_k, q8_k); re-quantizes differing blocks and keeps 1D/unaligned tensors in F32/F16
-    /// unless `--gguf-pure` is set
+    /// Target GGML type or llama.cpp mixed-precision preset for GGUF export (case-insensitive:
+    /// f32, f16, bf16, q4_0, q8_0, q4_k, q4_k_s, q4_k_m, q5_k, q5_k_s, q5_k_m, q6_k, q8_k);
+    /// re-quantizes differing blocks and keeps 1D/unaligned tensors in F32/F16 unless
+    /// `--gguf-pure` is set
     #[arg(long = "gguf-type", alias = "gguf-quant")]
     pub gguf_type: Option<String>,
 
     /// Force uniform GGUF quantization without 1D or unaligned-row fallbacks (fails if any
-    /// tensor's inner dimension is not divisible by the target block size)
+    /// tensor's inner dimension is not divisible by the target block size, or if combined with a
+    /// mixed-precision preset such as Q4_K_M)
     #[arg(long = "gguf-pure")]
     pub gguf_pure: bool,
 
