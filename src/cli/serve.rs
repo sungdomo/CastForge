@@ -128,9 +128,7 @@ impl InferenceBackend for SessionInferenceBackend {
     }
 
     fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
-        self.session
-            .run_typed(inputs)
-            .map(|tensors| tensors.into_iter().map(|t| t.bytes).collect())
+        self.session.run_typed_bytes(inputs)
     }
 }
 

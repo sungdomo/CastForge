@@ -4252,31 +4252,41 @@ fn benchmark_precompiled_artifact(
     let session = crate::ffi::CastForgeSession::from_precompiled_lib(artifact_path, None)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let resolved_inputs = resolve_aot_inputs(&session, raw_inputs, input_files)?;
+    let mut workspace = session
+        .create_compiled_workspace()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     for _ in 0..warmup {
-        let _ = session
-            .run_typed(&resolved_inputs)
+        session
+            .run_typed_with_workspace(&resolved_inputs, &mut workspace)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     let min_time_ns = min_time.map(|s| s * 1e9_f64).unwrap_or(0.0);
     let mut rep_samples: Vec<Vec<f64>> = Vec::with_capacity(repetitions);
-    let mut last_outputs = Vec::new();
+    let mut ran_measured = false;
     for _ in 0..repetitions {
         let mut samples = Vec::with_capacity(iters);
         let mut elapsed_total = 0.0_f64;
         while samples.len() < iters || elapsed_total < min_time_ns {
             let t0 = std::time::Instant::now();
-            last_outputs = session
-                .run_typed(&resolved_inputs)
+            session
+                .run_typed_with_workspace(&resolved_inputs, &mut workspace)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let dt = t0.elapsed().as_nanos() as f64;
             samples.push(dt);
             elapsed_total += dt;
+            ran_measured = true;
         }
         rep_samples.push(samples);
     }
     let mut last_out = Vec::new();
-    for tensor in &last_outputs {
-        last_out.extend(tensor.to_f32_vec().map_err(|e| anyhow::anyhow!("{e}"))?);
+    if ran_measured {
+        for idx in 0..workspace.num_outputs() {
+            last_out.extend(
+                workspace
+                    .output_to_f32_vec(idx)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            );
+        }
     }
     let mut result = crate::codegen::build_benchmark_result_from_samples(
         session.function_name().to_string(),
