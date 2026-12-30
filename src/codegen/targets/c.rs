@@ -212,6 +212,254 @@ fn is_fused_attention_op(op: &crate::ir::Operation) -> bool {
 }
 
 #[derive(Clone, Copy)]
+struct CSimdUkSpec {
+    guard: &'static str,
+    uk_4x: &'static str,
+    uk_1x: &'static str,
+    mr: usize,
+    nr: usize,
+    lanes: usize,
+}
+
+fn select_c_simd_uk(simd_isa: SimdIsa, packed: bool, n_cap: usize) -> Option<CSimdUkSpec> {
+    if packed {
+        return None;
+    }
+    match simd_isa {
+        SimdIsa::Avx2 if n_cap >= 8 => Some(CSimdUkSpec {
+            guard: "defined(__AVX2__) && defined(__FMA__)",
+            uk_4x: "castforge_avx2_uk_4x16",
+            uk_1x: "castforge_avx2_uk_1x8",
+            mr: 4,
+            nr: 16,
+            lanes: 8,
+        }),
+        SimdIsa::Neon if n_cap >= 4 => Some(CSimdUkSpec {
+            guard: "defined(__ARM_NEON)",
+            uk_4x: "castforge_neon_uk_4x8",
+            uk_1x: "castforge_neon_uk_1x4",
+            mr: 4,
+            nr: 8,
+            lanes: 4,
+        }),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_c_simd_uk_tile(
+    out: &mut String,
+    spec: CSimdUkSpec,
+    (res_name, a, b): (&str, &str, &str),
+    (k_stride, n_stride): (usize, usize),
+    (m_start, m_end): (&str, &str),
+    (n_start, n_end): (&str, &str),
+    (k_start, k_end, k_len): (&str, &str, &str),
+    init_zero_expr: &str,
+    (m_aligned, n_uk_aligned, n_vec_aligned, can_4x): (bool, bool, bool, bool),
+    omp_cfg: Option<&TargetConfig>,
+    indent: &str,
+) -> Result<()> {
+    let CSimdUkSpec {
+        guard,
+        uk_4x,
+        uk_1x,
+        mr,
+        nr,
+        lanes,
+    } = spec;
+    writeln!(out, "#if {guard}")?;
+    writeln!(out, "{indent}{{")?;
+    if can_4x {
+        let m_main_expr = if m_aligned {
+            m_end.to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}int m_main = {m_start} + (({m_end} - {m_start}) / {mr}) * {mr};"
+            )?;
+            "m_main".to_string()
+        };
+        let n_uk_expr = if n_uk_aligned {
+            n_end.to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}int n_uk = {n_start} + (({n_end} - {n_start}) / {nr}) * {nr};"
+            )?;
+            "n_uk".to_string()
+        };
+        let n_vec_expr = if n_vec_aligned {
+            n_end.to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}int n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * {lanes};"
+            )?;
+            "n_vec".to_string()
+        };
+        if let Some(cfg) = omp_cfg {
+            write_omp_parallel_for(out, cfg, false)?;
+        }
+        writeln!(
+            out,
+            "{indent}for (int m = {m_start}; m < {m_main_expr}; m += {mr}) {{"
+        )?;
+        writeln!(
+            out,
+            "{indent}    for (int n = {n_start}; n < {n_uk_expr}; n += {nr}) {{"
+        )?;
+        writeln!(
+            out,
+            "{indent}        {uk_4x}(&{res_name}[m * {n_stride} + n], \
+             &{a}[m * {k_stride} + {k_start}], &{b}[{k_start} * {n_stride} + n], \
+             {k_len}, {k_stride}, {n_stride}, {n_stride}, {init_zero_expr});"
+        )?;
+        writeln!(out, "{indent}    }}")?;
+        if !n_uk_aligned {
+            writeln!(
+                out,
+                "{indent}    for (int n = {n_uk_expr}; n < {n_vec_expr}; n += {lanes}) {{"
+            )?;
+            writeln!(out, "{indent}        for (int r = 0; r < {mr}; ++r) {{")?;
+            writeln!(
+                out,
+                "{indent}            {uk_1x}(&{res_name}[(m + r) * {n_stride} + n], \
+                 &{a}[(m + r) * {k_stride} + {k_start}], &{b}[{k_start} * {n_stride} + n], \
+                 {k_len}, {n_stride}, {init_zero_expr});"
+            )?;
+            writeln!(out, "{indent}        }}")?;
+            writeln!(out, "{indent}    }}")?;
+        }
+        if !n_vec_aligned {
+            writeln!(out, "{indent}    for (int r = 0; r < {mr}; ++r) {{")?;
+            writeln!(
+                out,
+                "{indent}        for (int n = {n_vec_expr}; n < {n_end}; ++n) {{"
+            )?;
+            writeln!(
+                out,
+                "{indent}            float acc = ({init_zero_expr}) ? 0.0f : \
+                 {res_name}[(m + r) * {n_stride} + n];"
+            )?;
+            writeln!(
+                out,
+                "{indent}            for (int k = {k_start}; k < {k_end}; ++k) \
+                 acc += {a}[(m + r) * {k_stride} + k] * {b}[k * {n_stride} + n];"
+            )?;
+            writeln!(
+                out,
+                "{indent}            {res_name}[(m + r) * {n_stride} + n] = acc;"
+            )?;
+            writeln!(out, "{indent}        }}")?;
+            writeln!(out, "{indent}    }}")?;
+        }
+        writeln!(out, "{indent}}}")?;
+        if !m_aligned {
+            writeln!(
+                out,
+                "{indent}for (int m = {m_main_expr}; m < {m_end}; ++m) {{"
+            )?;
+            writeln!(
+                out,
+                "{indent}    for (int n = {n_start}; n < {n_vec_expr}; n += {lanes}) {{"
+            )?;
+            writeln!(
+                out,
+                "{indent}        {uk_1x}(&{res_name}[m * {n_stride} + n], \
+                 &{a}[m * {k_stride} + {k_start}], &{b}[{k_start} * {n_stride} + n], \
+                 {k_len}, {n_stride}, {init_zero_expr});"
+            )?;
+            writeln!(out, "{indent}    }}")?;
+            if !n_vec_aligned {
+                writeln!(
+                    out,
+                    "{indent}    for (int n = {n_vec_expr}; n < {n_end}; ++n) {{"
+                )?;
+                writeln!(
+                    out,
+                    "{indent}        float acc = ({init_zero_expr}) ? 0.0f : \
+                     {res_name}[m * {n_stride} + n];"
+                )?;
+                writeln!(
+                    out,
+                    "{indent}        for (int k = {k_start}; k < {k_end}; ++k) \
+                     acc += {a}[m * {k_stride} + k] * {b}[k * {n_stride} + n];"
+                )?;
+                writeln!(out, "{indent}        {res_name}[m * {n_stride} + n] = acc;")?;
+                writeln!(out, "{indent}    }}")?;
+            }
+            writeln!(out, "{indent}}}")?;
+        }
+    } else {
+        let n_vec_expr = if n_vec_aligned {
+            n_end.to_string()
+        } else {
+            writeln!(
+                out,
+                "{indent}int n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * {lanes};"
+            )?;
+            "n_vec".to_string()
+        };
+        writeln!(out, "{indent}for (int m = {m_start}; m < {m_end}; ++m) {{")?;
+        writeln!(
+            out,
+            "{indent}    for (int n = {n_start}; n < {n_vec_expr}; n += {lanes}) {{"
+        )?;
+        writeln!(
+            out,
+            "{indent}        {uk_1x}(&{res_name}[m * {n_stride} + n], \
+             &{a}[m * {k_stride} + {k_start}], &{b}[{k_start} * {n_stride} + n], \
+             {k_len}, {n_stride}, {init_zero_expr});"
+        )?;
+        writeln!(out, "{indent}    }}")?;
+        if !n_vec_aligned {
+            writeln!(
+                out,
+                "{indent}    for (int n = {n_vec_expr}; n < {n_end}; ++n) {{"
+            )?;
+            writeln!(
+                out,
+                "{indent}        float acc = ({init_zero_expr}) ? 0.0f : \
+                 {res_name}[m * {n_stride} + n];"
+            )?;
+            writeln!(
+                out,
+                "{indent}        for (int k = {k_start}; k < {k_end}; ++k) \
+                 acc += {a}[m * {k_stride} + k] * {b}[k * {n_stride} + n];"
+            )?;
+            writeln!(out, "{indent}        {res_name}[m * {n_stride} + n] = acc;")?;
+            writeln!(out, "{indent}    }}")?;
+        }
+        writeln!(out, "{indent}}}")?;
+    }
+    writeln!(out, "{indent}}}")?;
+    writeln!(out, "#else")?;
+    if let Some(cfg) = omp_cfg {
+        write_omp_parallel_for(out, cfg, true)?;
+    }
+    writeln!(out, "{indent}for (int m = {m_start}; m < {m_end}; ++m) {{")?;
+    writeln!(
+        out,
+        "{indent}    for (int n = {n_start}; n < {n_end}; ++n) {{"
+    )?;
+    writeln!(
+        out,
+        "{indent}        float acc = ({init_zero_expr}) ? 0.0f : {res_name}[m * {n_stride} + n];"
+    )?;
+    writeln!(
+        out,
+        "{indent}        for (int k = {k_start}; k < {k_end}; ++k) \
+         acc += {a}[m * {k_stride} + k] * {b}[k * {n_stride} + n];"
+    )?;
+    writeln!(out, "{indent}        {res_name}[m * {n_stride} + n] = acc;")?;
+    writeln!(out, "{indent}    }}")?;
+    writeln!(out, "{indent}}}")?;
+    writeln!(out, "#endif")?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
 struct CSimdMknSpec {
     guard: &'static str,
     helper: &'static str,
@@ -259,6 +507,7 @@ fn emit_c_simd_mkn_inner(
         lanes,
     } = spec;
     writeln!(out, "#if {guard}")?;
+    writeln!(out, "{indent}{{")?;
     if let Some(tn) = aligned_tile_n {
         writeln!(
             out,
@@ -280,6 +529,7 @@ fn emit_c_simd_mkn_inner(
             )?;
         }
     }
+    writeln!(out, "{indent}}}")?;
     writeln!(out, "#else")?;
     writeln!(
         out,
@@ -465,6 +715,125 @@ pub(crate) fn emit_c_module_with_config_verified(
                 "    _mm256_storeu_ps(dst, _mm256_fmadd_ps(va, vb, vc));"
             )?;
             writeln!(out, "}}")?;
+            writeln!(
+                out,
+                "static inline void castforge_avx2_uk_4x16(\
+                 float* restrict c, const float* a, const float* b, \
+                 int k_len, int lda, int ldb, int ldc, int init_zero) {{"
+            )?;
+            writeln!(out, "    __m256 c00, c01, c10, c11, c20, c21, c30, c31;")?;
+            writeln!(out, "    if (init_zero) {{")?;
+            writeln!(
+                out,
+                "        c00 = _mm256_setzero_ps(); c01 = _mm256_setzero_ps();"
+            )?;
+            writeln!(
+                out,
+                "        c10 = _mm256_setzero_ps(); c11 = _mm256_setzero_ps();"
+            )?;
+            writeln!(
+                out,
+                "        c20 = _mm256_setzero_ps(); c21 = _mm256_setzero_ps();"
+            )?;
+            writeln!(
+                out,
+                "        c30 = _mm256_setzero_ps(); c31 = _mm256_setzero_ps();"
+            )?;
+            writeln!(out, "    }} else {{")?;
+            writeln!(
+                out,
+                "        c00 = _mm256_loadu_ps(c); c01 = _mm256_loadu_ps(c + 8);"
+            )?;
+            writeln!(
+                out,
+                "        c10 = _mm256_loadu_ps(c + ldc); c11 = _mm256_loadu_ps(c + ldc + 8);"
+            )?;
+            writeln!(
+                out,
+                "        c20 = _mm256_loadu_ps(c + 2 * ldc); \
+                 c21 = _mm256_loadu_ps(c + 2 * ldc + 8);"
+            )?;
+            writeln!(
+                out,
+                "        c30 = _mm256_loadu_ps(c + 3 * ldc); \
+                 c31 = _mm256_loadu_ps(c + 3 * ldc + 8);"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(
+                out,
+                "    const float *a0 = a, *a1 = a + lda, *a2 = a + 2 * lda, *a3 = a + 3 * lda;"
+            )?;
+            writeln!(out, "    for (int k = 0; k < k_len; ++k) {{")?;
+            writeln!(
+                out,
+                "        const float* brow = b + (size_t)k * (size_t)ldb;"
+            )?;
+            writeln!(
+                out,
+                "        __m256 b0 = _mm256_loadu_ps(brow), b1 = _mm256_loadu_ps(brow + 8);"
+            )?;
+            writeln!(
+                out,
+                "        __m256 va = _mm256_set1_ps(a0[k]); \
+                 c00 = _mm256_fmadd_ps(va, b0, c00); c01 = _mm256_fmadd_ps(va, b1, c01);"
+            )?;
+            writeln!(
+                out,
+                "        va = _mm256_set1_ps(a1[k]); \
+                 c10 = _mm256_fmadd_ps(va, b0, c10); c11 = _mm256_fmadd_ps(va, b1, c11);"
+            )?;
+            writeln!(
+                out,
+                "        va = _mm256_set1_ps(a2[k]); \
+                 c20 = _mm256_fmadd_ps(va, b0, c20); c21 = _mm256_fmadd_ps(va, b1, c21);"
+            )?;
+            writeln!(
+                out,
+                "        va = _mm256_set1_ps(a3[k]); \
+                 c30 = _mm256_fmadd_ps(va, b0, c30); c31 = _mm256_fmadd_ps(va, b1, c31);"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(
+                out,
+                "    _mm256_storeu_ps(c, c00); _mm256_storeu_ps(c + 8, c01);"
+            )?;
+            writeln!(
+                out,
+                "    _mm256_storeu_ps(c + ldc, c10); _mm256_storeu_ps(c + ldc + 8, c11);"
+            )?;
+            writeln!(
+                out,
+                "    _mm256_storeu_ps(c + 2 * ldc, c20); \
+                 _mm256_storeu_ps(c + 2 * ldc + 8, c21);"
+            )?;
+            writeln!(
+                out,
+                "    _mm256_storeu_ps(c + 3 * ldc, c30); \
+                 _mm256_storeu_ps(c + 3 * ldc + 8, c31);"
+            )?;
+            writeln!(out, "}}")?;
+            writeln!(
+                out,
+                "static inline void castforge_avx2_uk_1x8(\
+                 float* restrict c, const float* a, const float* b, \
+                 int k_len, int ldb, int init_zero) {{"
+            )?;
+            writeln!(
+                out,
+                "    __m256 c0 = init_zero ? _mm256_setzero_ps() : _mm256_loadu_ps(c);"
+            )?;
+            writeln!(out, "    for (int k = 0; k < k_len; ++k) {{")?;
+            writeln!(
+                out,
+                "        const float* brow = b + (size_t)k * (size_t)ldb;"
+            )?;
+            writeln!(
+                out,
+                "        c0 = _mm256_fmadd_ps(_mm256_set1_ps(a[k]), _mm256_loadu_ps(brow), c0);"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "    _mm256_storeu_ps(c, c0);")?;
+            writeln!(out, "}}")?;
             writeln!(out, "#endif\n")?;
         }
         SimdIsa::Neon => {
@@ -491,6 +860,118 @@ pub(crate) fn emit_c_module_with_config_verified(
                 "    float32x4_t va = vdupq_n_f32(a), vb = vld1q_f32(b), vc = vld1q_f32(dst);"
             )?;
             writeln!(out, "    vst1q_f32(dst, vfmaq_f32(vc, va, vb));")?;
+            writeln!(out, "}}")?;
+            writeln!(
+                out,
+                "static inline void castforge_neon_uk_4x8(\
+                 float* restrict c, const float* a, const float* b, \
+                 int k_len, int lda, int ldb, int ldc, int init_zero) {{"
+            )?;
+            writeln!(
+                out,
+                "    float32x4_t c00, c01, c10, c11, c20, c21, c30, c31;"
+            )?;
+            writeln!(out, "    if (init_zero) {{")?;
+            writeln!(
+                out,
+                "        c00 = vdupq_n_f32(0.0f); c01 = vdupq_n_f32(0.0f);"
+            )?;
+            writeln!(
+                out,
+                "        c10 = vdupq_n_f32(0.0f); c11 = vdupq_n_f32(0.0f);"
+            )?;
+            writeln!(
+                out,
+                "        c20 = vdupq_n_f32(0.0f); c21 = vdupq_n_f32(0.0f);"
+            )?;
+            writeln!(
+                out,
+                "        c30 = vdupq_n_f32(0.0f); c31 = vdupq_n_f32(0.0f);"
+            )?;
+            writeln!(out, "    }} else {{")?;
+            writeln!(out, "        c00 = vld1q_f32(c); c01 = vld1q_f32(c + 4);")?;
+            writeln!(
+                out,
+                "        c10 = vld1q_f32(c + ldc); c11 = vld1q_f32(c + ldc + 4);"
+            )?;
+            writeln!(
+                out,
+                "        c20 = vld1q_f32(c + 2 * ldc); c21 = vld1q_f32(c + 2 * ldc + 4);"
+            )?;
+            writeln!(
+                out,
+                "        c30 = vld1q_f32(c + 3 * ldc); c31 = vld1q_f32(c + 3 * ldc + 4);"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(
+                out,
+                "    const float *a0 = a, *a1 = a + lda, *a2 = a + 2 * lda, *a3 = a + 3 * lda;"
+            )?;
+            writeln!(out, "    for (int k = 0; k < k_len; ++k) {{")?;
+            writeln!(
+                out,
+                "        const float* brow = b + (size_t)k * (size_t)ldb;"
+            )?;
+            writeln!(
+                out,
+                "        float32x4_t b0 = vld1q_f32(brow), b1 = vld1q_f32(brow + 4);"
+            )?;
+            writeln!(
+                out,
+                "        float32x4_t va = vdupq_n_f32(a0[k]); \
+                 c00 = vfmaq_f32(c00, va, b0); c01 = vfmaq_f32(c01, va, b1);"
+            )?;
+            writeln!(
+                out,
+                "        va = vdupq_n_f32(a1[k]); \
+                 c10 = vfmaq_f32(c10, va, b0); c11 = vfmaq_f32(c11, va, b1);"
+            )?;
+            writeln!(
+                out,
+                "        va = vdupq_n_f32(a2[k]); \
+                 c20 = vfmaq_f32(c20, va, b0); c21 = vfmaq_f32(c21, va, b1);"
+            )?;
+            writeln!(
+                out,
+                "        va = vdupq_n_f32(a3[k]); \
+                 c30 = vfmaq_f32(c30, va, b0); c31 = vfmaq_f32(c31, va, b1);"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "    vst1q_f32(c, c00); vst1q_f32(c + 4, c01);")?;
+            writeln!(
+                out,
+                "    vst1q_f32(c + ldc, c10); vst1q_f32(c + ldc + 4, c11);"
+            )?;
+            writeln!(
+                out,
+                "    vst1q_f32(c + 2 * ldc, c20); vst1q_f32(c + 2 * ldc + 4, c21);"
+            )?;
+            writeln!(
+                out,
+                "    vst1q_f32(c + 3 * ldc, c30); vst1q_f32(c + 3 * ldc + 4, c31);"
+            )?;
+            writeln!(out, "}}")?;
+            writeln!(
+                out,
+                "static inline void castforge_neon_uk_1x4(\
+                 float* restrict c, const float* a, const float* b, \
+                 int k_len, int ldb, int init_zero) {{"
+            )?;
+            writeln!(
+                out,
+                "    float32x4_t c0 = init_zero ? vdupq_n_f32(0.0f) : vld1q_f32(c);"
+            )?;
+            writeln!(out, "    for (int k = 0; k < k_len; ++k) {{")?;
+            writeln!(
+                out,
+                "        const float* brow = b + (size_t)k * (size_t)ldb;"
+            )?;
+            writeln!(
+                out,
+                "        c0 = vfmaq_f32(c0, vdupq_n_f32(a[k]), vld1q_f32(brow));"
+            )?;
+            writeln!(out, "    }}")?;
+            writeln!(out, "    vst1q_f32(c, c0);")?;
             writeln!(out, "}}")?;
             writeln!(out, "#endif\n")?;
         }
@@ -1991,76 +2472,14 @@ fn emit_c_hlo_op(
                         writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
-                    } else if config.is_register_tiled() {
-                        let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
-                        let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
-                        writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
-                        write_omp_parallel_for(out, config, n_main == n)?;
-                        writeln!(out, "    for (int m0 = 0; m0 < {m_main}; m0 += {mr}) {{")?;
-                        writeln!(
-                            out,
-                            "        for (int n0 = 0; n0 < {n_main}; n0 += {nr}) {{"
-                        )?;
-                        writeln!(out, "            float acc[{mr}][{nr}] = {{0}};")?;
-                        writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
-                        for mi in 0..mr {
-                            for nj in 0..nr {
-                                let b_nj_idx = if packed {
-                                    format!("(n0 + {nj}) * {k} + k")
-                                } else {
-                                    format!("k * {n} + n0 + {nj}")
-                                };
-                                writeln!(
-                                    out,
-                                    "                acc[{mi}][{nj}] += \
-                             {a}[(m0 + {mi}) * {k} + k] * {b}[{b_nj_idx}];"
-                                )?;
-                            }
-                        }
-                        writeln!(out, "            }}")?;
-                        for mi in 0..mr {
-                            for nj in 0..nr {
-                                writeln!(
-                                    out,
-                                    "            {res_name}[(m0 + {mi}) * {n} + n0 + {nj}] = \
-                             acc[{mi}][{nj}];"
-                                )?;
-                            }
-                        }
-                        writeln!(out, "        }}")?;
-                        if n_main < n {
-                            writeln!(out, "        for (int n = {n_main}; n < {n}; ++n) {{")?;
-                            for mi in 0..mr {
-                                writeln!(out, "            float acc = 0.0f;")?;
-                                writeln!(
-                                    out,
-                                    "            for (int k = 0; k < {k}; ++k) \
-                             acc += {a}[(m0 + {mi}) * {k} + k] * {b}[{b_idx}];"
-                                )?;
-                                writeln!(
-                                    out,
-                                    "            {res_name}[(m0 + {mi}) * {n} + n] = acc;"
-                                )?;
-                            }
-                            writeln!(out, "        }}")?;
-                        }
-                        writeln!(out, "    }}")?;
-                        if m_main < m {
-                            writeln!(out, "    for (int m = {m_main}; m < {m}; ++m) {{")?;
-                            writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-                            writeln!(out, "            float acc = 0.0f;")?;
-                            writeln!(
-                                out,
-                                "            for (int k = 0; k < {k}; ++k) \
-                         acc += {a}[m * {k} + k] * {b}[{b_idx}];"
-                            )?;
-                            writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
-                            writeln!(out, "        }}")?;
-                            writeln!(out, "    }}")?;
-                        }
                     } else if config.is_tiled() {
                         let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
+                        let uk_spec = select_c_simd_uk(config.simd_isa, packed, tn.min(n));
                         let simd_spec = select_c_simd_mkn(config.simd_isa, packed, tn.min(n));
+                        if config.is_register_tiled() {
+                            let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
+                            writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
+                        }
                         if config.double_buffer {
                             writeln!(
                                 out,
@@ -2068,10 +2487,11 @@ fn emit_c_hlo_op(
                             )?;
                         }
                         write_omp_parallel_for(out, config, true)?;
+                        let m_tile_aligned = m.is_multiple_of(tm);
                         let n_tile_aligned = n.is_multiple_of(tn);
                         writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
                         writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
-                        if m.is_multiple_of(tm) {
+                        if m_tile_aligned {
                             writeln!(out, "            int m_end = m0 + {tm};")?;
                         } else {
                             writeln!(
@@ -2087,73 +2507,325 @@ fn emit_c_hlo_op(
                                 "            int n_end = (n0 + {tn} < {n}) ? (n0 + {tn}) : {n};"
                             )?;
                         }
-                        if let Some(spec) = simd_spec
-                            && !(n_tile_aligned && tn.is_multiple_of(spec.lanes))
+                        if let Some(uk) = uk_spec
+                            && k > 0
                         {
-                            writeln!(out, "#if {}", spec.guard)?;
-                            writeln!(
+                            if config.double_buffer {
+                                writeln!(out, "            int stage = 0;")?;
+                            }
+                            writeln!(out, "            for (int k0 = 0; k0 < {k}; k0 += {tk}) {{")?;
+                            if config.double_buffer {
+                                writeln!(out, "                stage ^= 1;")?;
+                            }
+                            let k_end_expr = if k.is_multiple_of(tk) {
+                                format!("k0 + {tk}")
+                            } else {
+                                writeln!(
+                                    out,
+                                    "                int k_end = (k0 + {tk} < {k}) \
+                                     ? (k0 + {tk}) : {k};"
+                                )?;
+                                "k_end".to_string()
+                            };
+                            let k_len_expr = if k.is_multiple_of(tk) {
+                                tk.to_string()
+                            } else {
+                                "k_end - k0".to_string()
+                            };
+                            let m_aligned = m_tile_aligned && tm.is_multiple_of(uk.mr);
+                            let n_uk_aligned = n_tile_aligned && tn.is_multiple_of(uk.nr);
+                            let n_vec_aligned = n_tile_aligned && tn.is_multiple_of(uk.lanes);
+                            let can_4x = tm.min(m) >= uk.mr && tn.min(n) >= uk.nr;
+                            emit_c_simd_uk_tile(
                                 out,
-                                "            int n_vec = n0 + ((n_end - n0) / {}) * {};",
-                                spec.lanes, spec.lanes
+                                uk,
+                                (res_name, &a, &b),
+                                (k, n),
+                                ("m0", "m_end"),
+                                ("n0", "n_end"),
+                                ("k0", &k_end_expr, &k_len_expr),
+                                "k0 == 0",
+                                (m_aligned, n_uk_aligned, n_vec_aligned, can_4x),
+                                None,
+                                "                ",
                             )?;
-                            writeln!(out, "#endif")?;
-                        }
-                        writeln!(out, "            for (int m = m0; m < m_end; ++m) {{")?;
-                        writeln!(
-                            out,
-                            "                for (int n = n0; n < n_end; ++n) \
-                             {res_name}[m * {n} + n] = 0.0f;"
-                        )?;
-                        writeln!(out, "            }}")?;
-                        if config.double_buffer {
-                            writeln!(out, "            int stage = 0;")?;
-                        }
-                        writeln!(out, "            for (int k0 = 0; k0 < {k}; k0 += {tk}) {{")?;
-                        if config.double_buffer {
-                            writeln!(out, "                stage ^= 1;")?;
-                        }
-                        if k.is_multiple_of(tk) {
-                            writeln!(out, "                int k_end = k0 + {tk};")?;
+                            writeln!(out, "            }}")?;
                         } else {
+                            if let Some(spec) = simd_spec
+                                && uk_spec.is_none()
+                                && !(n_tile_aligned && tn.is_multiple_of(spec.lanes))
+                            {
+                                writeln!(out, "#if {}", spec.guard)?;
+                                writeln!(
+                                    out,
+                                    "            int n_vec = n0 + ((n_end - n0) / {}) * {};",
+                                    spec.lanes, spec.lanes
+                                )?;
+                                writeln!(out, "#endif")?;
+                            }
+                            writeln!(out, "            for (int m = m0; m < m_end; ++m) {{")?;
                             writeln!(
                                 out,
-                                "                int k_end = (k0 + {tk} < {k}) ? (k0 + {tk}) : {k};"
+                                "                for (int n = n0; n < n_end; ++n) \
+                                 {res_name}[m * {n} + n] = 0.0f;"
                             )?;
+                            writeln!(out, "            }}")?;
+                            if config.double_buffer {
+                                writeln!(out, "            int stage = 0;")?;
+                            }
+                            writeln!(out, "            for (int k0 = 0; k0 < {k}; k0 += {tk}) {{")?;
+                            if config.double_buffer {
+                                writeln!(out, "                stage ^= 1;")?;
+                            }
+                            if k.is_multiple_of(tk) {
+                                writeln!(out, "                int k_end = k0 + {tk};")?;
+                            } else {
+                                writeln!(
+                                    out,
+                                    "                int k_end = (k0 + {tk} < {k}) \
+                                     ? (k0 + {tk}) : {k};"
+                                )?;
+                            }
+                            if let Some(spec) = simd_spec
+                                && uk_spec.is_none()
+                            {
+                                writeln!(
+                                    out,
+                                    "                for (int m = m0; m < m_end; ++m) {{"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                    for (int k = k0; k < k_end; ++k) {{"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                        const float a_s = {a}[m * {k} + k];"
+                                )?;
+                                let aligned_tile_n =
+                                    (n_tile_aligned && tn.is_multiple_of(spec.lanes)).then_some(tn);
+                                emit_c_simd_mkn_inner(
+                                    out,
+                                    spec,
+                                    (res_name, &b),
+                                    n,
+                                    "                        ",
+                                    ("n0", "n_vec", "n_end"),
+                                    aligned_tile_n,
+                                    true,
+                                )?;
+                                writeln!(out, "                    }}")?;
+                                writeln!(out, "                }}")?;
+                            } else if config.is_register_tiled() {
+                                let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
+                                writeln!(
+                                    out,
+                                    "                int m_main = \
+                                     m0 + ((m_end - m0) / {mr}) * {mr};"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                int n_main = \
+                                     n0 + ((n_end - n0) / {nr}) * {nr};"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                for (int m = m0; m < m_main; m += {mr}) {{"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                    for (int n = n0; n < n_main; n += {nr}) {{"
+                                )?;
+                                writeln!(out, "                        float acc[{mr}][{nr}];")?;
+                                for mi in 0..mr {
+                                    for nj in 0..nr {
+                                        writeln!(
+                                            out,
+                                            "                        acc[{mi}][{nj}] = \
+                                             {res_name}[(m + {mi}) * {n} + n + {nj}];"
+                                        )?;
+                                    }
+                                }
+                                writeln!(
+                                    out,
+                                    "                        for (int k = k0; k < k_end; ++k) {{"
+                                )?;
+                                for mi in 0..mr {
+                                    for nj in 0..nr {
+                                        let b_nj_idx = if packed {
+                                            format!("(n + {nj}) * {k} + k")
+                                        } else {
+                                            format!("k * {n} + n + {nj}")
+                                        };
+                                        writeln!(
+                                            out,
+                                            "                            acc[{mi}][{nj}] += \
+                                             {a}[(m + {mi}) * {k} + k] * {b}[{b_nj_idx}];"
+                                        )?;
+                                    }
+                                }
+                                writeln!(out, "                        }}")?;
+                                for mi in 0..mr {
+                                    for nj in 0..nr {
+                                        writeln!(
+                                            out,
+                                            "                        \
+                                             {res_name}[(m + {mi}) * {n} + n + {nj}] = \
+                                             acc[{mi}][{nj}];"
+                                        )?;
+                                    }
+                                }
+                                writeln!(out, "                    }}")?;
+                                writeln!(
+                                    out,
+                                    "                    for (int n = n_main; n < n_end; ++n) {{"
+                                )?;
+                                for mi in 0..mr {
+                                    writeln!(
+                                        out,
+                                        "                        for (int k = k0; k < k_end; ++k) \
+                                         {res_name}[(m + {mi}) * {n} + n] += \
+                                         {a}[(m + {mi}) * {k} + k] * {b}[{b_idx}];"
+                                    )?;
+                                }
+                                writeln!(out, "                    }}")?;
+                                writeln!(out, "                }}")?;
+                                writeln!(
+                                    out,
+                                    "                for (int m = m_main; m < m_end; ++m) {{"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                    for (int k = k0; k < k_end; ++k) {{"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                        const float a_s = {a}[m * {k} + k];"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                        for (int n = n0; n < n_end; ++n) \
+                                     {res_name}[m * {n} + n] += a_s * {b}[{b_idx}];"
+                                )?;
+                                writeln!(out, "                    }}")?;
+                                writeln!(out, "                }}")?;
+                            } else {
+                                writeln!(
+                                    out,
+                                    "                for (int m = m0; m < m_end; ++m) {{"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                    for (int k = k0; k < k_end; ++k) {{"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                        const float a_s = {a}[m * {k} + k];"
+                                )?;
+                                writeln!(
+                                    out,
+                                    "                        for (int n = n0; n < n_end; ++n) \
+                                     {res_name}[m * {n} + n] += a_s * {b}[{b_idx}];"
+                                )?;
+                                writeln!(out, "                    }}")?;
+                                writeln!(out, "                }}")?;
+                            }
+                            writeln!(out, "            }}")?;
                         }
-                        writeln!(out, "                for (int m = m0; m < m_end; ++m) {{")?;
-                        writeln!(
-                            out,
-                            "                    for (int k = k0; k < k_end; ++k) {{"
-                        )?;
-                        writeln!(
-                            out,
-                            "                        const float a_s = {a}[m * {k} + k];"
-                        )?;
-                        if let Some(spec) = simd_spec {
-                            let aligned_tile_n =
-                                (n_tile_aligned && tn.is_multiple_of(spec.lanes)).then_some(tn);
-                            emit_c_simd_mkn_inner(
-                                out,
-                                spec,
-                                (res_name, &b),
-                                n,
-                                "                        ",
-                                ("n0", "n_vec", "n_end"),
-                                aligned_tile_n,
-                                true,
-                            )?;
-                        } else {
-                            writeln!(
-                                out,
-                                "                        for (int n = n0; n < n_end; ++n) \
-                                 {res_name}[m * {n} + n] += a_s * {b}[{b_idx}];"
-                            )?;
-                        }
-                        writeln!(out, "                    }}")?;
-                        writeln!(out, "                }}")?;
-                        writeln!(out, "            }}")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
+                    } else if config.is_register_tiled() {
+                        let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
+                        writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
+                        if let Some(uk) = select_c_simd_uk(config.simd_isa, packed, n)
+                            && m >= uk.mr
+                            && n >= uk.nr
+                            && k > 0
+                        {
+                            let m_s = m.to_string();
+                            let n_s = n.to_string();
+                            let k_s = k.to_string();
+                            let m_aligned = m.is_multiple_of(uk.mr);
+                            let n_uk_aligned = n.is_multiple_of(uk.nr);
+                            let n_vec_aligned = n.is_multiple_of(uk.lanes);
+                            emit_c_simd_uk_tile(
+                                out,
+                                uk,
+                                (res_name, &a, &b),
+                                (k, n),
+                                ("0", &m_s),
+                                ("0", &n_s),
+                                ("0", &k_s, &k_s),
+                                "1",
+                                (m_aligned, n_uk_aligned, n_vec_aligned, true),
+                                Some(config),
+                                "    ",
+                            )?;
+                        } else {
+                            let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
+                            write_omp_parallel_for(out, config, n_main == n)?;
+                            writeln!(out, "    for (int m0 = 0; m0 < {m_main}; m0 += {mr}) {{")?;
+                            writeln!(
+                                out,
+                                "        for (int n0 = 0; n0 < {n_main}; n0 += {nr}) {{"
+                            )?;
+                            writeln!(out, "            float acc[{mr}][{nr}] = {{0}};")?;
+                            writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
+                            for mi in 0..mr {
+                                for nj in 0..nr {
+                                    let b_nj_idx = if packed {
+                                        format!("(n0 + {nj}) * {k} + k")
+                                    } else {
+                                        format!("k * {n} + n0 + {nj}")
+                                    };
+                                    writeln!(
+                                        out,
+                                        "                acc[{mi}][{nj}] += \
+                                         {a}[(m0 + {mi}) * {k} + k] * {b}[{b_nj_idx}];"
+                                    )?;
+                                }
+                            }
+                            writeln!(out, "            }}")?;
+                            for mi in 0..mr {
+                                for nj in 0..nr {
+                                    writeln!(
+                                        out,
+                                        "            {res_name}[(m0 + {mi}) * {n} + n0 + {nj}] = \
+                                         acc[{mi}][{nj}];"
+                                    )?;
+                                }
+                            }
+                            writeln!(out, "        }}")?;
+                            if n_main < n {
+                                writeln!(out, "        for (int n = {n_main}; n < {n}; ++n) {{")?;
+                                for mi in 0..mr {
+                                    writeln!(out, "            float acc = 0.0f;")?;
+                                    writeln!(
+                                        out,
+                                        "            for (int k = 0; k < {k}; ++k) \
+                                         acc += {a}[(m0 + {mi}) * {k} + k] * {b}[{b_idx}];"
+                                    )?;
+                                    writeln!(
+                                        out,
+                                        "            {res_name}[(m0 + {mi}) * {n} + n] = acc;"
+                                    )?;
+                                }
+                                writeln!(out, "        }}")?;
+                            }
+                            writeln!(out, "    }}")?;
+                            if m_main < m {
+                                writeln!(out, "    for (int m = {m_main}; m < {m}; ++m) {{")?;
+                                writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+                                writeln!(out, "            float acc = 0.0f;")?;
+                                writeln!(
+                                    out,
+                                    "            for (int k = 0; k < {k}; ++k) \
+                                     acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                                )?;
+                                writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
+                                writeln!(out, "        }}")?;
+                                writeln!(out, "    }}")?;
+                            }
+                        }
                     } else if config.loop_order == GemmLoopOrder::Mkn {
                         writeln!(
                             out,
@@ -2226,49 +2898,71 @@ fn emit_c_hlo_op(
                         writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
+                    } else if let Some(uk) = select_c_simd_uk(config.simd_isa, packed, n)
+                        && m >= uk.mr
+                        && n >= uk.nr
+                        && k > 0
+                    {
+                        let m_s = m.to_string();
+                        let n_s = n.to_string();
+                        let k_s = k.to_string();
+                        let m_aligned = m.is_multiple_of(uk.mr);
+                        let n_uk_aligned = n.is_multiple_of(uk.nr);
+                        let n_vec_aligned = n.is_multiple_of(uk.lanes);
+                        emit_c_simd_uk_tile(
+                            out,
+                            uk,
+                            (res_name, &a, &b),
+                            (k, n),
+                            ("0", &m_s),
+                            ("0", &n_s),
+                            ("0", &k_s, &k_s),
+                            "1",
+                            (m_aligned, n_uk_aligned, n_vec_aligned, true),
+                            Some(config),
+                            "    ",
+                        )?;
+                    } else if let Some(spec) = select_c_simd_mkn(config.simd_isa, packed, n) {
+                        let n_vec = (n / spec.lanes) * spec.lanes;
+                        let n_vec_s = n_vec.to_string();
+                        let n_s = n.to_string();
+                        write_omp_parallel_for(out, config, false)?;
+                        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+                        writeln!(
+                            out,
+                            "        for (int n = 0; n < {n}; ++n) \
+                             {res_name}[m * {n} + n] = 0.0f;"
+                        )?;
+                        writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
+                        writeln!(out, "            const float a_s = {a}[m * {k} + k];")?;
+                        emit_c_simd_mkn_inner(
+                            out,
+                            spec,
+                            (res_name, &b),
+                            n,
+                            "            ",
+                            ("0", &n_vec_s, &n_s),
+                            None,
+                            n_vec < n,
+                        )?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
                     } else {
-                        if let Some(spec) = select_c_simd_mkn(config.simd_isa, packed, n) {
-                            let n_vec = (n / spec.lanes) * spec.lanes;
-                            let n_vec_s = n_vec.to_string();
-                            let n_s = n.to_string();
-                            write_omp_parallel_for(out, config, false)?;
-                            writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-                            writeln!(
-                                out,
-                                "        for (int n = 0; n < {n}; ++n) \
-                                 {res_name}[m * {n} + n] = 0.0f;"
-                            )?;
-                            writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
-                            writeln!(out, "            const float a_s = {a}[m * {k} + k];")?;
-                            emit_c_simd_mkn_inner(
-                                out,
-                                spec,
-                                (res_name, &b),
-                                n,
-                                "            ",
-                                ("0", &n_vec_s, &n_s),
-                                None,
-                                n_vec < n,
-                            )?;
-                            writeln!(out, "        }}")?;
-                            writeln!(out, "    }}")?;
-                        } else {
-                            write_omp_parallel_for(out, config, true)?;
-                            writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-                            writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-                            writeln!(out, "            float acc = 0.0f;")?;
-                            if config.vectorize {
-                                writeln!(out, "            #pragma omp simd reduction(+:acc)")?;
-                            }
-                            writeln!(
-                                out,
-                                "            for (int k = 0; k < {k}; ++k) \
-                         acc += {a}[m * {k} + k] * {b}[{b_idx}];"
-                            )?;
-                            writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
-                            writeln!(out, "        }}")?;
-                            writeln!(out, "    }}")?;
+                        write_omp_parallel_for(out, config, true)?;
+                        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+                        writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+                        writeln!(out, "            float acc = 0.0f;")?;
+                        if config.vectorize {
+                            writeln!(out, "            #pragma omp simd reduction(+:acc)")?;
                         }
+                        writeln!(
+                            out,
+                            "            for (int k = 0; k < {k}; ++k) \
+                             acc += {a}[m * {k} + k] * {b}[{b_idx}];"
+                        )?;
+                        writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
+                        writeln!(out, "        }}")?;
+                        writeln!(out, "    }}")?;
                     }
                 }
             }
