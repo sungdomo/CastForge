@@ -20,17 +20,18 @@ use crate::cli::{
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
     AutotuneSearchSpace, CACHE_DIR_ENV, CodegenTarget, DiskArtifactCache, GemmLoopOrder,
-    HardwareRoofline, JitAutotuneOptions, JitBenchmarkOptions, JitBenchmarkResult,
-    ModuleCostReport, NativeCompileOptions, NativeEmitFormat, NumericDiffReport, OpProfiler,
-    OptimizeLoopIrPass, TargetConfig, TuningDatabase, VerificationSkipReason,
-    analyze_module_cost_with_roofline, apply_schedule_to_module, autotune_module,
-    autotune_module_jit_with_options, autotune_module_with_search_space, build_memory_plan,
+    HardwareRoofline, IntermediateDiffSummary, IntermediateTensorDiff, JitAutotuneOptions,
+    JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
+    NativeEmitFormat, NumericDiffReport, OpProfiler, OptimizeLoopIrPass, TargetConfig,
+    TuningDatabase, VerificationSkipReason, analyze_module_cost_with_roofline,
+    apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
+    autotune_module_with_search_space, build_memory_plan, compare_intermediate_tensors,
     compare_output_tensors_with_metrics, compare_output_tensors_with_tol,
     compile_native_artifact_detailed, compute_workload_hash, emit_c_header, evaluate_function,
-    evaluate_function_profiled, evaluate_module, format_op_profile_table,
-    generate_code_with_config, generate_synthetic_inputs, jit_execute_and_benchmark_with_options,
-    plan_native_compile, resolve_cache_dir, tensor_len, trace_spans_from_records,
-    validate_thread_count, validate_workgroup_size, write_chrome_trace,
+    evaluate_function_profiled, evaluate_function_with_trace, evaluate_module,
+    format_op_profile_table, generate_code_with_config, generate_synthetic_inputs,
+    jit_execute_and_benchmark_with_options, plan_native_compile, resolve_cache_dir, tensor_len,
+    trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
     SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
@@ -1624,6 +1625,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                 min_cosine,
                 max_rmse,
                 json,
+                all_tensors,
+                stop_on_first_mismatch,
                 output,
             } = *args;
             let mut mod_a = load_any_module(input.as_ref())?;
@@ -1651,15 +1654,45 @@ fn run_cli(cli: Cli) -> Result<()> {
                 let fn_b = resolve_target_func(&mod_b, func.as_deref())?;
                 let eval_inputs =
                     resolve_eval_inputs(&mod_a, Some(fn_a), raw_inputs.as_deref(), &input_files)?;
-                let out_a = evaluate_function(&mod_a, fn_a, &eval_inputs)?;
-                let out_b = evaluate_function(&mod_b, fn_b, &eval_inputs)?;
-                let rep = compare_output_tensors_with_metrics(
-                    &out_a, &out_b, atol_val, rtol_val, min_cosine, max_rmse,
-                )?;
-                let text = format_numeric_diff_output(&rep, json)?;
-                write_text_output(output.as_ref(), &text)?;
-                if !rep.passed {
-                    anyhow::bail!("{}", rep.format_failure());
+                if !all_tensors {
+                    let out_a = evaluate_function(&mod_a, fn_a, &eval_inputs)?;
+                    let out_b = evaluate_function(&mod_b, fn_b, &eval_inputs)?;
+                    let rep = compare_output_tensors_with_metrics(
+                        &out_a, &out_b, atol_val, rtol_val, min_cosine, max_rmse,
+                    )?;
+                    let text = format_numeric_diff_output(&rep, json)?;
+                    write_text_output(output.as_ref(), &text)?;
+                    if !rep.passed {
+                        anyhow::bail!("{}", rep.format_failure());
+                    }
+                } else {
+                    let trace_a = evaluate_function_with_trace(&mod_a, fn_a, &eval_inputs)?;
+                    let trace_b = evaluate_function_with_trace(&mod_b, fn_b, &eval_inputs)?;
+                    let rep = compare_output_tensors_with_metrics(
+                        &trace_a.outputs,
+                        &trace_b.outputs,
+                        atol_val,
+                        rtol_val,
+                        min_cosine,
+                        max_rmse,
+                    )?;
+                    let inter = compare_intermediate_tensors(
+                        &trace_a.intermediates,
+                        &trace_b.intermediates,
+                        atol_val,
+                        rtol_val,
+                        min_cosine,
+                        max_rmse,
+                        stop_on_first_mismatch,
+                    )?;
+                    let text = format_all_tensors_numeric_diff_output(&rep, &inter, json)?;
+                    write_text_output(output.as_ref(), &text)?;
+                    if let Some(first) = &inter.first_mismatch {
+                        anyhow::bail!("{}", first.format_failure());
+                    }
+                    if !rep.passed {
+                        anyhow::bail!("{}", rep.format_failure());
+                    }
                 }
             }
         }
@@ -3245,6 +3278,178 @@ fn format_numeric_diff_output(rep: &NumericDiffReport, json: bool) -> Result<Str
         rep.cosine_similarity,
         rep.verification.num_outputs_checked,
     ))
+}
+
+fn format_worst_mismatch_json(
+    mismatch: Option<crate::codegen::NumericMismatchDetail>,
+) -> serde_json::Value {
+    match mismatch {
+        Some(m) => serde_json::json!({
+            "output_index": m.output_index,
+            "element_index": m.element_index,
+            "expected": json_float(f64::from(m.expected)),
+            "actual": json_float(f64::from(m.actual)),
+            "abs_diff": json_float(f64::from(m.abs_diff)),
+            "non_finite_kind": m.non_finite_kind,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn format_intermediate_tensor_json(t: &IntermediateTensorDiff) -> serde_json::Value {
+    serde_json::json!({
+        "baseline_index": t.baseline_index,
+        "candidate_index": t.candidate_index,
+        "ssa_name": t.ssa_name,
+        "candidate_ssa_name": t.candidate_ssa_name,
+        "op_name": t.op_name,
+        "candidate_op_name": t.candidate_op_name,
+        "match_kind": t.match_kind,
+        "element_count": t.element_count,
+        "passed": t.report.passed,
+        "tolerance_passed": t.report.verification.passed,
+        "rmse_passed": t.report.rmse_passed,
+        "cosine_passed": t.report.cosine_passed,
+        "max_abs_diff": json_float(f64::from(t.report.verification.max_abs_diff)),
+        "max_rel_diff": json_float(f64::from(t.report.verification.max_rel_diff)),
+        "rmse": json_float(t.report.rmse),
+        "cosine_similarity": json_float(t.report.cosine_similarity),
+        "worst_mismatch": format_worst_mismatch_json(t.report.verification.worst_mismatch),
+    })
+}
+
+fn format_all_tensors_numeric_diff_output(
+    rep: &NumericDiffReport,
+    inter: &IntermediateDiffSummary,
+    json: bool,
+) -> Result<String> {
+    let overall_passed = rep.passed && inter.passed;
+    if json {
+        let tensors_json: Vec<serde_json::Value> = inter
+            .tensors
+            .iter()
+            .map(format_intermediate_tensor_json)
+            .collect();
+        let first_mismatch_json = match &inter.first_mismatch {
+            Some(first) => {
+                let mut obj = format_intermediate_tensor_json(first);
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert(
+                        "reason".to_string(),
+                        serde_json::Value::String(first.format_failure()),
+                    );
+                }
+                obj
+            }
+            None => serde_json::Value::Null,
+        };
+        let payload = serde_json::json!({
+            "passed": overall_passed,
+            "final_output_passed": rep.passed,
+            "tolerance_passed": rep.verification.passed,
+            "rmse_passed": rep.rmse_passed,
+            "cosine_passed": rep.cosine_passed,
+            "max_abs_diff": json_float(f64::from(rep.verification.max_abs_diff)),
+            "max_rel_diff": json_float(f64::from(rep.verification.max_rel_diff)),
+            "rmse": json_float(rep.rmse),
+            "cosine_similarity": json_float(rep.cosine_similarity),
+            "atol": rep.verification.atol,
+            "rtol": rep.verification.rtol,
+            "min_cosine": rep.min_cosine,
+            "max_rmse": rep.max_rmse,
+            "num_outputs_checked": rep.verification.num_outputs_checked,
+            "worst_mismatch": format_worst_mismatch_json(rep.verification.worst_mismatch),
+            "tensors_checked": inter.tensors.len(),
+            "stopped_early": inter.stopped_early,
+            "tensors": tensors_json,
+            "first_mismatch": first_mismatch_json,
+            "unmatched_tensors": inter.unmatched_tensors,
+        });
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
+    }
+
+    use std::fmt::Write as _;
+    let status = if overall_passed { "PASSED" } else { "FAILED" };
+    let rmse_thresh = rep
+        .max_rmse
+        .map(|limit| format!(" (max_rmse = {limit:.2e})"))
+        .unwrap_or_default();
+    let cos_thresh = rep
+        .min_cosine
+        .map(|limit| format!(" (min_cosine = {limit:.6})"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "Numeric diff: {status}\n\
+         \x20 max_abs_diff:      {:.6e} (atol = {:.2e})\n\
+         \x20 max_rel_diff:      {:.6e} (rtol = {:.2e})\n\
+         \x20 rmse:              {:.6e}{rmse_thresh}\n\
+         \x20 cosine_similarity: {:.6}{cos_thresh}\n\
+         \x20 elements_checked:  {}\n",
+        rep.verification.max_abs_diff,
+        rep.verification.atol,
+        rep.verification.max_rel_diff,
+        rep.verification.rtol,
+        rep.rmse,
+        rep.cosine_similarity,
+        rep.verification.num_outputs_checked,
+    );
+
+    let early_note = if inter.stopped_early {
+        ", stopped early on first mismatch"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "Intermediate tensors ({} checked, {} unmatched{early_note}):",
+        inter.tensors.len(),
+        inter.unmatched_tensors.len()
+    );
+    for t in &inter.tensors {
+        let tag = if t.report.passed { "PASS" } else { "FAIL" };
+        let ssa_label = if t.ssa_name == t.candidate_ssa_name {
+            t.ssa_name.clone()
+        } else {
+            format!("{} -> {}", t.ssa_name, t.candidate_ssa_name)
+        };
+        let op_label = if t.op_name == t.candidate_op_name {
+            t.op_name.clone()
+        } else {
+            format!("{} -> {}", t.op_name, t.candidate_op_name)
+        };
+        let _ = writeln!(
+            out,
+            "  [{tag}] {ssa_label} ({op_label}, {} elems, match={}): \
+             max_abs_diff={:.6e}, max_rel_diff={:.6e}, rmse={:.6e}, cosine={:.6}",
+            t.element_count,
+            t.match_kind,
+            t.report.verification.max_abs_diff,
+            t.report.verification.max_rel_diff,
+            t.report.rmse,
+            t.report.cosine_similarity,
+        );
+    }
+
+    if let Some(first) = &inter.first_mismatch {
+        let _ = writeln!(out, "First mismatch: {}", first.format_failure());
+    }
+
+    if !inter.unmatched_tensors.is_empty() {
+        let _ = writeln!(
+            out,
+            "Unmatched tensors ({}):",
+            inter.unmatched_tensors.len()
+        );
+        for u in &inter.unmatched_tensors {
+            let _ = writeln!(
+                out,
+                "  [{}] #{} {} ({}, {} elems)",
+                u.side, u.order_index, u.ssa_name, u.op_name, u.element_count
+            );
+        }
+    }
+
+    Ok(out)
 }
 
 fn resolve_tolerances(

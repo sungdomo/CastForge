@@ -6714,6 +6714,343 @@ module @diff_ext {
 }
 
 #[test]
+fn test_cli_diff_numeric_all_tensors_and_stop_on_first_mismatch() {
+    let mlir_a = r#"
+module @all_tensors_a {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %c1 = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %h1 = stablehlo.add %x, %c1 : tensor<4xf32>
+    %c2 = stablehlo.constant dense<2.0> : tensor<4xf32>
+    %h2 = stablehlo.multiply %h1, %c2 : tensor<4xf32>
+    %y = stablehlo.add %h2, %c1 : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_b = r#"
+module @all_tensors_b {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %c1 = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %h1 = stablehlo.add %x, %c1 : tensor<4xf32>
+    %c2 = stablehlo.constant dense<2.5> : tensor<4xf32>
+    %h2 = stablehlo.multiply %h1, %c2 : tensor<4xf32>
+    %y = stablehlo.add %h2, %c1 : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    // Same graph with renamed SSA values to exercise topological op fallback alignment.
+    let mlir_b_renamed = r#"
+module @all_tensors_renamed {
+  func.func @forward(%in0: tensor<4xf32>) -> tensor<4xf32> {
+    %v0 = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %v1 = stablehlo.add %in0, %v0 : tensor<4xf32>
+    %v2 = stablehlo.constant dense<2.5> : tensor<4xf32>
+    %v3 = stablehlo.multiply %v1, %v2 : tensor<4xf32>
+    %v4 = stablehlo.add %v3, %v0 : tensor<4xf32>
+    func.return %v4 : tensor<4xf32>
+  }
+}
+"#;
+    // Graph with redundant ops eliminated by canonicalize to test unmatched_tensors reporting.
+    let mlir_redundant = r#"
+module @all_tensors_pass {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %zero = stablehlo.constant dense<0.0> : tensor<4xf32>
+    %h1 = stablehlo.add %x, %zero : tensor<4xf32>
+    %one = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %y = stablehlo.add %h1, %one : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+    // Graph where an intermediate op produces NaN (divide by zero) in candidate.
+    let mlir_finite = r#"
+module @all_tensors_fin {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %d = stablehlo.constant dense<1.0> : tensor<4xf32>
+    %q = stablehlo.divide %x, %d : tensor<4xf32>
+    func.return %q : tensor<4xf32>
+  }
+}
+"#;
+    let mlir_nan = r#"
+module @all_tensors_nan {
+  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %d = stablehlo.constant dense<[1.0, 0.0, 1.0, 1.0]> : tensor<4xf32>
+    %q = stablehlo.divide %x, %d : tensor<4xf32>
+    func.return %q : tensor<4xf32>
+  }
+}
+"#;
+
+    let path_a = unique_tmp_path("diff_all_a", "mlir");
+    let path_b = unique_tmp_path("diff_all_b", "mlir");
+    let path_ren = unique_tmp_path("diff_all_ren", "mlir");
+    let path_red = unique_tmp_path("diff_all_red", "mlir");
+    let path_fin = unique_tmp_path("diff_all_fin", "mlir");
+    let path_nan = unique_tmp_path("diff_all_nan", "mlir");
+    fs::write(&path_a, mlir_a).expect("write a");
+    fs::write(&path_b, mlir_b).expect("write b");
+    fs::write(&path_ren, mlir_b_renamed).expect("write renamed");
+    fs::write(&path_red, mlir_redundant).expect("write redundant");
+    fs::write(&path_fin, mlir_finite).expect("write fin");
+    fs::write(&path_nan, mlir_nan).expect("write nan");
+    let a_s = path_a.to_str().expect("a utf8");
+    let b_s = path_b.to_str().expect("b utf8");
+    let ren_s = path_ren.to_str().expect("ren utf8");
+    let red_s = path_red.to_str().expect("red utf8");
+    let fin_s = path_fin.to_str().expect("fin utf8");
+    let nan_s = path_nan.to_str().expect("nan utf8");
+
+    // 1. CLI flag requirement validation.
+    let missing_numeric = run_cli(&["diff", a_s, b_s, "--all-tensors"], None);
+    assert!(
+        !missing_numeric.status.success(),
+        "--all-tensors without --numeric must fail"
+    );
+    let missing_all = run_cli(
+        &["diff", a_s, b_s, "--numeric", "--stop-on-first-mismatch"],
+        None,
+    );
+    assert!(
+        !missing_all.status.success(),
+        "--stop-on-first-mismatch without --all-tensors must fail"
+    );
+
+    // 2. Default --numeric --json output without --all-tensors stays unchanged.
+    let default_json_out = run_cli(
+        &[
+            "diff",
+            a_s,
+            a_s,
+            "--numeric",
+            "--inputs",
+            "1.0,2.0,3.0,4.0",
+            "--json",
+        ],
+        None,
+    );
+    assert!(default_json_out.status.success());
+    let default_json: serde_json::Value =
+        serde_json::from_slice(&default_json_out.stdout).expect("parse default json");
+    assert_eq!(default_json["passed"], serde_json::json!(true));
+    assert!(
+        default_json.get("tensors").is_none()
+            && default_json.get("first_mismatch").is_none()
+            && default_json.get("unmatched_tensors").is_none(),
+        "default --numeric JSON schema must remain unchanged: {default_json}"
+    );
+
+    // 3. --numeric --all-tensors (text + JSON) reports all 5 tensors in topological order.
+    let all_text = run_cli(
+        &[
+            "diff",
+            a_s,
+            b_s,
+            "--numeric",
+            "--all-tensors",
+            "--inputs",
+            "1.0,2.0,3.0,4.0",
+            "--atol",
+            "1e-4",
+        ],
+        None,
+    );
+    assert!(
+        !all_text.status.success(),
+        "diverging intermediate tensor must exit non-zero"
+    );
+    let all_stdout = String::from_utf8_lossy(&all_text.stdout);
+    assert!(
+        all_stdout.contains("Intermediate tensors (5 checked, 0 unmatched):"),
+        "expected intermediate tensor summary:\n{all_stdout}"
+    );
+    assert!(
+        all_stdout.contains("[PASS] %h1") && all_stdout.contains("First mismatch:"),
+        "expected per-tensor status and first mismatch:\n{all_stdout}"
+    );
+    assert!(
+        all_stdout.contains("%c2") && all_stdout.contains("stablehlo.constant"),
+        "expected first mismatch SSA name and op:\n{all_stdout}"
+    );
+
+    let all_json_out = run_cli(
+        &[
+            "diff",
+            a_s,
+            b_s,
+            "--numeric",
+            "--all-tensors",
+            "--inputs",
+            "1.0,2.0,3.0,4.0",
+            "--atol",
+            "1e-4",
+            "--json",
+        ],
+        None,
+    );
+    assert!(!all_json_out.status.success());
+    let all_json: serde_json::Value =
+        serde_json::from_slice(&all_json_out.stdout).expect("parse all-tensors json");
+    assert_eq!(all_json["passed"], serde_json::json!(false));
+    assert_eq!(all_json["stopped_early"], serde_json::json!(false));
+    let tensors = all_json["tensors"].as_array().expect("tensors array");
+    assert_eq!(tensors.len(), 5);
+    assert_eq!(tensors[0]["ssa_name"], serde_json::json!("%c1"));
+    assert_eq!(tensors[1]["ssa_name"], serde_json::json!("%h1"));
+    assert_eq!(tensors[2]["ssa_name"], serde_json::json!("%c2"));
+    assert_eq!(tensors[2]["passed"], serde_json::json!(false));
+    assert_eq!(
+        all_json["first_mismatch"]["ssa_name"],
+        serde_json::json!("%c2")
+    );
+    assert_eq!(
+        all_json["first_mismatch"]["op_name"],
+        serde_json::json!("stablehlo.constant")
+    );
+
+    // 4. --stop-on-first-mismatch halts at %c2 (3 tensors checked instead of 5).
+    let stop_json_out = run_cli(
+        &[
+            "diff",
+            a_s,
+            b_s,
+            "--numeric",
+            "--all-tensors",
+            "--stop-on-first-mismatch",
+            "--inputs",
+            "1.0,2.0,3.0,4.0",
+            "--atol",
+            "1e-4",
+            "--json",
+        ],
+        None,
+    );
+    assert!(!stop_json_out.status.success());
+    let stop_json: serde_json::Value =
+        serde_json::from_slice(&stop_json_out.stdout).expect("parse stop json");
+    assert_eq!(stop_json["stopped_early"], serde_json::json!(true));
+    assert_eq!(stop_json["tensors_checked"], serde_json::json!(3));
+    assert_eq!(
+        stop_json["first_mismatch"]["ssa_name"],
+        serde_json::json!("%c2")
+    );
+    assert!(
+        String::from_utf8_lossy(&stop_json_out.stderr).contains("%c2"),
+        "stderr must identify failing tensor %c2"
+    );
+
+    // 5. Cross-format / renamed SSA fallback alignment matches by topological op.
+    let ren_json_out = run_cli(
+        &[
+            "diff",
+            a_s,
+            ren_s,
+            "--numeric",
+            "--all-tensors",
+            "--stop-on-first-mismatch",
+            "--inputs",
+            "1.0,2.0,3.0,4.0",
+            "--atol",
+            "1e-4",
+            "--json",
+        ],
+        None,
+    );
+    assert!(!ren_json_out.status.success());
+    let ren_json: serde_json::Value =
+        serde_json::from_slice(&ren_json_out.stdout).expect("parse renamed json");
+    let ren_tensors = ren_json["tensors"].as_array().expect("ren tensors");
+    assert_eq!(ren_tensors.len(), 3);
+    assert_eq!(
+        ren_tensors[0]["match_kind"],
+        serde_json::json!("topological_op")
+    );
+    assert_eq!(ren_tensors[2]["ssa_name"], serde_json::json!("%c2"));
+    assert_eq!(
+        ren_tensors[2]["candidate_ssa_name"],
+        serde_json::json!("%v2")
+    );
+
+    // 6. Pass pipeline (-p canonicalize) reports unmatched eliminated ops while passing.
+    let pass_all_out = run_cli(
+        &[
+            "diff",
+            red_s,
+            "-p",
+            "canonicalize",
+            "--numeric",
+            "--all-tensors",
+            "--inputs",
+            "1.0,2.0,3.0,4.0",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        pass_all_out.status.success(),
+        "canonicalize --all-tensors should pass: {}",
+        String::from_utf8_lossy(&pass_all_out.stderr)
+    );
+    let pass_json: serde_json::Value =
+        serde_json::from_slice(&pass_all_out.stdout).expect("parse pass all json");
+    assert_eq!(pass_json["passed"], serde_json::json!(true));
+    assert!(
+        !pass_json["unmatched_tensors"]
+            .as_array()
+            .expect("unmatched array")
+            .is_empty(),
+        "eliminated redundant ops must appear in unmatched_tensors"
+    );
+
+    // 7. Non-finite intermediate value fails immediately with op name and element index.
+    let nan_out = run_cli(
+        &[
+            "diff",
+            fin_s,
+            nan_s,
+            "--numeric",
+            "--all-tensors",
+            "--inputs",
+            "1.0,0.0,3.0,4.0",
+            "--atol",
+            "1e6",
+            "--json",
+        ],
+        None,
+    );
+    assert!(!nan_out.status.success(), "NaN intermediate must fail");
+    let nan_json: serde_json::Value =
+        serde_json::from_slice(&nan_out.stdout).expect("parse nan json");
+    assert_eq!(nan_json["passed"], serde_json::json!(false));
+    assert_eq!(
+        nan_json["first_mismatch"]["op_name"],
+        serde_json::json!("stablehlo.divide")
+    );
+    assert_eq!(
+        nan_json["first_mismatch"]["worst_mismatch"]["element_index"],
+        serde_json::json!(1)
+    );
+    assert_eq!(
+        nan_json["first_mismatch"]["worst_mismatch"]["non_finite_kind"],
+        serde_json::json!("Nan")
+    );
+    let nan_stderr = String::from_utf8_lossy(&nan_out.stderr);
+    assert!(
+        nan_stderr.contains("stablehlo.divide") && nan_stderr.contains("element[1]"),
+        "expected op and element index on stderr:\n{nan_stderr}"
+    );
+
+    let _ = fs::remove_file(&path_a);
+    let _ = fs::remove_file(&path_b);
+    let _ = fs::remove_file(&path_ren);
+    let _ = fs::remove_file(&path_red);
+    let _ = fs::remove_file(&path_fin);
+    let _ = fs::remove_file(&path_nan);
+}
+
+#[test]
 fn test_cli_export_gguf_type_fallbacks_pure_and_chain_parity() {
     use castforge::ir::{DType, GgmlType, TensorBacking, import_gguf_bytes};
 
