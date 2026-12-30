@@ -1449,7 +1449,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     let payload_json = escape_json_for_html_script(&raw_json);
 
     format!(
-        r#"<!DOCTYPE html>
+        r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
@@ -1736,27 +1736,46 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .canvas-pane {{
     position: relative;
-    overflow: auto;
-    background: radial-gradient(#1e293b 1px, transparent 1px);
-    background-size: 20px 20px;
-    padding: 16px 20px 28px;
-    min-width: 0;
-  }}
-  .graph-toolbar {{
-    width: min(980px, 100%);
-    margin: 0 auto 14px;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
+    background: radial-gradient(#1e293b 1px, transparent 1px);
+    background-size: 20px 20px;
+    padding: 0;
+    min-width: 0;
+    min-height: 0;
+  }}
+  .graph-toolbar {{
+    width: 100%;
+    margin: 0;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.94);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+    z-index: 2;
+  }}
+  .graph-toolbar-row {{
+    width: min(980px, 100%);
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
     gap: 8px;
   }}
   .graph-search-row {{
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 10px;
+    flex: 1 1 220px;
+    max-width: 420px;
+    padding: 5px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
-    background: rgba(15, 23, 42, 0.92);
+    background: rgba(11, 17, 32, 0.95);
   }}
   .graph-search-input {{
     flex: 1;
@@ -1774,12 +1793,95 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-size: 11px;
     color: var(--muted);
     white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }}
+  .graph-actions {{
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex-shrink: 0;
+  }}
+  .zoom-controls {{
+    display: inline-flex;
+    align-items: center;
+    border-radius: 6px;
+    border: 1px solid var(--border-interactive);
+    background: #0b1120;
+    overflow: hidden;
+  }}
+  .zoom-btn {{
+    min-height: 28px;
+    min-width: 28px;
+    padding: 4px 9px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }}
+  .zoom-btn:hover:not(:disabled) {{
+    background: rgba(56, 189, 248, 0.16);
+    color: #bae6fd;
+  }}
+  .zoom-btn:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }}
+  .zoom-btn-sep {{
+    border-left: 1px solid var(--border);
+  }}
+  .zoom-level {{
+    padding: 0 8px;
+    min-width: 48px;
+    text-align: center;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text);
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+  }}
+  .export-controls {{
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }}
+  .export-btn {{
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }}
+  .graph-viewport {{
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+    cursor: grab;
+    touch-action: none;
+  }}
+  .graph-viewport.is-panning {{
+    cursor: grabbing;
+    user-select: none;
+  }}
+  .graph-stage {{
+    position: relative;
+    transform-origin: 0 0;
+    will-change: transform;
+    padding: 20px 24px 36px;
+    width: max-content;
+    min-width: 100%;
   }}
   #canvasContent {{
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 16px;
+    gap: 18px;
     width: 100%;
   }}
   .legend {{
@@ -1865,13 +1967,42 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     color: var(--muted);
   }}
   .fn-body {{
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: stretch;
-    gap: 12px;
-    padding: 14px 16px;
+    gap: 24px;
+    padding: 18px 20px 22px;
+  }}
+  .edge-overlay {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 0;
+    overflow: visible;
+  }}
+  .edge-path {{
+    fill: none;
+    stroke: #475569;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    transition: stroke 0.15s, opacity 0.15s, stroke-width 0.15s;
+  }}
+  .edge-path.is-active {{
+    stroke: #38bdf8;
+    stroke-width: 2.35;
+    opacity: 1;
+    filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.55));
+  }}
+  .edge-path.is-dimmed {{
+    stroke: #334155;
+    opacity: 0.18;
   }}
   .inputs-strip {{
+    position: relative;
+    z-index: 1;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1946,9 +2077,11 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     color: #cbd5e1;
   }}
   .rank-rows {{
+    position: relative;
+    z-index: 1;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 28px;
     width: 100%;
   }}
   .rank-row {{
@@ -1956,7 +2089,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     flex-wrap: wrap;
     justify-content: center;
     align-items: stretch;
-    gap: 10px;
+    gap: 14px;
     width: 100%;
   }}
   .empty-state {{
@@ -2778,7 +2911,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       flex: 1;
       min-height: 220px;
       overflow: auto;
-      padding: 14px 16px 24px;
+      padding: 0;
+    }}
+    .graph-viewport {{
+      min-height: 240px;
     }}
     .pane-splitter {{
       display: none;
@@ -2906,25 +3042,83 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     <section class="canvas-pane" id="canvasPane" aria-label="Computation graph">
       <h2 class="sr-only">Computation Graph</h2>
       <div class="graph-toolbar" id="graphToolbar">
-        <div class="graph-search-row">
-          <input
-            id="graphSearchInput"
-            class="graph-search-input"
-            type="search"
-            placeholder="Filter ops, SSA values, or types..."
-            aria-label="Filter graph nodes"
-          />
-          <span
-            id="graphMatchCount"
-            class="graph-match-count"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-          >0 matching nodes</span>
+        <div class="graph-toolbar-row">
+          <div class="graph-search-row">
+            <input
+              id="graphSearchInput"
+              class="graph-search-input"
+              type="search"
+              placeholder="Filter ops, SSA values, or types..."
+              aria-label="Filter graph nodes"
+            />
+            <span
+              id="graphMatchCount"
+              class="graph-match-count"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            >0 matching nodes</span>
+          </div>
+          <div class="graph-actions">
+            <div class="zoom-controls" role="group" aria-label="Graph zoom controls">
+              <button
+                id="zoomOutBtn"
+                type="button"
+                class="zoom-btn"
+                aria-label="Zoom out"
+                title="Zoom out"
+              >&minus;</button>
+              <span
+                id="zoomLevelLabel"
+                class="zoom-level"
+                aria-live="polite"
+              >100%</span>
+              <button
+                id="zoomInBtn"
+                type="button"
+                class="zoom-btn"
+                aria-label="Zoom in"
+                title="Zoom in"
+              >+</button>
+              <button
+                id="zoomFitBtn"
+                type="button"
+                class="zoom-btn zoom-btn-sep"
+                aria-label="Fit graph to view"
+                title="Fit graph to view"
+              >Fit</button>
+              <button
+                id="zoomResetBtn"
+                type="button"
+                class="zoom-btn zoom-btn-sep"
+                aria-label="Reset zoom and pan"
+                title="Reset zoom and pan (100%)"
+              >Reset</button>
+            </div>
+            <div class="export-controls" role="group" aria-label="Graph export">
+              <button
+                id="exportSvgBtn"
+                type="button"
+                class="mini-btn export-btn"
+                title="Export graph as standalone SVG (Ctrl+Shift+E)"
+                aria-keyshortcuts="Control+Shift+E"
+              >Export SVG</button>
+              <button
+                id="exportPngBtn"
+                type="button"
+                class="mini-btn export-btn"
+                title="Export graph as 2x PNG image"
+              >Export PNG</button>
+            </div>
+          </div>
         </div>
         <div id="legendHost"></div>
       </div>
-      <div id="canvasContent"></div>
+      <div class="graph-viewport" id="graphViewport">
+        <div class="graph-stage" id="graphStage">
+          <div id="canvasContent"></div>
+        </div>
+      </div>
     </section>
     <div
       id="paneSplitter"
@@ -3080,6 +3274,10 @@ const MIN_CANVAS_WIDTH = 420;
 const SPLITTER_WIDTH = 6;
 const SPLITTER_STEP = 32;
 const COPY_FEEDBACK_MS = 1600;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 2.5;
+const ZOOM_BUTTON_FACTOR = 1.2;
 const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
 const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
@@ -3098,6 +3296,10 @@ let matchCountTimer = null;
 let copyFeedbackTimer = null;
 let activeCompactPane = 'graph';
 let compactTimelineOpen = false;
+let zoomScale = 1;
+let panX = 0;
+let panY = 0;
+let edgeOverlayRaf = null;
 
 function updateInspectorTabBadge(label) {{
   const tab = document.getElementById('tabInspector');
@@ -3158,6 +3360,8 @@ function setActiveCompactPane(pane, shouldFocus) {{
         || (showDiff ? codeEl.querySelector('.diff-active-change') : null);
       if (match) scrollCodeElIntoView(codeEl, match);
     }}
+  }} else if (valid === 'graph') {{
+    scheduleEdgeOverlayUpdate();
   }}
 }}
 
@@ -3879,6 +4083,7 @@ function clearNodeHighlights() {{
     el.setAttribute('aria-pressed', 'false');
     el.querySelectorAll('.rel-tag').forEach(tag => tag.remove());
   }});
+  updateEdgeSelectionStyles();
 }}
 
 function findRenderedCardById(nodeId) {{
@@ -3959,7 +4164,7 @@ function jumpToNodeById(targetId) {{
   }}
   selectNode(target, card, true);
   if (card && isFocusableElement(card)) {{
-    card.scrollIntoView({{ block: 'center', inline: 'nearest' }});
+    ensureCardInViewport(card);
     card.focus({{ preventScroll: true }});
   }} else {{
     const fallback = ['#clearSelectionBtn', '#tabInspector']
@@ -4107,6 +4312,7 @@ function selectNode(node, cardEl, shouldScroll) {{
   highlightMlirForNode(node, edges, shouldScroll !== false);
   updateMlirActionBar();
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
+  updateEdgeSelectionStyles();
 }}
 
 function renderLegend(counts) {{
@@ -4431,6 +4637,7 @@ function renderGraph(debounceCount = false) {{
     empty.textContent = 'No graph operations in this pass step.';
     canvas.appendChild(empty);
     reconcileSelectionAfterGraphRender(f, nodes, edges, new Map());
+    syncExportButtonsState(false);
     return;
   }}
 
@@ -4460,6 +4667,7 @@ function renderGraph(debounceCount = false) {{
     empty.appendChild(clr);
     canvas.appendChild(empty);
     reconcileSelectionAfterGraphRender(f, nodes, edges, new Map());
+    syncExportButtonsState(false);
     return;
   }}
 
@@ -4498,6 +4706,7 @@ function renderGraph(debounceCount = false) {{
 
     const body = document.createElement('div');
     body.className = 'fn-body';
+    body.dataset.fnIndex = String(idx);
 
     const argNodes = grp.nodes.filter(n => n.category === 'arg');
     const opNodes = grp.nodes.filter(n => n.category !== 'arg');
@@ -4625,6 +4834,723 @@ function renderGraph(debounceCount = false) {{
   }});
 
   reconcileSelectionAfterGraphRender(f, nodes, edges, cardById);
+  syncExportButtonsState(true);
+  renderEdgeOverlays();
+  scheduleEdgeOverlayUpdate();
+}}
+
+function clampZoom(val) {{
+  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, val));
+}}
+
+function applyViewportTransform() {{
+  const stage = document.getElementById('graphStage');
+  if (stage) {{
+    stage.style.transform = `translate(${{panX}}px, ${{panY}}px) scale(${{zoomScale}})`;
+  }}
+  const lbl = document.getElementById('zoomLevelLabel');
+  if (lbl) {{
+    lbl.textContent = `${{Math.round(zoomScale * 100)}}%`;
+  }}
+}}
+
+function zoomAroundPoint(nextScale, viewX, viewY) {{
+  const clamped = clampZoom(nextScale);
+  if (Math.abs(clamped - zoomScale) < 0.0005) return;
+  const worldX = (viewX - panX) / zoomScale;
+  const worldY = (viewY - panY) / zoomScale;
+  zoomScale = clamped;
+  panX = viewX - worldX * zoomScale;
+  panY = viewY - worldY * zoomScale;
+  applyViewportTransform();
+}}
+
+function zoomByFactor(factor) {{
+  const vp = document.getElementById('graphViewport');
+  if (!vp) {{
+    zoomScale = clampZoom(zoomScale * factor);
+    applyViewportTransform();
+    return;
+  }}
+  const rect = vp.getBoundingClientRect();
+  zoomAroundPoint(zoomScale * factor, rect.width / 2, rect.height / 2);
+}}
+
+function fitGraphToViewport() {{
+  const vp = document.getElementById('graphViewport');
+  const stage = document.getElementById('graphStage');
+  if (!vp || !stage) {{
+    zoomScale = 1;
+    panX = 0;
+    panY = 0;
+    applyViewportTransform();
+    return;
+  }}
+  const vpRect = vp.getBoundingClientRect();
+  const cw = Math.max(1, stage.scrollWidth);
+  const ch = Math.max(1, stage.scrollHeight);
+  const pad = 16;
+  const availW = Math.max(60, vpRect.width - pad * 2);
+  const availH = Math.max(60, vpRect.height - pad * 2);
+  zoomScale = clampZoom(Math.min(availW / cw, availH / ch, 1));
+  panX = Math.round((vpRect.width - cw * zoomScale) / 2);
+  panY = ch * zoomScale < availH
+    ? Math.round((vpRect.height - ch * zoomScale) / 2)
+    : pad;
+  applyViewportTransform();
+}}
+
+function resetViewport() {{
+  const vp = document.getElementById('graphViewport');
+  const stage = document.getElementById('graphStage');
+  zoomScale = 1;
+  panY = 0;
+  if (vp && stage) {{
+    const vpW = vp.getBoundingClientRect().width;
+    const stW = stage.scrollWidth;
+    panX = stW < vpW ? Math.round((vpW - stW) / 2) : 0;
+  }} else {{
+    panX = 0;
+  }}
+  applyViewportTransform();
+}}
+
+function ensureCardInViewport(card) {{
+  const vp = document.getElementById('graphViewport');
+  if (!vp || !card) return;
+  const vpRect = vp.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  const margin = 24;
+  const outX = cardRect.left < vpRect.left + margin
+    || cardRect.right > vpRect.right - margin;
+  const outY = cardRect.top < vpRect.top + margin
+    || cardRect.bottom > vpRect.bottom - margin;
+  if (!outX && !outY) return;
+  const cardCx = cardRect.left + cardRect.width / 2;
+  const cardCy = cardRect.top + cardRect.height / 2;
+  const vpCx = vpRect.left + vpRect.width / 2;
+  const vpCy = vpRect.top + vpRect.height / 2;
+  if (outX) panX += vpCx - cardCx;
+  if (outY) panY += vpCy - cardCy;
+  applyViewportTransform();
+}}
+
+function setupViewportPanZoom() {{
+  const vp = document.getElementById('graphViewport');
+  if (!vp) return;
+  let isPanning = false;
+  let startX = 0;
+  let startY = 0;
+  let startPanX = 0;
+  let startPanY = 0;
+
+  vp.addEventListener('wheel', e => {{
+    e.preventDefault();
+    const rect = vp.getBoundingClientRect();
+    const vx = e.clientX - rect.left;
+    const vy = e.clientY - rect.top;
+    const factor = Math.exp(-e.deltaY * 0.0015);
+    zoomAroundPoint(zoomScale * factor, vx, vy);
+  }}, {{ passive: false }});
+
+  const stopPan = (e) => {{
+    if (!isPanning) return;
+    isPanning = false;
+    vp.classList.remove('is-panning');
+    if (e && typeof vp.releasePointerCapture === 'function') {{
+      try {{ vp.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+    }}
+  }};
+
+  vp.addEventListener('pointerdown', e => {{
+    if (e.button !== 0) return;
+    if (e.target && typeof e.target.closest === 'function') {{
+      if (e.target.closest('button, input, textarea, select, a')) return;
+    }}
+    e.preventDefault();
+    isPanning = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    startPanX = panX;
+    startPanY = panY;
+    vp.classList.add('is-panning');
+    if (typeof vp.setPointerCapture === 'function') {{
+      try {{ vp.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+    }}
+  }});
+  vp.addEventListener('pointermove', e => {{
+    if (!isPanning) return;
+    panX = startPanX + (e.clientX - startX);
+    panY = startPanY + (e.clientY - startY);
+    applyViewportTransform();
+  }});
+  vp.addEventListener('pointerup', stopPan);
+  vp.addEventListener('pointercancel', stopPan);
+  vp.addEventListener('lostpointercapture', stopPan);
+
+  const zoomInBtn = document.getElementById('zoomInBtn');
+  const zoomOutBtn = document.getElementById('zoomOutBtn');
+  const zoomFitBtn = document.getElementById('zoomFitBtn');
+  const zoomResetBtn = document.getElementById('zoomResetBtn');
+  if (zoomInBtn) zoomInBtn.onclick = () => zoomByFactor(ZOOM_BUTTON_FACTOR);
+  if (zoomOutBtn) zoomOutBtn.onclick = () => zoomByFactor(1 / ZOOM_BUTTON_FACTOR);
+  if (zoomFitBtn) zoomFitBtn.onclick = () => fitGraphToViewport();
+  if (zoomResetBtn) zoomResetBtn.onclick = () => resetViewport();
+  applyViewportTransform();
+}}
+
+function scheduleEdgeOverlayUpdate() {{
+  if (edgeOverlayRaf !== null) {{
+    cancelAnimationFrame(edgeOverlayRaf);
+  }}
+  edgeOverlayRaf = requestAnimationFrame(() => {{
+    edgeOverlayRaf = null;
+    renderEdgeOverlays();
+  }});
+}}
+
+function createSvgArrowMarker(id, color) {{
+  const marker = document.createElementNS(SVG_NS, 'marker');
+  marker.setAttribute('id', id);
+  marker.setAttribute('viewBox', '0 0 10 10');
+  marker.setAttribute('refX', '8');
+  marker.setAttribute('refY', '5');
+  marker.setAttribute('markerWidth', '6');
+  marker.setAttribute('markerHeight', '6');
+  marker.setAttribute('orient', 'auto-start-reverse');
+  const tip = document.createElementNS(SVG_NS, 'path');
+  tip.setAttribute('d', 'M 0 1.5 L 8.5 5 L 0 8.5 z');
+  tip.setAttribute('fill', color);
+  marker.appendChild(tip);
+  return marker;
+}}
+
+function buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) {{
+  const x1 = srcBox.left + srcBox.width * srcFrac;
+  const y1 = srcBox.top + srcBox.height;
+  const x2 = dstBox.left + dstBox.width * dstFrac;
+  const y2 = dstBox.top - 2;
+  const dy = y2 - y1;
+  if (dy <= 6) {{
+    const sideX = Math.max(srcBox.left + srcBox.width, dstBox.left + dstBox.width) + 36;
+    const clampedX = Math.min(bodyW - 8, sideX);
+    return `M ${{x1.toFixed(1)}} ${{y1.toFixed(1)}} `
+      + `C ${{clampedX.toFixed(1)}} ${{(y1 + 24).toFixed(1)}}, `
+      + `${{clampedX.toFixed(1)}} ${{(y2 - 24).toFixed(1)}}, `
+      + `${{x2.toFixed(1)}} ${{y2.toFixed(1)}}`;
+  }}
+  let blocked = false;
+  let minObstLeft = bodyW;
+  let maxObstRight = 0;
+  const midMinX = Math.min(x1, x2) - 12;
+  const midMaxX = Math.max(x1, x2) + 12;
+  for (const b of allBoxes) {{
+    if (b === srcBox || b === dstBox) continue;
+    const bBot = b.top + b.height;
+    const bRight = b.left + b.width;
+    if (bBot > y1 + 8 && b.top < y2 - 8 && bRight > midMinX && b.left < midMaxX) {{
+      blocked = true;
+      if (b.left < minObstLeft) minObstLeft = b.left;
+      if (bRight > maxObstRight) maxObstRight = bRight;
+    }}
+  }}
+  if (blocked) {{
+    const goLeft = (x1 + x2) / 2 <= bodyW / 2;
+    const arcX = goLeft
+      ? Math.max(12, minObstLeft - 44)
+      : Math.min(bodyW - 12, maxObstRight + 44);
+    const sx = goLeft ? srcBox.left : srcBox.left + srcBox.width;
+    const sy = srcBox.top + srcBox.height * 0.5;
+    const ex = goLeft ? dstBox.left - 2 : dstBox.left + dstBox.width + 2;
+    const ey = dstBox.top + dstBox.height * 0.5;
+    return `M ${{sx.toFixed(1)}} ${{sy.toFixed(1)}} `
+      + `C ${{arcX.toFixed(1)}} ${{(sy + 18).toFixed(1)}}, `
+      + `${{arcX.toFixed(1)}} ${{(ey - 18).toFixed(1)}}, `
+      + `${{ex.toFixed(1)}} ${{ey.toFixed(1)}}`;
+  }}
+  const ctrl = Math.max(22, Math.min(84, dy * 0.48));
+  return `M ${{x1.toFixed(1)}} ${{y1.toFixed(1)}} `
+    + `C ${{x1.toFixed(1)}} ${{(y1 + ctrl).toFixed(1)}}, `
+    + `${{x2.toFixed(1)}} ${{(y2 - ctrl).toFixed(1)}}, `
+    + `${{x2.toFixed(1)}} ${{y2.toFixed(1)}}`;
+}}
+
+function renderEdgeOverlays() {{
+  const f = FRAMES[currentIdx];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  const bodies = document.querySelectorAll('#canvasContent .fn-body');
+  bodies.forEach((body, idx) => {{
+    const oldSvg = body.querySelector(':scope > svg.edge-overlay');
+    if (oldSvg) oldSvg.remove();
+    const bodyW = body.offsetWidth;
+    const bodyH = body.offsetHeight;
+    if (bodyW <= 0 || bodyH <= 0) return;
+
+    const bodyRect = body.getBoundingClientRect();
+    const scaleX = bodyRect.width > 0 ? bodyRect.width / bodyW : 1;
+    const scaleY = bodyRect.height > 0 ? bodyRect.height / bodyH : 1;
+
+    const boxById = new Map();
+    const allBoxes = [];
+    body.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
+      const nid = el.dataset.nodeId;
+      if (!nid) return;
+      const r = el.getBoundingClientRect();
+      const box = {{
+        id: nid,
+        left: (r.left - bodyRect.left) / scaleX,
+        top: (r.top - bodyRect.top) / scaleY,
+        width: r.width / scaleX,
+        height: r.height / scaleY
+      }};
+      boxById.set(nid, box);
+      allBoxes.push(box);
+    }});
+
+    const seenPairs = new Set();
+    const visibleEdges = [];
+    edges.forEach(e => {{
+      if (!boxById.has(e.from) || !boxById.has(e.to)) return;
+      const key = `${{e.from}}->${{e.to}}`;
+      if (seenPairs.has(key)) return;
+      seenPairs.add(key);
+      visibleEdges.push(e);
+    }});
+
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'edge-overlay');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('width', String(Math.ceil(bodyW)));
+    svg.setAttribute('height', String(Math.ceil(bodyH)));
+    svg.setAttribute('viewBox', `0 0 ${{Math.ceil(bodyW)}} ${{Math.ceil(bodyH)}}`);
+    svg.dataset.fnIndex = String(idx);
+
+    const defs = document.createElementNS(SVG_NS, 'defs');
+    const defId = `edge-arrow-default-${{idx}}`;
+    const actId = `edge-arrow-active-${{idx}}`;
+    const dimId = `edge-arrow-dim-${{idx}}`;
+    defs.appendChild(createSvgArrowMarker(defId, '#475569'));
+    defs.appendChild(createSvgArrowMarker(actId, '#38bdf8'));
+    defs.appendChild(createSvgArrowMarker(dimId, '#334155'));
+    svg.appendChild(defs);
+
+    const outLists = new Map();
+    const inLists = new Map();
+    visibleEdges.forEach(e => {{
+      if (!outLists.has(e.from)) outLists.set(e.from, []);
+      if (!inLists.has(e.to)) inLists.set(e.to, []);
+      outLists.get(e.from).push(e);
+      inLists.get(e.to).push(e);
+    }});
+    outLists.forEach(list => {{
+      list.sort((a, b) => boxById.get(a.to).left - boxById.get(b.to).left);
+    }});
+    inLists.forEach(list => {{
+      list.sort((a, b) => boxById.get(a.from).left - boxById.get(b.from).left);
+    }});
+
+    visibleEdges.forEach(e => {{
+      const srcBox = boxById.get(e.from);
+      const dstBox = boxById.get(e.to);
+      const oList = outLists.get(e.from) || [e];
+      const iList = inLists.get(e.to) || [e];
+      const oIdx = oList.indexOf(e);
+      const iIdx = iList.indexOf(e);
+      const srcFrac = oList.length <= 1 ? 0.5 : 0.25 + (0.5 * oIdx) / (oList.length - 1);
+      const dstFrac = iList.length <= 1 ? 0.5 : 0.25 + (0.5 * iIdx) / (iList.length - 1);
+      const d = buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW);
+      const path = document.createElementNS(SVG_NS, 'path');
+      path.setAttribute('class', 'edge-path');
+      path.setAttribute('d', d);
+      path.setAttribute('marker-end', `url(#${{defId}})`);
+      path.dataset.from = e.from;
+      path.dataset.to = e.to;
+      path.dataset.fnIndex = String(idx);
+      svg.appendChild(path);
+    }});
+
+    body.insertBefore(svg, body.firstChild);
+  }});
+  updateEdgeSelectionStyles();
+}}
+
+function updateEdgeSelectionStyles() {{
+  const overlays = document.querySelectorAll('#canvasContent svg.edge-overlay');
+  overlays.forEach(svg => {{
+    const idx = svg.dataset.fnIndex || '0';
+    const defUrl = `url(#edge-arrow-default-${{idx}})`;
+    const actUrl = `url(#edge-arrow-active-${{idx}})`;
+    const dimUrl = `url(#edge-arrow-dim-${{idx}})`;
+    const activePaths = [];
+    svg.querySelectorAll('path.edge-path').forEach(p => {{
+      p.classList.remove('is-active', 'is-incoming', 'is-outgoing', 'is-dimmed');
+      if (!selectedNodeId) {{
+        p.setAttribute('marker-end', defUrl);
+        return;
+      }}
+      const isIn = p.dataset.to === selectedNodeId;
+      const isOut = p.dataset.from === selectedNodeId;
+      if (isIn || isOut) {{
+        p.classList.add('is-active', isIn ? 'is-incoming' : 'is-outgoing');
+        p.setAttribute('marker-end', actUrl);
+        activePaths.push(p);
+      }} else {{
+        p.classList.add('is-dimmed');
+        p.setAttribute('marker-end', dimUrl);
+      }}
+    }});
+    activePaths.forEach(p => svg.appendChild(p));
+  }});
+}}
+
+function syncExportButtonsState(enabled) {{
+  const svgBtn = document.getElementById('exportSvgBtn');
+  const pngBtn = document.getElementById('exportPngBtn');
+  if (svgBtn) svgBtn.disabled = !enabled;
+  if (pngBtn) pngBtn.disabled = !enabled;
+}}
+
+function xmlEsc(str) {{
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}}
+
+function truncateSvgText(text, maxChars) {{
+  const s = String(text || '');
+  if (s.length <= maxChars) return s;
+  return s.slice(0, Math.max(1, maxChars - 1)) + '\u2026';
+}}
+
+const EXPORT_CAT_COLORS = {{
+  arg: {{ fill: '#0c2a40', stroke: '#38bdf8' }},
+  constant: {{ fill: '#382509', stroke: '#f59e0b' }},
+  shape: {{ fill: '#2a1442', stroke: '#a855f7' }},
+  quant: {{ fill: '#3d122b', stroke: '#ec4899' }},
+  composite: {{ fill: '#093527', stroke: '#10b981' }},
+  return: {{ fill: '#1e293b', stroke: '#64748b' }},
+  compute: {{ fill: '#172554', stroke: '#60a5fa' }}
+}};
+
+function buildExportFilename(ext) {{
+  const f = FRAMES[currentIdx];
+  const raw = f
+    ? `castforge-step-${{f.step_index}}-${{f.pass_name || 'graph'}}`
+    : 'castforge-graph';
+  const safe = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return `${{safe || 'castforge-graph'}}.${{ext}}`;
+}}
+
+function triggerBlobDownload(blob, filename) {{
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}}
+
+function serializeGraphToSvg() {{
+  renderEdgeOverlays();
+  const canvas = document.getElementById('canvasContent');
+  if (!canvas) return null;
+  const sections = Array.from(canvas.querySelectorAll('.fn-section'));
+  if (sections.length === 0) return null;
+
+  const canvasRect = canvas.getBoundingClientRect();
+  const scaleX = canvas.offsetWidth > 0 ? canvasRect.width / canvas.offsetWidth : 1;
+  const scaleY = canvas.offsetHeight > 0 ? canvasRect.height / canvas.offsetHeight : 1;
+  const pad = 24;
+  let maxX = 0;
+  let maxY = 0;
+
+  const parts = [];
+  sections.forEach((sec, secIdx) => {{
+    const sr = sec.getBoundingClientRect();
+    const sx = (sr.left - canvasRect.left) / scaleX + pad;
+    const sy = (sr.top - canvasRect.top) / scaleY + pad;
+    const sw = sr.width / scaleX;
+    const sh = sr.height / scaleY;
+    if (sx + sw > maxX) maxX = sx + sw;
+    if (sy + sh > maxY) maxY = sy + sh;
+
+    parts.push(
+      `<rect x="${{sx.toFixed(1)}}" y="${{sy.toFixed(1)}}" `
+      + `width="${{sw.toFixed(1)}}" height="${{sh.toFixed(1)}}" `
+      + `rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>`
+    );
+
+    const hdr = sec.querySelector('.fn-header');
+    if (hdr) {{
+      const hr = hdr.getBoundingClientRect();
+      const hx = (hr.left - canvasRect.left) / scaleX + pad;
+      const hy = (hr.top - canvasRect.top) / scaleY + pad;
+      const hw = hr.width / scaleX;
+      const hh = hr.height / scaleY;
+      parts.push(
+        `<rect x="${{hx.toFixed(1)}}" y="${{hy.toFixed(1)}}" `
+        + `width="${{hw.toFixed(1)}}" height="${{hh.toFixed(1)}}" `
+        + `rx="10" fill="#1e293b"/>`
+        + `<line x1="${{hx.toFixed(1)}}" y1="${{(hy + hh).toFixed(1)}}" `
+        + `x2="${{(hx + hw).toFixed(1)}}" y2="${{(hy + hh).toFixed(1)}}" `
+        + `stroke="#334155" stroke-width="1"/>`
+      );
+      const spans = hdr.querySelectorAll('span');
+      const fnLabel = spans[0] ? spans[0].textContent : 'func.func';
+      const countLabel = spans[1] ? spans[1].textContent : '';
+      parts.push(
+        `<text x="${{(hx + 14).toFixed(1)}}" y="${{(hy + hh / 2 + 4).toFixed(1)}}" `
+        + `class="svg-fn-title">${{xmlEsc(fnLabel)}}</text>`
+      );
+      if (countLabel) {{
+        parts.push(
+          `<text x="${{(hx + hw - 14).toFixed(1)}}" y="${{(hy + hh / 2 + 4).toFixed(1)}}" `
+          + `text-anchor="end" class="svg-fn-count">${{xmlEsc(countLabel)}}</text>`
+        );
+      }}
+    }}
+
+    const body = sec.querySelector('.fn-body');
+    if (!body) return;
+    const br = body.getBoundingClientRect();
+    const bx = (br.left - canvasRect.left) / scaleX + pad;
+    const by = (br.top - canvasRect.top) / scaleY + pad;
+
+    const strip = body.querySelector('.inputs-strip');
+    if (strip) {{
+      const stR = strip.getBoundingClientRect();
+      const stX = (stR.left - canvasRect.left) / scaleX + pad;
+      const stY = (stR.top - canvasRect.top) / scaleY + pad;
+      const stW = stR.width / scaleX;
+      const stH = stR.height / scaleY;
+      parts.push(
+        `<rect x="${{stX.toFixed(1)}}" y="${{stY.toFixed(1)}}" `
+        + `width="${{stW.toFixed(1)}}" height="${{stH.toFixed(1)}}" `
+        + `rx="8" fill="#09101d" stroke="#334155" stroke-width="1"/>`
+      );
+      const stripHdr = strip.querySelector('.inputs-strip-header');
+      if (stripHdr) {{
+        parts.push(
+          `<text x="${{(stX + 12).toFixed(1)}}" y="${{(stY + 18).toFixed(1)}}" `
+          + `class="svg-strip-hdr">${{xmlEsc(stripHdr.textContent)}}</text>`
+        );
+      }}
+    }}
+
+    const overlay = body.querySelector(':scope > svg.edge-overlay');
+    if (overlay) {{
+      parts.push(`<g transform="translate(${{bx.toFixed(1)}}, ${{by.toFixed(1)}})">`);
+      overlay.querySelectorAll('path.edge-path').forEach(p => {{
+        const d = p.getAttribute('d') || '';
+        const isAct = p.classList.contains('is-active');
+        const isDim = p.classList.contains('is-dimmed');
+        const stroke = isAct ? '#38bdf8' : (isDim ? '#334155' : '#475569');
+        const swVal = isAct ? '2.35' : '1.75';
+        const opVal = isDim ? '0.18' : '1';
+        const mk = isAct
+          ? `url(#exp-arrow-active-${{secIdx}})`
+          : (isDim ? `url(#exp-arrow-dim-${{secIdx}})` : `url(#exp-arrow-default-${{secIdx}})`);
+        parts.push(
+          `<path d="${{xmlEsc(d)}}" fill="none" stroke="${{stroke}}" `
+          + `stroke-width="${{swVal}}" stroke-linecap="round" opacity="${{opVal}}" `
+          + `marker-end="${{mk}}"/>`
+        );
+      }});
+      parts.push('</g>');
+    }}
+
+    body.querySelectorAll('.arg-chip').forEach(chip => {{
+      const cr = chip.getBoundingClientRect();
+      const cx = (cr.left - canvasRect.left) / scaleX + pad;
+      const cy = (cr.top - canvasRect.top) / scaleY + pad;
+      const cw = cr.width / scaleX;
+      const ch = cr.height / scaleY;
+      const isSel = chip.classList.contains('selected');
+      const stroke = isSel ? '#7dd3fc' : '#38bdf8';
+      const swVal = isSel ? '2' : '1';
+      parts.push(
+        `<rect x="${{cx.toFixed(1)}}" y="${{cy.toFixed(1)}}" `
+        + `width="${{cw.toFixed(1)}}" height="${{ch.toFixed(1)}}" `
+        + `rx="6" fill="#0c2a40" stroke="${{stroke}}" stroke-width="${{swVal}}"/>`
+      );
+      const ssaEl = chip.querySelector('.arg-chip-ssa');
+      const tyEl = chip.querySelector('.arg-chip-ty');
+      const label = [ssaEl ? ssaEl.textContent : '', tyEl ? tyEl.textContent : '']
+        .filter(Boolean)
+        .join(' ');
+      const maxCh = Math.max(8, Math.floor((cw - 14) / 6.8));
+      parts.push(
+        `<text x="${{(cx + cw / 2).toFixed(1)}}" y="${{(cy + ch / 2 + 4).toFixed(1)}}" `
+        + `text-anchor="middle" class="svg-chip-txt">`
+        + `${{xmlEsc(truncateSvgText(label, maxCh))}}</text>`
+      );
+    }});
+
+    body.querySelectorAll('.node-card').forEach(card => {{
+      const cr = card.getBoundingClientRect();
+      const cx = (cr.left - canvasRect.left) / scaleX + pad;
+      const cy = (cr.top - canvasRect.top) / scaleY + pad;
+      const cw = cr.width / scaleX;
+      const ch = cr.height / scaleY;
+      const catMatch = (card.className || '').match(/\bcat-([a-z]+)\b/);
+      const catKey = catMatch ? catMatch[1] : 'compute';
+      const palette = EXPORT_CAT_COLORS[catKey] || EXPORT_CAT_COLORS.compute;
+      const isSel = card.classList.contains('selected');
+      const stroke = isSel ? '#7dd3fc' : palette.stroke;
+      const swVal = isSel ? '2.5' : '1.5';
+      parts.push(
+        `<rect x="${{cx.toFixed(1)}}" y="${{cy.toFixed(1)}}" `
+        + `width="${{cw.toFixed(1)}}" height="${{ch.toFixed(1)}}" `
+        + `rx="8" fill="${{palette.fill}}" stroke="${{stroke}}" stroke-width="${{swVal}}"/>`
+      );
+      const headH = Math.min(26, ch * 0.34);
+      parts.push(
+        `<rect x="${{(cx + 1).toFixed(1)}}" y="${{(cy + 1).toFixed(1)}}" `
+        + `width="${{(cw - 2).toFixed(1)}}" height="${{headH.toFixed(1)}}" `
+        + `rx="7" fill="rgba(15,23,42,0.55)"/>`
+        + `<line x1="${{cx.toFixed(1)}}" y1="${{(cy + headH).toFixed(1)}}" `
+        + `x2="${{(cx + cw).toFixed(1)}}" y2="${{(cy + headH).toFixed(1)}}" `
+        + `stroke="rgba(148,163,184,0.25)" stroke-width="1"/>`
+      );
+      const catEl = card.querySelector('.node-cat');
+      const ssaEl = card.querySelector('.node-ssa');
+      const opEl = card.querySelector('.node-op');
+      const tyEl = card.querySelector('.node-ty');
+      const maxCh = Math.max(10, Math.floor((cw - 22) / 6.8));
+      if (catEl) {{
+        parts.push(
+          `<text x="${{(cx + 10).toFixed(1)}}" y="${{(cy + headH / 2 + 3.5).toFixed(1)}}" `
+          + `class="svg-node-cat">${{xmlEsc(catEl.textContent)}}</text>`
+        );
+      }}
+      if (ssaEl) {{
+        parts.push(
+          `<text x="${{(cx + cw - 10).toFixed(1)}}" y="${{(cy + headH / 2 + 4).toFixed(1)}}" `
+          + `text-anchor="end" class="svg-node-ssa">`
+          + `${{xmlEsc(truncateSvgText(ssaEl.textContent, Math.floor(maxCh * 0.6)))}}</text>`
+        );
+      }}
+      if (opEl) {{
+        parts.push(
+          `<text x="${{(cx + cw / 2).toFixed(1)}}" y="${{(cy + headH + 20).toFixed(1)}}" `
+          + `text-anchor="middle" class="svg-node-op">`
+          + `${{xmlEsc(truncateSvgText(opEl.textContent, maxCh))}}</text>`
+        );
+      }}
+      if (tyEl) {{
+        parts.push(
+          `<text x="${{(cx + cw / 2).toFixed(1)}}" y="${{(cy + headH + 36).toFixed(1)}}" `
+          + `text-anchor="middle" class="svg-node-ty">`
+          + `${{xmlEsc(truncateSvgText(tyEl.textContent, maxCh + 4))}}</text>`
+        );
+      }}
+    }});
+  }});
+
+  const totalW = Math.max(320, Math.ceil(maxX + pad));
+  const totalH = Math.max(180, Math.ceil(maxY + pad));
+  const defsParts = sections.map((_, secIdx) =>
+    `<marker id="exp-arrow-default-${{secIdx}}" viewBox="0 0 10 10" refX="8" refY="5" `
+    + `markerWidth="6" markerHeight="6" orient="auto-start-reverse">`
+    + `<path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/></marker>`
+    + `<marker id="exp-arrow-active-${{secIdx}}" viewBox="0 0 10 10" refX="8" refY="5" `
+    + `markerWidth="6" markerHeight="6" orient="auto-start-reverse">`
+    + `<path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8"/></marker>`
+    + `<marker id="exp-arrow-dim-${{secIdx}}" viewBox="0 0 10 10" refX="8" refY="5" `
+    + `markerWidth="6" markerHeight="6" orient="auto-start-reverse">`
+    + `<path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#334155"/></marker>`
+  ).join('');
+
+  const svg = `<?xml version="1.0" encoding="UTF-8"?>\n`
+    + `<svg xmlns="http://www.w3.org/2000/svg" width="${{totalW}}" height="${{totalH}}" `
+    + `viewBox="0 0 ${{totalW}} ${{totalH}}">`
+    + `<defs>${{defsParts}}</defs>`
+    + `<style>`
+    + `.svg-fn-title{{font:700 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
+    + `fill:#38bdf8;}}`
+    + `.svg-fn-count{{font:500 11px ui-sans-serif,system-ui,-apple-system,sans-serif;`
+    + `fill:#94a3b8;}}`
+    + `.svg-strip-hdr{{font:700 10px ui-sans-serif,system-ui,-apple-system,sans-serif;`
+    + `fill:#94a3b8;letter-spacing:0.06em;text-transform:uppercase;}}`
+    + `.svg-chip-txt{{font:600 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
+    + `fill:#e2e8f0;}}`
+    + `.svg-node-cat{{font:700 9.5px ui-sans-serif,system-ui,-apple-system,sans-serif;`
+    + `fill:#f1f5f9;letter-spacing:0.05em;text-transform:uppercase;}}`
+    + `.svg-node-ssa{{font:700 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
+    + `fill:#f1f5f9;}}`
+    + `.svg-node-op{{font:700 12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
+    + `fill:#f8fafc;}}`
+    + `.svg-node-ty{{font:400 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
+    + `fill:#94a3b8;}}`
+    + `</style>`
+    + `<rect width="100%" height="100%" fill="#0d1322"/>`
+    + parts.join('')
+    + `</svg>`;
+  return {{ svg, width: totalW, height: totalH }};
+}}
+
+function exportGraphSvg() {{
+  const payload = serializeGraphToSvg();
+  if (!payload) return;
+  const blob = new Blob([payload.svg], {{ type: 'image/svg+xml;charset=utf-8' }});
+  triggerBlobDownload(blob, buildExportFilename('svg'));
+}}
+
+function exportGraphPng() {{
+  const payload = serializeGraphToSvg();
+  if (!payload) return;
+  const scale = 2;
+  const svgBlob = new Blob([payload.svg], {{ type: 'image/svg+xml;charset=utf-8' }});
+  const url = URL.createObjectURL(svgBlob);
+  const img = new Image();
+  img.onload = () => {{
+    try {{
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(payload.width * scale);
+      canvas.height = Math.ceil(payload.height * scale);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.scale(scale, scale);
+      ctx.fillStyle = '#0d1322';
+      ctx.fillRect(0, 0, payload.width, payload.height);
+      ctx.drawImage(img, 0, 0, payload.width, payload.height);
+      if (typeof canvas.toBlob === 'function') {{
+        canvas.toBlob(pngBlob => {{
+          if (pngBlob) triggerBlobDownload(pngBlob, buildExportFilename('png'));
+        }}, 'image/png');
+      }} else {{
+        const dataUrl = canvas.toDataURL('image/png');
+        const a = document.createElement('a');
+        a.href = dataUrl;
+        a.download = buildExportFilename('png');
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }}
+    }} finally {{
+      URL.revokeObjectURL(url);
+    }}
+  }};
+  img.onerror = () => {{
+    URL.revokeObjectURL(url);
+  }};
+  img.src = url;
+}}
+
+function setupGraphExportControls() {{
+  const svgBtn = document.getElementById('exportSvgBtn');
+  const pngBtn = document.getElementById('exportPngBtn');
+  if (svgBtn) svgBtn.onclick = () => exportGraphSvg();
+  if (pngBtn) pngBtn.onclick = () => exportGraphPng();
 }}
 
 function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
@@ -4909,6 +5835,7 @@ function applyCodePaneWidth(px) {{
     splitter.setAttribute('aria-valuenow', String(clamped));
   }}
   syncPaneResizeButtons(clamped, bounds);
+  scheduleEdgeOverlayUpdate();
 }}
 
 function resetCodePaneWidth() {{
@@ -4916,6 +5843,7 @@ function resetCodePaneWidth() {{
   if (!ws) return;
   ws.style.removeProperty('--code-pane-width');
   syncSplitterAria();
+  scheduleEdgeOverlayUpdate();
 }}
 
 function setupPaneSplitter() {{
@@ -4997,6 +5925,7 @@ function setupPaneSplitter() {{
     resetBtn.addEventListener('click', () => resetCodePaneWidth());
   }}
   window.addEventListener('resize', () => {{
+    scheduleEdgeOverlayUpdate();
     if (compactViewportQuery && compactViewportQuery.matches) return;
     const ws = document.getElementById('workspace');
     if (ws && ws.style.getPropertyValue('--code-pane-width')) {{
@@ -5159,6 +6088,11 @@ document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 window.addEventListener('keydown', e => {{
   const active = document.activeElement;
   const inTextInput = Boolean(active && active.closest('input, textarea, select'));
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && String(e.key || '').toLowerCase() === 'e') {{
+    e.preventDefault();
+    exportGraphSvg();
+    return;
+  }}
   if (
     e.key === 'Escape'
     && !inTextInput
@@ -5200,13 +6134,23 @@ if (compactViewportQuery) {{
 }}
 syncCompactTabpanelSemantics();
 setupPaneSplitter();
+setupViewportPanZoom();
+setupGraphExportControls();
+if (typeof ResizeObserver === 'function') {{
+  const canvasHost = document.getElementById('canvasContent');
+  if (canvasHost) {{
+    const ro = new ResizeObserver(() => scheduleEdgeOverlayUpdate());
+    ro.observe(canvasHost);
+  }}
+}}
 setMlirWrap(false);
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);
+resetViewport();
 </script>
 </body>
-</html>"#
+</html>"##
     )
 }
 
@@ -6510,6 +7454,55 @@ mod tests {
         assert!(
             !html.contains("diffBtn.textContent = 'Hide Diff'"),
             "diff toggle button must keep constant 'Show Diff' label with aria-pressed"
+        );
+    }
+
+    #[test]
+    fn timeline_html_emits_pan_zoom_svg_edge_overlay_and_export_controls() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"id="graphViewport""#,
+            r#"id="graphStage""#,
+            r#"id="zoomOutBtn""#,
+            r#"id="zoomLevelLabel""#,
+            r#"id="zoomInBtn""#,
+            r#"id="zoomFitBtn""#,
+            r#"id="zoomResetBtn""#,
+            r#"id="exportSvgBtn""#,
+            r#"id="exportPngBtn""#,
+            r#"aria-keyshortcuts="Control+Shift+E""#,
+            "function setupViewportPanZoom()",
+            "function fitGraphToViewport()",
+            "function resetViewport()",
+            "function renderEdgeOverlays()",
+            "function updateEdgeSelectionStyles()",
+            "function buildEdgeBezierPath(",
+            "function serializeGraphToSvg()",
+            "function exportGraphSvg()",
+            "function exportGraphPng()",
+            "svg.edge-overlay",
+            ".edge-path.is-active {",
+            ".edge-path.is-dimmed {",
+            "String(e.key || '').toLowerCase() === 'e'",
+            "const scale = 2;",
+            "image/svg+xml;charset=utf-8",
+            "image/png",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing pan/zoom/SVG-overlay/export invariant `{needle}`"
+            );
+        }
+
+        // Must stay 100% self-contained and offline with zero external script/CSS links.
+        assert!(
+            !html.contains("<script src="),
+            "generated HTML must not reference external scripts"
+        );
+        assert!(
+            !html.contains("<link "),
+            "generated HTML must not reference external stylesheets or fonts"
         );
     }
 }
