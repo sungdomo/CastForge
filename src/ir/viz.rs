@@ -1985,7 +1985,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .edge-path {{
     fill: none;
-    stroke: #475569;
+    stroke: var(--border-interactive);
     stroke-width: 1.75;
     stroke-linecap: round;
     transition: stroke 0.15s, opacity 0.15s, stroke-width 0.15s;
@@ -5008,6 +5008,17 @@ function scheduleEdgeOverlayUpdate() {{
   }});
 }}
 
+const DEFAULT_EDGE_COLOR = '#64748b';
+
+function resolveDefaultEdgeColor() {{
+  const val = typeof getComputedStyle === 'function'
+    ? getComputedStyle(document.documentElement)
+        .getPropertyValue('--border-interactive')
+        .trim()
+    : '';
+  return val || DEFAULT_EDGE_COLOR;
+}}
+
 function createSvgArrowMarker(id, color) {{
   const marker = document.createElementNS(SVG_NS, 'marker');
   marker.setAttribute('id', id);
@@ -5077,6 +5088,7 @@ function buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) 
 function renderEdgeOverlays() {{
   const f = FRAMES[currentIdx];
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  const defaultEdgeColor = resolveDefaultEdgeColor();
   const bodies = document.querySelectorAll('#canvasContent .fn-body');
   bodies.forEach((body, idx) => {{
     const oldSvg = body.querySelector(':scope > svg.edge-overlay');
@@ -5128,7 +5140,7 @@ function renderEdgeOverlays() {{
     const defId = `edge-arrow-default-${{idx}}`;
     const actId = `edge-arrow-active-${{idx}}`;
     const dimId = `edge-arrow-dim-${{idx}}`;
-    defs.appendChild(createSvgArrowMarker(defId, '#475569'));
+    defs.appendChild(createSvgArrowMarker(defId, defaultEdgeColor));
     defs.appendChild(createSvgArrowMarker(actId, '#38bdf8'));
     defs.appendChild(createSvgArrowMarker(dimId, '#334155'));
     svg.appendChild(defs);
@@ -5352,7 +5364,7 @@ function serializeGraphToSvg() {{
         const d = p.getAttribute('d') || '';
         const isAct = p.classList.contains('is-active');
         const isDim = p.classList.contains('is-dimmed');
-        const stroke = isAct ? '#38bdf8' : (isDim ? '#334155' : '#475569');
+        const stroke = isAct ? '#38bdf8' : (isDim ? '#334155' : '#64748b');
         const swVal = isAct ? '2.35' : '1.75';
         const opVal = isDim ? '0.18' : '1';
         const mk = isAct
@@ -5460,7 +5472,7 @@ function serializeGraphToSvg() {{
   const defsParts = sections.map((_, secIdx) =>
     `<marker id="exp-arrow-default-${{secIdx}}" viewBox="0 0 10 10" refX="8" refY="5" `
     + `markerWidth="6" markerHeight="6" orient="auto-start-reverse">`
-    + `<path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/></marker>`
+    + `<path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#64748b"/></marker>`
     + `<marker id="exp-arrow-active-${{secIdx}}" viewBox="0 0 10 10" refX="8" refY="5" `
     + `markerWidth="6" markerHeight="6" orient="auto-start-reverse">`
     + `<path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8"/></marker>`
@@ -7480,6 +7492,7 @@ mod tests {
             "function fitGraphToViewport()",
             "function resetViewport()",
             "function renderEdgeOverlays()",
+            "function resolveDefaultEdgeColor()",
             "function updateEdgeSelectionStyles()",
             "function buildEdgeBezierPath(",
             "function serializeGraphToSvg()",
@@ -7488,6 +7501,9 @@ mod tests {
             "svg.edge-overlay",
             ".edge-path.is-active {",
             ".edge-path.is-dimmed {",
+            "const DEFAULT_EDGE_COLOR = '#64748b';",
+            "const stroke = isAct ? '#38bdf8' : (isDim ? '#334155' : '#64748b');",
+            r##"fill="#64748b"/></marker>"##,
             "String(e.key || '').toLowerCase() === 'e'",
             "const scale = 2;",
             "image/svg+xml;charset=utf-8",
@@ -7498,6 +7514,24 @@ mod tests {
                 "rendered HTML missing pan/zoom/SVG-overlay/export invariant `{needle}`"
             );
         }
+
+        let edge_path_rule = html
+            .split("  .edge-path {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".edge-path CSS rule must exist");
+        assert!(
+            edge_path_rule.contains("stroke: var(--border-interactive);"),
+            ".edge-path stroke must use var(--border-interactive) for >= 3:1 contrast"
+        );
+        assert!(
+            !edge_path_rule.contains("#475569"),
+            ".edge-path must not use low-contrast #475569 stroke"
+        );
+        assert!(
+            !html.contains("#475569"),
+            "timeline HTML must not contain low-contrast #475569 in edge overlay or export markers"
+        );
 
         // Must stay 100% self-contained and offline with zero external script/CSS links.
         assert!(
