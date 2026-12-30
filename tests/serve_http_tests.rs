@@ -782,3 +782,183 @@ fn test_castforge_serve_binary_data_extension_e2e() {
     assert_eq!(st, 400);
     assert!(err["error"].as_str().is_some());
 }
+
+fn send_http_with_headers(addr: SocketAddr, raw_request: &[u8]) -> (u16, String, Value) {
+    let mut stream = TcpStream::connect(addr).expect("connect to castforge serve");
+    stream.write_all(raw_request).expect("write HTTP request");
+    stream.flush().expect("flush HTTP request");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("read HTTP response");
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let head = std::str::from_utf8(&buf[..sep]).expect("UTF-8 HTTP response headers");
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("HTTP status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("parse HTTP status code");
+    let body: Value = serde_json::from_slice(&buf[sep + 4..]).expect("JSON HTTP response body");
+    (status, head.to_string(), body)
+}
+
+#[test]
+fn test_castforge_serve_api_key_auth_env_cli_and_file() {
+    let dir = fresh_temp_dir("api_key_auth");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_add_artifact(&dir);
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let sentinel_key = "castforge-verify-sentinel-key";
+    let mut child = Command::new(bin)
+        .env("CASTFORGE_API_KEY", sentinel_key)
+        .args([
+            "serve",
+            "--model",
+            so_path.to_str().expect("utf8 path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve with CASTFORGE_API_KEY");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    assert!(
+        startup_line.contains("auth: enabled"),
+        "expected auth: enabled in startup line: {startup_line}"
+    );
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // Health probes remain reachable without authentication
+    for probe in ["/health", "/v2/health/live", "/v2/health/ready"] {
+        let req = format!("GET {probe} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let (st, _) = send_http(addr, req.as_bytes());
+        assert_eq!(st, 200, "probe {probe} must remain 200");
+    }
+
+    // Unauthenticated metadata -> 401 with WWW-Authenticate: Bearer
+    let (st, head, _) = send_http_with_headers(
+        addr,
+        b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 401);
+    assert!(
+        head.contains("WWW-Authenticate: Bearer"),
+        "missing WWW-Authenticate header:\n{head}"
+    );
+
+    // Unauthenticated infer -> 401
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": "arg0", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+            {"name": "arg1", "shape": [4], "datatype": "FP32", "data": [1.0, 1.0, 1.0, 1.0]}
+        ]
+    }))
+    .expect("serialize payload");
+    let (st, _) = post_infer(addr, "add_vec", &payload);
+    assert_eq!(st, 401);
+
+    // Valid Authorization: Bearer -> 200 on metadata & infer
+    let auth_meta = format!(
+        "GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {sentinel_key}\r\n\r\n"
+    );
+    let (st, meta) = send_http(addr, auth_meta.as_bytes());
+    assert_eq!(st, 200);
+    let in0 = meta["inputs"][0]["name"]
+        .as_str()
+        .expect("in0 name")
+        .to_string();
+    let in1 = meta["inputs"][1]["name"]
+        .as_str()
+        .expect("in1 name")
+        .to_string();
+    let valid_payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": in0, "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+            {"name": in1, "shape": [4], "datatype": "FP32", "data": [3.0, 3.0, 3.0, 3.0]}
+        ]
+    }))
+    .expect("serialize valid payload");
+    let auth_infer = format!(
+        "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+         Authorization: Bearer {sentinel_key}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{valid_payload}",
+        valid_payload.len()
+    );
+    let (st, resp) = send_http(addr, auth_infer.as_bytes());
+    assert_eq!(st, 200, "unexpected infer response: {resp}");
+    assert_eq!(resp["outputs"][0]["data"], json!([4.0, 5.0, 6.0, 7.0]));
+
+    // Valid X-API-Key -> 200
+    let x_api_key_meta = format!(
+        "GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
+         X-API-Key: {sentinel_key}\r\n\r\n"
+    );
+    let (st, _) = send_http(addr, x_api_key_meta.as_bytes());
+    assert_eq!(st, 200);
+
+    // Also test --api-key and --api-key-file combined
+    let key_file = dir.join("api_keys.txt");
+    fs::write(&key_file, "# rotated keys\nsk-file-key\n").expect("write key file");
+    let mut child2 = Command::new(bin)
+        .env_remove("CASTFORGE_API_KEY")
+        .args([
+            "serve",
+            "--model",
+            so_path.to_str().expect("utf8 path"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "1",
+            "--api-key",
+            "sk-cli-key",
+            "--api-key-file",
+            key_file.to_str().expect("utf8 key file"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve with --api-key and --api-key-file");
+    let stdout2 = child2.stdout.take().expect("capture stdout2");
+    let mut reader2 = BufReader::new(stdout2);
+    let mut startup2 = String::new();
+    reader2
+        .read_line(&mut startup2)
+        .expect("read startup2 line");
+    let addr2 = parse_bound_addr(&startup2);
+    let _guard2 = ChildGuard(Some(child2));
+
+    let (st, _) = send_http(
+        addr2,
+        b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 401);
+
+    for key in ["sk-cli-key", "sk-file-key"] {
+        let req = format!(
+            "GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\nX-API-Key: {key}\r\n\r\n"
+        );
+        let (st, _) = send_http(addr2, req.as_bytes());
+        assert_eq!(st, 200, "expected 200 for key {key}");
+    }
+}

@@ -1480,6 +1480,15 @@ pub enum Commands {
             value_parser = parse_positive_usize_arg
         )]
         max_body_bytes: usize,
+
+        /// Accepted API key for `/v2/models/*` routes (repeatable for key rotation; prefer
+        /// `--api-key-file` or `CASTFORGE_API_KEY` in production)
+        #[arg(long = "api-key", value_name = "KEY")]
+        api_keys: Vec<String>,
+
+        /// Path to a newline-delimited file of accepted API keys for `/v2/models/*` routes
+        #[arg(long = "api-key-file", value_name = "PATH")]
+        api_key_file: Option<PathBuf>,
     },
 
     /// Dynamically invoke a single pass or preset directly by subcommand name
@@ -1639,6 +1648,8 @@ mod tests {
                 port,
                 workers,
                 max_body_bytes,
+                api_keys,
+                api_key_file,
             } => {
                 assert_eq!(model, PathBuf::from("model.so"));
                 assert_eq!(metadata, None);
@@ -1646,6 +1657,8 @@ mod tests {
                 assert_eq!(port, 8080);
                 assert_eq!(workers, None);
                 assert_eq!(max_body_bytes, DEFAULT_SERVE_MAX_BODY_BYTES);
+                assert!(api_keys.is_empty());
+                assert_eq!(api_key_file, None);
                 #[cfg(feature = "serving")]
                 assert_eq!(max_body_bytes, castforge_serving::DEFAULT_MAX_BODY_BYTES);
             }
@@ -1667,6 +1680,12 @@ mod tests {
             "4",
             "--max-body-bytes",
             "2048",
+            "--api-key",
+            "sk-1",
+            "--api-key",
+            "sk-2",
+            "--api-key-file",
+            "keys.txt",
         ])
         .expect("serve with explicit options should parse");
         match custom.command {
@@ -1677,6 +1696,8 @@ mod tests {
                 port,
                 workers,
                 max_body_bytes,
+                api_keys,
+                api_key_file,
             } => {
                 assert_eq!(model, PathBuf::from("m.so"));
                 assert_eq!(metadata, Some(PathBuf::from("m.json")));
@@ -1684,6 +1705,8 @@ mod tests {
                 assert_eq!(port, 9090);
                 assert_eq!(workers, Some(4));
                 assert_eq!(max_body_bytes, 2048);
+                assert_eq!(api_keys, vec!["sk-1".to_string(), "sk-2".to_string()]);
+                assert_eq!(api_key_file, Some(PathBuf::from("keys.txt")));
             }
             _ => panic!("expected Commands::Serve"),
         }
