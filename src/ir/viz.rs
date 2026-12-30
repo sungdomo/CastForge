@@ -1885,6 +1885,30 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     cursor: default;
     overflow: hidden;
   }}
+  .graph-viewport-hint {{
+    position: absolute;
+    right: 14px;
+    bottom: 12px;
+    z-index: 4;
+    max-width: calc(100% - 28px);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(51, 65, 85, 0.75);
+    background: rgba(15, 23, 42, 0.84);
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.3;
+    white-space: nowrap;
+    pointer-events: none;
+    user-select: none;
+    box-shadow: 0 1px 4px rgba(2, 6, 23, 0.35);
+  }}
+  .graph-viewport.has-overlay .graph-viewport-hint {{
+    display: none;
+  }}
   .graph-stage {{
     position: relative;
     transform-origin: 0 0;
@@ -3157,19 +3181,20 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom out"
-                title="Zoom out"
+                title="Zoom out (Ctrl/Cmd + scroll)"
               >&minus;</button>
               <span
                 id="zoomLevelLabel"
                 class="zoom-level"
                 aria-live="polite"
+                title="Current zoom level (Ctrl/Cmd + scroll to zoom)"
               >100%</span>
               <button
                 id="zoomInBtn"
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom in"
-                title="Zoom in"
+                title="Zoom in (Ctrl/Cmd + scroll)"
               >+</button>
               <button
                 id="zoomFitBtn"
@@ -3216,6 +3241,11 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
           <div id="canvasContent"></div>
         </div>
         <div class="graph-overlay" id="graphOverlay" hidden></div>
+        <div
+          class="graph-viewport-hint"
+          id="graphViewportHint"
+          aria-hidden="true"
+        >Scroll to pan &middot; Ctrl/Cmd + scroll to zoom &middot; Drag any card</div>
       </div>
     </section>
     <div
@@ -3377,6 +3407,7 @@ const MAX_ZOOM = 2.5;
 const ZOOM_BUTTON_FACTOR = 1.2;
 const PAN_STEP_PX = 80;
 const PAN_SHIFT_STEP_PX = 240;
+const PAN_DRAG_THRESHOLD_PX = 5;
 const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
 const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
@@ -3438,6 +3469,12 @@ function syncCompactTabpanelSemantics() {{
       panel.removeAttribute('aria-labelledby');
     }}
   }});
+  const hint = document.getElementById('graphViewportHint');
+  if (hint) {{
+    hint.textContent = isCompact
+      ? 'Ctrl/Cmd + scroll to zoom'
+      : 'Scroll to pan \u00b7 Ctrl/Cmd + scroll to zoom \u00b7 Drag any card';
+  }}
 }}
 
 function setActiveCompactPane(pane, shouldFocus) {{
@@ -5122,7 +5159,10 @@ function ensureCardInViewport(card) {{
 function setupViewportPanZoom() {{
   const vp = document.getElementById('graphViewport');
   if (!vp) return;
+  let pointerPending = false;
   let isPanning = false;
+  let suppressClick = false;
+  let activePointerId = null;
   let startX = 0;
   let startY = 0;
   let startPanX = 0;
@@ -5130,21 +5170,53 @@ function setupViewportPanZoom() {{
 
   vp.addEventListener('wheel', e => {{
     if (isGraphOverlayActive()) return;
+    if (e.ctrlKey || e.metaKey) {{
+      e.preventDefault();
+      const rect = vp.getBoundingClientRect();
+      const vx = e.clientX - rect.left;
+      const vy = e.clientY - rect.top;
+      const factor = Math.exp(-e.deltaY * 0.0015);
+      zoomAroundPoint(zoomScale * factor, vx, vy);
+      return;
+    }}
+    if (compactViewportQuery && compactViewportQuery.matches) {{
+      return;
+    }}
     e.preventDefault();
-    const rect = vp.getBoundingClientRect();
-    const vx = e.clientX - rect.left;
-    const vy = e.clientY - rect.top;
-    const factor = Math.exp(-e.deltaY * 0.0015);
-    zoomAroundPoint(zoomScale * factor, vx, vy);
+    const deltaScale = e.deltaMode === 1
+      ? 16
+      : (e.deltaMode === 2 ? Math.max(1, vp.clientHeight) : 1);
+    panX -= e.deltaX * deltaScale;
+    panY -= e.deltaY * deltaScale;
+    applyViewportTransform();
   }}, {{ passive: false }});
 
+  vp.addEventListener('click', e => {{
+    if (!suppressClick) return;
+    suppressClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+  }}, true);
+
   const stopPan = (e) => {{
-    if (!isPanning) return;
+    if (
+      activePointerId !== null
+      && e
+      && e.pointerId !== undefined
+      && e.pointerId !== activePointerId
+    ) {{
+      return;
+    }}
+    const wasPanning = isPanning;
+    pointerPending = false;
     isPanning = false;
+    activePointerId = null;
+    if (!wasPanning) return;
     vp.classList.remove('is-panning');
     if (e && typeof vp.releasePointerCapture === 'function') {{
       try {{ vp.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
     }}
+    setTimeout(() => {{ suppressClick = false; }}, 0);
   }};
 
   vp.addEventListener('pointerdown', e => {{
@@ -5156,29 +5228,55 @@ function setupViewportPanZoom() {{
     ) {{
       return;
     }}
+    let onNodeTrigger = false;
     if (e.target && typeof e.target.closest === 'function') {{
-      if (e.target.closest('button, input, textarea, select, a')) return;
+      if (e.target.closest('input, textarea, select, a')) return;
+      const btn = e.target.closest('button');
+      if (btn) {{
+        if (!btn.matches('.node-card, .arg-chip')) return;
+        onNodeTrigger = true;
+      }}
     }}
-    e.preventDefault();
-    isPanning = true;
+    if (!onNodeTrigger) {{
+      e.preventDefault();
+    }}
+    pointerPending = true;
+    isPanning = false;
+    suppressClick = false;
+    activePointerId = e.pointerId;
     startX = e.clientX;
     startY = e.clientY;
     startPanX = panX;
     startPanY = panY;
-    vp.classList.add('is-panning');
-    if (typeof vp.setPointerCapture === 'function') {{
-      try {{ vp.setPointerCapture(e.pointerId); }} catch (_err) {{}}
-    }}
   }});
   vp.addEventListener('pointermove', e => {{
-    if (!isPanning) return;
-    panX = startPanX + (e.clientX - startX);
-    panY = startPanY + (e.clientY - startY);
+    if (!pointerPending) return;
+    if (activePointerId !== null && e.pointerId !== activePointerId) return;
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {{
+      stopPan(e);
+      return;
+    }}
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (!isPanning) {{
+      if (Math.hypot(dx, dy) <= PAN_DRAG_THRESHOLD_PX) return;
+      isPanning = true;
+      suppressClick = true;
+      vp.classList.add('is-panning');
+      if (typeof vp.setPointerCapture === 'function') {{
+        try {{ vp.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+      }}
+    }}
+    panX = startPanX + dx;
+    panY = startPanY + dy;
     applyViewportTransform();
   }});
   vp.addEventListener('pointerup', stopPan);
   vp.addEventListener('pointercancel', stopPan);
   vp.addEventListener('lostpointercapture', stopPan);
+  window.addEventListener('pointerup', stopPan);
+  window.addEventListener('pointercancel', stopPan);
+  window.addEventListener('blur', stopPan);
 
   vp.addEventListener('keydown', e => {{
     if (isGraphOverlayActive()) return;
@@ -7908,5 +8006,35 @@ mod tests {
             !html.contains("canvas.appendChild(empty)"),
             "graph empty states must not be appended inside #canvasContent"
         );
+    }
+
+    #[test]
+    fn timeline_html_gates_wheel_zoom_and_enables_threshold_card_drag() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            "const PAN_DRAG_THRESHOLD_PX = 5;",
+            ".graph-viewport-hint {",
+            "pointer-events: none;",
+            "touch-action: pan-x pan-y;",
+            r#"id="graphViewportHint""#,
+            r#"title="Zoom out (Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom in (Ctrl/Cmd + scroll)""#,
+            "Ctrl/Cmd + scroll to zoom",
+            "Scroll to pan",
+            "if (e.ctrlKey || e.metaKey) {",
+            "if (compactViewportQuery && compactViewportQuery.matches) {",
+            "panX -= e.deltaX * deltaScale;",
+            "panY -= e.deltaY * deltaScale;",
+            "if (!btn.matches('.node-card, .arg-chip')) return;",
+            "if (Math.hypot(dx, dy) <= PAN_DRAG_THRESHOLD_PX) return;",
+            "suppressClick = true;",
+            "e.stopPropagation();",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing wheel/drag-threshold invariant `{needle}`"
+            );
+        }
     }
 }
