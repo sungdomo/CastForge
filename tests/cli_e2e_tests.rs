@@ -6374,6 +6374,8 @@ fn test_cli_serve_registered_in_help_and_reports_rebuild_hint_when_disabled() {
         "--port",
         "--workers",
         "--max-body-bytes",
+        "--cors-allow-origin",
+        "--keep-alive-timeout-secs",
     ] {
         assert!(
             serve_help_stdout.contains(flag),

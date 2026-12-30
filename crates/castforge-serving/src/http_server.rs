@@ -29,10 +29,22 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default write timeout for flushing HTTP responses.
 pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default idle timeout for persistent HTTP/1.1 keep-alive connections (`5s`).
+pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default maximum number of HTTP requests served over a single keep-alive connection.
+pub const DEFAULT_MAX_KEEP_ALIVE_REQUESTS: usize = 100;
+
+/// Default `Access-Control-Allow-Origin` header value (`"*"`).
+pub const DEFAULT_CORS_ALLOW_ORIGIN: &str = "*";
+
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(15);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
+const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization";
 
 fn format_bind_addr(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -122,6 +134,14 @@ pub struct HttpServerConfig {
     pub read_timeout: Duration,
     /// Per-socket write timeout for HTTP responses.
     pub write_timeout: Duration,
+    /// Idle timeout for persistent HTTP/1.1 keep-alive connections (`Duration::ZERO` disables
+    /// keep-alive).
+    pub keep_alive_timeout: Duration,
+    /// Maximum number of requests served on a single persistent connection (must be `>= 1`).
+    pub max_keep_alive_requests: usize,
+    /// Optional `Access-Control-Allow-Origin` value (`Some("*")` by default; `None` disables CORS
+    /// headers and `OPTIONS` preflight handling).
+    pub cors_allow_origin: Option<String>,
 }
 
 impl Default for HttpServerConfig {
@@ -138,6 +158,9 @@ impl Default for HttpServerConfig {
             max_queue_size: workers.saturating_mul(4).max(16),
             read_timeout: DEFAULT_READ_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            keep_alive_timeout: DEFAULT_KEEP_ALIVE_TIMEOUT,
+            max_keep_alive_requests: DEFAULT_MAX_KEEP_ALIVE_REQUESTS,
+            cors_allow_origin: Some(DEFAULT_CORS_ALLOW_ORIGIN.to_string()),
         }
     }
 }
@@ -161,6 +184,23 @@ impl HttpServerConfig {
         }
         if self.max_queue_size == 0 {
             return Err(ServingError::invalid_arg("max_queue_size must be >= 1"));
+        }
+        if self.max_keep_alive_requests == 0 {
+            return Err(ServingError::invalid_arg(
+                "max_keep_alive_requests must be >= 1",
+            ));
+        }
+        if let Some(origin) = &self.cors_allow_origin {
+            if origin.trim().is_empty() {
+                return Err(ServingError::invalid_arg(
+                    "cors_allow_origin must not be empty when set",
+                ));
+            }
+            if origin.contains(['\r', '\n']) {
+                return Err(ServingError::invalid_arg(
+                    "cors_allow_origin must not contain CR or LF characters",
+                ));
+            }
         }
         Ok(())
     }
@@ -221,16 +261,22 @@ impl HttpServer {
         let (tx, rx) = mpsc::sync_channel::<TcpStream>(self.config.max_queue_size);
         let shared_rx = Arc::new(Mutex::new(rx));
         let ready = Arc::new(AtomicBool::new(true));
+        let conn_cfg = Arc::new(ConnectionConfig {
+            max_body_bytes: self.config.max_body_bytes,
+            max_header_bytes: self.config.max_header_bytes,
+            read_timeout: self.config.read_timeout,
+            write_timeout: self.config.write_timeout,
+            keep_alive_timeout: self.config.keep_alive_timeout,
+            max_keep_alive_requests: self.config.max_keep_alive_requests,
+            cors_allow_origin: self.config.cors_allow_origin.clone(),
+        });
 
         let mut workers = Vec::with_capacity(self.config.workers);
         for idx in 0..self.config.workers {
             let rx_clone = Arc::clone(&shared_rx);
             let backend = Arc::clone(&self.backend);
             let ready_flag = Arc::clone(&ready);
-            let max_body_bytes = self.config.max_body_bytes;
-            let max_header_bytes = self.config.max_header_bytes;
-            let read_timeout = self.config.read_timeout;
-            let write_timeout = self.config.write_timeout;
+            let cfg_clone = Arc::clone(&conn_cfg);
 
             let handle = thread::Builder::new()
                 .name(format!("castforge-http-{idx}"))
@@ -245,15 +291,7 @@ impl HttpServer {
                                 Err(_) => break,
                             }
                         };
-                        handle_connection(
-                            stream,
-                            backend.as_ref(),
-                            &ready_flag,
-                            max_body_bytes,
-                            max_header_bytes,
-                            read_timeout,
-                            write_timeout,
-                        );
+                        handle_connection(stream, backend.as_ref(), &ready_flag, &cfg_clone);
                     }
                 })
                 .map_err(|e| {
@@ -281,7 +319,12 @@ impl HttpServer {
                                         "server overloaded: worker queue is at capacity",
                                     ),
                                 );
-                                let _ = write_response(&mut rejected, &resp);
+                                let _ = write_response(
+                                    &mut rejected,
+                                    &resp,
+                                    false,
+                                    self.config.cors_allow_origin.as_deref(),
+                                );
                             }
                             TrySendError::Disconnected(_) => break,
                         }
@@ -308,16 +351,28 @@ impl HttpServer {
     }
 }
 
+struct ConnectionConfig {
+    max_body_bytes: usize,
+    max_header_bytes: usize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    keep_alive_timeout: Duration,
+    max_keep_alive_requests: usize,
+    cors_allow_origin: Option<String>,
+}
+
 struct ParsedRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    keep_alive: bool,
 }
 
 struct HttpResponse {
     status: u16,
     reason: &'static str,
     allow: Option<&'static str>,
+    content_type: Option<&'static str>,
     body: Vec<u8>,
 }
 
@@ -329,7 +384,18 @@ impl HttpResponse {
             status,
             reason,
             allow: None,
+            content_type: Some("application/json"),
             body,
+        }
+    }
+
+    fn no_content() -> Self {
+        Self {
+            status: 204,
+            reason: "No Content",
+            allow: None,
+            content_type: None,
+            body: Vec::new(),
         }
     }
 
@@ -350,6 +416,7 @@ enum ReadRequestError {
     LengthRequired(String),
     PayloadTooLarge(String),
     Timeout,
+    IdleTimeout,
     Closed,
 }
 
@@ -357,36 +424,75 @@ fn handle_connection(
     mut stream: TcpStream,
     backend: &dyn InferenceBackend,
     ready: &AtomicBool,
-    max_body_bytes: usize,
-    max_header_bytes: usize,
-    read_timeout: Duration,
-    write_timeout: Duration,
+    cfg: &ConnectionConfig,
 ) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(read_timeout));
-    let _ = stream.set_write_timeout(Some(write_timeout));
+    let _ = stream.set_read_timeout(Some(cfg.read_timeout));
+    let _ = stream.set_write_timeout(Some(cfg.write_timeout));
 
-    let deadline = Instant::now() + read_timeout;
-    let response = match read_http_request(&mut stream, max_header_bytes, max_body_bytes, deadline)
-    {
-        Ok(req) => dispatch_request(&req, backend, ready),
-        Err(ReadRequestError::Closed) => return,
-        Err(ReadRequestError::Timeout) => {
-            HttpResponse::error(408, "Request Timeout", "request timed out while reading")
-        }
-        Err(ReadRequestError::HeadersTooLarge(msg)) => {
-            HttpResponse::error(431, "Request Header Fields Too Large", msg)
-        }
-        Err(ReadRequestError::LengthRequired(msg)) => {
-            HttpResponse::error(411, "Length Required", msg)
-        }
-        Err(ReadRequestError::PayloadTooLarge(msg)) => {
-            HttpResponse::error(413, "Payload Too Large", msg)
-        }
-        Err(ReadRequestError::BadRequest(msg)) => HttpResponse::error(400, "Bad Request", msg),
-    };
+    let mut buf = Vec::with_capacity(1024);
+    let mut requests_handled = 0usize;
 
-    let _ = write_response(&mut stream, &response);
+    loop {
+        let is_idle_wait = requests_handled > 0;
+        if is_idle_wait && !ready.load(Ordering::Acquire) {
+            break;
+        }
+        let req = match read_http_request(&mut stream, &mut buf, cfg, is_idle_wait, ready) {
+            Ok(req) => req,
+            Err(ReadRequestError::Closed | ReadRequestError::IdleTimeout) => break,
+            Err(ReadRequestError::Timeout) => {
+                let resp =
+                    HttpResponse::error(408, "Request Timeout", "request timed out while reading");
+                let _ = write_response(&mut stream, &resp, false, cfg.cors_allow_origin.as_deref());
+                break;
+            }
+            Err(ReadRequestError::HeadersTooLarge(msg)) => {
+                let resp = HttpResponse::error(431, "Request Header Fields Too Large", msg);
+                let _ = write_response(&mut stream, &resp, false, cfg.cors_allow_origin.as_deref());
+                break;
+            }
+            Err(ReadRequestError::LengthRequired(msg)) => {
+                let resp = HttpResponse::error(411, "Length Required", msg);
+                let _ = write_response(&mut stream, &resp, false, cfg.cors_allow_origin.as_deref());
+                break;
+            }
+            Err(ReadRequestError::PayloadTooLarge(msg)) => {
+                let resp = HttpResponse::error(413, "Payload Too Large", msg);
+                let _ = write_response(&mut stream, &resp, false, cfg.cors_allow_origin.as_deref());
+                break;
+            }
+            Err(ReadRequestError::BadRequest(msg)) => {
+                let resp = HttpResponse::error(400, "Bad Request", msg);
+                let _ = write_response(&mut stream, &resp, false, cfg.cors_allow_origin.as_deref());
+                break;
+            }
+        };
+
+        requests_handled += 1;
+        let response = dispatch_request(&req, backend, ready, cfg.cors_allow_origin.is_some());
+
+        let keep_alive = req.keep_alive
+            && !cfg.keep_alive_timeout.is_zero()
+            && requests_handled < cfg.max_keep_alive_requests
+            && ready.load(Ordering::Acquire);
+
+        if write_response(
+            &mut stream,
+            &response,
+            keep_alive,
+            cfg.cors_allow_origin.as_deref(),
+        )
+        .is_err()
+        {
+            break;
+        }
+
+        if !keep_alive {
+            break;
+        }
+    }
+
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
@@ -470,10 +576,15 @@ fn dispatch_request(
     req: &ParsedRequest,
     backend: &dyn InferenceBackend,
     ready: &AtomicBool,
+    cors_enabled: bool,
 ) -> HttpResponse {
     let path = req.path.as_str();
     let method = req.method.as_str();
     let metadata = backend.metadata();
+
+    if method == "OPTIONS" && cors_enabled {
+        return HttpResponse::no_content();
+    }
 
     if path == "/health" {
         if method != "GET" {
@@ -715,12 +826,25 @@ fn handle_infer(
 
 fn read_http_request(
     stream: &mut TcpStream,
-    max_header_bytes: usize,
-    max_body_bytes: usize,
-    deadline: Instant,
+    buf: &mut Vec<u8>,
+    cfg: &ConnectionConfig,
+    is_idle_wait: bool,
+    ready: &AtomicBool,
 ) -> Result<ParsedRequest, ReadRequestError> {
-    let mut buf = Vec::with_capacity(1024);
+    let max_header_bytes = cfg.max_header_bytes;
+    let max_body_bytes = cfg.max_body_bytes;
     let mut chunk = [0u8; 4096];
+
+    if is_idle_wait && buf.is_empty() {
+        let idle_deadline = Instant::now() + cfg.keep_alive_timeout;
+        let n = read_socket_chunk_idle(stream, &mut chunk, idle_deadline, ready)?;
+        if n == 0 {
+            return Err(ReadRequestError::Closed);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    let deadline = Instant::now() + cfg.read_timeout;
     let mut scan_from = 0usize;
     let header_end;
 
@@ -750,24 +874,9 @@ fn read_http_request(
                 "unexpected EOF while reading HTTP headers".to_string(),
             ));
         }
-        // Keep the full read chunk so body bytes arriving in the same packet past
-        // `max_header_bytes` are not dropped when `\r\n\r\n` finishes within `max_header_bytes`.
+        // Keep the full read chunk so body bytes (or pipelined requests) arriving in the same
+        // packet past `max_header_bytes` are not dropped when `\r\n\r\n` finishes within limit.
         buf.extend_from_slice(&chunk[..n]);
-        if let Some(rel) = find_header_end(&buf[scan_from..]) {
-            let pos = scan_from + rel;
-            if pos > max_header_bytes {
-                return Err(ReadRequestError::HeadersTooLarge(format!(
-                    "request headers exceed limit of {max_header_bytes} bytes"
-                )));
-            }
-            header_end = pos;
-            break;
-        }
-        if buf.len() >= max_header_bytes {
-            return Err(ReadRequestError::HeadersTooLarge(format!(
-                "request headers exceed limit of {max_header_bytes} bytes"
-            )));
-        }
     }
 
     let header_bytes = &buf[..header_end];
@@ -800,12 +909,15 @@ fn read_http_request(
             "unsupported HTTP version `{version}`"
         )));
     }
+    let is_http_1_1 = version == "HTTP/1.1";
 
     let path = target.split('?').next().unwrap_or(target).to_string();
 
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut expect_continue = false;
+    let mut connection_close = false;
+    let mut connection_keep_alive = false;
 
     for line in lines {
         if line.is_empty() {
@@ -844,6 +956,14 @@ fn read_http_request(
             }
         } else if name.eq_ignore_ascii_case("expect") && val.eq_ignore_ascii_case("100-continue") {
             expect_continue = true;
+        } else if name.eq_ignore_ascii_case("connection") {
+            for token in val.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    connection_keep_alive = true;
+                }
+            }
         }
     }
 
@@ -872,29 +992,43 @@ fn read_http_request(
         let _ = stream.flush();
     }
 
-    let initial_body = &buf[header_end + 4..];
+    let keep_alive = if connection_close {
+        false
+    } else if is_http_1_1 {
+        true
+    } else {
+        connection_keep_alive
+    };
+
+    buf.drain(..header_end + 4);
     let body = if is_chunked {
-        read_chunked_body(stream, initial_body, max_body_bytes, deadline)?
+        read_chunked_body(stream, buf, max_body_bytes, deadline)?
     } else if let Some(len) = content_length {
-        read_fixed_body(stream, initial_body, len, deadline)?
+        read_fixed_body(stream, buf, len, deadline)?
     } else {
         Vec::new()
     };
 
-    Ok(ParsedRequest { method, path, body })
+    Ok(ParsedRequest {
+        method,
+        path,
+        body,
+        keep_alive,
+    })
 }
 
 fn read_fixed_body(
     stream: &mut TcpStream,
-    initial: &[u8],
+    buf: &mut Vec<u8>,
     content_length: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, ReadRequestError> {
-    if initial.len() >= content_length {
-        return Ok(initial[..content_length].to_vec());
+    if buf.len() >= content_length {
+        return Ok(buf.drain(..content_length).collect());
     }
     let mut body = Vec::with_capacity(content_length.min(MAX_INITIAL_BODY_ALLOC));
-    body.extend_from_slice(initial);
+    body.extend_from_slice(buf);
+    buf.clear();
     let mut chunk = [0u8; 4096];
     while body.len() < content_length {
         let remaining = content_length - body.len();
@@ -912,20 +1046,14 @@ fn read_fixed_body(
 
 fn read_chunked_body(
     stream: &mut TcpStream,
-    initial: &[u8],
+    raw: &mut Vec<u8>,
     max_body_bytes: usize,
     deadline: Instant,
 ) -> Result<Vec<u8>, ReadRequestError> {
     let max_wire_bytes = max_body_bytes
         .saturating_mul(2)
         .max(max_body_bytes.saturating_add(64 * 1024));
-    let mut raw = initial.to_vec();
-    let mut total_wire_bytes = initial.len();
-    if total_wire_bytes > max_wire_bytes {
-        return Err(ReadRequestError::PayloadTooLarge(format!(
-            "chunked request framing exceeds limit of {max_wire_bytes} bytes"
-        )));
-    }
+    let mut total_wire_bytes = 0usize;
     let mut out = Vec::new();
     let mut scratch = [0u8; 4096];
 
@@ -947,12 +1075,6 @@ fn read_chunked_body(
                     "unexpected EOF in chunked request body".to_string(),
                 ));
             }
-            total_wire_bytes = total_wire_bytes.saturating_add(n);
-            if total_wire_bytes > max_wire_bytes {
-                return Err(ReadRequestError::PayloadTooLarge(format!(
-                    "chunked request framing exceeds limit of {max_wire_bytes} bytes"
-                )));
-            }
             raw.extend_from_slice(&scratch[..n]);
         };
 
@@ -967,18 +1089,18 @@ fn read_chunked_body(
 
         if chunk_size == 0 {
             let trailer_end = payload_start + 2;
+            total_wire_bytes = total_wire_bytes.saturating_add(trailer_end);
+            if total_wire_bytes > max_wire_bytes {
+                return Err(ReadRequestError::PayloadTooLarge(format!(
+                    "chunked request framing exceeds limit of {max_wire_bytes} bytes"
+                )));
+            }
             while raw.len() < trailer_end {
                 let n = read_socket_chunk(stream, &mut scratch, deadline)?;
                 if n == 0 {
                     return Err(ReadRequestError::BadRequest(
                         "unexpected EOF in terminating chunk trailer".to_string(),
                     ));
-                }
-                total_wire_bytes = total_wire_bytes.saturating_add(n);
-                if total_wire_bytes > max_wire_bytes {
-                    return Err(ReadRequestError::PayloadTooLarge(format!(
-                        "chunked request framing exceeds limit of {max_wire_bytes} bytes"
-                    )));
                 }
                 raw.extend_from_slice(&scratch[..n]);
             }
@@ -987,6 +1109,7 @@ fn read_chunked_body(
                     "missing CRLF terminator after final zero-size chunk".to_string(),
                 ));
             }
+            raw.drain(..trailer_end);
             break;
         }
         if out.len().saturating_add(chunk_size) > max_body_bytes {
@@ -1001,18 +1124,18 @@ fn read_chunked_body(
             .ok_or_else(|| {
                 ReadRequestError::PayloadTooLarge("chunked request size overflow".to_string())
             })?;
+        total_wire_bytes = total_wire_bytes.saturating_add(needed_end);
+        if total_wire_bytes > max_wire_bytes {
+            return Err(ReadRequestError::PayloadTooLarge(format!(
+                "chunked request framing exceeds limit of {max_wire_bytes} bytes"
+            )));
+        }
         while raw.len() < needed_end {
             let n = read_socket_chunk(stream, &mut scratch, deadline)?;
             if n == 0 {
                 return Err(ReadRequestError::BadRequest(
                     "unexpected EOF while reading chunk data".to_string(),
                 ));
-            }
-            total_wire_bytes = total_wire_bytes.saturating_add(n);
-            if total_wire_bytes > max_wire_bytes {
-                return Err(ReadRequestError::PayloadTooLarge(format!(
-                    "chunked request framing exceeds limit of {max_wire_bytes} bytes"
-                )));
             }
             raw.extend_from_slice(&scratch[..n]);
         }
@@ -1027,6 +1150,31 @@ fn read_chunked_body(
     }
 
     Ok(out)
+}
+
+fn read_socket_chunk_idle(
+    stream: &mut TcpStream,
+    dst: &mut [u8],
+    idle_deadline: Instant,
+    ready: &AtomicBool,
+) -> Result<usize, ReadRequestError> {
+    loop {
+        if !ready.load(Ordering::Acquire) {
+            return Err(ReadRequestError::Closed);
+        }
+        let now = Instant::now();
+        if now >= idle_deadline {
+            return Err(ReadRequestError::IdleTimeout);
+        }
+        let slice = (idle_deadline - now).min(IDLE_POLL_INTERVAL);
+        let _ = stream.set_read_timeout(Some(slice));
+        match stream.read(dst) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+            Err(_) => return Err(ReadRequestError::Closed),
+        }
+    }
 }
 
 fn read_socket_chunk(
@@ -1059,14 +1207,33 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
-fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
+fn write_response(
+    stream: &mut TcpStream,
+    resp: &HttpResponse,
+    keep_alive: bool,
+    cors_allow_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let content_type_header = resp
+        .content_type
+        .map(|ct| format!("Content-Type: {ct}\r\n"))
+        .unwrap_or_default();
     let allow_header = resp
         .allow
         .map(|methods| format!("Allow: {methods}\r\n"))
         .unwrap_or_default();
+    let cors_headers = cors_allow_origin
+        .map(|origin| {
+            format!(
+                "Access-Control-Allow-Origin: {origin}\r\n\
+                 Access-Control-Allow-Methods: {CORS_ALLOW_METHODS}\r\n\
+                 Access-Control-Allow-Headers: {CORS_ALLOW_HEADERS}\r\n"
+            )
+        })
+        .unwrap_or_default();
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-         {allow_header}Connection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\n{content_type_header}Content-Length: {}\r\n\
+         {allow_header}{cors_headers}Connection: {connection}\r\n\r\n",
         resp.status,
         resp.reason,
         resp.body.len()
@@ -1129,14 +1296,19 @@ mod tests {
         }
     }
 
-    fn send_raw_http_with_headers(addr: SocketAddr, raw: &[u8]) -> (u16, String, Value) {
-        let mut stream = TcpStream::connect(addr).expect("connect to test server");
-        stream.write_all(raw).expect("write request");
-        stream.flush().expect("flush request");
-        let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).expect("read response");
-        let pos = find_header_end(&resp).expect("response headers");
-        let head = std::str::from_utf8(&resp[..pos]).expect("utf8 head");
+    fn read_http_response_raw(stream: &mut TcpStream, buf: &mut Vec<u8>) -> (u16, String, Vec<u8>) {
+        let mut scratch = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_header_end(buf) {
+                break pos;
+            }
+            let n = stream.read(&mut scratch).expect("read response headers");
+            assert!(n > 0, "unexpected EOF while reading response headers");
+            buf.extend_from_slice(&scratch[..n]);
+        };
+        let head = std::str::from_utf8(&buf[..header_end])
+            .expect("utf8 head")
+            .to_string();
         let status: u16 = head
             .lines()
             .next()
@@ -1146,8 +1318,28 @@ mod tests {
             .expect("status code")
             .parse()
             .expect("numeric status");
-        let body: Value = serde_json::from_slice(&resp[pos + 4..]).expect("json response body");
-        (status, head.to_string(), body)
+        let content_length: usize = header_value(&head, "Content-Length")
+            .expect("Content-Length header")
+            .parse()
+            .expect("numeric Content-Length");
+        buf.drain(..header_end + 4);
+        while buf.len() < content_length {
+            let n = stream.read(&mut scratch).expect("read response body");
+            assert!(n > 0, "unexpected EOF while reading response body");
+            buf.extend_from_slice(&scratch[..n]);
+        }
+        let body: Vec<u8> = buf.drain(..content_length).collect();
+        (status, head, body)
+    }
+
+    fn send_raw_http_with_headers(addr: SocketAddr, raw: &[u8]) -> (u16, String, Value) {
+        let mut stream = TcpStream::connect(addr).expect("connect to test server");
+        stream.write_all(raw).expect("write request");
+        stream.flush().expect("flush request");
+        let mut buf = Vec::new();
+        let (status, head, raw_body) = read_http_response_raw(&mut stream, &mut buf);
+        let body: Value = serde_json::from_slice(&raw_body).expect("json response body");
+        (status, head, body)
     }
 
     fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> (u16, Value) {
@@ -1318,6 +1510,7 @@ mod tests {
             max_queue_size: 4,
             read_timeout: Duration::from_secs(2),
             write_timeout: Duration::from_secs(2),
+            ..HttpServerConfig::default()
         };
         let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
         let addr = server.local_addr();
@@ -1736,5 +1929,363 @@ mod tests {
             .join()
             .expect("join server thread")
             .expect("clean server exit");
+    }
+
+    #[test]
+    fn test_http_server_config_validation_keep_alive_and_cors() {
+        let bad_max = HttpServerConfig {
+            max_keep_alive_requests: 0,
+            ..HttpServerConfig::default()
+        };
+        assert!(bad_max.validate().is_err());
+
+        let bad_empty_cors = HttpServerConfig {
+            cors_allow_origin: Some("   ".to_string()),
+            ..HttpServerConfig::default()
+        };
+        assert!(bad_empty_cors.validate().is_err());
+
+        let bad_crlf_cors = HttpServerConfig {
+            cors_allow_origin: Some("https://a.example\r\nX-Bad: 1".to_string()),
+            ..HttpServerConfig::default()
+        };
+        assert!(bad_crlf_cors.validate().is_err());
+
+        let valid_disabled = HttpServerConfig {
+            keep_alive_timeout: Duration::ZERO,
+            cors_allow_origin: None,
+            ..HttpServerConfig::default()
+        };
+        assert!(valid_disabled.validate().is_ok());
+    }
+
+    #[test]
+    fn test_http_keep_alive_reuse_pipelining_max_requests_and_http10() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            keep_alive_timeout: Duration::from_secs(2),
+            max_keep_alive_requests: 3,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Reuse one TCP socket across GET, fixed POST, and chunked POST until max_requests=3.
+        let mut stream = TcpStream::connect(addr).expect("connect keep-alive");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = Vec::new();
+
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write req 1");
+        let (st1, head1, body1) = read_http_response_raw(&mut stream, &mut buf);
+        assert_eq!(st1, 200);
+        assert_eq!(header_value(&head1, "Connection"), Some("keep-alive"));
+        let v1: Value = serde_json::from_slice(&body1).expect("json 1");
+        assert_eq!(v1["status"], "ok");
+
+        let payload = serde_json::to_string(&json!({
+            "id": "ka-2",
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
+            ]
+        }))
+        .expect("serialize");
+        let req2 = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(req2.as_bytes()).expect("write req 2");
+        let (st2, head2, body2) = read_http_response_raw(&mut stream, &mut buf);
+        assert_eq!(st2, 200);
+        assert_eq!(header_value(&head2, "Connection"), Some("keep-alive"));
+        let v2: Value = serde_json::from_slice(&body2).expect("json 2");
+        assert_eq!(v2["outputs"][0]["data"], json!([11.0, 22.0, 33.0, 44.0]));
+
+        // Third request hits max_keep_alive_requests (3) -> server sends Connection: close.
+        let req3 = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(req3.as_bytes()).expect("write req 3");
+        let (st3, head3, body3) = read_http_response_raw(&mut stream, &mut buf);
+        assert_eq!(st3, 200);
+        assert_eq!(header_value(&head3, "Connection"), Some("close"));
+        let v3: Value = serde_json::from_slice(&body3).expect("json 3");
+        assert_eq!(v3["outputs"][0]["data"], json!([11.0, 22.0, 33.0, 44.0]));
+        let mut eof_probe = [0u8; 8];
+        assert_eq!(stream.read(&mut eof_probe).expect("eof probe"), 0);
+
+        // 2. Pipelined requests (fixed POST + GET in one write) preserve trailing buffer bytes.
+        let mut pipe_stream = TcpStream::connect(addr).expect("connect pipelined");
+        let _ = pipe_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let pipelined = format!("{req2}GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        pipe_stream
+            .write_all(pipelined.as_bytes())
+            .expect("write pipelined");
+        let mut pbuf = Vec::new();
+        let (pst1, phead1, pbody1) = read_http_response_raw(&mut pipe_stream, &mut pbuf);
+        assert_eq!(pst1, 200);
+        assert_eq!(header_value(&phead1, "Connection"), Some("keep-alive"));
+        let pv1: Value = serde_json::from_slice(&pbody1).expect("pjson 1");
+        assert_eq!(pv1["id"], "ka-2");
+
+        let (pst2, phead2, pbody2) = read_http_response_raw(&mut pipe_stream, &mut pbuf);
+        assert_eq!(pst2, 200);
+        assert_eq!(header_value(&phead2, "Connection"), Some("keep-alive"));
+        let pv2: Value = serde_json::from_slice(&pbody2).expect("pjson 2");
+        assert_eq!(pv2["live"], true);
+        drop(pipe_stream);
+
+        // 3. HTTP/1.1 with Connection: close closes immediately.
+        let mut close_stream = TcpStream::connect(addr).expect("connect close");
+        let _ = close_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        close_stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write close req");
+        let mut cbuf = Vec::new();
+        let (cst, chead, _) = read_http_response_raw(&mut close_stream, &mut cbuf);
+        assert_eq!(cst, 200);
+        assert_eq!(header_value(&chead, "Connection"), Some("close"));
+        assert_eq!(close_stream.read(&mut eof_probe).expect("close eof"), 0);
+
+        // 4. HTTP/1.0 defaults to close unless Connection: keep-alive is requested.
+        let mut h10_close = TcpStream::connect(addr).expect("connect http10 close");
+        let _ = h10_close.set_read_timeout(Some(Duration::from_secs(2)));
+        h10_close
+            .write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .expect("write http10 close");
+        let mut h10_buf = Vec::new();
+        let (h10_st, h10_head, _) = read_http_response_raw(&mut h10_close, &mut h10_buf);
+        assert_eq!(h10_st, 200);
+        assert_eq!(header_value(&h10_head, "Connection"), Some("close"));
+        assert_eq!(h10_close.read(&mut eof_probe).expect("h10 eof"), 0);
+
+        let mut h10_ka = TcpStream::connect(addr).expect("connect http10 ka");
+        let _ = h10_ka.set_read_timeout(Some(Duration::from_secs(2)));
+        h10_ka
+            .write_all(b"GET /health HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .expect("write http10 ka 1");
+        let mut h10_ka_buf = Vec::new();
+        let (st_a, head_a, _) = read_http_response_raw(&mut h10_ka, &mut h10_ka_buf);
+        assert_eq!(st_a, 200);
+        assert_eq!(header_value(&head_a, "Connection"), Some("keep-alive"));
+        h10_ka
+            .write_all(b"GET /v2/health/live HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            .expect("write http10 ka 2");
+        let (st_b, head_b, _) = read_http_response_raw(&mut h10_ka, &mut h10_ka_buf);
+        assert_eq!(st_b, 200);
+        assert_eq!(header_value(&head_b, "Connection"), Some("close"));
+        drop(h10_ka);
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join server thread")
+            .expect("clean server exit");
+    }
+
+    #[test]
+    fn test_http_keep_alive_idle_timeout_and_shutdown_closes_silently() {
+        // 1. Short idle timeout closes socket cleanly with EOF and no 408 response.
+        let short_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            keep_alive_timeout: Duration::from_millis(120),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(short_cfg, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mut stream = TcpStream::connect(addr).expect("connect idle");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write idle req");
+        let mut buf = Vec::new();
+        let (st, head, _) = read_http_response_raw(&mut stream, &mut buf);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+
+        let mut trailing = Vec::new();
+        stream.read_to_end(&mut trailing).expect("idle eof");
+        assert!(
+            trailing.is_empty(),
+            "idle keep-alive timeout must close silently without 408, got: {:?}",
+            String::from_utf8_lossy(&trailing)
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join short idle server")
+            .expect("clean exit");
+
+        // 2. Server shutdown interrupts long idle keep-alive sockets promptly.
+        let long_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            keep_alive_timeout: Duration::from_secs(10),
+            ..HttpServerConfig::default()
+        };
+        let server2 = HttpServer::bind(long_cfg, Arc::new(AddBackend::new())).expect("bind 2");
+        let addr2 = server2.local_addr();
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&shutdown2);
+        let handle2 = thread::spawn(move || server2.serve(stop2));
+
+        let mut held = TcpStream::connect(addr2).expect("connect long idle");
+        let _ = held.set_read_timeout(Some(Duration::from_secs(2)));
+        held.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write long idle req");
+        let mut buf2 = Vec::new();
+        let (st2, head2, _) = read_http_response_raw(&mut held, &mut buf2);
+        assert_eq!(st2, 200);
+        assert_eq!(header_value(&head2, "Connection"), Some("keep-alive"));
+
+        let start = Instant::now();
+        shutdown2.store(true, Ordering::Release);
+        handle2
+            .join()
+            .expect("join long idle server")
+            .expect("clean exit");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shutdown should interrupt idle keep-alive promptly, took {:?}",
+            start.elapsed()
+        );
+        let mut trailing2 = Vec::new();
+        held.read_to_end(&mut trailing2).expect("shutdown eof");
+        assert!(trailing2.is_empty());
+    }
+
+    #[test]
+    fn test_http_cors_headers_and_options_preflight() {
+        // 1. Default CORS (`*`): OPTIONS returns 204 with Content-Length: 0 and CORS headers.
+        let default_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(default_cfg, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mut stream = TcpStream::connect(addr).expect("connect options");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        stream
+            .write_all(
+                b"OPTIONS /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+                  Origin: https://browser.example\r\n\
+                  Access-Control-Request-Method: POST\r\n\r\n",
+            )
+            .expect("write options");
+        let mut buf = Vec::new();
+        let (st, head, body) = read_http_response_raw(&mut stream, &mut buf);
+        assert_eq!(st, 204);
+        assert!(body.is_empty());
+        assert_eq!(header_value(&head, "Content-Length"), Some("0"));
+        assert_eq!(
+            header_value(&head, "Access-Control-Allow-Origin"),
+            Some("*")
+        );
+        assert_eq!(
+            header_value(&head, "Access-Control-Allow-Methods"),
+            Some("GET, POST, OPTIONS")
+        );
+        assert_eq!(
+            header_value(&head, "Access-Control-Allow-Headers"),
+            Some("Content-Type, Authorization")
+        );
+        drop(stream);
+
+        let (get_st, get_head, _) =
+            send_raw_http_with_headers(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(get_st, 200);
+        assert_eq!(
+            header_value(&get_head, "Access-Control-Allow-Origin"),
+            Some("*")
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join default cors server")
+            .expect("clean exit");
+
+        // 2. Custom CORS origin echoes the configured origin.
+        let custom_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            cors_allow_origin: Some("https://app.example.com".to_string()),
+            ..HttpServerConfig::default()
+        };
+        let server2 = HttpServer::bind(custom_cfg, Arc::new(AddBackend::new())).expect("bind 2");
+        let addr2 = server2.local_addr();
+        let shutdown2 = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&shutdown2);
+        let handle2 = thread::spawn(move || server2.serve(stop2));
+
+        let (st2, head2, _) =
+            send_raw_http_with_headers(addr2, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st2, 200);
+        assert_eq!(
+            header_value(&head2, "Access-Control-Allow-Origin"),
+            Some("https://app.example.com")
+        );
+
+        shutdown2.store(true, Ordering::Release);
+        handle2
+            .join()
+            .expect("join custom cors server")
+            .expect("clean exit");
+
+        // 3. Disabled CORS (`None`): omits CORS headers and rejects OPTIONS with 405.
+        let disabled_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            cors_allow_origin: None,
+            keep_alive_timeout: Duration::ZERO,
+            ..HttpServerConfig::default()
+        };
+        let server3 = HttpServer::bind(disabled_cfg, Arc::new(AddBackend::new())).expect("bind 3");
+        let addr3 = server3.local_addr();
+        let shutdown3 = Arc::new(AtomicBool::new(false));
+        let stop3 = Arc::clone(&shutdown3);
+        let handle3 = thread::spawn(move || server3.serve(stop3));
+
+        let (opt_st, opt_head, _) = send_raw_http_with_headers(
+            addr3,
+            b"OPTIONS /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(opt_st, 405);
+        assert_eq!(header_value(&opt_head, "Connection"), Some("close"));
+        assert!(header_value(&opt_head, "Access-Control-Allow-Origin").is_none());
+        assert!(header_value(&opt_head, "Access-Control-Allow-Methods").is_none());
+        assert!(header_value(&opt_head, "Access-Control-Allow-Headers").is_none());
+
+        shutdown3.store(true, Ordering::Release);
+        handle3
+            .join()
+            .expect("join disabled cors server")
+            .expect("clean exit");
     }
 }

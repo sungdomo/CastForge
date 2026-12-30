@@ -99,11 +99,15 @@ fn send_http(addr: SocketAddr, raw_request: &[u8]) -> (u16, Value) {
     stream.write_all(raw_request).expect("write HTTP request");
     stream.flush().expect("flush HTTP request");
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).expect("read HTTP response");
-    let sep = buf
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP response header separator");
+    let mut scratch = [0u8; 4096];
+    let sep = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut scratch).expect("read HTTP headers");
+        assert!(n > 0, "unexpected EOF while reading HTTP headers");
+        buf.extend_from_slice(&scratch[..n]);
+    };
     let head = std::str::from_utf8(&buf[..sep]).expect("UTF-8 HTTP response headers");
     let status: u16 = head
         .lines()
@@ -114,7 +118,23 @@ fn send_http(addr: SocketAddr, raw_request: &[u8]) -> (u16, Value) {
         .expect("HTTP status code")
         .parse()
         .expect("parse HTTP status code");
-    let body: Value = serde_json::from_slice(&buf[sep + 4..]).expect("JSON HTTP response body");
+    let content_length: usize = head
+        .lines()
+        .skip(1)
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().expect("numeric Content-Length"))
+        })
+        .expect("Content-Length header");
+    let body_start = sep + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut scratch).expect("read HTTP body");
+        assert!(n > 0, "unexpected EOF while reading HTTP body");
+        buf.extend_from_slice(&scratch[..n]);
+    }
+    let body: Value = serde_json::from_slice(&buf[body_start..body_start + content_length])
+        .expect("JSON HTTP response body");
     (status, body)
 }
 

@@ -2321,9 +2321,19 @@ fn run_cli(cli: Cli) -> Result<()> {
             port,
             workers,
             max_body_bytes,
+            cors_allow_origin,
+            keep_alive_timeout_secs,
         } => {
             #[cfg(feature = "serving")]
             {
+                let cors_origin = {
+                    let trimmed = cors_allow_origin.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                };
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
                     model: &model,
                     metadata: metadata.as_deref(),
@@ -2331,11 +2341,22 @@ fn run_cli(cli: Cli) -> Result<()> {
                     port,
                     workers,
                     max_body_bytes,
+                    cors_allow_origin: cors_origin,
+                    keep_alive_timeout_secs,
                 })?;
             }
             #[cfg(not(feature = "serving"))]
             {
-                let _ = (model, metadata, host, port, workers, max_body_bytes);
+                let _ = (
+                    model,
+                    metadata,
+                    host,
+                    port,
+                    workers,
+                    max_body_bytes,
+                    cors_allow_origin,
+                    keep_alive_timeout_secs,
+                );
                 anyhow::bail!(
                     "HTTP model serving (`castforge serve`) requires the `serving` Cargo feature; \
                      rebuild CastForge with `--features serving` \

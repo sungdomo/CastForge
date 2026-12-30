@@ -49,8 +49,27 @@ fn parse_threads_arg(raw: &str) -> Result<usize, String> {
 /// Default maximum HTTP request body size (`16 MiB`) for `castforge serve --max-body-bytes`.
 const DEFAULT_SERVE_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+/// Default HTTP/1.1 keep-alive idle timeout in seconds for `castforge serve`.
+const DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS: u64 = 5;
+
+/// Default `Access-Control-Allow-Origin` header value for `castforge serve`.
+const DEFAULT_SERVE_CORS_ALLOW_ORIGIN: &str = "*";
+
 #[cfg(feature = "serving")]
 const _: () = assert!(DEFAULT_SERVE_MAX_BODY_BYTES == castforge_serving::DEFAULT_MAX_BODY_BYTES);
+
+#[cfg(feature = "serving")]
+const _: () = assert!(
+    DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS
+        == castforge_serving::DEFAULT_KEEP_ALIVE_TIMEOUT.as_secs()
+);
+
+fn parse_cors_allow_origin_arg(raw: &str) -> Result<String, String> {
+    if raw.contains(['\r', '\n']) {
+        return Err("CORS origin must not contain CR or LF characters".to_string());
+    }
+    Ok(raw.trim().to_string())
+}
 
 fn parse_positive_usize_arg(raw: &str) -> Result<usize, String> {
     let parsed: usize = raw
@@ -1402,6 +1421,22 @@ pub enum Commands {
             value_parser = parse_positive_usize_arg
         )]
         max_body_bytes: usize,
+
+        /// Allowed CORS origin for `Access-Control-Allow-Origin` (default: `*`; pass `none` or
+        /// empty string to disable CORS headers and `OPTIONS` preflight handling)
+        #[arg(
+            long = "cors-allow-origin",
+            default_value = DEFAULT_SERVE_CORS_ALLOW_ORIGIN,
+            value_parser = parse_cors_allow_origin_arg
+        )]
+        cors_allow_origin: String,
+
+        /// HTTP/1.1 keep-alive idle timeout in seconds (`0` disables keep-alive)
+        #[arg(
+            long = "keep-alive-timeout-secs",
+            default_value_t = DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS
+        )]
+        keep_alive_timeout_secs: u64,
     },
 
     /// Dynamically invoke a single pass or preset directly by subcommand name
@@ -1561,6 +1596,8 @@ mod tests {
                 port,
                 workers,
                 max_body_bytes,
+                cors_allow_origin,
+                keep_alive_timeout_secs,
             } => {
                 assert_eq!(model, PathBuf::from("model.so"));
                 assert_eq!(metadata, None);
@@ -1568,8 +1605,23 @@ mod tests {
                 assert_eq!(port, 8080);
                 assert_eq!(workers, None);
                 assert_eq!(max_body_bytes, DEFAULT_SERVE_MAX_BODY_BYTES);
+                assert_eq!(cors_allow_origin, DEFAULT_SERVE_CORS_ALLOW_ORIGIN);
+                assert_eq!(
+                    keep_alive_timeout_secs,
+                    DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS
+                );
                 #[cfg(feature = "serving")]
-                assert_eq!(max_body_bytes, castforge_serving::DEFAULT_MAX_BODY_BYTES);
+                {
+                    assert_eq!(max_body_bytes, castforge_serving::DEFAULT_MAX_BODY_BYTES);
+                    assert_eq!(
+                        cors_allow_origin,
+                        castforge_serving::DEFAULT_CORS_ALLOW_ORIGIN
+                    );
+                    assert_eq!(
+                        keep_alive_timeout_secs,
+                        castforge_serving::DEFAULT_KEEP_ALIVE_TIMEOUT.as_secs()
+                    );
+                }
             }
             _ => panic!("expected Commands::Serve"),
         }
@@ -1589,6 +1641,10 @@ mod tests {
             "4",
             "--max-body-bytes",
             "2048",
+            "--cors-allow-origin",
+            "https://app.example.com",
+            "--keep-alive-timeout-secs",
+            "15",
         ])
         .expect("serve with explicit options should parse");
         match custom.command {
@@ -1599,6 +1655,8 @@ mod tests {
                 port,
                 workers,
                 max_body_bytes,
+                cors_allow_origin,
+                keep_alive_timeout_secs,
             } => {
                 assert_eq!(model, PathBuf::from("m.so"));
                 assert_eq!(metadata, Some(PathBuf::from("m.json")));
@@ -1606,6 +1664,31 @@ mod tests {
                 assert_eq!(port, 9090);
                 assert_eq!(workers, Some(4));
                 assert_eq!(max_body_bytes, 2048);
+                assert_eq!(cors_allow_origin, "https://app.example.com");
+                assert_eq!(keep_alive_timeout_secs, 15);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let disabled = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--cors-allow-origin",
+            "none",
+            "--keep-alive-timeout-secs",
+            "0",
+        ])
+        .expect("serve with disabled CORS and keep-alive should parse");
+        match disabled.command {
+            Commands::Serve {
+                cors_allow_origin,
+                keep_alive_timeout_secs,
+                ..
+            } => {
+                assert_eq!(cors_allow_origin, "none");
+                assert_eq!(keep_alive_timeout_secs, 0);
             }
             _ => panic!("expected Commands::Serve"),
         }
@@ -1622,6 +1705,17 @@ mod tests {
                 "m.so",
                 "--max-body-bytes",
                 "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--cors-allow-origin",
+                "https://bad.example\r\nX-Injected: 1"
             ])
             .is_err()
         );
