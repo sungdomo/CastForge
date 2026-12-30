@@ -80,12 +80,13 @@ pub use stablehlo::{
 };
 pub use tensor_store::{
     ConstantWriteOptions, DEFAULT_MAX_TENSOR_STORE_BYTES, GgmlBlockStorage,
-    INLINE_WEIGHT_PROMOTION_THRESHOLD, MAX_INLINE_DENSE_ELEMENTS, NamedF32Tensor, ParsedDenseF32,
-    TensorBacking, TensorEntry, TensorResolveError, TensorStore, TensorStoreBudgetError,
-    bf16_bits_to_f32, f8e4m3fn_bits_to_f32, f8e5m2_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
-    f32_to_f8e4m3fn_bits, f32_to_f8e5m2_bits, f32_to_f16_bits, format_dense_f32_literal,
-    format_dense_i8_literal, load_npy_f32_bytes, load_npy_f32_file, load_safetensors_f32_bytes,
-    load_safetensors_f32_file, parse_dense_f32_literal, parse_dense_f32_literal_lazy,
-    parse_splat_f32_literal,
+    INLINE_WEIGHT_PROMOTION_THRESHOLD, LoadedTypedTensor, MAX_INLINE_DENSE_ELEMENTS,
+    NamedF32Tensor, ParsedDenseF32, TensorBacking, TensorEntry, TensorResolveError, TensorStore,
+    TensorStoreBudgetError, bf16_bits_to_f32, f8e4m3fn_bits_to_f32, f8e5m2_bits_to_f32,
+    f16_bits_to_f32, f32_to_bf16_bits, f32_to_f8e4m3fn_bits, f32_to_f8e5m2_bits, f32_to_f16_bits,
+    format_dense_f32_literal, format_dense_i8_literal, load_npy_f32_bytes, load_npy_f32_file,
+    load_npy_typed_bytes, load_npy_typed_file, load_safetensors_f32_bytes,
+    load_safetensors_f32_file, load_safetensors_typed_bytes, load_safetensors_typed_file,
+    parse_dense_f32_literal, parse_dense_f32_literal_lazy, parse_splat_f32_literal,
 };
 pub use translator::{Payload, Translator, TranslatorChain};

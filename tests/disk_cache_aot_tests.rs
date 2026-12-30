@@ -3018,3 +3018,468 @@ module @aot_cmp {
         "unexpected artifact gate failure stderr: {fail_err}"
     );
 }
+
+#[cfg(feature = "cli")]
+fn build_npy_v1_bytes(descr: &str, shape: &[usize], payload: &[u8]) -> Vec<u8> {
+    let shape_str = match shape.len() {
+        0 => "()".to_string(),
+        1 => format!("({},)", shape[0]),
+        _ => format!(
+            "({})",
+            shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    };
+    let mut dict =
+        format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}");
+    while (10 + dict.len() + 1) % 16 != 0 {
+        dict.push(' ');
+    }
+    dict.push('\n');
+    let mut out = Vec::with_capacity(10 + dict.len() + payload.len());
+    out.extend_from_slice(b"\x93NUMPY");
+    out.push(1);
+    out.push(0);
+    out.extend_from_slice(&(dict.len() as u16).to_le_bytes());
+    out.extend_from_slice(dict.as_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_artifact_preserves_native_tensor_bytes_from_npy_and_safetensors() {
+    use castforge::ir::{DType, Dim, TensorBacking, TensorEntry, TensorStore, TensorType};
+
+    let dir = fresh_temp_dir("cli_artifact_native_bytes");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. i64 artifact with values > 2^24 via big-endian `.npy` (`--input-file`) and
+    // `.safetensors` (`@file`).
+    let i64_mlir = dir.join("add_i64.mlir");
+    let i64_so = dir.join("libadd_i64.so");
+    fs::write(
+        &i64_mlir,
+        r#"
+module {
+  func.func @add_i64(%a: tensor<2xi64>, %b: tensor<2xi64>) -> tensor<2xi64> {
+    %c = stablehlo.add %a, %b : tensor<2xi64>
+    func.return %c : tensor<2xi64>
+  }
+}
+"#,
+    )
+    .expect("write i64 mlir");
+    let cg_i64 = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&i64_so)
+        .arg(&i64_mlir)
+        .output()
+        .expect("codegen i64");
+    assert!(
+        cg_i64.status.success(),
+        "codegen i64 failed: {}",
+        String::from_utf8_lossy(&cg_i64.stderr)
+    );
+
+    let a_i64 = [9_007_199_254_740_993_i64, -1_000_000_000_000_003_i64];
+    let b_i64 = [10_i64, 5_i64];
+    let a_i64_be: Vec<u8> = a_i64.into_iter().flat_map(i64::to_be_bytes).collect();
+    let b_i64_le: Vec<u8> = b_i64.into_iter().flat_map(i64::to_le_bytes).collect();
+    let a_i64_npy = dir.join("a_i64_be.npy");
+    let b_i64_npy = dir.join("b_i64_le.npy");
+    fs::write(&a_i64_npy, build_npy_v1_bytes(">i8", &[2], &a_i64_be)).expect("write a_i64 npy");
+    fs::write(&b_i64_npy, build_npy_v1_bytes("<i8", &[2], &b_i64_le)).expect("write b_i64 npy");
+
+    let run_i64_npy = Command::new(bin)
+        .args(["run", "--json", "--artifact"])
+        .arg(&i64_so)
+        .arg("--input-file")
+        .arg(&a_i64_npy)
+        .arg("--input-file")
+        .arg(&b_i64_npy)
+        .output()
+        .expect("run i64 npy");
+    assert!(
+        run_i64_npy.status.success(),
+        "run i64 npy failed: {}",
+        String::from_utf8_lossy(&run_i64_npy.stderr)
+    );
+    let i64_json: serde_json::Value =
+        serde_json::from_slice(&run_i64_npy.stdout).expect("parse i64 json");
+    assert_eq!(
+        i64_json["outputs"],
+        serde_json::json!([[9_007_199_254_741_003_i64, -999_999_999_999_998_i64]])
+    );
+
+    // Same i64 inputs packed in a single `.safetensors` file passed via `@file` in `--inputs`.
+    let mut i64_store = TensorStore::new();
+    i64_store.insert(TensorEntry {
+        name: "a".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::I64),
+        backing: TensorBacking::InMemory(a_i64.into_iter().flat_map(i64::to_le_bytes).collect()),
+    });
+    i64_store.insert(TensorEntry {
+        name: "b".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::I64),
+        backing: TensorBacking::InMemory(b_i64_le),
+    });
+    let i64_st = dir.join("i64_inputs.safetensors");
+    i64_store
+        .save_safetensors_file(&i64_st)
+        .expect("save i64 safetensors");
+    let at_spec = format!("@{}", i64_st.display());
+    let run_i64_st = Command::new(bin)
+        .args(["run", "--json", "--inputs", &at_spec, "--artifact"])
+        .arg(&i64_so)
+        .output()
+        .expect("run i64 safetensors");
+    assert!(
+        run_i64_st.status.success(),
+        "run i64 safetensors failed: {}",
+        String::from_utf8_lossy(&run_i64_st.stderr)
+    );
+    let i64_st_json: serde_json::Value =
+        serde_json::from_slice(&run_i64_st.stdout).expect("parse i64 st json");
+    assert_eq!(
+        i64_st_json["outputs"],
+        serde_json::json!([[9_007_199_254_741_003_i64, -999_999_999_999_998_i64]])
+    );
+
+    // `bench --artifact` with typed `.safetensors` input succeeds without precision loss.
+    let bench_i64 = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
+        .arg(&i64_so)
+        .arg("--input-file")
+        .arg(&i64_st)
+        .output()
+        .expect("bench i64 safetensors");
+    assert!(
+        bench_i64.status.success(),
+        "bench i64 safetensors failed: {}",
+        String::from_utf8_lossy(&bench_i64.stderr)
+    );
+
+    // Dtype mismatch error reports file path, tensor index, file dtype, and expected dtype.
+    let bad_f32_npy = dir.join("wrong_f32.npy");
+    let f32_payload: Vec<u8> = [1.0_f32, 2.0_f32]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    fs::write(&bad_f32_npy, build_npy_v1_bytes("<f4", &[2], &f32_payload)).expect("write bad npy");
+    let mismatch = Command::new(bin)
+        .args(["run", "--artifact"])
+        .arg(&i64_so)
+        .arg("--input-file")
+        .arg(&bad_f32_npy)
+        .arg("--input-file")
+        .arg(&b_i64_npy)
+        .output()
+        .expect("run dtype mismatch");
+    assert!(!mismatch.status.success());
+    let mismatch_err = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        mismatch_err.contains("wrong_f32.npy")
+            && mismatch_err.contains("#0")
+            && mismatch_err.contains("f32")
+            && mismatch_err.contains("i64"),
+        "unexpected dtype mismatch stderr: {mismatch_err}"
+    );
+
+    // 2. f64 artifact preserving precision above 2^24 via `.npy`
+    let f64_mlir = dir.join("add_f64_hi.mlir");
+    let f64_so = dir.join("libadd_f64_hi.so");
+    fs::write(
+        &f64_mlir,
+        r#"
+module {
+  func.func @add_f64_hi(%a: tensor<2xf64>, %b: tensor<2xf64>) -> tensor<2xf64> {
+    %c = stablehlo.add %a, %b : tensor<2xf64>
+    func.return %c : tensor<2xf64>
+  }
+}
+"#,
+    )
+    .expect("write f64 mlir");
+    let cg_f64 = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&f64_so)
+        .arg(&f64_mlir)
+        .output()
+        .expect("codegen f64");
+    assert!(cg_f64.status.success());
+
+    let a_f64_npy = dir.join("a_f64.npy");
+    let b_f64_npy = dir.join("b_f64.npy");
+    let a_f64_bytes: Vec<u8> = [16_777_217.125_f64, 9_007_199_254_740_990.0_f64]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let b_f64_bytes: Vec<u8> = [0.25_f64, 2.0_f64]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    fs::write(&a_f64_npy, build_npy_v1_bytes("<f8", &[2], &a_f64_bytes)).expect("write a_f64");
+    fs::write(&b_f64_npy, build_npy_v1_bytes("<f8", &[2], &b_f64_bytes)).expect("write b_f64");
+    let run_f64 = Command::new(bin)
+        .args(["run", "--json", "--artifact"])
+        .arg(&f64_so)
+        .arg("--input-file")
+        .arg(&a_f64_npy)
+        .arg("--input-file")
+        .arg(&b_f64_npy)
+        .output()
+        .expect("run f64 npy");
+    assert!(
+        run_f64.status.success(),
+        "run f64 npy failed: {}",
+        String::from_utf8_lossy(&run_f64.stderr)
+    );
+    let f64_json: serde_json::Value =
+        serde_json::from_slice(&run_f64.stdout).expect("parse f64 json");
+    assert_eq!(
+        f64_json["outputs"],
+        serde_json::json!([[16_777_217.375_f64, 9_007_199_254_740_992.0_f64]])
+    );
+
+    // 3. u64, i32, u32 precision above 2^24 via `.safetensors`
+    let int_mlir = dir.join("add_u64_i32_u32.mlir");
+    let int_so = dir.join("libadd_u64_i32_u32.so");
+    fs::write(
+        &int_mlir,
+        r#"
+module {
+  func.func @add_u64_i32_u32(
+      %a: tensor<2xui64>, %b: tensor<2xui64>,
+      %c: tensor<2xi32>, %d: tensor<2xi32>,
+      %e: tensor<2xui32>, %f: tensor<2xui32>) -> (tensor<2xui64>, tensor<2xi32>, tensor<2xui32>) {
+    %r0 = stablehlo.add %a, %b : tensor<2xui64>
+    %r1 = stablehlo.add %c, %d : tensor<2xi32>
+    %r2 = stablehlo.add %e, %f : tensor<2xui32>
+    func.return %r0, %r1, %r2 : tensor<2xui64>, tensor<2xi32>, tensor<2xui32>
+  }
+}
+"#,
+    )
+    .expect("write mixed int mlir");
+    let cg_int = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&int_so)
+        .arg(&int_mlir)
+        .output()
+        .expect("codegen mixed int");
+    assert!(
+        cg_int.status.success(),
+        "codegen mixed int failed: {}",
+        String::from_utf8_lossy(&cg_int.stderr)
+    );
+    let mut int_store = TensorStore::new();
+    int_store.insert(TensorEntry {
+        name: "t0".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::U64),
+        backing: TensorBacking::InMemory(
+            [18_014_398_509_481_985_u64, 16_777_217_u64]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect(),
+        ),
+    });
+    int_store.insert(TensorEntry {
+        name: "t1".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::U64),
+        backing: TensorBacking::InMemory(
+            [4_u64, 2_u64]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect(),
+        ),
+    });
+    int_store.insert(TensorEntry {
+        name: "t2".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::I32),
+        backing: TensorBacking::InMemory(
+            [16_777_217_i32, -16_777_219_i32]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+        ),
+    });
+    int_store.insert(TensorEntry {
+        name: "t3".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::I32),
+        backing: TensorBacking::InMemory(
+            [3_i32, 1_i32]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+        ),
+    });
+    int_store.insert(TensorEntry {
+        name: "t4".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::U32),
+        backing: TensorBacking::InMemory(
+            [16_777_217_u32, 4_000_000_001_u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+        ),
+    });
+    int_store.insert(TensorEntry {
+        name: "t5".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2)], DType::U32),
+        backing: TensorBacking::InMemory(
+            [5_u32, 2_u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect(),
+        ),
+    });
+    let int_st = dir.join("mixed_ints.safetensors");
+    int_store
+        .save_safetensors_file(&int_st)
+        .expect("save mixed ints safetensors");
+    let run_int = Command::new(bin)
+        .args(["run", "--json", "--artifact"])
+        .arg(&int_so)
+        .arg("--input-file")
+        .arg(&int_st)
+        .output()
+        .expect("run mixed ints");
+    assert!(
+        run_int.status.success(),
+        "run mixed ints failed: {}",
+        String::from_utf8_lossy(&run_int.stderr)
+    );
+    let int_json: serde_json::Value =
+        serde_json::from_slice(&run_int.stdout).expect("parse mixed ints json");
+    assert_eq!(
+        int_json["outputs"],
+        serde_json::json!([
+            [18_014_398_509_481_989_u64, 16_777_219_u64],
+            [16_777_220_i32, -16_777_218_i32],
+            [16_777_222_u32, 4_000_000_003_u32]
+        ])
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_inspect_precompiled_so_and_sidecar() {
+    let dir = fresh_temp_dir("cli_inspect_artifact");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    let mlir_path = dir.join("add_i64.mlir");
+    let so_path = dir.join("libadd_i64.so");
+    fs::write(
+        &mlir_path,
+        r#"
+module {
+  func.func @add_i64(%a: tensor<2xi64>, %b: tensor<2xi64>) -> tensor<2xi64> {
+    %c = stablehlo.add %a, %b : tensor<2xi64>
+    func.return %c : tensor<2xi64>
+  }
+}
+"#,
+    )
+    .expect("write mlir");
+    let cg = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("codegen lib");
+    assert!(
+        cg.status.success(),
+        "codegen lib failed: {}",
+        String::from_utf8_lossy(&cg.stderr)
+    );
+    let sidecar_path = sidecar_path_for_lib(&so_path);
+
+    // 1. `castforge inspect lib.so` (text mode)
+    let text_so = Command::new(bin)
+        .arg("inspect")
+        .arg(&so_path)
+        .output()
+        .expect("inspect .so text");
+    assert!(
+        text_so.status.success(),
+        "inspect .so text failed: {}",
+        String::from_utf8_lossy(&text_so.stderr)
+    );
+    let text_stdout = String::from_utf8_lossy(&text_so.stdout);
+    assert!(text_stdout.contains("ABI Version:"));
+    assert!(text_stdout.contains("Session ABI Version: 2"));
+    assert!(text_stdout.contains("Function: @add_i64"));
+    assert!(text_stdout.contains("SHA-256: VERIFIED"));
+    assert!(text_stdout.contains("i64"));
+
+    // 2. `castforge inspect --json lib.so`
+    let json_so = Command::new(bin)
+        .args(["inspect", "--json"])
+        .arg(&so_path)
+        .output()
+        .expect("inspect .so json");
+    assert!(json_so.status.success());
+    let parsed_so: serde_json::Value =
+        serde_json::from_slice(&json_so.stdout).expect("parse .so inspect json");
+    assert_eq!(parsed_so["abi_version"], CASTFORGE_ABI_VERSION);
+    assert_eq!(parsed_so["session_abi_version"], 2);
+    assert_eq!(parsed_so["function"], "add_i64");
+    assert_eq!(parsed_so["sha256_status"], "verified");
+    assert_eq!(parsed_so["runtime_compatible"], true);
+    assert_eq!(parsed_so["inputs"][0]["dtype"], "i64");
+    assert_eq!(parsed_so["outputs"][0]["dtype"], "i64");
+
+    // 3. `castforge inspect --json standalone.castforge.json` (no sibling `.so`)
+    let standalone_sidecar = dir.join("standalone.so.castforge.json");
+    fs::copy(&sidecar_path, &standalone_sidecar).expect("copy standalone sidecar");
+    let json_standalone = Command::new(bin)
+        .args(["inspect", "--json"])
+        .arg(&standalone_sidecar)
+        .output()
+        .expect("inspect standalone sidecar");
+    assert!(
+        json_standalone.status.success(),
+        "inspect standalone sidecar failed: {}",
+        String::from_utf8_lossy(&json_standalone.stderr)
+    );
+    let parsed_standalone: serde_json::Value =
+        serde_json::from_slice(&json_standalone.stdout).expect("parse standalone json");
+    assert_eq!(parsed_standalone["sha256_status"], "skipped");
+    assert_eq!(parsed_standalone["function"], "add_i64");
+
+    // 4. Tamper `.so` and inspect `.castforge.json` -> reports `mismatch`
+    fs::write(&so_path, b"corrupted-so-bytes").expect("tamper .so");
+    let json_tampered = Command::new(bin)
+        .args(["inspect", "--json"])
+        .arg(&sidecar_path)
+        .output()
+        .expect("inspect tampered sidecar");
+    assert!(json_tampered.status.success());
+    let parsed_tampered: serde_json::Value =
+        serde_json::from_slice(&json_tampered.stdout).expect("parse tampered json");
+    assert_eq!(parsed_tampered["sha256_status"], "mismatch");
+
+    // 5. Reject `--passes` and `--weights` on `.so` and `.castforge.json`
+    let bad_passes = Command::new(bin)
+        .args(["inspect", "--passes", "cse"])
+        .arg(&so_path)
+        .output()
+        .expect("inspect --passes .so");
+    assert!(!bad_passes.status.success());
+    assert!(String::from_utf8_lossy(&bad_passes.stderr).contains("--passes"));
+
+    let bad_weights = Command::new(bin)
+        .args(["inspect", "--weights"])
+        .arg(&sidecar_path)
+        .arg(&sidecar_path)
+        .output()
+        .expect("inspect --weights .castforge.json");
+    assert!(!bad_weights.status.success());
+    assert!(String::from_utf8_lossy(&bad_weights.stderr).contains("--weights"));
+}

@@ -3034,6 +3034,194 @@ fn parse_safetensors_header_map(
 /// Decoded numeric tensor `(name, shape, values)` loaded from a `.safetensors` container.
 pub type NamedF32Tensor = (String, Vec<usize>, Vec<f32>);
 
+/// Decoded tensor loaded from a `.npy` or `.safetensors` container with native little-endian
+/// element bytes preserved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedTypedTensor {
+    /// Tensor name (SafeTensors key, or empty string for unnamed `.npy` arrays).
+    pub name: String,
+    /// Static tensor dimensions.
+    pub shape: Vec<usize>,
+    /// Native element data type.
+    pub dtype: DType,
+    /// Contiguous little-endian element bytes.
+    pub bytes: Vec<u8>,
+}
+
+const MAX_SAFETENSORS_HEADER_LEN: usize = 100 * 1024 * 1024;
+
+fn read_bounded_tensor_file(
+    path: &std::path::Path,
+    max_file_bytes: u64,
+    format_label: &str,
+) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::{self, Read};
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{format_label} path `{}` is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    let file_len = meta.len();
+    if file_len > max_file_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "{format_label} file `{}` ({file_len} B) exceeds maximum allowed size \
+                 ({max_file_bytes} B)",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    file.take(max_file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_file_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "{format_label} file `{}` exceeds maximum allowed size ({max_file_bytes} B)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Decodes all tensors from raw `.safetensors` bytes into [`LoadedTypedTensor`] entries in header
+/// order, preserving exact native little-endian element bytes.
+pub fn load_safetensors_typed_bytes(
+    bytes: &[u8],
+) -> Result<Vec<LoadedTypedTensor>, std::io::Error> {
+    use std::io;
+    if bytes.len() < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Safetensors buffer shorter than 8-byte header length",
+        ));
+    }
+    let header_len_u64 = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let header_len = usize::try_from(header_len_u64).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Safetensors header length overflows usize",
+        )
+    })?;
+    if header_len > MAX_SAFETENSORS_HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Safetensors header length {header_len} exceeds 100 MiB limit"),
+        ));
+    }
+    let data_start = 8usize.checked_add(header_len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Safetensors header offset overflow",
+        )
+    })?;
+    if bytes.len() < data_start {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Safetensors buffer truncated inside JSON header",
+        ));
+    }
+
+    let header_slice = &bytes[8..data_start];
+    let body_slice = &bytes[data_start..];
+    let raw_map = parse_safetensors_header_map(header_slice)?;
+
+    let mut seen_ranges: Vec<(usize, usize, String)> = Vec::new();
+    let mut pending = Vec::new();
+    let mut total_payload_bytes: usize = 0;
+
+    for (name, val) in raw_map {
+        if name == "__metadata__" {
+            continue;
+        }
+        let hdr: SafeTensorEntryHeader = serde_json::from_value(val)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let [start, end] = hdr.data_offsets;
+        if end > body_slice.len() || start > end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("Invalid data_offsets [{start}, {end}] for tensor `{name}`"),
+            ));
+        }
+        let byte_len = end - start;
+        if start < end {
+            seen_ranges.push((start, end, name.clone()));
+        }
+        let _ = validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, byte_len)?;
+        let dtype = if hdr.dtype == "I8" && hdr.scale.is_some() {
+            let scale = hdr.scale.unwrap_or(1.0);
+            let zp = hdr.zero_point.unwrap_or(0);
+            DType::QuantUniform {
+                storage_type: Box::new(DType::I8),
+                expressed_type: Box::new(DType::F32),
+                scale: format!("{scale:.6}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string(),
+                zero_point: zp,
+            }
+        } else {
+            parse_safetensors_dtype(&hdr.dtype)?
+        };
+        total_payload_bytes = total_payload_bytes.checked_add(byte_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("SafeTensors payload byte count overflow on `{name}`"),
+            )
+        })?;
+        if total_payload_bytes > DEFAULT_MAX_TENSOR_STORE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "SafeTensors payload ({total_payload_bytes} B) exceeds maximum allowed size \
+                     ({DEFAULT_MAX_TENSOR_STORE_BYTES} B)"
+                ),
+            ));
+        }
+        pending.push((name, hdr.shape, dtype, start, end));
+    }
+    check_no_overlapping_ranges(&mut seen_ranges)?;
+
+    let mut out = Vec::with_capacity(pending.len());
+    for (name, shape, dtype, start, end) in pending {
+        let slice = &body_slice[start..end];
+        let raw_bytes = if dtype == DType::I1 {
+            slice.iter().map(|&b| u8::from(b != 0)).collect()
+        } else {
+            slice.to_vec()
+        };
+        out.push(LoadedTypedTensor {
+            name,
+            shape,
+            dtype,
+            bytes: raw_bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads a `.safetensors` file from disk and returns [`LoadedTypedTensor`] entries in header
+/// order, preserving exact native little-endian element bytes.
+pub fn load_safetensors_typed_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<Vec<LoadedTypedTensor>, std::io::Error> {
+    let max_file_bytes = (DEFAULT_MAX_TENSOR_STORE_BYTES as u64)
+        .saturating_add(MAX_SAFETENSORS_HEADER_LEN as u64 + 8);
+    let bytes = read_bounded_tensor_file(path.as_ref(), max_file_bytes, ".safetensors")?;
+    load_safetensors_typed_bytes(&bytes)
+}
+
 /// Decodes all tensors from raw `.safetensors` bytes into `(name, shape, values)` tuples in
 /// header order.
 pub fn load_safetensors_f32_bytes(bytes: &[u8]) -> Result<Vec<NamedF32Tensor>, std::io::Error> {
@@ -3108,6 +3296,23 @@ impl NpyScalarKind {
             Self::F64 | Self::I64 | Self::U64 => 8,
         }
     }
+
+    fn to_dtype(self) -> DType {
+        match self {
+            Self::F16 => DType::F16,
+            Self::F32 => DType::F32,
+            Self::F64 => DType::F64,
+            Self::I8 => DType::I8,
+            Self::U8 => DType::U8,
+            Self::Bool => DType::I1,
+            Self::I16 => DType::I16,
+            Self::U16 => DType::U16,
+            Self::I32 => DType::I32,
+            Self::U32 => DType::U32,
+            Self::I64 => DType::I64,
+            Self::U64 => DType::U64,
+        }
+    }
 }
 
 struct NpyHeader {
@@ -3117,25 +3322,37 @@ struct NpyHeader {
     shape: Vec<usize>,
 }
 
+/// Loads a NumPy `.npy` (v1.0 or v2.0) file from disk and preserves native little-endian element
+/// bytes in a [`LoadedTypedTensor`].
+pub fn load_npy_typed_file(
+    path: impl AsRef<std::path::Path>,
+) -> Result<LoadedTypedTensor, std::io::Error> {
+    let max_file_bytes =
+        (DEFAULT_MAX_TENSOR_STORE_BYTES as u64).saturating_add(MAX_NPY_HEADER_LEN as u64 + 16);
+    let bytes = read_bounded_tensor_file(path.as_ref(), max_file_bytes, ".npy")?;
+    load_npy_typed_bytes(&bytes)
+}
+
+/// Parses a NumPy `.npy` (v1.0 or v2.0) byte buffer and returns a [`LoadedTypedTensor`] with
+/// normalized little-endian element bytes (byte-swapping big-endian payloads).
+pub fn load_npy_typed_bytes(bytes: &[u8]) -> Result<LoadedTypedTensor, std::io::Error> {
+    let (header, payload) = parse_npy_bytes(bytes)?;
+    let le_bytes = normalize_npy_payload_le(payload, header.kind, header.endian);
+    Ok(LoadedTypedTensor {
+        name: String::new(),
+        shape: header.shape,
+        dtype: header.kind.to_dtype(),
+        bytes: le_bytes,
+    })
+}
+
 /// Loads a NumPy `.npy` (v1.0 or v2.0) file from disk and decodes numeric elements to `Vec<f32>`.
 pub fn load_npy_f32_file(
     path: impl AsRef<std::path::Path>,
 ) -> Result<(Vec<usize>, Vec<f32>), std::io::Error> {
-    use std::io;
-    let path_ref = path.as_ref();
     let max_file_bytes =
         (DEFAULT_MAX_TENSOR_STORE_BYTES as u64).saturating_add(MAX_NPY_HEADER_LEN as u64 + 16);
-    let file_len = std::fs::metadata(path_ref)?.len();
-    if file_len > max_file_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!(
-                ".npy file `{}` ({file_len} B) exceeds maximum allowed size ({max_file_bytes} B)",
-                path_ref.display()
-            ),
-        ));
-    }
-    let bytes = std::fs::read(path_ref)?;
+    let bytes = read_bounded_tensor_file(path.as_ref(), max_file_bytes, ".npy")?;
     load_npy_f32_bytes(&bytes)
 }
 
@@ -3144,6 +3361,12 @@ pub fn load_npy_f32_file(
 /// Rejects unsupported `.npy` versions, malformed headers, Fortran-order arrays, unsupported
 /// dtypes, oversized shapes, and payload length mismatches.
 pub fn load_npy_f32_bytes(bytes: &[u8]) -> Result<(Vec<usize>, Vec<f32>), std::io::Error> {
+    let (header, payload) = parse_npy_bytes(bytes)?;
+    let vals = decode_npy_payload(payload, header.kind, header.endian);
+    Ok((header.shape, vals))
+}
+
+fn parse_npy_bytes(bytes: &[u8]) -> Result<(NpyHeader, &[u8]), std::io::Error> {
     use std::io;
     if bytes.len() < 10 || &bytes[0..6] != NPY_MAGIC {
         return Err(io::Error::new(
@@ -3249,8 +3472,44 @@ pub fn load_npy_f32_bytes(bytes: &[u8]) -> Result<(Vec<usize>, Vec<f32>), std::i
             ),
         ));
     }
-    let vals = decode_npy_payload(payload, header.kind, header.endian);
-    Ok((header.shape, vals))
+    Ok((header, payload))
+}
+
+fn normalize_npy_payload_le(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> Vec<u8> {
+    if kind == NpyScalarKind::Bool {
+        return bytes.iter().map(|&b| u8::from(b != 0)).collect();
+    }
+    let is_be = match endian {
+        NpyEndian::Big => true,
+        NpyEndian::Little | NpyEndian::NotApplicable => false,
+        NpyEndian::Native => cfg!(target_endian = "big"),
+    };
+    let elem_bytes = kind.elem_bytes();
+    if !is_be || elem_bytes == 1 {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    match elem_bytes {
+        2 => {
+            for chunk in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&[chunk[1], chunk[0]]);
+            }
+        }
+        4 => {
+            for chunk in bytes.as_chunks::<4>().0 {
+                out.extend_from_slice(&[chunk[3], chunk[2], chunk[1], chunk[0]]);
+            }
+        }
+        8 => {
+            for chunk in bytes.as_chunks::<8>().0 {
+                out.extend_from_slice(&[
+                    chunk[7], chunk[6], chunk[5], chunk[4], chunk[3], chunk[2], chunk[1], chunk[0],
+                ]);
+            }
+        }
+        _ => out.extend_from_slice(bytes),
+    }
+    out
 }
 
 fn parse_npy_header_dict(raw: &str) -> Result<NpyHeader, std::io::Error> {
@@ -6136,5 +6395,173 @@ mod tests {
         assert_eq!(leftover.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn make_npy_v1(descr: &str, shape: &[usize], payload: &[u8]) -> Vec<u8> {
+        let shape_str = match shape.len() {
+            0 => "()".to_string(),
+            1 => format!("({},)", shape[0]),
+            _ => format!(
+                "({})",
+                shape
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        let mut dict =
+            format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}");
+        while (10 + dict.len() + 1) % 16 != 0 {
+            dict.push(' ');
+        }
+        dict.push('\n');
+        let mut out = Vec::with_capacity(10 + dict.len() + payload.len());
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&(dict.len() as u16).to_le_bytes());
+        out.extend_from_slice(dict.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn load_npy_typed_preserves_native_bits_and_swaps_big_endian() {
+        let i64_vals: [i64; 2] = [9_007_199_254_740_993_i64, -1_000_000_000_000_003_i64];
+        let mut i64_be = Vec::new();
+        let mut i64_le = Vec::new();
+        for v in i64_vals {
+            i64_be.extend_from_slice(&v.to_be_bytes());
+            i64_le.extend_from_slice(&v.to_le_bytes());
+        }
+        let npy_i64 = make_npy_v1(">i8", &[2], &i64_be);
+        let loaded_i64 = load_npy_typed_bytes(&npy_i64).expect("load >i8 npy");
+        assert_eq!(loaded_i64.dtype, DType::I64);
+        assert_eq!(loaded_i64.shape, vec![2]);
+        assert_eq!(loaded_i64.bytes, i64_le);
+
+        let u64_vals: [u64; 2] = [18_014_398_509_481_985_u64, 16_777_217_u64];
+        let mut u64_le = Vec::new();
+        for v in u64_vals {
+            u64_le.extend_from_slice(&v.to_le_bytes());
+        }
+        let npy_u64 = make_npy_v1("<u8", &[1, 2], &u64_le);
+        let loaded_u64 = load_npy_typed_bytes(&npy_u64).expect("load <u8 npy");
+        assert_eq!(loaded_u64.dtype, DType::U64);
+        assert_eq!(loaded_u64.shape, vec![1, 2]);
+        assert_eq!(loaded_u64.bytes, u64_le);
+
+        let f64_vals: [f64; 2] = [16_777_217.125_f64, -9_007_199_254_740_991.0_f64];
+        let mut f64_be = Vec::new();
+        let mut f64_le = Vec::new();
+        for v in f64_vals {
+            f64_be.extend_from_slice(&v.to_be_bytes());
+            f64_le.extend_from_slice(&v.to_le_bytes());
+        }
+        let npy_f64 = make_npy_v1(">f8", &[2], &f64_be);
+        let loaded_f64 = load_npy_typed_bytes(&npy_f64).expect("load >f8 npy");
+        assert_eq!(loaded_f64.dtype, DType::F64);
+        assert_eq!(loaded_f64.bytes, f64_le);
+
+        let i32_vals: [i32; 2] = [16_777_217_i32, -2_000_000_003_i32];
+        let mut i32_be = Vec::new();
+        let mut i32_le = Vec::new();
+        for v in i32_vals {
+            i32_be.extend_from_slice(&v.to_be_bytes());
+            i32_le.extend_from_slice(&v.to_le_bytes());
+        }
+        let npy_i32 = make_npy_v1(">i4", &[2], &i32_be);
+        let loaded_i32 = load_npy_typed_bytes(&npy_i32).expect("load >i4 npy");
+        assert_eq!(loaded_i32.dtype, DType::I32);
+        assert_eq!(loaded_i32.bytes, i32_le);
+
+        let u16_be = [0x12_u8, 0x34_u8, 0xab_u8, 0xcd_u8];
+        let npy_u16 = make_npy_v1(">u2", &[2], &u16_be);
+        let loaded_u16 = load_npy_typed_bytes(&npy_u16).expect("load >u2 npy");
+        assert_eq!(loaded_u16.dtype, DType::U16);
+        assert_eq!(loaded_u16.bytes, vec![0x34, 0x12, 0xcd, 0xab]);
+
+        let npy_bool = make_npy_v1("|b1", &[3], &[0, 7, 255]);
+        let loaded_bool = load_npy_typed_bytes(&npy_bool).expect("load |b1 npy");
+        assert_eq!(loaded_bool.dtype, DType::I1);
+        assert_eq!(loaded_bool.bytes, vec![0, 1, 1]);
+    }
+
+    #[test]
+    fn load_safetensors_typed_preserves_exact_bytes_across_dtypes() {
+        let mut store = TensorStore::new();
+        let i64_bytes: Vec<u8> = [9_007_199_254_740_993_i64, -16_777_219_i64]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let u64_bytes: Vec<u8> = [18_014_398_509_481_987_u64, 16_777_217_u64]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let f64_bytes: Vec<u8> = [16_777_217.25_f64, -0.0_f64]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        let u32_bytes: Vec<u8> = [16_777_217_u32, 4_000_000_001_u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let f16_bytes: Vec<u8> = [0x3c00_u16, 0xbc00_u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let bf16_bytes: Vec<u8> = [0x3f80_u16, 0xbf80_u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        store.insert(TensorEntry {
+            name: "a_i64".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::I64),
+            backing: TensorBacking::InMemory(i64_bytes.clone()),
+        });
+        store.insert(TensorEntry {
+            name: "b_u64".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::U64),
+            backing: TensorBacking::InMemory(u64_bytes.clone()),
+        });
+        store.insert(TensorEntry {
+            name: "c_f64".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::F64),
+            backing: TensorBacking::InMemory(f64_bytes.clone()),
+        });
+        store.insert(TensorEntry {
+            name: "d_u32".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::U32),
+            backing: TensorBacking::InMemory(u32_bytes.clone()),
+        });
+        store.insert(TensorEntry {
+            name: "e_f16".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::F16),
+            backing: TensorBacking::InMemory(f16_bytes.clone()),
+        });
+        store.insert(TensorEntry {
+            name: "f_bf16".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2)], DType::BF16),
+            backing: TensorBacking::InMemory(bf16_bytes.clone()),
+        });
+
+        let st_bytes = store.to_safetensors_bytes().expect("serialize safetensors");
+        let loaded = load_safetensors_typed_bytes(&st_bytes).expect("load typed safetensors");
+        assert_eq!(loaded.len(), 6);
+        assert_eq!(loaded[0].name, "a_i64");
+        assert_eq!(loaded[0].dtype, DType::I64);
+        assert_eq!(loaded[0].bytes, i64_bytes);
+        assert_eq!(loaded[1].dtype, DType::U64);
+        assert_eq!(loaded[1].bytes, u64_bytes);
+        assert_eq!(loaded[2].dtype, DType::F64);
+        assert_eq!(loaded[2].bytes, f64_bytes);
+        assert_eq!(loaded[3].dtype, DType::U32);
+        assert_eq!(loaded[3].bytes, u32_bytes);
+        assert_eq!(loaded[4].dtype, DType::F16);
+        assert_eq!(loaded[4].bytes, f16_bytes);
+        assert_eq!(loaded[5].dtype, DType::BF16);
+        assert_eq!(loaded[5].bytes, bf16_bytes);
     }
 }

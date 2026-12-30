@@ -2,9 +2,12 @@
 //! `castforge list-targets`).
 
 use crate::cli::load_mlir_module;
-use crate::codegen::HardwareRoofline;
 pub use crate::codegen::config::{
     ArchProfileSpec, TargetBackendInfo, TargetCatalog, TranslatorStageInfo, target_catalog,
+};
+use crate::codegen::{
+    ArtifactMetadata, ArtifactTensorSpec, HardwareRoofline, read_regular_file_bounded,
+    sha256_file_hex, sidecar_path_for_lib,
 };
 pub use crate::codegen::{
     FunctionSummary, ModuleInspectionReport, WeightTensorSummary, inspect_module,
@@ -19,7 +22,74 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+const MAX_ARTIFACT_SIDECAR_BYTES: u64 = 1024 * 1024;
+
+/// SHA-256 verification status for a precompiled `.so` artifact inspected via `castforge inspect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactSha256Status {
+    /// Companion `.so` bytes matched the sidecar `lib_sha256` digest.
+    Verified,
+    /// Companion `.so` bytes did not match the sidecar `lib_sha256` digest.
+    Mismatch,
+    /// Binary hash verification was skipped because no companion `.so` file was present.
+    Skipped,
+}
+
+impl ArtifactSha256Status {
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Verified => "VERIFIED",
+            Self::Mismatch => "MISMATCH",
+            Self::Skipped => "SKIPPED",
+        }
+    }
+}
+
+/// Structured inspection report for a precompiled `.so` artifact or `.castforge.json` sidecar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArtifactInspectionReport {
+    /// Companion `.so` artifact path when inspecting a `.so` or when a sibling `.so` exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
+    /// Resolved `.castforge.json` sidecar path.
+    pub sidecar_path: String,
+    /// CastForge C ABI version recorded in the sidecar.
+    pub abi_version: u32,
+    /// Compiled-kernel session entry-point ABI version recorded in the sidecar.
+    pub session_abi_version: u32,
+    /// Target host triple the artifact was compiled for.
+    pub host_triple: String,
+    /// Original MLIR function name (without leading `@`).
+    pub function: String,
+    /// Exported C symbol name inside the `.so`.
+    pub symbol: String,
+    /// Whether the artifact was compiled and linked with OpenMP.
+    pub openmp_enabled: bool,
+    /// Configured intra-op thread count (`None` = runtime default when OpenMP is enabled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intra_op_num_threads: Option<usize>,
+    /// Expected SHA-256 hex digest recorded in the sidecar.
+    pub lib_sha256: String,
+    /// Computed SHA-256 hex digest of the companion `.so` file when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_lib_sha256: Option<String>,
+    /// SHA-256 verification status (`verified`, `mismatch`, or `skipped`).
+    pub sha256_status: ArtifactSha256Status,
+    /// Human-readable explanation of the SHA-256 verification outcome.
+    pub sha256_detail: String,
+    /// Whether `ArtifactMetadata::validate_for_runtime()` succeeds on this host.
+    pub runtime_compatible: bool,
+    /// Validation diagnostic when `runtime_compatible` is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_validation_error: Option<String>,
+    /// Static typed input tensor specifications.
+    pub inputs: Vec<ArtifactTensorSpec>,
+    /// Static typed output tensor specifications.
+    pub outputs: Vec<ArtifactTensorSpec>,
+}
 
 /// Hardware architecture profile entry for `castforge list-targets`.
 #[derive(Debug, Clone, Serialize)]
@@ -36,7 +106,257 @@ pub struct ArchProfileInfo {
     pub unroll_factor: usize,
 }
 
-/// Inspects an input model (`.mlir`, `.gguf`, `.onnx.json`, `config.json`, or `.safetensors`).
+fn is_artifact_lib_path(path: &Path) -> bool {
+    path.to_string_lossy().to_ascii_lowercase().ends_with(".so")
+}
+
+fn is_artifact_sidecar_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .ends_with(".castforge.json")
+}
+
+fn companion_lib_path_for_sidecar(sidecar_path: &Path) -> Option<PathBuf> {
+    let file_name = sidecar_path.file_name()?.to_str()?;
+    let suffix_len = ".castforge.json".len();
+    if file_name.len() <= suffix_len {
+        return None;
+    }
+    let split_at = file_name.len() - suffix_len;
+    if !file_name.is_char_boundary(split_at)
+        || !file_name[split_at..].eq_ignore_ascii_case(".castforge.json")
+    {
+        return None;
+    }
+    Some(sidecar_path.with_file_name(&file_name[..split_at]))
+}
+
+/// Inspects a precompiled `.so` artifact or `.castforge.json` sidecar without calling `dlopen`.
+pub fn inspect_artifact_path(path: &Path) -> Result<ArtifactInspectionReport> {
+    let is_lib = is_artifact_lib_path(path);
+    let sidecar_path = if is_lib {
+        sidecar_path_for_lib(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let meta_bytes = read_regular_file_bounded(&sidecar_path, Some(MAX_ARTIFACT_SIDECAR_BYTES))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!(
+                    "Failed to read artifact metadata sidecar `{}`: {e}. Note: `castforge \
+                     codegen -t lib` omits sidecar generation when `--no-sidecar` is passed, or \
+                     for dynamic-shape, zero-output, or unsupported-dtype functions.",
+                    sidecar_path.display()
+                )
+            } else {
+                anyhow::anyhow!(
+                    "Failed to read artifact metadata sidecar `{}`: {e}",
+                    sidecar_path.display()
+                )
+            }
+        })?;
+    let meta_raw = std::str::from_utf8(&meta_bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "Invalid UTF-8 in artifact metadata sidecar `{}`: {e}",
+            sidecar_path.display()
+        )
+    })?;
+    let meta: ArtifactMetadata = serde_json::from_str(meta_raw).map_err(|e| {
+        anyhow::anyhow!(
+            "Invalid artifact metadata sidecar `{}`: {e}",
+            sidecar_path.display()
+        )
+    })?;
+
+    let (runtime_compatible, runtime_validation_error) = match meta.validate_for_runtime() {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err)),
+    };
+
+    let companion_lib = if is_lib {
+        Some(path.to_path_buf())
+    } else {
+        companion_lib_path_for_sidecar(path)
+    };
+
+    let (artifact_path, actual_lib_sha256, sha256_status, sha256_detail) = match companion_lib {
+        Some(lib_path) => match sha256_file_hex(&lib_path) {
+            Ok(actual) => {
+                let matched = actual.eq_ignore_ascii_case(&meta.lib_sha256);
+                let (status, detail) = if matched {
+                    (
+                        ArtifactSha256Status::Verified,
+                        format!("Matches companion library `{}`", lib_path.display()),
+                    )
+                } else {
+                    (
+                        ArtifactSha256Status::Mismatch,
+                        format!(
+                            "SHA-256 mismatch for `{}`: sidecar expects `{}`, actual is \
+                             `{actual}`",
+                            lib_path.display(),
+                            meta.lib_sha256
+                        ),
+                    )
+                };
+                (
+                    Some(lib_path.display().to_string()),
+                    Some(actual),
+                    status,
+                    detail,
+                )
+            }
+            Err(e) if !is_lib && e.kind() == std::io::ErrorKind::NotFound => (
+                None,
+                None,
+                ArtifactSha256Status::Skipped,
+                format!(
+                    "Skipped binary hash verification: companion library `{}` not found",
+                    lib_path.display()
+                ),
+            ),
+            Err(e) => {
+                anyhow::bail!(
+                    "Failed to read precompiled shared library `{}` for SHA-256 verification: \
+                     {e}",
+                    lib_path.display()
+                );
+            }
+        },
+        None => (
+            None,
+            None,
+            ArtifactSha256Status::Skipped,
+            "Skipped binary hash verification: no companion library path derived from sidecar"
+                .to_string(),
+        ),
+    };
+
+    Ok(ArtifactInspectionReport {
+        artifact_path,
+        sidecar_path: sidecar_path.display().to_string(),
+        abi_version: meta.abi_version,
+        session_abi_version: meta.session_abi_version,
+        host_triple: meta.host_triple,
+        function: meta.function,
+        symbol: meta.symbol,
+        openmp_enabled: meta.openmp_enabled,
+        intra_op_num_threads: meta.intra_op_num_threads,
+        lib_sha256: meta.lib_sha256,
+        actual_lib_sha256,
+        sha256_status,
+        sha256_detail,
+        runtime_compatible,
+        runtime_validation_error,
+        inputs: meta.inputs,
+        outputs: meta.outputs,
+    })
+}
+
+fn format_artifact_shape(shape: &[i64]) -> String {
+    if shape.is_empty() {
+        return "[]".to_string();
+    }
+    shape
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join("x")
+}
+
+fn emit_artifact_inspection_report(
+    report: &ArtifactInspectionReport,
+    json: bool,
+    output: Option<&PathBuf>,
+) -> Result<()> {
+    let text = if json {
+        format!("{}\n", serde_json::to_string_pretty(report)?)
+    } else {
+        let mut out = String::new();
+        let header_name = report
+            .artifact_path
+            .as_deref()
+            .unwrap_or(&report.sidecar_path);
+        let _ = writeln!(out, "=== CastForge Artifact Inspection: {header_name} ===");
+        let _ = writeln!(out, "Sidecar: {}", report.sidecar_path);
+        let _ = writeln!(
+            out,
+            "ABI Version: {} | Session ABI Version: {} | Host Triple: {}",
+            report.abi_version, report.session_abi_version, report.host_triple
+        );
+        let _ = writeln!(
+            out,
+            "Function: @{} | Symbol: {}",
+            report.function, report.symbol
+        );
+        let threads_str = match report.intra_op_num_threads {
+            Some(n) => n.to_string(),
+            None => "default".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "OpenMP: {} | Intra-Op Threads: {}",
+            if report.openmp_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            threads_str
+        );
+        let _ = writeln!(
+            out,
+            "SHA-256: {} ({})",
+            report.sha256_status.as_label(),
+            report.sha256_detail
+        );
+        let _ = writeln!(out, "Expected SHA-256: {}", report.lib_sha256);
+        if let Some(actual) = &report.actual_lib_sha256 {
+            let _ = writeln!(out, "Actual SHA-256:   {actual}");
+        }
+        if let Some(err) = &report.runtime_validation_error {
+            let _ = writeln!(out, "Runtime Compatibility: INCOMPATIBLE ({err})");
+        } else {
+            let _ = writeln!(out, "Runtime Compatibility: compatible");
+        }
+        let _ = writeln!(out, "\nInputs ({}):", report.inputs.len());
+        for t in &report.inputs {
+            let _ = writeln!(
+                out,
+                "  {:<24} {:<10} {:<20} {:>10} elems ({:>10} B)",
+                t.name,
+                t.dtype,
+                format_artifact_shape(&t.shape),
+                t.num_elements,
+                t.byte_len
+            );
+        }
+        let _ = writeln!(out, "\nOutputs ({}):", report.outputs.len());
+        for t in &report.outputs {
+            let _ = writeln!(
+                out,
+                "  {:<24} {:<10} {:<20} {:>10} elems ({:>10} B)",
+                t.name,
+                t.dtype,
+                format_artifact_shape(&t.shape),
+                t.num_elements,
+                t.byte_len
+            );
+        }
+        out
+    };
+
+    if let Some(out_path) = output {
+        fs::write(out_path, text)
+            .with_context(|| format!("Failed to write {}", out_path.display()))?;
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+/// Inspects an input model (`.mlir`, `.gguf`, `.onnx.json`, `config.json`, `.safetensors`,
+/// precompiled `.so` artifact, or `.castforge.json` sidecar).
 pub fn run_inspect(
     input: Option<&PathBuf>,
     weights: Option<&PathBuf>,
@@ -44,6 +364,33 @@ pub fn run_inspect(
     json: bool,
     output: Option<&PathBuf>,
 ) -> Result<()> {
+    if let Some(p) = input
+        && (is_artifact_lib_path(p) || is_artifact_sidecar_path(p))
+    {
+        if passes.is_some() && weights.is_some() {
+            anyhow::bail!(
+                "`--passes` and `--weights` cannot be used when inspecting a precompiled \
+                 artifact or `.castforge.json` sidecar directly ({}); pass an MLIR or model file \
+                 instead",
+                p.display()
+            );
+        } else if passes.is_some() {
+            anyhow::bail!(
+                "`--passes` cannot be used when inspecting a precompiled artifact or \
+                 `.castforge.json` sidecar directly ({}); pass an MLIR or model file instead",
+                p.display()
+            );
+        } else if weights.is_some() {
+            anyhow::bail!(
+                "`--weights` cannot be used when inspecting a precompiled artifact or \
+                 `.castforge.json` sidecar directly ({}); pass an MLIR or model file instead",
+                p.display()
+            );
+        }
+        let report = inspect_artifact_path(p)?;
+        return emit_artifact_inspection_report(&report, json, output);
+    }
+
     if let Some(p) = input
         && (p
             .to_string_lossy()
@@ -374,6 +721,7 @@ pub fn run_list_devices(filter: Option<&str>, json: bool, output: Option<&PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::sha256_hex;
     use crate::ir::{DType, Dim, TensorBacking, TensorEntry, TensorType};
 
     #[test]
@@ -411,6 +759,112 @@ mod tests {
         assert_eq!(parsed["total_weight_bytes"], 32);
         assert_eq!(parsed["tensor_store_entries"][0]["dtype"], "f32");
         assert_eq!(parsed["tensor_store_entries"][0]["bytes"], 32);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_artifact_metadata(lib_sha256: String) -> ArtifactMetadata {
+        ArtifactMetadata {
+            abi_version: crate::ffi::CASTFORGE_ABI_VERSION,
+            session_abi_version: crate::codegen::ARTIFACT_SESSION_ABI_VERSION,
+            host_triple: crate::codegen::current_host_triple(),
+            function: "add_i64".to_string(),
+            symbol: "add_i64".to_string(),
+            lib_sha256,
+            inputs: vec![ArtifactTensorSpec {
+                name: "%arg0".to_string(),
+                shape: vec![2],
+                dtype: "i64".to_string(),
+                dtype_code: crate::ffi::CastForgeDType::I64 as i32,
+                num_elements: 2,
+                byte_len: 16,
+            }],
+            outputs: vec![ArtifactTensorSpec {
+                name: "output_0".to_string(),
+                shape: vec![2],
+                dtype: "i64".to_string(),
+                dtype_code: crate::ffi::CastForgeDType::I64 as i32,
+                num_elements: 2,
+                byte_len: 16,
+            }],
+            openmp_enabled: false,
+            intra_op_num_threads: Some(1),
+        }
+    }
+
+    #[test]
+    fn run_inspect_artifact_and_sidecar_handles_verified_skipped_tampered_and_bad_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_cli_inspect_artifact_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let lib_path = dir.join("libadd_i64.so");
+        let sidecar_path = sidecar_path_for_lib(&lib_path);
+        let dummy_lib_bytes = b"not-executed-elf-placeholder";
+        let good_sha = sha256_hex(dummy_lib_bytes);
+        let meta = sample_artifact_metadata(good_sha.clone());
+        fs::write(
+            &sidecar_path,
+            serde_json::to_string_pretty(&meta).expect("serialize metadata"),
+        )
+        .expect("write sidecar");
+
+        // 1. Standalone sidecar without companion `.so` succeeds with `skipped` status.
+        let skipped = inspect_artifact_path(&sidecar_path).expect("inspect standalone sidecar");
+        assert_eq!(skipped.sha256_status, ArtifactSha256Status::Skipped);
+        assert!(skipped.artifact_path.is_none());
+        assert!(skipped.actual_lib_sha256.is_none());
+        assert!(skipped.runtime_compatible);
+        assert_eq!(skipped.abi_version, crate::ffi::CASTFORGE_ABI_VERSION);
+        assert_eq!(
+            skipped.session_abi_version,
+            crate::codegen::ARTIFACT_SESSION_ABI_VERSION
+        );
+
+        // 2. Write matching `.so` -> both `.so` and `.castforge.json` verify SHA-256 without
+        // calling `dlopen`.
+        fs::write(&lib_path, dummy_lib_bytes).expect("write dummy lib");
+        let verified_lib = inspect_artifact_path(&lib_path).expect("inspect .so");
+        assert_eq!(verified_lib.sha256_status, ArtifactSha256Status::Verified);
+        assert_eq!(
+            verified_lib.actual_lib_sha256.as_deref(),
+            Some(good_sha.as_str())
+        );
+
+        let json_out = dir.join("artifact_report.json");
+        run_inspect(Some(&lib_path), None, None, true, Some(&json_out))
+            .expect("run_inspect .so json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_out).expect("read json"))
+                .expect("parse json");
+        assert_eq!(parsed["sha256_status"], "verified");
+        assert_eq!(parsed["function"], "add_i64");
+        assert_eq!(parsed["inputs"][0]["dtype"], "i64");
+
+        // 3. Tamper `.so` -> reports `mismatch`.
+        fs::write(&lib_path, b"tampered-bytes").expect("tamper lib");
+        let tampered = inspect_artifact_path(&sidecar_path).expect("inspect tampered sidecar");
+        assert_eq!(tampered.sha256_status, ArtifactSha256Status::Mismatch);
+        assert_ne!(
+            tampered.actual_lib_sha256.as_deref(),
+            Some(good_sha.as_str())
+        );
+
+        // 4. Reject `--passes` and `--weights`.
+        let err_passes = run_inspect(Some(&lib_path), None, Some("cse"), false, None)
+            .expect_err("reject --passes on .so");
+        assert!(err_passes.to_string().contains("--passes"));
+        let err_weights = run_inspect(Some(&sidecar_path), Some(&lib_path), None, false, None)
+            .expect_err("reject --weights on .castforge.json");
+        assert!(err_weights.to_string().contains("--weights"));
+        let err_both = run_inspect(Some(&lib_path), Some(&lib_path), Some("cse"), false, None)
+            .expect_err("reject --passes and --weights on .so");
+        assert!(
+            err_both.to_string().contains("--passes") && err_both.to_string().contains("--weights")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

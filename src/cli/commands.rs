@@ -45,14 +45,15 @@ use crate::ir::viz::{
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
     GgmlType, GgufExportOptions, GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
-    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType,
-    collect_module_tensors, detect_export_format, detect_import_format, export_gguf_file,
-    export_gguf_file_with_report, export_onnx_binary_file_with_options, export_onnx_file,
-    format_shape_verify_errors, import_gguf_file, import_hf_model_dir_with_options,
-    import_onnx_file, import_safetensors_file, is_mlir_bytecode, load_npy_f32_file,
-    load_safetensors_f32_file, parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir,
-    print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
+    LoadedTypedTensor, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason,
+    OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport,
+    TensorType, collect_module_tensors, detect_export_format, detect_import_format,
+    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file,
+    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
+    load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file, load_safetensors_typed_file,
+    parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -4140,9 +4141,63 @@ fn format_session_outputs_text(outputs: &[crate::ffi::SessionTensorData]) -> Res
     Ok(format!("Outputs: [{}]\n", parts.join(", ")))
 }
 
+struct LoadedAotTensorFile {
+    path: PathBuf,
+    tensor: LoadedTypedTensor,
+}
+
+fn load_typed_input_tensor_file(path: &Path) -> Result<Vec<LoadedAotTensorFile>> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("npy") => {
+            let tensor = load_npy_typed_file(path)
+                .with_context(|| format!("Failed to load .npy input {}", path.display()))?;
+            Ok(vec![LoadedAotTensorFile {
+                path: path.to_path_buf(),
+                tensor,
+            }])
+        }
+        Some("safetensors") => {
+            let loaded = load_safetensors_typed_file(path)
+                .with_context(|| format!("Failed to load .safetensors input {}", path.display()))?;
+            if loaded.is_empty() {
+                anyhow::bail!(
+                    "SafeTensors input file {} contains no tensors",
+                    path.display()
+                );
+            }
+            Ok(loaded
+                .into_iter()
+                .map(|tensor| LoadedAotTensorFile {
+                    path: path.to_path_buf(),
+                    tensor,
+                })
+                .collect())
+        }
+        _ => anyhow::bail!(
+            "Unsupported input tensor file extension for {} (expected .npy or .safetensors)",
+            path.display()
+        ),
+    }
+}
+
+fn format_session_shape(shape: &[i64]) -> String {
+    if shape.is_empty() {
+        return "[]".to_string();
+    }
+    shape
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join("x")
+}
+
 enum AotInputSource<'a> {
     InlineTokens(Vec<&'a str>),
-    LoadedF32(LoadedInputTensor),
+    LoadedTyped(LoadedAotTensorFile),
 }
 
 fn resolve_aot_inputs(
@@ -4150,6 +4205,7 @@ fn resolve_aot_inputs(
     raw_inputs: Option<&str>,
     input_files: &[PathBuf],
 ) -> Result<Vec<Vec<u8>>> {
+    use crate::ffi::CastForgeDType;
     if raw_inputs.is_some() && !input_files.is_empty() {
         anyhow::bail!("Conflicting flags: specify either --inputs or --input-file, not both");
     }
@@ -4174,8 +4230,8 @@ fn resolve_aot_inputs(
                 if p.is_empty() {
                     anyhow::bail!("Empty file path after `@` in --inputs");
                 }
-                for tensor in load_input_tensor_file(Path::new(p))? {
-                    sources.push(AotInputSource::LoadedF32(tensor));
+                for tensor in load_typed_input_tensor_file(Path::new(p))? {
+                    sources.push(AotInputSource::LoadedTyped(tensor));
                 }
             } else {
                 let tokens: Vec<&str> = g
@@ -4188,8 +4244,8 @@ fn resolve_aot_inputs(
         }
     } else {
         for path in input_files {
-            for tensor in load_input_tensor_file(path)? {
-                sources.push(AotInputSource::LoadedF32(tensor));
+            for tensor in load_typed_input_tensor_file(path)? {
+                sources.push(AotInputSource::LoadedTyped(tensor));
             }
         }
     }
@@ -4202,7 +4258,7 @@ fn resolve_aot_inputs(
         );
     }
     let mut encoded = Vec::with_capacity(specs.len());
-    for (idx, (spec, source)) in specs.iter().zip(sources.iter()).enumerate() {
+    for (idx, (spec, source)) in specs.iter().zip(sources).enumerate() {
         match source {
             AotInputSource::InlineTokens(tokens) => {
                 if tokens.len() != spec.num_elements {
@@ -4214,23 +4270,77 @@ fn resolve_aot_inputs(
                         tokens.len()
                     );
                 }
-                encoded.push(parse_typed_cli_tokens(tokens, spec)?);
+                encoded.push(parse_typed_cli_tokens(&tokens, spec)?);
             }
-            AotInputSource::LoadedF32(tensor) => {
-                if tensor.values.len() != spec.num_elements {
+            AotInputSource::LoadedTyped(loaded) => {
+                let file_dtype = CastForgeDType::from_ir(&loaded.tensor.dtype);
+                let dtype_matches = file_dtype == spec.dtype
+                    || (spec.dtype == CastForgeDType::Index && file_dtype == CastForgeDType::I64);
+                if !dtype_matches {
                     anyhow::bail!(
-                        "Input tensor #{idx} (`{}`) length mismatch: expected {} element(s), \
-                         got {}",
+                        "Input tensor #{idx} (`{}`) dtype mismatch in `{}`: file has dtype `{}`, \
+                         artifact expects `{}`",
                         spec.name,
-                        spec.num_elements,
-                        tensor.values.len()
+                        loaded.path.display(),
+                        loaded.tensor.dtype,
+                        spec.dtype.as_str()
                     );
                 }
-                let bytes = spec
-                    .dtype
-                    .encode_f32_slice(&tensor.values)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                encoded.push(bytes);
+                let expected_shape = format_session_shape(&spec.shape);
+                let actual_shape = format_actual_shape(&loaded.tensor.shape);
+                if loaded.tensor.shape.len() != spec.shape.len() {
+                    anyhow::bail!(
+                        "Input tensor #{idx} (`{}`) shape mismatch in `{}`: expected \
+                         {expected_shape} (rank {}), got {actual_shape} (rank {})",
+                        spec.name,
+                        loaded.path.display(),
+                        spec.shape.len(),
+                        loaded.tensor.shape.len()
+                    );
+                }
+                for (&exp_dim, &act_dim) in spec.shape.iter().zip(loaded.tensor.shape.iter()) {
+                    if exp_dim < 0 || act_dim != exp_dim as usize {
+                        anyhow::bail!(
+                            "Input tensor #{idx} (`{}`) shape mismatch in `{}`: expected \
+                             {expected_shape}, got {actual_shape}",
+                            spec.name,
+                            loaded.path.display()
+                        );
+                    }
+                }
+                let file_elems = loaded
+                    .tensor
+                    .shape
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Input tensor #{idx} (`{}`) shape {actual_shape} in `{}` overflows \
+                             element count",
+                            spec.name,
+                            loaded.path.display()
+                        )
+                    })?;
+                if file_elems != spec.num_elements {
+                    anyhow::bail!(
+                        "Input tensor #{idx} (`{}`) length mismatch in `{}`: expected {} \
+                         element(s), got {file_elems}",
+                        spec.name,
+                        loaded.path.display(),
+                        spec.num_elements
+                    );
+                }
+                if loaded.tensor.bytes.len() != spec.byte_len {
+                    anyhow::bail!(
+                        "Input tensor #{idx} (`{}`) byte length mismatch in `{}`: expected {} \
+                         byte(s), got {}",
+                        spec.name,
+                        loaded.path.display(),
+                        spec.byte_len,
+                        loaded.tensor.bytes.len()
+                    );
+                }
+                encoded.push(loaded.tensor.bytes);
             }
         }
     }
