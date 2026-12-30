@@ -549,6 +549,7 @@ pub(super) fn emit_c_gated_mlp(
 
 /// Generates a C/C++ FFI header (`.h`) matching the C99 symbols emitted by `codegen-c`.
 pub fn emit_c_header(module: &Module) -> Result<String> {
+    crate::codegen::ensure_static_tensor_shapes(module, "C header")?;
     let loop_mod = lower_to_loop_ir(module, &TargetConfig::default());
     let guard = format!(
         "CASTFORGE_{}_H",

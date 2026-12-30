@@ -82,22 +82,66 @@ pub(super) fn checked_tensor_len(
     label: &str,
 ) -> Result<usize> {
     let len = if let Some(ty) = module.values[val_id].ty.as_tensor() {
-        if let Some(n) = ty.num_elements() {
-            usize::try_from(n).map_err(|_| anyhow!("{op_name}: {label} ({n}) is negative"))?
-        } else if ty
+        if ty
             .shape
             .iter()
-            .all(|d| matches!(d, crate::ir::Dim::Static(_)))
+            .any(|d| matches!(d, crate::ir::Dim::Dynamic | crate::ir::Dim::Symbolic(_)))
         {
-            bail!("{op_name}: {label} element count overflow");
-        } else {
-            tensor_len(module, val_id)
+            bail!(
+                "{op_name}: {label} has non-static shape `{ty}`; \
+                 run `specialize-shapes` first"
+            );
         }
+        let n = ty
+            .num_elements()
+            .ok_or_else(|| anyhow!("{op_name}: {label} element count overflow"))?;
+        usize::try_from(n).map_err(|_| anyhow!("{op_name}: {label} ({n}) is negative"))?
     } else {
-        tensor_len(module, val_id)
+        1
     };
     ensure_positive_i32_extent(op_name, label, len)?;
     Ok(len)
+}
+
+fn checked_tensor_shape_dims(
+    module: &Module,
+    val_id: ValueId,
+    op_name: &str,
+    label: &str,
+) -> Result<Vec<usize>> {
+    let Some(ty) = module.values[val_id].ty.as_tensor() else {
+        return Ok(vec![1]);
+    };
+    let mut dims = Vec::with_capacity(ty.shape.len());
+    for (ax, d) in ty.shape.iter().enumerate() {
+        match d {
+            crate::ir::Dim::Static(n) if *n > 0 => {
+                let u = usize::try_from(*n)
+                    .map_err(|_| anyhow!("{op_name}: {label} axis {ax} dim {n} out of range"))?;
+                ensure_positive_i32_extent(op_name, label, u)?;
+                dims.push(u);
+            }
+            crate::ir::Dim::Static(n) => {
+                bail!("{op_name}: {label} axis {ax} dim ({n}) must be > 0");
+            }
+            crate::ir::Dim::Dynamic | crate::ir::Dim::Symbolic(_) => {
+                bail!(
+                    "{op_name}: {label} has non-static shape `{ty}`; \
+                     run `specialize-shapes` first"
+                );
+            }
+        }
+    }
+    Ok(dims)
+}
+
+fn checked_dims_product(op_name: &str, label: &str, dims: &[usize]) -> Result<usize> {
+    let prod = dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| anyhow!("{op_name}: {label} product overflow"))?;
+    ensure_positive_i32_extent(op_name, label, prod)?;
+    Ok(prod)
 }
 
 fn ensure_i32_attr_range(op_name: &str, key: &str, val: i64, min: i64) -> Result<()> {
@@ -115,23 +159,44 @@ fn validate_dot_general_extents(
     m: usize,
     k: usize,
     n: usize,
+    lhs_len: usize,
+    rhs_len: usize,
     res_len: usize,
 ) -> Result<()> {
-    if let Some(bc) = batch_count {
-        ensure_i32_extent("stablehlo.dot_general", "batch_count", bc)?;
+    let bc = batch_count.unwrap_or(1);
+    if let Some(b) = batch_count {
+        ensure_positive_i32_extent("stablehlo.dot_general", "batch_count", b)?;
     }
-    ensure_i32_extent("stablehlo.dot_general", "m", m)?;
-    ensure_i32_extent("stablehlo.dot_general", "k", k)?;
-    ensure_i32_extent("stablehlo.dot_general", "n", n)?;
-    let mk = m
-        .checked_mul(k)
-        .ok_or_else(|| anyhow!("stablehlo.dot_general: m * k overflow"))?;
-    let kn = k
-        .checked_mul(n)
-        .ok_or_else(|| anyhow!("stablehlo.dot_general: k * n overflow"))?;
-    ensure_i32_extent("stablehlo.dot_general", "lhs extent", mk)?;
-    ensure_i32_extent("stablehlo.dot_general", "rhs extent", kn)?;
-    ensure_i32_extent("stablehlo.dot_general", "out extent", res_len)?;
+    ensure_positive_i32_extent("stablehlo.dot_general", "m", m)?;
+    ensure_positive_i32_extent("stablehlo.dot_general", "k", k)?;
+    ensure_positive_i32_extent("stablehlo.dot_general", "n", n)?;
+    let mk = checked_mul_i32("stablehlo.dot_general", "m * k", m, k)?;
+    let kn = checked_mul_i32("stablehlo.dot_general", "k * n", k, n)?;
+    let mn = checked_mul_i32("stablehlo.dot_general", "m * n", m, n)?;
+    let lhs_needed = checked_mul_i32("stablehlo.dot_general", "lhs extent", bc, mk)?;
+    let rhs_needed = checked_mul_i32("stablehlo.dot_general", "rhs extent", bc, kn)?;
+    let out_needed = checked_mul_i32("stablehlo.dot_general", "out extent", bc, mn)?;
+    ensure_positive_i32_extent("stablehlo.dot_general", "lhs buffer length", lhs_len)?;
+    ensure_positive_i32_extent("stablehlo.dot_general", "rhs buffer length", rhs_len)?;
+    ensure_positive_i32_extent("stablehlo.dot_general", "out buffer length", res_len)?;
+    if lhs_needed > lhs_len {
+        bail!(
+            "stablehlo.dot_general: lhs loop extent {lhs_needed} ({bc}x{m}x{k}) exceeds \
+             lhs buffer length {lhs_len}"
+        );
+    }
+    if rhs_needed > rhs_len {
+        bail!(
+            "stablehlo.dot_general: rhs loop extent {rhs_needed} ({bc}x{k}x{n}) exceeds \
+             rhs buffer length {rhs_len}"
+        );
+    }
+    if out_needed > res_len {
+        bail!(
+            "stablehlo.dot_general: output loop extent {out_needed} ({bc}x{m}x{n}) exceeds \
+             result buffer length {res_len}"
+        );
+    }
     Ok(())
 }
 
@@ -228,6 +293,7 @@ fn emit_c_simd_mkn_inner(
 /// Portable C99 Code Generator parameterized by `TargetConfig`.
 pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
     module.verify_strict()?;
+    crate::codegen::ensure_static_tensor_shapes(module, "C99")?;
     let mod_cfg = base_cfg.with_module_attributes(module);
     let config = &mod_cfg;
     if crate::codegen::module_has_native_non_f32_signature(module) {
@@ -1155,13 +1221,22 @@ fn emit_c_hlo_op(
                 .copied()
                 .filter(|&r| r >= 1)
                 .ok_or_else(|| anyhow!("stablehlo.gather: operand leading dim must be >= 1"))?;
-            let tbl_len = tensor_len(module, operand);
-            let idx_len = tensor_len(module, start_indices);
+            let tbl_len = checked_tensor_len(module, operand, "stablehlo.gather", "table extent")?;
+            let idx_len =
+                checked_tensor_len(module, start_indices, "stablehlo.gather", "indices extent")?;
             let row_width = tbl_dims[1..]
                 .iter()
                 .try_fold(1usize, |acc, &d| acc.checked_mul(d))
                 .filter(|&w| w >= 1)
                 .ok_or_else(|| anyhow!("stablehlo.gather: invalid row width"))?;
+            let tbl_needed =
+                checked_mul_i32("stablehlo.gather", "table extent", num_rows, row_width)?;
+            if tbl_needed > tbl_len {
+                bail!(
+                    "stablehlo.gather: table loop extent {tbl_needed} exceeds table length \
+                     {tbl_len}"
+                );
+            }
             if !res_len.is_multiple_of(row_width) {
                 bail!(
                     "stablehlo.gather: result length {res_len} not divisible by row_width \
@@ -1172,8 +1247,7 @@ fn emit_c_hlo_op(
             if num_idx > idx_len {
                 bail!("stablehlo.gather: requires {num_idx} indices, start_indices has {idx_len}");
             }
-            ensure_i32_extent("stablehlo.gather", "table extent", tbl_len)?;
-            ensure_i32_extent("stablehlo.gather", "result extent", res_len)?;
+            ensure_positive_i32_extent("stablehlo.gather", "result extent", res_len)?;
             writeln!(out, "    for (int k = 0; k < {num_idx}; ++k) {{")?;
             writeln!(out, "        int row = (int)roundf({idx}[k]);")?;
             writeln!(
@@ -1212,19 +1286,42 @@ fn emit_c_hlo_op(
                 .try_fold(1usize, |acc, &d| acc.checked_mul(d))
                 .filter(|&w| w >= 1)
                 .ok_or_else(|| anyhow!("stablehlo.scatter: invalid row width"))?;
-            let num_idx = tensor_len(module, scatter_indices);
-            let upd_len = tensor_len(module, updates);
-            let upd_needed = num_idx
-                .checked_mul(row_width)
-                .ok_or_else(|| anyhow!("stablehlo.scatter: updates extent overflow"))?;
+            let src_len =
+                checked_tensor_len(module, operand, "stablehlo.scatter", "operand extent")?;
+            let num_idx = checked_tensor_len(
+                module,
+                scatter_indices,
+                "stablehlo.scatter",
+                "indices extent",
+            )?;
+            let upd_len =
+                checked_tensor_len(module, updates, "stablehlo.scatter", "updates extent")?;
+            ensure_positive_i32_extent("stablehlo.scatter", "result extent", res_len)?;
+            if res_len > src_len {
+                bail!(
+                    "stablehlo.scatter: result length {res_len} exceeds operand length {src_len}"
+                );
+            }
+            let dst_needed = checked_mul_i32(
+                "stablehlo.scatter",
+                "destination extent",
+                num_rows,
+                row_width,
+            )?;
+            if dst_needed > res_len || dst_needed > src_len {
+                bail!(
+                    "stablehlo.scatter: destination extent {dst_needed} exceeds buffer lengths \
+                     (operand {src_len}, result {res_len})"
+                );
+            }
+            let upd_needed =
+                checked_mul_i32("stablehlo.scatter", "updates extent", num_idx, row_width)?;
             if upd_needed > upd_len {
                 bail!(
                     "stablehlo.scatter: updates extent {upd_needed} exceeds updates length \
                      {upd_len}"
                 );
             }
-            ensure_i32_extent("stablehlo.scatter", "result extent", res_len)?;
-            ensure_i32_extent("stablehlo.scatter", "updates extent", upd_needed)?;
             writeln!(
                 out,
                 "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {src}[i];"
@@ -1267,20 +1364,31 @@ fn emit_c_hlo_op(
             ..
         } => {
             let x = value_ident(module, operand, names, counter);
-            let in_dims = module.values[operand]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
-            let out_dims = module.values[result]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_else(|| vec![res_len]);
+            let in_len =
+                checked_tensor_len(module, operand, "stablehlo.transpose", "input extent")?;
+            ensure_positive_i32_extent("stablehlo.transpose", "result extent", res_len)?;
+            let in_dims =
+                checked_tensor_shape_dims(module, operand, "stablehlo.transpose", "input shape")?;
+            let out_dims =
+                checked_tensor_shape_dims(module, result, "stablehlo.transpose", "output shape")?;
+            let in_prod = checked_dims_product("stablehlo.transpose", "input shape", &in_dims)?;
+            let out_prod = checked_dims_product("stablehlo.transpose", "output shape", &out_dims)?;
+            if in_prod > in_len || out_prod > res_len || res_len > in_len {
+                bail!(
+                    "stablehlo.transpose: extent mismatch (in_prod={in_prod}, in_len={in_len}, \
+                     out_prod={out_prod}, res_len={res_len})"
+                );
+            }
             let rank = in_dims.len();
-            ensure_i32_extent("stablehlo.transpose", "result extent", res_len)?;
             if rank == 2 && permutation == vec![1, 0] {
                 let (r, c) = (in_dims[0], in_dims[1]);
+                let rc = checked_mul_i32("stablehlo.transpose", "2D transpose extent", r, c)?;
+                if rc > in_len || rc > res_len {
+                    bail!(
+                        "stablehlo.transpose: 2D extent {rc} exceeds buffer lengths \
+                         (in={in_len}, out={res_len})"
+                    );
+                }
                 writeln!(out, "    for (int r = 0; r < {r}; ++r) {{")?;
                 writeln!(
                     out,
@@ -1289,6 +1397,27 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else if rank >= 2 && permutation.len() == rank && out_dims.len() == rank {
+                let mut seen = vec![false; rank];
+                for (out_ax, &raw_in_ax) in permutation.iter().enumerate() {
+                    let in_ax = usize::try_from(raw_in_ax).map_err(|_| {
+                        anyhow!(
+                            "stablehlo.transpose: negative permutation axis {raw_in_ax} at \
+                             {out_ax}"
+                        )
+                    })?;
+                    if in_ax >= rank || seen[in_ax] {
+                        bail!("stablehlo.transpose: invalid or duplicate axis {in_ax}");
+                    }
+                    seen[in_ax] = true;
+                    if out_dims[out_ax] != in_dims[in_ax] {
+                        bail!(
+                            "stablehlo.transpose: axis {out_ax} dim {} != input axis {in_ax} \
+                             dim {}",
+                            out_dims[out_ax],
+                            in_dims[in_ax]
+                        );
+                    }
+                }
                 let idx_expr = transpose_nd_index_expr(&in_dims, &out_dims, &permutation);
                 writeln!(
                     out,
@@ -1307,6 +1436,85 @@ fn emit_c_hlo_op(
             result,
             ..
         } => {
+            let in_len = checked_tensor_len(
+                module,
+                operand,
+                "stablehlo.broadcast_in_dim",
+                "input extent",
+            )?;
+            ensure_positive_i32_extent("stablehlo.broadcast_in_dim", "output extent", res_len)?;
+            let in_dims = checked_tensor_shape_dims(
+                module,
+                operand,
+                "stablehlo.broadcast_in_dim",
+                "input shape",
+            )?;
+            let out_dims = checked_tensor_shape_dims(
+                module,
+                result,
+                "stablehlo.broadcast_in_dim",
+                "output shape",
+            )?;
+            let in_prod =
+                checked_dims_product("stablehlo.broadcast_in_dim", "input shape", &in_dims)?;
+            let out_prod =
+                checked_dims_product("stablehlo.broadcast_in_dim", "output shape", &out_dims)?;
+            if in_prod > in_len || out_prod > res_len {
+                bail!(
+                    "stablehlo.broadcast_in_dim: shape extent mismatch (in_prod={in_prod}, \
+                     in_len={in_len}, out_prod={out_prod}, res_len={res_len})"
+                );
+            }
+            if !broadcast_dimensions.is_empty() {
+                if broadcast_dimensions.len() != in_dims.len() || out_dims.len() < in_dims.len() {
+                    bail!(
+                        "stablehlo.broadcast_in_dim: broadcast_dimensions len {} incompatible \
+                         with input rank {} and output rank {}",
+                        broadcast_dimensions.len(),
+                        in_dims.len(),
+                        out_dims.len()
+                    );
+                }
+                let in_strides = compute_strides(&in_dims);
+                let mut seen = vec![false; out_dims.len()];
+                let mut max_src_idx = 0usize;
+                for (in_ax, &raw_out_ax) in broadcast_dimensions.iter().enumerate() {
+                    let out_ax = usize::try_from(raw_out_ax).map_err(|_| {
+                        anyhow!("stablehlo.broadcast_in_dim: negative broadcast dim {raw_out_ax}")
+                    })?;
+                    if out_ax >= out_dims.len() || seen[out_ax] {
+                        bail!(
+                            "stablehlo.broadcast_in_dim: invalid or duplicate broadcast dim \
+                             {out_ax}"
+                        );
+                    }
+                    seen[out_ax] = true;
+                    if in_dims[in_ax] != 1 && in_dims[in_ax] != out_dims[out_ax] {
+                        bail!(
+                            "stablehlo.broadcast_in_dim: input dim {} at axis {in_ax} cannot \
+                             broadcast to output dim {} at axis {out_ax}",
+                            in_dims[in_ax],
+                            out_dims[out_ax]
+                        );
+                    }
+                    if in_dims[in_ax] > 1 {
+                        let term = (out_dims[out_ax] - 1)
+                            .checked_mul(in_strides[in_ax])
+                            .ok_or_else(|| {
+                                anyhow!("stablehlo.broadcast_in_dim: source index overflow")
+                            })?;
+                        max_src_idx = max_src_idx.checked_add(term).ok_or_else(|| {
+                            anyhow!("stablehlo.broadcast_in_dim: source index overflow")
+                        })?;
+                    }
+                }
+                if max_src_idx >= in_len {
+                    bail!(
+                        "stablehlo.broadcast_in_dim: max source index {max_src_idx} >= input \
+                         length {in_len}"
+                    );
+                }
+            }
             let x = value_ident(module, operand, names, counter);
             let idx_expr = broadcast_in_dim_index_expr(
                 module,
@@ -1327,14 +1535,23 @@ fn emit_c_hlo_op(
             reducer_op,
             ..
         } => {
+            if inputs.is_empty() || init_values.is_empty() {
+                bail!("stablehlo.reduce: requires at least 1 input and 1 init_value");
+            }
             let inp = value_ident(module, inputs[0], names, counter);
             let init = value_ident(module, init_values[0], names, counter);
-            let in_dims = module.values[inputs[0]]
-                .ty
-                .as_tensor()
-                .map(tensor_shape_dims)
-                .unwrap_or_default();
-            let in_len = tensor_len(module, inputs[0]);
+            let in_len = checked_tensor_len(module, inputs[0], "stablehlo.reduce", "input extent")?;
+            let _ = checked_tensor_len(module, init_values[0], "stablehlo.reduce", "init extent")?;
+            ensure_positive_i32_extent("stablehlo.reduce", "output extent", res_len)?;
+            let in_dims =
+                checked_tensor_shape_dims(module, inputs[0], "stablehlo.reduce", "input shape")?;
+            let in_prod = checked_dims_product("stablehlo.reduce", "input shape", &in_dims)?;
+            if in_prod > in_len {
+                bail!(
+                    "stablehlo.reduce: input shape product {in_prod} exceeds input length \
+                     {in_len}"
+                );
+            }
             let inner = (in_len / res_len.max(1)).max(1);
             let red_op = reducer_op.as_deref().unwrap_or("add");
             let reduce_dim0 = in_dims.len() == 2 && dimensions.as_slice() == [0];
@@ -1346,6 +1563,14 @@ fn emit_c_hlo_op(
                     .all(|(i, &d)| d as usize == in_dims.len() - dimensions.len() + i);
             let (outer_k, elem) =
                 if dimensions.is_empty() || in_dims.len() < 2 || reduce_dim0 || is_trailing {
+                    let needed =
+                        checked_mul_i32("stablehlo.reduce", "reduction extent", res_len, inner)?;
+                    if needed > in_len {
+                        bail!(
+                            "stablehlo.reduce: loop extent {needed} ({res_len} * {inner}) \
+                             exceeds input length {in_len}"
+                        );
+                    }
                     let e = if reduce_dim0 {
                         format!("{inp}[k * {res_len} + o]")
                     } else {
@@ -1353,8 +1578,30 @@ fn emit_c_hlo_op(
                     };
                     (inner, e)
                 } else {
+                    let mut seen = vec![false; in_dims.len()];
+                    for &raw_ax in &dimensions {
+                        let ax = usize::try_from(raw_ax).map_err(|_| {
+                            anyhow!("stablehlo.reduce: negative reduction axis {raw_ax}")
+                        })?;
+                        if ax >= in_dims.len() || seen[ax] {
+                            bail!("stablehlo.reduce: invalid or duplicate reduction axis {ax}");
+                        }
+                        seen[ax] = true;
+                    }
                     let (red_total, idx_expr) =
                         reduce_non_trailing_index_expr(&in_dims, &dimensions);
+                    let needed = checked_mul_i32(
+                        "stablehlo.reduce",
+                        "non-trailing reduction extent",
+                        res_len,
+                        red_total,
+                    )?;
+                    if needed > in_len {
+                        bail!(
+                            "stablehlo.reduce: loop extent {needed} ({res_len} * {red_total}) \
+                             exceeds input length {in_len}"
+                        );
+                    }
                     (red_total, format!("{inp}[{idx_expr}]"))
                 };
             let step_stmt = if red_op.contains("maximum") || red_op.contains("max") {
@@ -1546,6 +1793,10 @@ fn emit_c_hlo_op(
                     dims.rhs_contracting_dimensions
                 );
             }
+            let lhs_len =
+                checked_tensor_len(module, lhs, "stablehlo.dot_general", "lhs buffer length")?;
+            let rhs_len =
+                checked_tensor_len(module, rhs, "stablehlo.dot_general", "rhs buffer length")?;
             match dot_general_plan(module, lhs, rhs, &dims) {
                 DotGeneralPlan::Batched {
                     batch_count,
@@ -1556,7 +1807,27 @@ fn emit_c_hlo_op(
                     b_idx,
                     c_bs,
                 } => {
-                    validate_dot_general_extents(Some(batch_count), m, k, n, res_len)?;
+                    validate_dot_general_extents(
+                        Some(batch_count),
+                        m,
+                        k,
+                        n,
+                        lhs_len,
+                        rhs_len,
+                        res_len,
+                    )?;
+                    let c_span = checked_mul_i32(
+                        "stablehlo.dot_general",
+                        "batched output span",
+                        batch_count,
+                        c_bs,
+                    )?;
+                    if c_span > res_len {
+                        bail!(
+                            "stablehlo.dot_general: batched output stride extent {c_span} exceeds \
+                             result buffer length {res_len}"
+                        );
+                    }
                     writeln!(
                         out,
                         "    for (int batch = 0; batch < {batch_count}; ++batch) {{"
@@ -1585,7 +1856,7 @@ fn emit_c_hlo_op(
                     b_idx,
                     ..
                 } => {
-                    validate_dot_general_extents(None, m, k, n, res_len)?;
+                    validate_dot_general_extents(None, m, k, n, lhs_len, rhs_len, res_len)?;
                     writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
                     writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
                     writeln!(out, "            float acc = 0.0f;")?;
@@ -1606,7 +1877,7 @@ fn emit_c_hlo_op(
                     packed,
                     b_idx,
                 } => {
-                    validate_dot_general_extents(None, m, k, n, res_len)?;
+                    validate_dot_general_extents(None, m, k, n, lhs_len, rhs_len, res_len)?;
                     if config.l2_tile_size > 0 {
                         let l2 = config.l2_tile_size;
                         let l1 = config.tile_m.max(1);
@@ -2381,12 +2652,35 @@ fn emit_c_hlo_op(
                 ] {
                     ensure_i32_attr_range("castforge.im2col", key, val as i64, min)?;
                 }
-                ensure_i32_extent(
-                    "castforge.im2col",
-                    "input extent",
-                    tensor_len(module, inputs[0]),
-                )?;
-                ensure_i32_extent("castforge.im2col", "output extent", res_len)?;
+                let in_len =
+                    checked_tensor_len(module, inputs[0], "castforge.im2col", "input extent")?;
+                ensure_positive_i32_extent("castforge.im2col", "output extent", res_len)?;
+                let in_nh = checked_mul_i32("castforge.im2col", "n * h", n, h)?;
+                let in_nhw = checked_mul_i32("castforge.im2col", "n * h * w", in_nh, w)?;
+                let in_needed = checked_mul_i32("castforge.im2col", "n * h * w * c", in_nhw, c)?;
+                if in_needed > in_len {
+                    bail!(
+                        "castforge.im2col: input loop extent {in_needed} ({n}x{h}x{w}x{c}) \
+                         exceeds input buffer length {in_len}"
+                    );
+                }
+                let k_hw = checked_mul_i32("castforge.im2col", "kh * kw", kh, kw)?;
+                let k_needed = checked_mul_i32("castforge.im2col", "kh * kw * c", k_hw, c)?;
+                if k_needed > k_dim {
+                    bail!(
+                        "castforge.im2col: kernel column extent {k_needed} exceeds k_dim {k_dim}"
+                    );
+                }
+                let out_noh = checked_mul_i32("castforge.im2col", "n * oh", n, oh)?;
+                let out_nohow = checked_mul_i32("castforge.im2col", "n * oh * ow", out_noh, ow)?;
+                let out_needed =
+                    checked_mul_i32("castforge.im2col", "n * oh * ow * k_dim", out_nohow, k_dim)?;
+                if out_needed > res_len {
+                    bail!(
+                        "castforge.im2col: output loop extent {out_needed} \
+                         ({n}x{oh}x{ow}x{k_dim}) exceeds result buffer length {res_len}"
+                    );
+                }
                 writeln!(out, "    for (int b = 0; b < {n}; ++b) {{")?;
                 writeln!(out, "        for (int y = 0; y < {oh}; ++y) {{")?;
                 writeln!(out, "            for (int ox = 0; ox < {ow}; ++ox) {{")?;
@@ -2693,12 +2987,8 @@ fn emit_c_hlo_op(
             for &st in &strides {
                 ensure_i32_attr_range("stablehlo.slice", "strides", st, 1)?;
             }
-            ensure_i32_extent(
-                "stablehlo.slice",
-                "input extent",
-                tensor_len(module, operand),
-            )?;
-            ensure_i32_extent("stablehlo.slice", "output extent", res_len)?;
+            let in_len = checked_tensor_len(module, operand, "stablehlo.slice", "input extent")?;
+            ensure_positive_i32_extent("stablehlo.slice", "output extent", res_len)?;
             match slice_plan(
                 module,
                 operand,
@@ -2716,6 +3006,35 @@ fn emit_c_hlo_op(
                     out_r,
                     out_c,
                 } => {
+                    let out_needed =
+                        checked_mul_i32("stablehlo.slice", "2D output extent", out_r, out_c)?;
+                    if out_needed > res_len {
+                        bail!(
+                            "stablehlo.slice: 2D output extent {out_needed} exceeds result \
+                             length {res_len}"
+                        );
+                    }
+                    if out_r > 0 && out_c > 0 {
+                        let max_r = (out_r - 1)
+                            .checked_mul(st0)
+                            .and_then(|v| v.checked_add(s0))
+                            .ok_or_else(|| anyhow!("stablehlo.slice: row index overflow"))?;
+                        let max_c = (out_c - 1)
+                            .checked_mul(st1)
+                            .and_then(|v| v.checked_add(s1))
+                            .ok_or_else(|| anyhow!("stablehlo.slice: col index overflow"))?;
+                        let max_in_idx = max_r
+                            .checked_mul(in_c)
+                            .and_then(|v| v.checked_add(max_c))
+                            .ok_or_else(|| anyhow!("stablehlo.slice: input index overflow"))?;
+                        ensure_i32_extent("stablehlo.slice", "max input index", max_in_idx)?;
+                        if max_in_idx >= in_len {
+                            bail!(
+                                "stablehlo.slice: max input index {max_in_idx} >= input length \
+                                 {in_len}"
+                            );
+                        }
+                    }
                     writeln!(out, "    for (int r = 0; r < {out_r}; ++r) {{")?;
                     writeln!(
                         out,
@@ -2726,6 +3045,16 @@ fn emit_c_hlo_op(
                     writeln!(out, "    }}")?;
                 }
                 SlicePlan::OneD { x_len, s0, st0 } => {
+                    if x_len > in_len {
+                        bail!("stablehlo.slice: x_len {x_len} exceeds input length {in_len}");
+                    }
+                    if res_len > 0 {
+                        let max_raw = (res_len - 1)
+                            .checked_mul(st0)
+                            .and_then(|v| v.checked_add(s0))
+                            .ok_or_else(|| anyhow!("stablehlo.slice: 1D index overflow"))?;
+                        ensure_i32_extent("stablehlo.slice", "max 1D slice index", max_raw)?;
+                    }
                     writeln!(
                         out,
                         "    for (int i = 0; i < {res_len}; ++i) \
@@ -2880,16 +3209,42 @@ fn emit_c_hlo_op(
         StableHloOp::Concatenate {
             inputs, dimension, ..
         } => {
-            ensure_i32_extent("stablehlo.concatenate", "result extent", res_len)?;
+            ensure_positive_i32_extent("stablehlo.concatenate", "result extent", res_len)?;
             let cat_plan = concatenate_plan(module, &inputs, op.results[0], res_len, dimension);
             let outer = cat_plan.outer;
             let out_cat_stride = cat_plan.out_cat_stride;
+            ensure_i32_extent("stablehlo.concatenate", "outer extent", outer)?;
+            ensure_i32_extent("stablehlo.concatenate", "out_cat_stride", out_cat_stride)?;
             for ConcatenateInput {
                 value: inp,
                 chunk,
                 cat_offset,
             } in cat_plan.inputs
             {
+                let in_len =
+                    checked_tensor_len(module, inp, "stablehlo.concatenate", "input extent")?;
+                let in_needed =
+                    checked_mul_i32("stablehlo.concatenate", "input read extent", outer, chunk)?;
+                if in_needed > in_len {
+                    bail!(
+                        "stablehlo.concatenate: input read extent {in_needed} exceeds input \
+                         length {in_len}"
+                    );
+                }
+                if outer > 0 && chunk > 0 {
+                    let max_out_idx = (outer - 1)
+                        .checked_mul(out_cat_stride)
+                        .and_then(|v| v.checked_add(cat_offset))
+                        .and_then(|v| v.checked_add(chunk - 1))
+                        .ok_or_else(|| anyhow!("stablehlo.concatenate: output index overflow"))?;
+                    ensure_i32_extent("stablehlo.concatenate", "max output index", max_out_idx)?;
+                    if max_out_idx >= res_len {
+                        bail!(
+                            "stablehlo.concatenate: max output index {max_out_idx} >= result \
+                             length {res_len}"
+                        );
+                    }
+                }
                 let a = value_ident(module, inp, names, counter);
                 writeln!(out, "    for (int o = 0; o < {outer}; ++o) {{")?;
                 writeln!(
@@ -2957,17 +3312,44 @@ fn emit_c_hlo_op(
                 ] {
                     ensure_i32_attr_range("stablehlo.convolution", key, val, min)?;
                 }
-                ensure_i32_extent(
+                let in_len =
+                    checked_tensor_len(module, lhs, "stablehlo.convolution", "input extent")?;
+                let w_len =
+                    checked_tensor_len(module, rhs, "stablehlo.convolution", "filter extent")?;
+                ensure_positive_i32_extent("stablehlo.convolution", "output extent", res_len)?;
+                let in_needed = checked_dims_product(
                     "stablehlo.convolution",
                     "input extent",
-                    tensor_len(module, lhs),
+                    &[b_sz, ih, iw, ic],
                 )?;
-                ensure_i32_extent(
+                if in_needed > in_len {
+                    bail!(
+                        "stablehlo.convolution: input extent {in_needed} exceeds input length \
+                         {in_len}"
+                    );
+                }
+                let w_needed = checked_dims_product(
                     "stablehlo.convolution",
                     "filter extent",
-                    tensor_len(module, rhs),
+                    &[kh, kw, w_ic, oc],
                 )?;
-                ensure_i32_extent("stablehlo.convolution", "output extent", res_len)?;
+                if w_needed > w_len {
+                    bail!(
+                        "stablehlo.convolution: filter extent {w_needed} exceeds filter length \
+                         {w_len}"
+                    );
+                }
+                let out_needed = checked_dims_product(
+                    "stablehlo.convolution",
+                    "output extent",
+                    &[b_sz, oh, ow, oc],
+                )?;
+                if out_needed > res_len {
+                    bail!(
+                        "stablehlo.convolution: output extent {out_needed} exceeds result length \
+                         {res_len}"
+                    );
+                }
                 let g = groups.min(ic.max(1)).min(oc.max(1)).max(1);
                 let ic_g = w_ic.max(1).min((ic / g).max(1));
                 let oc_g = (oc / g).max(1);
@@ -3038,8 +3420,15 @@ fn emit_c_hlo_op(
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else {
-                let a_len = tensor_len(module, lhs).max(1);
-                let b_len = tensor_len(module, rhs).max(1);
+                let a_len =
+                    checked_tensor_len(module, lhs, "stablehlo.convolution", "input extent")?;
+                let b_len =
+                    checked_tensor_len(module, rhs, "stablehlo.convolution", "filter extent")?;
+                ensure_positive_i32_extent("stablehlo.convolution", "output extent", res_len)?;
+                let sum_idx = res_len
+                    .checked_add(b_len)
+                    .ok_or_else(|| anyhow!("stablehlo.convolution: 1D index sum overflow"))?;
+                ensure_i32_extent("stablehlo.convolution", "1D index sum", sum_idx)?;
                 writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
                 writeln!(out, "        float acc = 0.0f;")?;
                 writeln!(
@@ -3058,6 +3447,26 @@ fn emit_c_hlo_op(
         }
         StableHloOp::Other { op_name } => match op_name.as_str() {
             "reverse" if !op.operands.is_empty() => {
+                let src_len = checked_tensor_len(
+                    module,
+                    op.operands[0],
+                    "stablehlo.reverse",
+                    "input extent",
+                )?;
+                ensure_positive_i32_extent("stablehlo.reverse", "output extent", res_len)?;
+                let in_dims = checked_tensor_shape_dims(
+                    module,
+                    op.operands[0],
+                    "stablehlo.reverse",
+                    "input shape",
+                )?;
+                let in_prod = checked_dims_product("stablehlo.reverse", "input shape", &in_dims)?;
+                if in_prod > src_len || res_len > src_len {
+                    bail!(
+                        "stablehlo.reverse: extent mismatch (in_prod={in_prod}, \
+                         src_len={src_len}, res_len={res_len})"
+                    );
+                }
                 let src = value_ident(module, op.operands[0], names, counter);
                 let idx_expr = reverse_index_expr(module, op, op.operands[0], true);
                 writeln!(
@@ -3168,5 +3577,83 @@ module @omp_threads_test {
 
         assert!(validate_thread_count(0).is_err());
         assert_eq!(validate_thread_count(1).expect("1 valid"), 1);
+    }
+
+    #[test]
+    fn test_validate_dot_general_extents_bounds_and_overflow() {
+        // Exact match passes for both 2D and batched.
+        assert!(validate_dot_general_extents(None, 4, 8, 16, 32, 128, 64).is_ok());
+        assert!(validate_dot_general_extents(Some(2), 4, 8, 16, 64, 256, 128).is_ok());
+
+        // Under-allocated output buffer (mirrors dynamic tensor<?x1024xf32> fallback of 1).
+        let out_err = validate_dot_general_extents(None, 1, 4, 1024, 4, 4096, 1)
+            .expect_err("must reject output extent exceeding res_len");
+        assert!(out_err.to_string().contains("result buffer length"));
+
+        // Under-allocated lhs buffer.
+        let lhs_err = validate_dot_general_extents(Some(2), 4, 8, 16, 32, 256, 128)
+            .expect_err("must reject lhs extent exceeding lhs_len");
+        assert!(lhs_err.to_string().contains("lhs buffer length"));
+
+        // Under-allocated rhs buffer.
+        let rhs_err = validate_dot_general_extents(Some(2), 4, 8, 16, 64, 128, 128)
+            .expect_err("must reject rhs extent exceeding rhs_len");
+        assert!(rhs_err.to_string().contains("rhs buffer length"));
+
+        // Overflowing extents rejected cleanly.
+        assert!(validate_dot_general_extents(Some(usize::MAX), 2, 2, 2, 8, 8, 8).is_err());
+    }
+
+    #[test]
+    fn test_c99_rejects_dynamic_and_symbolic_dimensions_and_im2col_oob() {
+        let dyn_dot = r#"
+module @dyn_dot {
+  func.func @main(%a: tensor<?x4xf32>, %b: tensor<4x1024xf32>) -> tensor<?x1024xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<?x4xf32>, tensor<4x1024xf32>) -> tensor<?x1024xf32>
+    func.return %c : tensor<?x1024xf32>
+  }
+}
+"#;
+        let dyn_mod = parse_mlir(dyn_dot).expect("parse dyn_dot");
+        let dyn_err = emit_c_module(&dyn_mod).expect_err("dynamic dims must be rejected");
+        assert!(
+            dyn_err.to_string().contains("static tensor shapes")
+                && dyn_err.to_string().contains("specialize-shapes"),
+            "unexpected error: {dyn_err}"
+        );
+
+        let sym_dot = r#"
+module @sym_dot {
+  func.func @main(%a: tensor<Bx4xf32>, %b: tensor<4x8xf32>) -> tensor<Bx8xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<Bx4xf32>, tensor<4x8xf32>) -> tensor<Bx8xf32>
+    func.return %c : tensor<Bx8xf32>
+  }
+}
+"#;
+        let sym_mod = parse_mlir(sym_dot).expect("parse sym_dot");
+        let sym_err = emit_c_module(&sym_mod).expect_err("symbolic dims must be rejected");
+        assert!(
+            sym_err.to_string().contains("static tensor shapes"),
+            "unexpected error: {sym_err}"
+        );
+
+        // castforge.im2col with output buffer smaller than n * oh * ow * k_dim is rejected.
+        let bad_im2col = r#"
+module @bad_im2col {
+  func.func @main(%x: tensor<1x4x4x2xf32>) -> tensor<1x2xf32> {
+    %y = stablehlo.composite %x
+      {name = "castforge.im2col", kh = 3, kw = 3, stride_h = 1, stride_w = 1, pad_h = 0, pad_w = 0}
+      : (tensor<1x4x4x2xf32>) -> tensor<1x2xf32>
+    func.return %y : tensor<1x2xf32>
+  }
+}
+"#;
+        let im2col_mod = parse_mlir(bad_im2col).expect("parse bad_im2col");
+        assert!(
+            emit_c_module(&im2col_mod).is_err(),
+            "under-allocated castforge.im2col must be rejected"
+        );
     }
 }

@@ -264,6 +264,7 @@ fn emit_rust_simd_mkn_inner(
 
 /// Standalone Rust Code Generator parameterized by `TargetConfig`.
 pub fn emit_rust_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
+    crate::codegen::ensure_static_tensor_shapes(module, "Rust")?;
     let mod_cfg = base_cfg.with_module_attributes(module);
     let config = &mod_cfg;
     if crate::codegen::module_has_native_non_f32_signature(module) {

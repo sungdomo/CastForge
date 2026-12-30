@@ -50,10 +50,10 @@ pub use config::{
 };
 pub(crate) use config::{
     MAX_INLINE_CONST_ELEMS, STACK_ARENA_MAX_ELEMS, compute_strides, conv2d_params,
-    create_secure_temp_dir, estimate_module_output_capacity, matmul_dims_ex,
-    module_has_native_non_f32_signature, run_command_with_timeout, sanitize_comment,
-    sanitize_ident, sanitize_label, scatter_update_kind, splat_f32_attr, tensor_len,
-    tensor_shape_dims, value_ident,
+    create_secure_temp_dir, ensure_static_tensor_shapes, estimate_module_output_capacity,
+    matmul_dims_ex, module_has_native_non_f32_signature, run_command_with_timeout,
+    sanitize_comment, sanitize_ident, sanitize_label, scatter_update_kind, splat_f32_attr,
+    tensor_len, tensor_shape_dims, value_ident,
 };
 pub use cost_model::{
     BottleneckKind, DEFAULT_DENSE_CONST_FAST_THRESHOLD, GemmLoopOrder, HardwareRoofline,

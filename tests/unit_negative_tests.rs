@@ -2914,3 +2914,102 @@ module @attn_nontrans_bad_k {
         "non-transposed fused_attention with k=[seq_kv, d_k] must fail verify_strict()"
     );
 }
+
+#[test]
+fn test_dynamic_dim_rejection_and_static_op_bounds_across_backends() {
+    use castforge::codegen::{
+        CodegenTarget, emit_c_header, emit_c_module, generate_code, try_lower_to_loop_ir,
+    };
+    use castforge::ir::VerifyError;
+    use castforge::passes::{Pass, SpecializeShapesPass};
+
+    // 1. Dynamic dot_general reproducer must be rejected by all static-buffer backends.
+    let dyn_dot = r#"
+module @oob_write {
+  func.func @main(%a: tensor<?x4xf32>, %b: tensor<4x1024xf32>) -> tensor<?x1024xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<?x4xf32>, tensor<4x1024xf32>) -> tensor<?x1024xf32>
+    func.return %c : tensor<?x1024xf32>
+  }
+}
+"#;
+    let dyn_mod = parse_mlir(dyn_dot).expect("parse oob_write");
+    for target in [
+        CodegenTarget::C,
+        CodegenTarget::Rust,
+        CodegenTarget::Wgsl,
+        CodegenTarget::Cuda,
+    ] {
+        let err = generate_code(&dyn_mod, target)
+            .expect_err("dynamic tensor must be rejected by static-buffer codegen");
+        assert!(
+            err.to_string().contains("static tensor shapes"),
+            "target {target:?} unexpected error: {err}"
+        );
+    }
+    assert!(emit_c_header(&dyn_mod).is_err());
+    assert!(try_lower_to_loop_ir(&dyn_mod, &Default::default()).is_err());
+
+    // Specializing dynamic dimensions via SpecializeShapesPass enables valid C99 codegen.
+    let mut specialized = dyn_mod;
+    let mut pass = SpecializeShapesPass {
+        default_dim: 2,
+        ..Default::default()
+    };
+    pass.run(&mut specialized).expect("specialize shapes");
+    let c_src = emit_c_module(&specialized).expect("specialized C99 codegen should succeed");
+    assert!(c_src.contains("for (int m = 0; m < 2; ++m)"));
+
+    // 2. Mismatched static broadcast_in_dim reproducer must fail verify_strict and C99 codegen.
+    let bad_bcast = r#"
+module @oob_read {
+  func.func @main(%x: tensor<2xf32>) -> tensor<1024xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [0] : (tensor<2xf32>) -> tensor<1024xf32>
+    func.return %y : tensor<1024xf32>
+  }
+}
+"#;
+    let bad_bcast_mod = parse_mlir(bad_bcast).expect("parse oob_read");
+    assert!(matches!(
+        bad_bcast_mod.verify_strict(),
+        Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+            if op_name == "stablehlo.broadcast_in_dim"
+    ));
+    assert!(emit_c_module(&bad_bcast_mod).is_err());
+
+    // 3. Mismatched static reduce and reverse must fail verify_strict and C99 codegen.
+    let bad_reduce = r#"
+module @bad_reduce {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<9xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<f32>
+    %y = stablehlo.reduce %x, %z {dimensions = [1], reducer = "stablehlo.add"}
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<9xf32>
+    func.return %y : tensor<9xf32>
+  }
+}
+"#;
+    let bad_red_mod = parse_mlir(bad_reduce).expect("parse bad_reduce");
+    assert!(matches!(
+        bad_red_mod.verify_strict(),
+        Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+            if op_name == "stablehlo.reduce"
+    ));
+    assert!(emit_c_module(&bad_red_mod).is_err());
+
+    let bad_reverse = r#"
+module @bad_reverse {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x8xf32> {
+    %y = "stablehlo.reverse"(%x) {dimensions = array<i64: 1>}
+      : (tensor<2x4xf32>) -> tensor<2x8xf32>
+    func.return %y : tensor<2x8xf32>
+  }
+}
+"#;
+    let bad_rev_mod = parse_mlir(bad_reverse).expect("parse bad_reverse");
+    assert!(matches!(
+        bad_rev_mod.verify_strict(),
+        Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+            if op_name == "stablehlo.reverse"
+    ));
+    assert!(emit_c_module(&bad_rev_mod).is_err());
+}

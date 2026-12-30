@@ -3724,6 +3724,240 @@ impl Module {
                     }
                 }
             }
+            "broadcast_in_dim" => {
+                let op_name = "stablehlo.broadcast_in_dim";
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
+                };
+                if op.operands.len() != 1 || op.results.len() != 1 {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
+                }
+                let (Some(in_ty), Some(out_ty)) = (
+                    self.values[src_id].ty.as_tensor(),
+                    self.values[res_id].ty.as_tensor(),
+                ) else {
+                    return Ok(());
+                };
+                let bcast_dims: &[i64] = match op.attributes.get("broadcast_dimensions") {
+                    Some(attr) => attr.as_int_slice().ok_or_else(|| {
+                        shape_err(
+                            op_name,
+                            "broadcast_dimensions attribute must be an integer array".into(),
+                        )
+                    })?,
+                    None => &[],
+                };
+                let in_rank = in_ty.rank();
+                let out_rank = out_ty.rank();
+                if bcast_dims.len() != in_rank {
+                    return Err(shape_err(
+                        op_name,
+                        format!(
+                            "broadcast_dimensions len {} != input rank {in_rank}",
+                            bcast_dims.len()
+                        ),
+                    ));
+                }
+                if in_rank > out_rank {
+                    return Err(shape_err(
+                        op_name,
+                        format!("input rank {in_rank} exceeds output rank {out_rank}"),
+                    ));
+                }
+                let mut seen = vec![false; out_rank];
+                for (in_ax, &raw_out_ax) in bcast_dims.iter().enumerate() {
+                    let out_ax = usize::try_from(raw_out_ax).map_err(|_| {
+                        shape_err(
+                            op_name,
+                            format!("broadcast_dimensions[{in_ax}]={raw_out_ax} negative"),
+                        )
+                    })?;
+                    if out_ax >= out_rank || seen[out_ax] {
+                        return Err(shape_err(
+                            op_name,
+                            format!("invalid or duplicate broadcast dimension {out_ax}"),
+                        ));
+                    }
+                    seen[out_ax] = true;
+                    if let (Dim::Static(in_d), Dim::Static(out_d)) =
+                        (&in_ty.shape[in_ax], &out_ty.shape[out_ax])
+                    {
+                        if *in_d < 0 || *out_d < 0 {
+                            return Err(shape_err(
+                                op_name,
+                                format!(
+                                    "negative static dim: in[{in_ax}]={in_d}, \
+                                     out[{out_ax}]={out_d}"
+                                ),
+                            ));
+                        }
+                        if *in_d != 1 && *in_d != *out_d {
+                            return Err(shape_err(
+                                op_name,
+                                format!(
+                                    "incompatible broadcast dim: in[{in_ax}]={in_d} cannot \
+                                     broadcast to out[{out_ax}]={out_d}"
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if let Some(in_dims) = static_dims(in_ty) {
+                    let _ = checked_prod(&in_dims).ok_or_else(|| {
+                        shape_err(op_name, "operand element count overflow".into())
+                    })?;
+                }
+                if let Some(out_dims) = static_dims(out_ty) {
+                    let _ = checked_prod(&out_dims).ok_or_else(|| {
+                        shape_err(op_name, "result element count overflow".into())
+                    })?;
+                }
+            }
+            "reduce" => {
+                let op_name = "stablehlo.reduce";
+                let n_res = op.results.len();
+                if n_res == 0 || (op.operands.len() != n_res * 2 && op.operands.len() != n_res) {
+                    return Err(shape_err(
+                        op_name,
+                        format!(
+                            "requires 2*N (or N) operands for N>=1 results, got {} operands and \
+                             {n_res} results",
+                            op.operands.len(),
+                        ),
+                    ));
+                }
+                let red_dims: &[i64] = match op.attributes.get("dimensions") {
+                    Some(attr) => attr.as_int_slice().ok_or_else(|| {
+                        shape_err(
+                            op_name,
+                            "dimensions attribute must be an integer array".into(),
+                        )
+                    })?,
+                    None => &[],
+                };
+                for (idx, &res_id) in op.results.iter().enumerate() {
+                    let in_id = op.operands[idx];
+                    let (Some(in_ty), Some(out_ty)) = (
+                        self.values[in_id].ty.as_tensor(),
+                        self.values[res_id].ty.as_tensor(),
+                    ) else {
+                        continue;
+                    };
+                    let in_rank = in_ty.rank();
+                    let mut reduced = vec![false; in_rank];
+                    for &raw_ax in red_dims {
+                        let ax = usize::try_from(raw_ax).map_err(|_| {
+                            shape_err(op_name, format!("reduction dimension {raw_ax} negative"))
+                        })?;
+                        if ax >= in_rank || reduced[ax] {
+                            return Err(shape_err(
+                                op_name,
+                                format!("invalid or duplicate reduction dimension {ax}"),
+                            ));
+                        }
+                        reduced[ax] = true;
+                    }
+                    let expected_rank = in_rank - red_dims.len();
+                    let scalar_1d_full_reduce =
+                        expected_rank == 0 && out_ty.shape.as_slice() == [Dim::Static(1)];
+                    if !scalar_1d_full_reduce {
+                        if out_ty.rank() != expected_rank {
+                            return Err(shape_err(
+                                op_name,
+                                format!(
+                                    "output rank {} != expected rank {expected_rank} after \
+                                     reducing {} dims from rank {in_rank}",
+                                    out_ty.rank(),
+                                    red_dims.len()
+                                ),
+                            ));
+                        }
+                        let mut out_ax = 0usize;
+                        for (in_ax, is_red) in reduced.iter().enumerate() {
+                            if *is_red {
+                                continue;
+                            }
+                            if let (Dim::Static(in_d), Dim::Static(out_d)) =
+                                (&in_ty.shape[in_ax], &out_ty.shape[out_ax])
+                                && in_d != out_d
+                            {
+                                return Err(shape_err(
+                                    op_name,
+                                    format!(
+                                        "output axis {out_ax} dim mismatch: expected {in_d} \
+                                         (from input axis {in_ax}), got {out_d}"
+                                    ),
+                                ));
+                            }
+                            out_ax += 1;
+                        }
+                    }
+                    if let Some(in_dims) = static_dims(in_ty) {
+                        let _ = checked_prod(&in_dims).ok_or_else(|| {
+                            shape_err(op_name, "operand element count overflow".into())
+                        })?;
+                    }
+                    if let Some(out_dims) = static_dims(out_ty) {
+                        let _ = checked_prod(&out_dims).ok_or_else(|| {
+                            shape_err(op_name, "result element count overflow".into())
+                        })?;
+                    }
+                }
+            }
+            "reverse" => {
+                let op_name = "stablehlo.reverse";
+                let (Some(&src_id), Some(&res_id)) = (op.operands.first(), op.results.first())
+                else {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
+                };
+                if op.operands.len() != 1 || op.results.len() != 1 {
+                    return Err(shape_err(op_name, "requires 1 operand and 1 result".into()));
+                }
+                let (Some(in_ty), Some(out_ty)) = (
+                    self.values[src_id].ty.as_tensor(),
+                    self.values[res_id].ty.as_tensor(),
+                ) else {
+                    return Ok(());
+                };
+                if in_ty.shape != out_ty.shape {
+                    return Err(shape_err(
+                        op_name,
+                        format!(
+                            "result shape {:?} must match operand shape {:?}",
+                            out_ty.shape, in_ty.shape
+                        ),
+                    ));
+                }
+                let rev_dims: &[i64] = match op.attributes.get("dimensions") {
+                    Some(attr) => attr.as_int_slice().ok_or_else(|| {
+                        shape_err(
+                            op_name,
+                            "dimensions attribute must be an integer array".into(),
+                        )
+                    })?,
+                    None => &[],
+                };
+                let rank = in_ty.rank();
+                let mut seen = vec![false; rank];
+                for &raw_ax in rev_dims {
+                    let ax = usize::try_from(raw_ax).map_err(|_| {
+                        shape_err(op_name, format!("reverse dimension {raw_ax} negative"))
+                    })?;
+                    if ax >= rank || seen[ax] {
+                        return Err(shape_err(
+                            op_name,
+                            format!("invalid or duplicate reverse dimension {ax}"),
+                        ));
+                    }
+                    seen[ax] = true;
+                }
+                if let Some(in_dims) = static_dims(in_ty) {
+                    let _ = checked_prod(&in_dims).ok_or_else(|| {
+                        shape_err(op_name, "operand element count overflow".into())
+                    })?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -6411,5 +6645,186 @@ module @rewriter_test {
         const F8_BYTES: usize = DType::F8E4M3FN.storage_byte_width();
         assert_eq!(F32_BYTES, 4);
         assert_eq!(F8_BYTES, 1);
+    }
+
+    #[test]
+    fn test_verify_strict_broadcast_in_dim_reduce_and_reverse() {
+        // Valid broadcast_in_dim (1 -> 1024 and 4 -> 4)
+        let ok_bcast = parse_mlir(
+            r#"
+module @ok_bcast {
+  func.func @main(%x: tensor<1x4xf32>) -> tensor<1024x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [0, 1]
+      : (tensor<1x4xf32>) -> tensor<1024x4xf32>
+    func.return %y : tensor<1024x4xf32>
+  }
+}
+"#,
+        )
+        .expect("parse ok_bcast");
+        assert!(ok_bcast.verify_strict().is_ok());
+
+        // Invalid broadcast_in_dim: static mismatch 2 -> 1024
+        let bad_bcast_dim = parse_mlir(
+            r#"
+module @bad_bcast_dim {
+  func.func @main(%x: tensor<2xf32>) -> tensor<1024xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [0] : (tensor<2xf32>) -> tensor<1024xf32>
+    func.return %y : tensor<1024xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bad_bcast_dim");
+        assert!(matches!(
+            bad_bcast_dim.verify_strict(),
+            Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+                if op_name == "stablehlo.broadcast_in_dim"
+        ));
+
+        // Invalid broadcast_in_dim: duplicate axis
+        let bad_bcast_dup = parse_mlir(
+            r#"
+module @bad_bcast_dup {
+  func.func @main(%x: tensor<1x1xf32>) -> tensor<4x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [0, 0] : (tensor<1x1xf32>) -> tensor<4x4xf32>
+    func.return %y : tensor<4x4xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bad_bcast_dup");
+        assert!(matches!(
+            bad_bcast_dup.verify_strict(),
+            Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+                if op_name == "stablehlo.broadcast_in_dim"
+        ));
+
+        // Invalid broadcast_in_dim: out-of-bounds axis
+        let bad_bcast_oob = parse_mlir(
+            r#"
+module @bad_bcast_oob {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4x4xf32> {
+    %y = stablehlo.broadcast_in_dim %x, dims = [2] : (tensor<4xf32>) -> tensor<4x4xf32>
+    func.return %y : tensor<4x4xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bad_bcast_oob");
+        assert!(matches!(
+            bad_bcast_oob.verify_strict(),
+            Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+                if op_name == "stablehlo.broadcast_in_dim"
+        ));
+
+        // Valid reduce
+        let ok_red = parse_mlir(
+            r#"
+module @ok_red {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<f32>
+    %y = stablehlo.reduce %x, %z {dimensions = [1], reducer = "stablehlo.add"}
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<2xf32>
+    func.return %y : tensor<2xf32>
+  }
+}
+"#,
+        )
+        .expect("parse ok_red");
+        assert!(ok_red.verify_strict().is_ok());
+
+        // Invalid reduce: mismatched output shape
+        let bad_red_shape = parse_mlir(
+            r#"
+module @bad_red_shape {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<8xf32> {
+    %z = stablehlo.constant dense<0.0> : tensor<f32>
+    %y = stablehlo.reduce %x, %z {dimensions = [1], reducer = "stablehlo.add"}
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<8xf32>
+    func.return %y : tensor<8xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bad_red_shape");
+        assert!(matches!(
+            bad_red_shape.verify_strict(),
+            Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+                if op_name == "stablehlo.reduce"
+        ));
+
+        // Invalid reduce: duplicate reduction axis
+        let bad_red_dup = parse_mlir(
+            r#"
+module @bad_red_dup {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<f32> {
+    %z = stablehlo.constant dense<0.0> : tensor<f32>
+    %y = stablehlo.reduce %x, %z {dimensions = [0, 0], reducer = "stablehlo.add"}
+      : (tensor<2x4xf32>, tensor<f32>) -> tensor<f32>
+    func.return %y : tensor<f32>
+  }
+}
+"#,
+        )
+        .expect("parse bad_red_dup");
+        assert!(matches!(
+            bad_red_dup.verify_strict(),
+            Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+                if op_name == "stablehlo.reduce"
+        ));
+
+        // Valid reverse
+        let ok_rev = parse_mlir(
+            r#"
+module @ok_rev {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = "stablehlo.reverse"(%x) {dimensions = array<i64: 1>}
+      : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#,
+        )
+        .expect("parse ok_rev");
+        assert!(ok_rev.verify_strict().is_ok());
+
+        // Invalid reverse: mismatched output shape
+        let bad_rev_shape = parse_mlir(
+            r#"
+module @bad_rev_shape {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<4x4xf32> {
+    %y = "stablehlo.reverse"(%x) {dimensions = array<i64: 0>}
+      : (tensor<2x4xf32>) -> tensor<4x4xf32>
+    func.return %y : tensor<4x4xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bad_rev_shape");
+        assert!(matches!(
+            bad_rev_shape.verify_strict(),
+            Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+                if op_name == "stablehlo.reverse"
+        ));
+
+        // Invalid reverse: out-of-bounds axis
+        let bad_rev_axis = parse_mlir(
+            r#"
+module @bad_rev_axis {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %y = "stablehlo.reverse"(%x) {dimensions = array<i64: 2>}
+      : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bad_rev_axis");
+        assert!(matches!(
+            bad_rev_axis.verify_strict(),
+            Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
+                if op_name == "stablehlo.reverse"
+        ));
     }
 }
