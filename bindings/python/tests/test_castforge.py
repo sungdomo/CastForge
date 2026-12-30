@@ -48,6 +48,7 @@ from castforge import (  # noqa: E402
     _pycapsule_new,
     _pycapsule_set_name,
     _PyCapsuleDestructor,
+    list_devices,
 )
 
 
@@ -1446,6 +1447,372 @@ module @py_gguf_quant {
         with self.assertRaises(CastForgeError) as bad_bytes_ctx:
             InferenceSession(b"\x00\xff\xfe\xfdnot a model", client=self.cf)
         self.assertIn("Unable to auto-detect model format", str(bad_bytes_ctx.exception))
+
+    def test_list_devices_json_decoding_errors_and_cleanup(self) -> None:
+        import castforge as cf_mod
+
+        self.assertIn("list_devices", cf_mod.__all__)
+
+        freed_ptrs: list[int] = []
+        keepalive: list[Any] = []
+        devices_payload = {
+            "devices": [
+                {
+                    "uri": "vulkan://0",
+                    "name": "Mock Vulkan GPU",
+                    "backend": "vulkan",
+                    "device_type": "discrete_gpu",
+                    "is_cpu": False,
+                },
+                {
+                    "uri": "cpu://0",
+                    "name": "llvmpipe (LLVM 19.1.1)",
+                    "backend": "vulkan",
+                    "device_type": "cpu",
+                    "is_cpu": True,
+                },
+            ]
+        }
+
+        def _alloc_c_str(text: str) -> int:
+            buf = ctypes.create_string_buffer(text.encode("utf-8"))
+            keepalive.append(buf)
+            return ctypes.addressof(buf)
+
+        class _MockDevicesLib:
+            def __init__(self, rc: int, out_json: str | None, err_msg: str | None) -> None:
+                self._rc = rc
+                self._out_json = out_json
+                self._err_msg = err_msg
+
+            def castforge_free_string(self, ptr: ctypes.c_void_p) -> None:
+                if ptr.value:
+                    freed_ptrs.append(int(ptr.value))
+
+            def castforge_list_devices(
+                self,
+                out_devices_ptr: Any,
+                out_err_ptr: Any,
+            ) -> int:
+                if self._out_json is not None:
+                    out_devices_ptr._obj.value = _alloc_c_str(self._out_json)
+                if self._err_msg is not None:
+                    out_err_ptr._obj.value = _alloc_c_str(self._err_msg)
+                return self._rc
+
+        # 1. Successful JSON decoding frees the native string buffer.
+        client = CastForge.__new__(CastForge)
+        mock_ok: Any = _MockDevicesLib(0, json.dumps(devices_payload), None)
+        client._lib = mock_ok
+        client._lib_path = "mock-libcastforge.so"
+        result = client.list_devices()
+        self.assertEqual(result, devices_payload["devices"])
+        self.assertEqual(len(freed_ptrs), 1)
+
+        # 2. Module-level helper delegates to CastForge(lib_path=...).list_devices().
+        with mock.patch("castforge.CastForge", return_value=client) as cf_cls:
+            top_result = list_devices(lib_path="/tmp/fake-libcastforge.so")
+        cf_cls.assert_called_once_with(lib_path="/tmp/fake-libcastforge.so")
+        self.assertEqual(top_result, devices_payload["devices"])
+        self.assertEqual(len(freed_ptrs), 2)
+
+        # 3. Native error (e.g. built without --features gpu-wgpu) propagates and frees out_err.
+        wgpu_err = (
+            "WGSL GPU execution requires the `gpu-wgpu` Cargo feature; "
+            "rebuild CastForge with `--features gpu-wgpu`"
+        )
+        mock_err: Any = _MockDevicesLib(1, None, wgpu_err)
+        client._lib = mock_err
+        with self.assertRaises(CastForgeError) as err_ctx:
+            client.list_devices()
+        self.assertIn("--features gpu-wgpu", str(err_ctx.exception))
+        self.assertEqual(len(freed_ptrs), 3)
+
+        # 4. Malformed payload raises CastForgeError and frees out_devices.
+        mock_bad: Any = _MockDevicesLib(0, json.dumps({"devices": "bad"}), None)
+        client._lib = mock_bad
+        with self.assertRaises(CastForgeError) as bad_ctx:
+            client.list_devices()
+        self.assertIn("devices", str(bad_ctx.exception))
+        self.assertEqual(len(freed_ptrs), 4)
+
+    def test_list_devices_missing_symbol_and_live_library(self) -> None:
+        class _FakeFn:
+            argtypes: list[Any]
+            restype: Any
+
+        class _OldLibWithoutListDevices:
+            def __init__(self) -> None:
+                for sym in (
+                    "castforge_abi_version",
+                    "castforge_version",
+                    "castforge_free_string",
+                    "castforge_optimize_mlir",
+                    "castforge_compile_mlir",
+                    "castforge_compile_mlir_with_config",
+                    "castforge_import_model",
+                    "castforge_export_model",
+                    "castforge_inspect_mlir",
+                    "castforge_run_mlir",
+                    "castforge_session_create",
+                    "castforge_session_destroy",
+                    "castforge_session_metadata",
+                    "castforge_session_run",
+                    "castforge_free_tensors",
+                ):
+                    setattr(self, sym, _FakeFn())
+
+        # Older libcastforge without castforge_list_devices still binds cleanly.
+        old_client = CastForge.__new__(CastForge)
+        old_client._lib = _OldLibWithoutListDevices()  # type: ignore[assignment]
+        old_client._lib_path = "old-libcastforge.so"
+        old_client._bind_symbols()
+        with self.assertRaises(CastForgeError) as missing_ctx:
+            old_client.list_devices()
+        self.assertIn("castforge_list_devices", str(missing_ctx.exception))
+
+        # Live library: either returns adapter dicts (gpu-wgpu enabled) or rebuild guidance.
+        try:
+            devices = self.cf.list_devices()
+        except CastForgeError as exc:
+            self.assertIn("gpu-wgpu", str(exc))
+        else:
+            self.assertIsInstance(devices, list)
+            for dev in devices:
+                self.assertIsInstance(dev, dict)
+                self.assertIn("uri", dev)
+                self.assertIn("name", dev)
+
+    def test_session_device_and_fallback_config_validation_and_forwarding(self) -> None:
+        # Omitted device and allow_cpu_fallback preserve existing default config keys.
+        default_cfg = InferenceSession._build_session_config(
+            execution_mode="interpreter",
+            config=None,
+            arch=None,
+            intra_op_num_threads=None,
+            cache_dir=None,
+        )
+        self.assertEqual(default_cfg, {"execution_mode": "interpreter"})
+        self.assertNotIn("device", default_cfg)
+        self.assertNotIn("allow_cpu_fallback", default_cfg)
+
+        # Valid device and allow_cpu_fallback are serialized into config_json dict.
+        wgpu_cfg = InferenceSession._build_session_config(
+            execution_mode="wgpu",
+            config=None,
+            arch=None,
+            intra_op_num_threads=None,
+            cache_dir=None,
+            device="vulkan://0",
+            allow_cpu_fallback=False,
+        )
+        self.assertEqual(
+            wgpu_cfg,
+            {
+                "device": "vulkan://0",
+                "allow_cpu_fallback": False,
+                "execution_mode": "wgpu",
+            },
+        )
+
+        # Invalid device and allow_cpu_fallback types fail fast with CastForgeError.
+        for bad_device in (123, True, ["vulkan://0"]):
+            with self.assertRaises(CastForgeError) as dev_ctx:
+                InferenceSession._build_session_config(
+                    execution_mode="wgpu",
+                    config=None,
+                    arch=None,
+                    intra_op_num_threads=None,
+                    cache_dir=None,
+                    device=bad_device,  # type: ignore[arg-type]
+                )
+            self.assertIn("device", str(dev_ctx.exception))
+
+        for bad_fallback in (0, 1, "false"):
+            with self.assertRaises(CastForgeError) as fb_ctx:
+                InferenceSession._build_session_config(
+                    execution_mode="wgpu",
+                    config=None,
+                    arch=None,
+                    intra_op_num_threads=None,
+                    cache_dir=None,
+                    allow_cpu_fallback=bad_fallback,  # type: ignore[arg-type]
+                )
+            self.assertIn("allow_cpu_fallback", str(fb_ctx.exception))
+
+        # Verify forwarding through create_session, __init__, from_file, and from_bytes.
+        captured_cfgs: list[dict[str, Any]] = []
+
+        def _capture_text(self_sess: InferenceSession, *args: Any, **kwargs: Any) -> None:
+            _ = (self_sess, args)
+            captured_cfgs.append(dict(kwargs["cfg_dict"]))
+
+        def _capture_file(self_sess: InferenceSession, *args: Any, **kwargs: Any) -> None:
+            _ = (self_sess, args)
+            captured_cfgs.append(dict(kwargs["cfg_dict"]))
+
+        def _capture_bytes(self_sess: InferenceSession, *args: Any, **kwargs: Any) -> None:
+            _ = (self_sess, args)
+            captured_cfgs.append(dict(kwargs["cfg_dict"]))
+
+        with (
+            mock.patch.object(InferenceSession, "_init_from_mlir_text", _capture_text),
+            mock.patch.object(InferenceSession, "_init_from_file", _capture_file),
+            mock.patch.object(InferenceSession, "_init_from_bytes", _capture_bytes),
+        ):
+            self.cf.create_session(
+                ADD_MLIR,
+                execution_mode="wgpu",
+                device="vulkan://0",
+                allow_cpu_fallback=False,
+            )
+            InferenceSession(
+                ADD_MLIR,
+                execution_mode="wgpu",
+                device="cpu://0",
+                allow_cpu_fallback=True,
+                client=self.cf,
+            )
+            InferenceSession.from_file(
+                Path("/tmp/model.onnx"),
+                execution_mode="wgpu",
+                device="vulkan://1",
+                allow_cpu_fallback=False,
+                client=self.cf,
+            )
+            InferenceSession.from_bytes(
+                ADD_MLIR.encode("utf-8"),
+                execution_mode="wgpu",
+                device="auto",
+                allow_cpu_fallback=True,
+                client=self.cf,
+            )
+
+        self.assertEqual(
+            captured_cfgs,
+            [
+                {
+                    "device": "vulkan://0",
+                    "allow_cpu_fallback": False,
+                    "execution_mode": "wgpu",
+                },
+                {
+                    "device": "cpu://0",
+                    "allow_cpu_fallback": True,
+                    "execution_mode": "wgpu",
+                },
+                {
+                    "device": "vulkan://1",
+                    "allow_cpu_fallback": False,
+                    "execution_mode": "wgpu",
+                },
+                {
+                    "device": "auto",
+                    "allow_cpu_fallback": True,
+                    "execution_mode": "wgpu",
+                },
+            ],
+        )
+
+    def test_session_metadata_properties_cpu_and_mocked_wgpu(self) -> None:
+        # 1. Live interpreter session: device_uri/adapter_name are None, openmp_enabled is False.
+        with InferenceSession(ADD_MLIR, execution_mode="interpreter", client=self.cf) as sess:
+            self.assertEqual(sess.execution_mode, "interpreter")
+            self.assertIsNone(sess.device_uri)
+            self.assertIsNone(sess.adapter_name)
+            self.assertFalse(sess.openmp_enabled)
+            self.assertEqual(sess.intra_op_num_threads, 1)
+            for attr in ("device_uri", "adapter_name", "openmp_enabled", "intra_op_num_threads"):
+                with self.assertRaises(AttributeError):
+                    setattr(sess, attr, "mutated")
+
+        # 2. Live compiled session with intra_op_num_threads exposes threading metadata.
+        with self.cf.create_session(
+            GEMM_MLIR,
+            execution_mode="compiled",
+            intra_op_num_threads=2,
+        ) as compiled_sess:
+            self.assertEqual(compiled_sess.execution_mode, "compiled")
+            self.assertIsNone(compiled_sess.device_uri)
+            self.assertIsNone(compiled_sess.adapter_name)
+            self.assertIsInstance(compiled_sess.openmp_enabled, bool)
+            self.assertEqual(compiled_sess.intra_op_num_threads, 2)
+
+        # 3. Mocked wgpu session end-to-end through C ABI config_json and session metadata.
+        captured_config_json: list[dict[str, Any]] = []
+        keepalive: list[Any] = []
+        wgpu_meta = {
+            "function": "add",
+            "execution_mode": "wgpu",
+            "openmp_enabled": False,
+            "intra_op_num_threads": 4,
+            "device_uri": "vulkan://0",
+            "adapter_name": "llvmpipe (LLVM 19.1.1)",
+            "inputs": [],
+            "outputs": [],
+        }
+
+        class _MockWgpuLib:
+            def castforge_free_string(self, ptr: ctypes.c_void_p) -> None:
+                _ = ptr
+
+            def castforge_session_destroy(self, handle: ctypes.c_void_p) -> None:
+                _ = handle
+
+            def castforge_session_create(
+                self,
+                src: bytes,
+                fn: bytes | None,
+                pipe: bytes | None,
+                weights: bytes | None,
+                cfg: bytes,
+                out_sess: Any,
+                out_err: Any,
+            ) -> int:
+                _ = (src, fn, pipe, weights, out_err)
+                captured_config_json.append(json.loads(cfg.decode("utf-8")))
+                out_sess._obj.value = 0x1234
+                return 0
+
+            def castforge_session_metadata(
+                self,
+                handle: ctypes.c_void_p,
+                out_meta: Any,
+                out_err: Any,
+            ) -> int:
+                _ = (handle, out_err)
+                buf = ctypes.create_string_buffer(json.dumps(wgpu_meta).encode("utf-8"))
+                keepalive.append(buf)
+                out_meta._obj.value = ctypes.addressof(buf)
+                return 0
+
+        mock_client = CastForge.__new__(CastForge)
+        mock_client._lib = _MockWgpuLib()  # type: ignore[assignment]
+        mock_client._lib_path = "mock-wgpu-libcastforge.so"
+
+        with mock_client.create_session(
+            ADD_MLIR,
+            execution_mode="wgpu",
+            device="vulkan://0",
+            allow_cpu_fallback=False,
+        ) as wgpu_sess:
+            self.assertEqual(wgpu_sess.function_name, "add")
+            self.assertEqual(wgpu_sess.execution_mode, "wgpu")
+            self.assertEqual(wgpu_sess.device_uri, "vulkan://0")
+            self.assertEqual(wgpu_sess.adapter_name, "llvmpipe (LLVM 19.1.1)")
+            self.assertFalse(wgpu_sess.openmp_enabled)
+            self.assertEqual(wgpu_sess.intra_op_num_threads, 4)
+
+        self.assertEqual(
+            captured_config_json,
+            [
+                {
+                    "device": "vulkan://0",
+                    "allow_cpu_fallback": False,
+                    "execution_mode": "wgpu",
+                }
+            ],
+        )
 
 
 def _current_test_host_triple() -> str:
