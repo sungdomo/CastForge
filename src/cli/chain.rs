@@ -8,7 +8,7 @@ use crate::codegen::{
 };
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
-    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgmlType, GgufExportOptions,
+    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgmlType, GgufExportOptions, GgufExportPreset,
     GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, MAX_BYTECODE_VERSION,
     MIN_BYTECODE_VERSION, MlirBytecodeParseTranslator, MlirBytecodeWriteTranslator,
     MlirParseTranslator, MlirPrintTranslator, OnnxBinaryExportTranslator,
@@ -303,7 +303,7 @@ pub fn build_translator_chain_with_input(
             }
             "export-gguf" => {
                 let mut p = OptionParser::new(&name, &opts);
-                let target_type = p.parse_opt(&["type"], GgmlType::parse_export_target)?;
+                let preset = p.parse_opt(&["type", "preset"], GgufExportPreset::parse)?;
                 let pure = p.bool_or(&["pure"], false)?;
                 let leave_output_tensor = p.bool_or(&["leave_output_tensor"], false)?;
                 let output_tensor_type =
@@ -311,7 +311,8 @@ pub fn build_translator_chain_with_input(
                 p.finish()?;
                 chain.push(Box::new(GgufExportTranslator {
                     options: GgufExportOptions {
-                        target_type,
+                        target_type: None,
+                        preset,
                         pure,
                         leave_output_tensor,
                         output_tensor_type,

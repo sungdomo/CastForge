@@ -31,22 +31,125 @@ pub const SUPPORTED_GGUF_EXPORT_TYPES: [&str; 9] = [
     "f32", "f16", "bf16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k", "q8_k",
 ];
 
+/// Supported GGUF export preset names accepted by [`GgufExportPreset::parse`] (the nine uniform
+/// types plus the four llama.cpp mixed-precision recipes).
+pub const SUPPORTED_GGUF_EXPORT_PRESETS: [&str; 13] = [
+    "f32", "f16", "bf16", "q4_0", "q8_0", "q4_k", "q4_k_s", "q4_k_m", "q5_k", "q5_k_s", "q5_k_m",
+    "q6_k", "q8_k",
+];
+
+/// Built-in GGUF export target preset: either a single uniform [`GgmlType`] or a llama.cpp
+/// mixed-precision quantization recipe (`Q4_K_S`, `Q4_K_M`, `Q5_K_S`, `Q5_K_M`).
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GgufExportPreset {
+    /// Uniform target type (one of the nine supported export [`GgmlType`]s).
+    Uniform(GgmlType),
+    /// llama.cpp `Q4_K_S` mixed recipe (`Q4_K` for regular 2D layers, `Q6_K` for output weights).
+    Q4_K_S,
+    /// llama.cpp `Q4_K_M` mixed recipe (`Q6_K` for half of `attn_v` and `ffn_down` layers plus
+    /// output weights, `Q4_K` for remaining 2D tensors).
+    Q4_K_M,
+    /// llama.cpp `Q5_K_S` mixed recipe (`Q5_K` for regular 2D layers, `Q6_K` for output weights).
+    Q5_K_S,
+    /// llama.cpp `Q5_K_M` mixed recipe (`Q6_K` for half of `attn_v` and `ffn_down` layers plus
+    /// output weights, `Q5_K` for remaining 2D tensors).
+    Q5_K_M,
+}
+
+impl GgufExportPreset {
+    /// Parses a case-insensitive GGUF export target type or mixed-precision preset name
+    /// (`f32`, `f16`, `bf16`, `q4_0`, `q8_0`, `q4_k`, `q4_k_s`, `q4_k_m`, `q5_k`, `q5_k_s`,
+    /// `q5_k_m`, `q6_k`, or `q8_k`).
+    pub fn parse(s: &str) -> Result<Self> {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "q4_k_s" => Ok(Self::Q4_K_S),
+            "q4_k_m" => Ok(Self::Q4_K_M),
+            "q5_k_s" => Ok(Self::Q5_K_S),
+            "q5_k_m" => Ok(Self::Q5_K_M),
+            _ => GgmlType::parse_export_target(&normalized)
+                .map(Self::Uniform)
+                .map_err(|_| {
+                    anyhow!(
+                        "Unsupported GGUF target type or preset `{normalized}` \
+                         (expected one of: {})",
+                        SUPPORTED_GGUF_EXPORT_PRESETS.join(", ")
+                    )
+                }),
+        }
+    }
+
+    /// Returns `true` if this preset is a llama.cpp mixed-precision recipe.
+    pub const fn is_mixed(self) -> bool {
+        matches!(
+            self,
+            Self::Q4_K_S | Self::Q4_K_M | Self::Q5_K_S | Self::Q5_K_M
+        )
+    }
+
+    /// Returns the primary [`GgmlType`] used for bulk 2D weights under this preset.
+    pub const fn base_type(self) -> GgmlType {
+        match self {
+            Self::Uniform(ty) => ty,
+            Self::Q4_K_S | Self::Q4_K_M => GgmlType::Q4_K,
+            Self::Q5_K_S | Self::Q5_K_M => GgmlType::Q5_K,
+        }
+    }
+
+    /// Returns the standard llama.cpp `general.file_type` (`LLAMA_FTYPE_*`) UInt32 metadata code
+    /// corresponding to this preset, if defined by the GGUF specification.
+    pub const fn gguf_file_type(self) -> Option<u32> {
+        match self {
+            Self::Uniform(GgmlType::F32) => Some(0),
+            Self::Uniform(GgmlType::F16) => Some(1),
+            Self::Uniform(GgmlType::Q4_0) => Some(2),
+            Self::Uniform(GgmlType::Q8_0) => Some(7),
+            Self::Q4_K_S | Self::Uniform(GgmlType::Q4_K) => Some(14),
+            Self::Q4_K_M => Some(15),
+            Self::Q5_K_S | Self::Uniform(GgmlType::Q5_K) => Some(16),
+            Self::Q5_K_M => Some(17),
+            Self::Uniform(GgmlType::Q6_K) => Some(18),
+            Self::Uniform(GgmlType::BF16) => Some(32),
+            Self::Uniform(_) => None,
+        }
+    }
+}
+
 /// Configuration options controlling GGUF v3 tensor quantization and fallback policies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GgufExportOptions {
     /// Optional target GGML encoding for eligible float tensors (`F32`, `F16`, `BF16`, `Q4_0`,
     /// `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, or `Q8_K`). When `None`, float tensors keep their native
-    /// precision.
+    /// precision unless `preset` is set.
     pub target_type: Option<GgmlType>,
+    /// Optional GGUF export preset (uniform [`GgmlType`] or llama.cpp mixed-precision recipe
+    /// such as `Q4_K_M`, `Q4_K_S`, `Q5_K_M`, or `Q5_K_S`). Takes precedence over `target_type`.
+    pub preset: Option<GgufExportPreset>,
     /// When `true`, encode all compatible float tensors uniformly with `target_type` without
-    /// applying default 1D or unaligned-row fallback rules.
+    /// applying default 1D or unaligned-row fallback rules. Cannot be combined with a mixed
+    /// `preset`.
     pub pure: bool,
     /// When `true`, leave the model output/head tensor (`output.weight`, `lm_head.weight`, etc.)
     /// in float precision instead of quantizing it.
     pub leave_output_tensor: bool,
     /// Optional explicit GGML target override for the model output/head tensor.
     pub output_tensor_type: Option<GgmlType>,
+}
+
+impl GgufExportOptions {
+    /// Returns the effective [`GgufExportPreset`], preferring `self.preset` over
+    /// `self.target_type`.
+    pub const fn effective_preset(&self) -> Option<GgufExportPreset> {
+        match self.preset {
+            Some(preset) => Some(preset),
+            None => match self.target_type {
+                Some(ty) => Some(GgufExportPreset::Uniform(ty)),
+                None => None,
+            },
+        }
+    }
 }
 
 /// Maximum aggregate decoded elements allowed across all tensors in a single GGUF import.
@@ -1225,6 +1328,40 @@ fn validate_gguf_export_target(ty: GgmlType) -> Result<()> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GgufTensorRole {
+    Output,
+    TokenEmbd,
+    AttnV,
+    FfnDown,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct GgufModelLayout {
+    num_layers: usize,
+    has_output_tensor: bool,
+}
+
+impl GgufModelLayout {
+    fn from_store(store: &TensorStore) -> Self {
+        let mut max_layer: Option<usize> = None;
+        let mut has_output_tensor = false;
+        for (name, _) in store.iter() {
+            if is_output_tensor_name(name) {
+                has_output_tensor = true;
+            }
+            if let Some(layer_idx) = extract_layer_index(name) {
+                max_layer = Some(max_layer.map_or(layer_idx, |m| m.max(layer_idx)));
+            }
+        }
+        Self {
+            num_layers: max_layer.map_or(0, |m| m.saturating_add(1)),
+            has_output_tensor,
+        }
+    }
+}
+
 fn is_output_tensor_name(name: &str) -> bool {
     matches!(
         name,
@@ -1232,19 +1369,125 @@ fn is_output_tensor_name(name: &str) -> bool {
     ) || name.ends_with(".lm_head.weight")
 }
 
+fn is_token_embd_tensor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "token_embd.weight"
+            | "embed_tokens.weight"
+            | "model.embed_tokens.weight"
+            | "wte.weight"
+            | "transformer.wte.weight"
+    ) || name.ends_with(".embed_tokens.weight")
+        || name.ends_with(".word_embeddings.weight")
+        || name.ends_with(".wte.weight")
+}
+
+fn is_attn_v_tensor_name(name: &str) -> bool {
+    matches!(name, "attn_v.weight" | "v_proj.weight")
+        || name.ends_with(".attn_v.weight")
+        || name.ends_with(".self_attn.v_proj.weight")
+        || name.ends_with(".v_proj.weight")
+        || name.ends_with(".attention.wv.weight")
+}
+
+fn is_ffn_down_tensor_name(name: &str) -> bool {
+    matches!(name, "ffn_down.weight" | "down_proj.weight")
+        || name.ends_with(".ffn_down.weight")
+        || name.ends_with(".ffn_down_exps.weight")
+        || name.ends_with(".mlp.down_proj.weight")
+        || name.ends_with(".down_proj.weight")
+        || name.ends_with(".feed_forward.w2.weight")
+        || name.ends_with(".mlp.c_proj.weight")
+}
+
+fn classify_tensor_role(name: &str) -> GgufTensorRole {
+    if is_output_tensor_name(name) {
+        GgufTensorRole::Output
+    } else if is_token_embd_tensor_name(name) {
+        GgufTensorRole::TokenEmbd
+    } else if is_attn_v_tensor_name(name) {
+        GgufTensorRole::AttnV
+    } else if is_ffn_down_tensor_name(name) {
+        GgufTensorRole::FfnDown
+    } else {
+        GgufTensorRole::Other
+    }
+}
+
+fn extract_layer_index(name: &str) -> Option<usize> {
+    let mut parts = name.split('.');
+    while let Some(part) = parts.next() {
+        if matches!(part, "blk" | "layers" | "h" | "blocks")
+            && let Some(next) = parts.next()
+            && let Ok(idx) = next.parse::<usize>()
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// llama.cpp layer promotion schedule (`use_more_bits` in `llama-quant.cpp`): selects the first
+/// eighth, last eighth, and every third interior layer (~50% of transformer blocks) for higher
+/// precision (`Q6_K`) under `Q4_K_M` and `Q5_K_M`.
+fn use_more_bits(layer_idx: usize, num_layers: usize) -> bool {
+    if num_layers == 0 {
+        return false;
+    }
+    let eighth = num_layers / 8;
+    let seven_eighths = ((num_layers as u128 * 7) / 8) as usize;
+    layer_idx < eighth || layer_idx >= seven_eighths || (layer_idx - eighth) % 3 == 2
+}
+
+fn resolve_preset_tensor_type(
+    name: &str,
+    preset: GgufExportPreset,
+    layout: GgufModelLayout,
+) -> GgmlType {
+    let role = classify_tensor_role(name);
+    match preset {
+        GgufExportPreset::Uniform(ty) => ty,
+        GgufExportPreset::Q4_K_S | GgufExportPreset::Q5_K_S => match role {
+            GgufTensorRole::Output => GgmlType::Q6_K,
+            GgufTensorRole::TokenEmbd if !layout.has_output_tensor => GgmlType::Q6_K,
+            _ => preset.base_type(),
+        },
+        GgufExportPreset::Q4_K_M | GgufExportPreset::Q5_K_M => match role {
+            GgufTensorRole::Output => GgmlType::Q6_K,
+            GgufTensorRole::TokenEmbd if !layout.has_output_tensor => GgmlType::Q6_K,
+            GgufTensorRole::AttnV | GgufTensorRole::FfnDown => {
+                let promote = match extract_layer_index(name) {
+                    Some(idx) => use_more_bits(idx, layout.num_layers),
+                    None => true,
+                };
+                if promote {
+                    GgmlType::Q6_K
+                } else {
+                    preset.base_type()
+                }
+            }
+            _ => preset.base_type(),
+        },
+    }
+}
+
 fn resolve_tensor_gguf_target(
     name: &str,
     tensor: &TensorEntry,
     static_dims: &[u64],
     options: &GgufExportOptions,
+    layout: GgufModelLayout,
 ) -> Result<Option<GgmlType>> {
+    let effective_preset = options.effective_preset();
     let Some(requested) = (if is_output_tensor_name(name) {
         if options.leave_output_tensor {
             return Ok(None);
         }
-        options.output_tensor_type.or(options.target_type)
+        options
+            .output_tensor_type
+            .or_else(|| effective_preset.map(|p| resolve_preset_tensor_type(name, p, layout)))
     } else {
-        options.target_type
+        effective_preset.map(|p| resolve_preset_tensor_type(name, p, layout))
     }) else {
         return Ok(None);
     };
@@ -1289,24 +1532,48 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
     if let Some(target) = options.target_type {
         validate_gguf_export_target(target)?;
     }
+    let effective_preset = options.effective_preset();
+    if let Some(preset) = effective_preset {
+        if let GgufExportPreset::Uniform(target) = preset {
+            validate_gguf_export_target(target)?;
+        }
+        if options.pure && preset.is_mixed() {
+            bail!(
+                "Cannot combine `--gguf-pure` (`pure = true`) with mixed-precision preset \
+                 `{preset:?}`: pure mode enforces uniform quantization across all tensors"
+            );
+        }
+    }
     if let Some(output_target) = options.output_tensor_type {
         validate_gguf_export_target(output_target)?;
     }
 
     let store = collect_module_tensors(module);
+    let layout = GgufModelLayout::from_store(&store);
     let mut out = Vec::new();
     out.extend_from_slice(GGUF_MAGIC);
     out.extend_from_slice(&3u32.to_le_bytes()); // version 3
     let tensor_count = store.len() as u64;
     out.extend_from_slice(&tensor_count.to_le_bytes());
 
+    let effective_file_type = match options.preset {
+        Some(preset) => preset.gguf_file_type(),
+        None if module.gguf_metadata.contains_key("general.file_type") => {
+            effective_preset.and_then(GgufExportPreset::gguf_file_type)
+        }
+        None => None,
+    };
     let has_general_name = module.gguf_metadata.contains_key("general.name");
+    let has_general_file_type = module.gguf_metadata.contains_key("general.file_type");
+    let add_general_file_type = effective_file_type.is_some() && !has_general_file_type;
     let exported_kv_count = module
         .gguf_metadata
         .keys()
         .filter(|k| !is_split_metadata_key(k))
         .count();
-    let kv_count = (exported_kv_count + usize::from(!has_general_name)) as u64;
+    let kv_count = (exported_kv_count
+        + usize::from(!has_general_name)
+        + usize::from(add_general_file_type)) as u64;
     out.extend_from_slice(&kv_count.to_le_bytes());
 
     let mut alignment = GGUF_DEFAULT_ALIGNMENT;
@@ -1323,14 +1590,28 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
             alignment = a;
         }
         write_gguf_string(&mut out, k);
-        out.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
-        write_gguf_value(&mut out, v);
+        if k == "general.file_type"
+            && let Some(file_type) = effective_file_type
+        {
+            let ft_val = GgufMetadataValue::UInt32(file_type);
+            out.extend_from_slice(&(ft_val.value_type() as u32).to_le_bytes());
+            write_gguf_value(&mut out, &ft_val);
+        } else {
+            out.extend_from_slice(&(v.value_type() as u32).to_le_bytes());
+            write_gguf_value(&mut out, v);
+        }
     }
     if !has_general_name {
         let mod_name = module.name.as_deref().unwrap_or("castforge_model");
         write_gguf_string(&mut out, "general.name");
         out.extend_from_slice(&(GgufValueType::String as u32).to_le_bytes());
         write_gguf_string(&mut out, mod_name);
+    }
+    if add_general_file_type && let Some(file_type) = effective_file_type {
+        let ft_val = GgufMetadataValue::UInt32(file_type);
+        write_gguf_string(&mut out, "general.file_type");
+        out.extend_from_slice(&(ft_val.value_type() as u32).to_le_bytes());
+        write_gguf_value(&mut out, &ft_val);
     }
 
     let mut raw_payloads: Vec<Vec<u8>> = Vec::with_capacity(store.len());
@@ -1363,7 +1644,8 @@ fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Resul
             .unwrap_or(1)
             .max(1);
 
-        let resolved_target = resolve_tensor_gguf_target(name, tensor, &static_dims, options)?;
+        let resolved_target =
+            resolve_tensor_gguf_target(name, tensor, &static_dims, options, layout)?;
         let native_float = dtype_to_ggml_float(&tensor.ty.dtype);
         let passthrough_float = resolved_target.is_none() || resolved_target == Some(native_float);
 
@@ -2842,6 +3124,7 @@ mod tests {
         // 1. Default safe mode (pure = false) with Q4_K + leave_output_tensor = true.
         let default_opts = GgufExportOptions {
             target_type: Some(GgmlType::Q4_K),
+            preset: None,
             pure: false,
             leave_output_tensor: true,
             output_tensor_type: None,
@@ -2900,6 +3183,7 @@ mod tests {
         // 2. output_tensor_type override (Q6_K) while body uses Q4_K.
         let override_opts = GgufExportOptions {
             target_type: Some(GgmlType::Q4_K),
+            preset: None,
             pure: false,
             leave_output_tensor: false,
             output_tensor_type: Some(GgmlType::Q6_K),
@@ -2920,6 +3204,7 @@ mod tests {
         //    and required block size.
         let pure_opts = GgufExportOptions {
             target_type: Some(GgmlType::Q4_K),
+            preset: None,
             pure: true,
             leave_output_tensor: false,
             output_tensor_type: None,
@@ -3189,5 +3474,341 @@ mod tests {
                 "expected `{name}` to encode as Q4_K"
             );
         }
+    }
+
+    #[test]
+    fn parse_export_preset_accepts_uniform_and_mixed_and_lists_all_on_error() {
+        let cases = [
+            ("f32", GgufExportPreset::Uniform(GgmlType::F32)),
+            ("F16", GgufExportPreset::Uniform(GgmlType::F16)),
+            ("bf16", GgufExportPreset::Uniform(GgmlType::BF16)),
+            ("q4_0", GgufExportPreset::Uniform(GgmlType::Q4_0)),
+            ("Q8_0", GgufExportPreset::Uniform(GgmlType::Q8_0)),
+            ("q4_k", GgufExportPreset::Uniform(GgmlType::Q4_K)),
+            ("Q4_K_S", GgufExportPreset::Q4_K_S),
+            (" q4_k_m ", GgufExportPreset::Q4_K_M),
+            ("Q5_K", GgufExportPreset::Uniform(GgmlType::Q5_K)),
+            ("q5_k_s", GgufExportPreset::Q5_K_S),
+            ("Q5_K_M", GgufExportPreset::Q5_K_M),
+            ("q6_k", GgufExportPreset::Uniform(GgmlType::Q6_K)),
+            ("Q8_K", GgufExportPreset::Uniform(GgmlType::Q8_K)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                GgufExportPreset::parse(input).expect("valid preset"),
+                expected
+            );
+        }
+
+        // Single-tensor target parser must still reject mixed presets.
+        for mixed in ["Q4_K_M", "Q4_K_S", "Q5_K_M", "Q5_K_S"] {
+            assert!(
+                GgmlType::parse_export_target(mixed).is_err(),
+                "GgmlType::parse_export_target should reject mixed preset `{mixed}`"
+            );
+        }
+
+        let err = GgufExportPreset::parse("q2_k").expect_err("q2_k unsupported");
+        let msg = err.to_string();
+        for valid in SUPPORTED_GGUF_EXPORT_PRESETS {
+            assert!(
+                msg.contains(valid),
+                "preset error message should list `{valid}`, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_gguf_mixed_presets_promote_sensitive_layers_and_write_file_type() {
+        let mut module = Module::new(Some("llama_mixed_test".to_string()));
+        let w_vals: Vec<f32> = (0..(2 * QK_K)).map(|i| (i as f32 - 256.0) * 0.01).collect();
+        let norm_vals: Vec<f32> = (0..QK_K).map(|i| 1.0 + i as f32 * 0.001).collect();
+        let unaligned_vals: Vec<f32> = (0..200).map(|i| (i as f32 - 100.0) * 0.02).collect();
+        let ty_2d = TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32);
+        let ty_1d = TensorType::new(vec![Dim::Static(QK_K as i64)], DType::F32);
+        let ty_unaligned = TensorType::new(vec![Dim::Static(2), Dim::Static(100)], DType::F32);
+
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "token_embd.weight",
+            ty_2d.clone(),
+            w_vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "output.weight",
+            ty_2d.clone(),
+            w_vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.unaligned.weight",
+            ty_unaligned,
+            unaligned_vals,
+        ));
+        for layer in 0..8 {
+            for suffix in [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_v.weight",
+                "attn_output.weight",
+                "ffn_gate.weight",
+                "ffn_up.weight",
+                "ffn_down.weight",
+            ] {
+                module.tensor_store.insert(TensorEntry::from_f32(
+                    format!("blk.{layer}.{suffix}"),
+                    ty_2d.clone(),
+                    w_vals.clone(),
+                ));
+            }
+            module.tensor_store.insert(TensorEntry::from_f32(
+                format!("blk.{layer}.attn_norm.weight"),
+                ty_1d.clone(),
+                norm_vals.clone(),
+            ));
+        }
+
+        let assert_quant = |imported: &Module, name: &str, expected: GgmlType| {
+            let entry = imported.tensor_store.get(name).expect(name);
+            assert!(
+                matches!(
+                    entry.backing,
+                    TensorBacking::QuantizedBlocks { ggml_type, .. } if ggml_type == expected
+                ),
+                "expected `{name}` to be {expected:?}, got {:?}",
+                entry.backing
+            );
+        };
+
+        // Q4_K_M and Q5_K_M: promote half of attn_v and ffn_down (layers 0, 3, 6, 7 for 8 layers)
+        // plus output.weight to Q6_K; remaining 2D weights use Q4_K / Q5_K.
+        for (preset, base_ty, expected_ftype) in [
+            (GgufExportPreset::Q4_K_M, GgmlType::Q4_K, 15u32),
+            (GgufExportPreset::Q5_K_M, GgmlType::Q5_K, 17u32),
+        ] {
+            let opts = GgufExportOptions {
+                preset: Some(preset),
+                ..GgufExportOptions::default()
+            };
+            let bytes = export_gguf_bytes_with_options(&module, &opts).expect("export mixed");
+            let imported = import_gguf_bytes(&bytes).expect("import mixed");
+            assert_eq!(
+                imported.gguf_metadata.get("general.file_type"),
+                Some(&GgufMetadataValue::UInt32(expected_ftype))
+            );
+            assert_quant(&imported, "output.weight", GgmlType::Q6_K);
+            assert_quant(&imported, "token_embd.weight", base_ty);
+
+            for layer in 0..8 {
+                let promoted = matches!(layer, 0 | 3 | 6 | 7);
+                let expected_sensitive = if promoted { GgmlType::Q6_K } else { base_ty };
+                assert_quant(
+                    &imported,
+                    &format!("blk.{layer}.attn_v.weight"),
+                    expected_sensitive,
+                );
+                assert_quant(
+                    &imported,
+                    &format!("blk.{layer}.ffn_down.weight"),
+                    expected_sensitive,
+                );
+                for suffix in [
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_output.weight",
+                    "ffn_gate.weight",
+                    "ffn_up.weight",
+                ] {
+                    assert_quant(&imported, &format!("blk.{layer}.{suffix}"), base_ty);
+                }
+                let norm = imported
+                    .tensor_store
+                    .get(&format!("blk.{layer}.attn_norm.weight"))
+                    .expect("norm");
+                assert_eq!(norm.ty.dtype, DType::F32);
+            }
+            let unaligned = imported
+                .tensor_store
+                .get("blk.0.unaligned.weight")
+                .expect("unaligned");
+            assert_eq!(unaligned.ty.dtype, DType::F16);
+        }
+
+        // Q4_K_S and Q5_K_S: all regular 2D layers use Q4_K / Q5_K; output.weight uses Q6_K.
+        for (preset, base_ty, expected_ftype) in [
+            (GgufExportPreset::Q4_K_S, GgmlType::Q4_K, 14u32),
+            (GgufExportPreset::Q5_K_S, GgmlType::Q5_K, 16u32),
+        ] {
+            let opts = GgufExportOptions {
+                preset: Some(preset),
+                ..GgufExportOptions::default()
+            };
+            let bytes = export_gguf_bytes_with_options(&module, &opts).expect("export _S");
+            let imported = import_gguf_bytes(&bytes).expect("import _S");
+            assert_eq!(
+                imported.gguf_metadata.get("general.file_type"),
+                Some(&GgufMetadataValue::UInt32(expected_ftype))
+            );
+            assert_quant(&imported, "output.weight", GgmlType::Q6_K);
+            assert_quant(&imported, "token_embd.weight", base_ty);
+            for layer in 0..8 {
+                for suffix in ["attn_q.weight", "attn_v.weight", "ffn_down.weight"] {
+                    assert_quant(&imported, &format!("blk.{layer}.{suffix}"), base_ty);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_gguf_mixed_presets_support_hf_names_overrides_tied_embd_and_reject_pure() {
+        let mut module = Module::new(Some("hf_mixed_test".to_string()));
+        let w_vals: Vec<f32> = (0..(2 * QK_K)).map(|i| (i as f32 - 256.0) * 0.01).collect();
+        let ty_2d = TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32);
+
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "model.embed_tokens.weight",
+            ty_2d.clone(),
+            w_vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "lm_head.weight",
+            ty_2d.clone(),
+            w_vals.clone(),
+        ));
+        for layer in 0..4 {
+            for suffix in [
+                "self_attn.q_proj.weight",
+                "self_attn.v_proj.weight",
+                "mlp.gate_proj.weight",
+                "mlp.down_proj.weight",
+            ] {
+                module.tensor_store.insert(TensorEntry::from_f32(
+                    format!("model.layers.{layer}.{suffix}"),
+                    ty_2d.clone(),
+                    w_vals.clone(),
+                ));
+            }
+        }
+
+        // 1. Q4_K_M + leave_output_tensor keeps lm_head.weight in F32 while promoting layers 2, 3.
+        let leave_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            leave_output_tensor: true,
+            ..GgufExportOptions::default()
+        };
+        let bytes = export_gguf_bytes_with_options(&module, &leave_opts).expect("leave output");
+        let imported = import_gguf_bytes(&bytes).expect("import leave output");
+        let lm_head = imported
+            .tensor_store
+            .get("lm_head.weight")
+            .expect("lm_head");
+        assert_eq!(lm_head.ty.dtype, DType::F32);
+        assert!(!matches!(
+            lm_head.backing,
+            TensorBacking::QuantizedBlocks { .. }
+        ));
+        for layer in 0..4 {
+            let expected_sens = if layer >= 2 {
+                GgmlType::Q6_K
+            } else {
+                GgmlType::Q4_K
+            };
+            for suffix in ["self_attn.v_proj.weight", "mlp.down_proj.weight"] {
+                let name = format!("model.layers.{layer}.{suffix}");
+                let entry = imported.tensor_store.get(&name).expect(&name);
+                assert!(matches!(
+                    entry.backing,
+                    TensorBacking::QuantizedBlocks { ggml_type, .. } if ggml_type == expected_sens
+                ));
+            }
+        }
+
+        // 2. Q5_K_M + output_tensor_type = F16 overrides lm_head.weight and updates file_type.
+        let override_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q5_K_M),
+            output_tensor_type: Some(GgmlType::F16),
+            ..GgufExportOptions::default()
+        };
+        let bytes_q5 =
+            export_gguf_bytes_with_options(&imported, &override_opts).expect("override output");
+        let imported_q5 = import_gguf_bytes(&bytes_q5).expect("import override output");
+        assert_eq!(
+            imported_q5.gguf_metadata.get("general.file_type"),
+            Some(&GgufMetadataValue::UInt32(17))
+        );
+        let lm_head_q5 = imported_q5
+            .tensor_store
+            .get("lm_head.weight")
+            .expect("lm_head");
+        assert_eq!(lm_head_q5.ty.dtype, DType::F16);
+
+        // 3. Tied embeddings (no lm_head / output.weight) promotes embed_tokens to Q6_K.
+        let mut tied = Module::new(Some("tied_embd_test".to_string()));
+        tied.tensor_store.insert(TensorEntry::from_f32(
+            "model.embed_tokens.weight",
+            ty_2d.clone(),
+            w_vals.clone(),
+        ));
+        tied.tensor_store.insert(TensorEntry::from_f32(
+            "model.layers.0.self_attn.q_proj.weight",
+            ty_2d,
+            w_vals,
+        ));
+        let tied_bytes = export_gguf_bytes_with_options(
+            &tied,
+            &GgufExportOptions {
+                preset: Some(GgufExportPreset::Q4_K_M),
+                ..GgufExportOptions::default()
+            },
+        )
+        .expect("export tied");
+        let tied_imp = import_gguf_bytes(&tied_bytes).expect("import tied");
+        assert!(matches!(
+            tied_imp
+                .tensor_store
+                .get("model.embed_tokens.weight")
+                .expect("embed")
+                .backing,
+            TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q6_K,
+                ..
+            }
+        ));
+
+        // 4. Combining pure = true with any mixed preset is rejected cleanly.
+        for mixed in [
+            GgufExportPreset::Q4_K_S,
+            GgufExportPreset::Q4_K_M,
+            GgufExportPreset::Q5_K_S,
+            GgufExportPreset::Q5_K_M,
+        ] {
+            let err = export_gguf_bytes_with_options(
+                &module,
+                &GgufExportOptions {
+                    preset: Some(mixed),
+                    pure: true,
+                    ..GgufExportOptions::default()
+                },
+            )
+            .expect_err("pure + mixed preset must fail");
+            assert!(
+                err.to_string().contains("pure"),
+                "expected pure-mode validation error for {mixed:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn gguf_preset_layout_handles_max_layer_index_without_overflow() {
+        let mut store = TensorStore::new();
+        let ty = TensorType::new(vec![Dim::Static(1), Dim::Static(QK_K as i64)], DType::F32);
+        let name = format!("blk.{}.attn_v.weight", usize::MAX);
+        store.insert(TensorEntry::from_f32(&name, ty, vec![0.25; QK_K]));
+
+        let layout = GgufModelLayout::from_store(&store);
+        assert_eq!(layout.num_layers, usize::MAX);
+        assert!(use_more_bits(usize::MAX, layout.num_layers));
+        assert_eq!(
+            resolve_preset_tensor_type(&name, GgufExportPreset::Q4_K_M, layout),
+            GgmlType::Q6_K
+        );
     }
 }
