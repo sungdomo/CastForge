@@ -247,6 +247,57 @@ fn select_c_simd_uk(simd_isa: SimdIsa, packed: bool, n_cap: usize) -> Option<CSi
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_c_simd_uk_1x_rows(
+    out: &mut String,
+    spec: CSimdUkSpec,
+    (res_name, a, b): (&str, &str, &str),
+    (k_stride, n_stride): (usize, usize),
+    (m_loop_start, m_end): (&str, &str),
+    (n_start, n_vec_expr, n_end): (&str, &str, &str),
+    (k_start, k_end, k_len): (&str, &str, &str),
+    init_zero_expr: &str,
+    n_vec_aligned: bool,
+    indent: &str,
+) -> Result<()> {
+    let CSimdUkSpec { uk_1x, lanes, .. } = spec;
+    writeln!(
+        out,
+        "{indent}for (int m = {m_loop_start}; m < {m_end}; ++m) {{"
+    )?;
+    writeln!(
+        out,
+        "{indent}    for (int n = {n_start}; n < {n_vec_expr}; n += {lanes}) {{"
+    )?;
+    writeln!(
+        out,
+        "{indent}        {uk_1x}(&{res_name}[m * {n_stride} + n], \
+         &{a}[m * {k_stride} + {k_start}], &{b}[{k_start} * {n_stride} + n], \
+         {k_len}, {n_stride}, {init_zero_expr});"
+    )?;
+    writeln!(out, "{indent}    }}")?;
+    if !n_vec_aligned {
+        writeln!(
+            out,
+            "{indent}    for (int n = {n_vec_expr}; n < {n_end}; ++n) {{"
+        )?;
+        writeln!(
+            out,
+            "{indent}        float acc = ({init_zero_expr}) ? 0.0f : \
+             {res_name}[m * {n_stride} + n];"
+        )?;
+        writeln!(
+            out,
+            "{indent}        for (int k = {k_start}; k < {k_end}; ++k) \
+             acc += {a}[m * {k_stride} + k] * {b}[k * {n_stride} + n];"
+        )?;
+        writeln!(out, "{indent}        {res_name}[m * {n_stride} + n] = acc;")?;
+        writeln!(out, "{indent}    }}")?;
+    }
+    writeln!(out, "{indent}}}")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_c_simd_uk_tile(
     out: &mut String,
     spec: CSimdUkSpec,
@@ -270,7 +321,7 @@ fn emit_c_simd_uk_tile(
     } = spec;
     writeln!(out, "#if {guard}")?;
     writeln!(out, "{indent}{{")?;
-    if can_4x {
+    let m_and_n_uk = if can_4x {
         let m_main_expr = if m_aligned {
             m_end.to_string()
         } else {
@@ -289,15 +340,20 @@ fn emit_c_simd_uk_tile(
             )?;
             "n_uk".to_string()
         };
-        let n_vec_expr = if n_vec_aligned {
-            n_end.to_string()
-        } else {
-            writeln!(
-                out,
-                "{indent}int n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * {lanes};"
-            )?;
-            "n_vec".to_string()
-        };
+        Some((m_main_expr, n_uk_expr))
+    } else {
+        None
+    };
+    let n_vec_expr = if n_vec_aligned {
+        n_end.to_string()
+    } else {
+        writeln!(
+            out,
+            "{indent}int n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * {lanes};"
+        )?;
+        "n_vec".to_string()
+    };
+    if let Some((m_main_expr, n_uk_expr)) = m_and_n_uk {
         if let Some(cfg) = omp_cfg {
             write_omp_parallel_for(out, cfg, false)?;
         }
@@ -356,82 +412,32 @@ fn emit_c_simd_uk_tile(
         }
         writeln!(out, "{indent}}}")?;
         if !m_aligned {
-            writeln!(
+            emit_c_simd_uk_1x_rows(
                 out,
-                "{indent}for (int m = {m_main_expr}; m < {m_end}; ++m) {{"
+                spec,
+                (res_name, a, b),
+                (k_stride, n_stride),
+                (&m_main_expr, m_end),
+                (n_start, &n_vec_expr, n_end),
+                (k_start, k_end, k_len),
+                init_zero_expr,
+                n_vec_aligned,
+                indent,
             )?;
-            writeln!(
-                out,
-                "{indent}    for (int n = {n_start}; n < {n_vec_expr}; n += {lanes}) {{"
-            )?;
-            writeln!(
-                out,
-                "{indent}        {uk_1x}(&{res_name}[m * {n_stride} + n], \
-                 &{a}[m * {k_stride} + {k_start}], &{b}[{k_start} * {n_stride} + n], \
-                 {k_len}, {n_stride}, {init_zero_expr});"
-            )?;
-            writeln!(out, "{indent}    }}")?;
-            if !n_vec_aligned {
-                writeln!(
-                    out,
-                    "{indent}    for (int n = {n_vec_expr}; n < {n_end}; ++n) {{"
-                )?;
-                writeln!(
-                    out,
-                    "{indent}        float acc = ({init_zero_expr}) ? 0.0f : \
-                     {res_name}[m * {n_stride} + n];"
-                )?;
-                writeln!(
-                    out,
-                    "{indent}        for (int k = {k_start}; k < {k_end}; ++k) \
-                     acc += {a}[m * {k_stride} + k] * {b}[k * {n_stride} + n];"
-                )?;
-                writeln!(out, "{indent}        {res_name}[m * {n_stride} + n] = acc;")?;
-                writeln!(out, "{indent}    }}")?;
-            }
-            writeln!(out, "{indent}}}")?;
         }
     } else {
-        let n_vec_expr = if n_vec_aligned {
-            n_end.to_string()
-        } else {
-            writeln!(
-                out,
-                "{indent}int n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * {lanes};"
-            )?;
-            "n_vec".to_string()
-        };
-        writeln!(out, "{indent}for (int m = {m_start}; m < {m_end}; ++m) {{")?;
-        writeln!(
+        emit_c_simd_uk_1x_rows(
             out,
-            "{indent}    for (int n = {n_start}; n < {n_vec_expr}; n += {lanes}) {{"
+            spec,
+            (res_name, a, b),
+            (k_stride, n_stride),
+            (m_start, m_end),
+            (n_start, &n_vec_expr, n_end),
+            (k_start, k_end, k_len),
+            init_zero_expr,
+            n_vec_aligned,
+            indent,
         )?;
-        writeln!(
-            out,
-            "{indent}        {uk_1x}(&{res_name}[m * {n_stride} + n], \
-             &{a}[m * {k_stride} + {k_start}], &{b}[{k_start} * {n_stride} + n], \
-             {k_len}, {n_stride}, {init_zero_expr});"
-        )?;
-        writeln!(out, "{indent}    }}")?;
-        if !n_vec_aligned {
-            writeln!(
-                out,
-                "{indent}    for (int n = {n_vec_expr}; n < {n_end}; ++n) {{"
-            )?;
-            writeln!(
-                out,
-                "{indent}        float acc = ({init_zero_expr}) ? 0.0f : \
-                 {res_name}[m * {n_stride} + n];"
-            )?;
-            writeln!(
-                out,
-                "{indent}        for (int k = {k_start}; k < {k_end}; ++k) \
-                 acc += {a}[m * {k_stride} + k] * {b}[k * {n_stride} + n];"
-            )?;
-            writeln!(out, "{indent}        {res_name}[m * {n_stride} + n] = acc;")?;
-            writeln!(out, "{indent}    }}")?;
-        }
-        writeln!(out, "{indent}}}")?;
     }
     writeln!(out, "{indent}}}")?;
     writeln!(out, "#else")?;
@@ -457,6 +463,43 @@ fn emit_c_simd_uk_tile(
     writeln!(out, "{indent}}}")?;
     writeln!(out, "#endif")?;
     Ok(())
+}
+
+fn try_emit_c_simd_uk_full_gemm(
+    out: &mut String,
+    config: &TargetConfig,
+    (res_name, a, b): (&str, &str, &str),
+    (m, k, n): (usize, usize, usize),
+    packed: bool,
+) -> Result<bool> {
+    if let Some(uk) = select_c_simd_uk(config.simd_isa, packed, n)
+        && m >= uk.mr
+        && n >= uk.nr
+        && k > 0
+    {
+        let m_s = m.to_string();
+        let n_s = n.to_string();
+        let k_s = k.to_string();
+        let m_aligned = m.is_multiple_of(uk.mr);
+        let n_uk_aligned = n.is_multiple_of(uk.nr);
+        let n_vec_aligned = n.is_multiple_of(uk.lanes);
+        emit_c_simd_uk_tile(
+            out,
+            uk,
+            (res_name, a, b),
+            (k, n),
+            ("0", &m_s),
+            ("0", &n_s),
+            ("0", &k_s, &k_s),
+            "1",
+            (m_aligned, n_uk_aligned, n_vec_aligned, true),
+            Some(config),
+            "    ",
+        )?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2764,31 +2807,13 @@ fn emit_c_hlo_op(
                     } else if config.is_register_tiled() {
                         let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
                         writeln!(out, "    /* [loop:unroll_and_jam(mr={mr}, nr={nr})] */")?;
-                        if let Some(uk) = select_c_simd_uk(config.simd_isa, packed, n)
-                            && m >= uk.mr
-                            && n >= uk.nr
-                            && k > 0
-                        {
-                            let m_s = m.to_string();
-                            let n_s = n.to_string();
-                            let k_s = k.to_string();
-                            let m_aligned = m.is_multiple_of(uk.mr);
-                            let n_uk_aligned = n.is_multiple_of(uk.nr);
-                            let n_vec_aligned = n.is_multiple_of(uk.lanes);
-                            emit_c_simd_uk_tile(
-                                out,
-                                uk,
-                                (res_name, &a, &b),
-                                (k, n),
-                                ("0", &m_s),
-                                ("0", &n_s),
-                                ("0", &k_s, &k_s),
-                                "1",
-                                (m_aligned, n_uk_aligned, n_vec_aligned, true),
-                                Some(config),
-                                "    ",
-                            )?;
-                        } else {
+                        if !try_emit_c_simd_uk_full_gemm(
+                            out,
+                            config,
+                            (res_name, &a, &b),
+                            (m, k, n),
+                            packed,
+                        )? {
                             let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
                             write_omp_parallel_for(out, config, n_main == n)?;
                             writeln!(out, "    for (int m0 = 0; m0 < {m_main}; m0 += {mr}) {{")?;
@@ -2926,30 +2951,13 @@ fn emit_c_hlo_op(
                         writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
                         writeln!(out, "        }}")?;
                         writeln!(out, "    }}")?;
-                    } else if let Some(uk) = select_c_simd_uk(config.simd_isa, packed, n)
-                        && m >= uk.mr
-                        && n >= uk.nr
-                        && k > 0
-                    {
-                        let m_s = m.to_string();
-                        let n_s = n.to_string();
-                        let k_s = k.to_string();
-                        let m_aligned = m.is_multiple_of(uk.mr);
-                        let n_uk_aligned = n.is_multiple_of(uk.nr);
-                        let n_vec_aligned = n.is_multiple_of(uk.lanes);
-                        emit_c_simd_uk_tile(
-                            out,
-                            uk,
-                            (res_name, &a, &b),
-                            (k, n),
-                            ("0", &m_s),
-                            ("0", &n_s),
-                            ("0", &k_s, &k_s),
-                            "1",
-                            (m_aligned, n_uk_aligned, n_vec_aligned, true),
-                            Some(config),
-                            "    ",
-                        )?;
+                    } else if try_emit_c_simd_uk_full_gemm(
+                        out,
+                        config,
+                        (res_name, &a, &b),
+                        (m, k, n),
+                        packed,
+                    )? {
                     } else if let Some(spec) = select_c_simd_mkn(config.simd_isa, packed, n) {
                         let n_vec = (n / spec.lanes) * spec.lanes;
                         let n_vec_s = n_vec.to_string();

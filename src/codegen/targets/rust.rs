@@ -259,6 +259,53 @@ fn emit_rust_uk_base_ptrs(out: &mut String, uk: &RustSimdUkPlan, indent: &str) -
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_rust_simd_uk_1x_rows(
+    out: &mut String,
+    uk: &RustSimdUkPlan,
+    (k_stride, n_stride): (usize, usize),
+    (m_loop_start, m_end): (&str, &str),
+    (n_start, n_vec_expr, n_end): (&str, &str, &str),
+    (k_start, k_end, k_len): (&str, &str, &str),
+    init_zero_expr: &str,
+    n_vec_aligned: bool,
+    indent: &str,
+) -> Result<()> {
+    let RustSimdUkPlan { uk_1x, lanes, .. } = *uk;
+    writeln!(out, "{indent}        for m in {m_loop_start}..{m_end} {{")?;
+    writeln!(
+        out,
+        "{indent}            for n in ({n_start}..{n_vec_expr}).step_by({lanes}) {{"
+    )?;
+    writeln!(
+        out,
+        "{indent}                {uk_1x}(c_base.add(m * {n_stride} + n), \
+         a_base.add(m * {k_stride} + {k_start}), b_base.add({k_start} * {n_stride} + n), \
+         {k_len}, {n_stride}, {init_zero_expr});"
+    )?;
+    writeln!(out, "{indent}            }}")?;
+    if !n_vec_aligned {
+        writeln!(out, "{indent}            for n in {n_vec_expr}..{n_end} {{")?;
+        writeln!(
+            out,
+            "{indent}                let mut acc = if {init_zero_expr} {{ 0.0_f32 }} \
+             else {{ *c_base.add(m * {n_stride} + n) }};"
+        )?;
+        writeln!(
+            out,
+            "{indent}                for k in {k_start}..{k_end} {{ \
+             acc += *a_base.add(m * {k_stride} + k) * *b_base.add(k * {n_stride} + n); }}"
+        )?;
+        writeln!(
+            out,
+            "{indent}                *c_base.add(m * {n_stride} + n) = acc;"
+        )?;
+        writeln!(out, "{indent}            }}")?;
+    }
+    writeln!(out, "{indent}        }}")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_rust_simd_uk_tile(
     out: &mut String,
     uk: &RustSimdUkPlan,
@@ -284,7 +331,7 @@ fn emit_rust_simd_uk_tile(
     writeln!(out, "{indent}{{")?;
     writeln!(out, "{indent}    unsafe {{")?;
     emit_rust_uk_base_ptrs(out, uk, &format!("{indent}        "))?;
-    if can_4x {
+    let m_and_n_uk = if can_4x {
         let m_main_expr = if m_aligned {
             m_end.to_string()
         } else {
@@ -303,20 +350,25 @@ fn emit_rust_simd_uk_tile(
             )?;
             "n_uk".to_string()
         };
-        let n_vec_expr = if n_vec_aligned {
-            n_end.to_string()
-        } else if n_start == "0"
-            && let Ok(ne) = n_end.parse::<usize>()
-        {
-            ((ne / lanes) * lanes).to_string()
-        } else {
-            writeln!(
-                out,
-                "{indent}        let n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * \
-                 {lanes};"
-            )?;
-            "n_vec".to_string()
-        };
+        Some((m_main_expr, n_uk_expr))
+    } else {
+        None
+    };
+    let n_vec_expr = if n_vec_aligned {
+        n_end.to_string()
+    } else if n_start == "0"
+        && let Ok(ne) = n_end.parse::<usize>()
+    {
+        ((ne / lanes) * lanes).to_string()
+    } else {
+        writeln!(
+            out,
+            "{indent}        let n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * \
+             {lanes};"
+        )?;
+        "n_vec".to_string()
+    };
+    if let Some((m_main_expr, n_uk_expr)) = m_and_n_uk {
         writeln!(
             out,
             "{indent}        for m in ({m_start}..{m_main_expr}).step_by({mr}) {{"
@@ -373,84 +425,30 @@ fn emit_rust_simd_uk_tile(
         }
         writeln!(out, "{indent}        }}")?;
         if !m_aligned {
-            writeln!(out, "{indent}        for m in {m_main_expr}..{m_end} {{")?;
-            writeln!(
+            emit_rust_simd_uk_1x_rows(
                 out,
-                "{indent}            for n in ({n_start}..{n_vec_expr}).step_by({lanes}) {{"
+                uk,
+                (k_stride, n_stride),
+                (&m_main_expr, m_end),
+                (n_start, &n_vec_expr, n_end),
+                (k_start, k_end, k_len),
+                init_zero_expr,
+                n_vec_aligned,
+                indent,
             )?;
-            writeln!(
-                out,
-                "{indent}                {uk_1x}(c_base.add(m * {n_stride} + n), \
-                 a_base.add(m * {k_stride} + {k_start}), b_base.add({k_start} * {n_stride} + n), \
-                 {k_len}, {n_stride}, {init_zero_expr});"
-            )?;
-            writeln!(out, "{indent}            }}")?;
-            if !n_vec_aligned {
-                writeln!(out, "{indent}            for n in {n_vec_expr}..{n_end} {{")?;
-                writeln!(
-                    out,
-                    "{indent}                let mut acc = if {init_zero_expr} {{ 0.0_f32 }} \
-                     else {{ *c_base.add(m * {n_stride} + n) }};"
-                )?;
-                writeln!(
-                    out,
-                    "{indent}                for k in {k_start}..{k_end} {{ \
-                     acc += *a_base.add(m * {k_stride} + k) * *b_base.add(k * {n_stride} + n); }}"
-                )?;
-                writeln!(
-                    out,
-                    "{indent}                *c_base.add(m * {n_stride} + n) = acc;"
-                )?;
-                writeln!(out, "{indent}            }}")?;
-            }
-            writeln!(out, "{indent}        }}")?;
         }
     } else {
-        let n_vec_expr = if n_vec_aligned {
-            n_end.to_string()
-        } else if n_start == "0"
-            && let Ok(ne) = n_end.parse::<usize>()
-        {
-            ((ne / lanes) * lanes).to_string()
-        } else {
-            writeln!(
-                out,
-                "{indent}        let n_vec = {n_start} + (({n_end} - {n_start}) / {lanes}) * \
-                 {lanes};"
-            )?;
-            "n_vec".to_string()
-        };
-        writeln!(out, "{indent}        for m in {m_start}..{m_end} {{")?;
-        writeln!(
+        emit_rust_simd_uk_1x_rows(
             out,
-            "{indent}            for n in ({n_start}..{n_vec_expr}).step_by({lanes}) {{"
+            uk,
+            (k_stride, n_stride),
+            (m_start, m_end),
+            (n_start, &n_vec_expr, n_end),
+            (k_start, k_end, k_len),
+            init_zero_expr,
+            n_vec_aligned,
+            indent,
         )?;
-        writeln!(
-            out,
-            "{indent}                {uk_1x}(c_base.add(m * {n_stride} + n), \
-             a_base.add(m * {k_stride} + {k_start}), b_base.add({k_start} * {n_stride} + n), \
-             {k_len}, {n_stride}, {init_zero_expr});"
-        )?;
-        writeln!(out, "{indent}            }}")?;
-        if !n_vec_aligned {
-            writeln!(out, "{indent}            for n in {n_vec_expr}..{n_end} {{")?;
-            writeln!(
-                out,
-                "{indent}                let mut acc = if {init_zero_expr} {{ 0.0_f32 }} \
-                 else {{ *c_base.add(m * {n_stride} + n) }};"
-            )?;
-            writeln!(
-                out,
-                "{indent}                for k in {k_start}..{k_end} {{ \
-                 acc += *a_base.add(m * {k_stride} + k) * *b_base.add(k * {n_stride} + n); }}"
-            )?;
-            writeln!(
-                out,
-                "{indent}                *c_base.add(m * {n_stride} + n) = acc;"
-            )?;
-            writeln!(out, "{indent}            }}")?;
-        }
-        writeln!(out, "{indent}        }}")?;
     }
     writeln!(out, "{indent}    }}")?;
     writeln!(out, "{indent}}}")?;
@@ -471,6 +469,59 @@ fn emit_rust_simd_uk_tile(
     writeln!(out, "{indent}    }}")?;
     writeln!(out, "{indent}}}")?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_emit_rust_simd_uk_full_gemm(
+    out: &mut String,
+    module: &Module,
+    plan: &MemoryPlan,
+    config: &TargetConfig,
+    (lhs, rhs, res_val): (ValueId, ValueId, ValueId),
+    res_len: usize,
+    (dst, a, b): (&str, &str, &str),
+    (m, k, n): (usize, usize, usize),
+    packed: bool,
+    names: &mut HashMap<ValueId, String>,
+    counter: &mut usize,
+) -> Result<bool> {
+    if let Some(uk) = resolve_rust_simd_uk_plan(
+        module,
+        plan,
+        config,
+        (lhs, rhs, res_val),
+        res_len,
+        (m, k, n),
+        packed,
+        n,
+        names,
+        counter,
+    ) && m >= uk.mr
+        && n >= uk.nr
+        && k > 0
+    {
+        let m_s = m.to_string();
+        let n_s = n.to_string();
+        let k_s = k.to_string();
+        let m_aligned = m.is_multiple_of(uk.mr);
+        let n_uk_aligned = n.is_multiple_of(uk.nr);
+        let n_vec_aligned = n.is_multiple_of(uk.lanes);
+        emit_rust_simd_uk_tile(
+            out,
+            &uk,
+            (dst, a, b),
+            (k, n),
+            ("0", &m_s),
+            ("0", &n_s),
+            ("0", &k_s, &k_s),
+            "true",
+            (m_aligned, n_uk_aligned, n_vec_aligned, true),
+            "    ",
+        )?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 struct RustSimdMknPlan {
@@ -2307,40 +2358,19 @@ fn emit_rust_hlo_op(
                 } else if config.is_register_tiled() {
                     let (mr, nr) = (config.reg_tile_m, config.reg_tile_n);
                     writeln!(out, "    // [loop:unroll_and_jam(mr={mr}, nr={nr})]")?;
-                    if let Some(uk) = resolve_rust_simd_uk_plan(
+                    if !try_emit_rust_simd_uk_full_gemm(
+                        out,
                         module,
                         plan,
                         config,
                         (lhs, rhs, res_val),
                         res_len,
+                        (&dst, &a, &b),
                         (m, k, n),
                         packed,
-                        n,
                         names,
                         counter,
-                    ) && m >= uk.mr
-                        && n >= uk.nr
-                        && k > 0
-                    {
-                        let m_s = m.to_string();
-                        let n_s = n.to_string();
-                        let k_s = k.to_string();
-                        let m_aligned = m.is_multiple_of(uk.mr);
-                        let n_uk_aligned = n.is_multiple_of(uk.nr);
-                        let n_vec_aligned = n.is_multiple_of(uk.lanes);
-                        emit_rust_simd_uk_tile(
-                            out,
-                            &uk,
-                            (&dst, &a, &b),
-                            (k, n),
-                            ("0", &m_s),
-                            ("0", &n_s),
-                            ("0", &k_s, &k_s),
-                            "true",
-                            (m_aligned, n_uk_aligned, n_vec_aligned, true),
-                            "    ",
-                        )?;
-                    } else {
+                    )? {
                         let (m_main, n_main) = ((m / mr) * mr, (n / nr) * nr);
                         writeln!(out, "    for m0 in (0..{m_main}).step_by({mr}) {{")?;
                         writeln!(out, "        for n0 in (0..{n_main}).step_by({nr}) {{")?;
@@ -2473,39 +2503,19 @@ fn emit_rust_hlo_op(
                     if config.vectorize {
                         writeln!(out, "    // [simd:vectorize(width={})]", config.simd_width)?;
                     }
-                    if let Some(uk) = resolve_rust_simd_uk_plan(
+                    if try_emit_rust_simd_uk_full_gemm(
+                        out,
                         module,
                         plan,
                         config,
                         (lhs, rhs, res_val),
                         res_len,
+                        (&dst, &a, &b),
                         (m, k, n),
                         packed,
-                        n,
                         names,
                         counter,
-                    ) && m >= uk.mr
-                        && n >= uk.nr
-                        && k > 0
-                    {
-                        let m_s = m.to_string();
-                        let n_s = n.to_string();
-                        let k_s = k.to_string();
-                        let m_aligned = m.is_multiple_of(uk.mr);
-                        let n_uk_aligned = n.is_multiple_of(uk.nr);
-                        let n_vec_aligned = n.is_multiple_of(uk.lanes);
-                        emit_rust_simd_uk_tile(
-                            out,
-                            &uk,
-                            (&dst, &a, &b),
-                            (k, n),
-                            ("0", &m_s),
-                            ("0", &n_s),
-                            ("0", &k_s, &k_s),
-                            "true",
-                            (m_aligned, n_uk_aligned, n_vec_aligned, true),
-                            "    ",
-                        )?;
+                    )? {
                     } else if let Some(simd) = resolve_rust_simd_mkn_plan(
                         module,
                         plan,
