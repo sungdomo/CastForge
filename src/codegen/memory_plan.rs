@@ -295,7 +295,7 @@ impl ArenaSlot {
 /// Computes a liveness-guided static memory and arena buffer reuse plan for `module`.
 pub fn build_memory_plan(module: &Module) -> MemoryPlan {
     let liveness = compute_module_liveness(module);
-    build_memory_plan_from_liveness(module, &liveness)
+    build_memory_plan_from_liveness(module, module.root_region, &liveness)
 }
 
 /// Computes a liveness-guided static memory and arena buffer reuse plan scoped to a
@@ -303,14 +303,15 @@ pub fn build_memory_plan(module: &Module) -> MemoryPlan {
 pub fn build_function_memory_plan(module: &Module, fn_op_id: OpId) -> MemoryPlan {
     let mut liveness = HashMap::new();
     let fn_op = &module.ops[fn_op_id];
-    if let Some(&reg_id) = fn_op.regions.first()
-        && let Some(&blk_id) = module.regions[reg_id].blocks.first()
-    {
+    let Some(&reg_id) = fn_op.regions.first() else {
+        return MemoryPlan::default();
+    };
+    if let Some(&blk_id) = module.regions[reg_id].blocks.first() {
         for iv in compute_block_liveness(module, blk_id) {
             liveness.insert(iv.value, iv);
         }
     }
-    build_memory_plan_from_liveness(module, &liveness)
+    build_memory_plan_from_liveness(module, reg_id, &liveness)
 }
 
 fn collect_ordered_region_values(
@@ -360,13 +361,14 @@ fn constant_storage_bytes(module: &Module, def: ValueDef, default_bytes: usize) 
 
 fn build_memory_plan_from_liveness(
     module: &Module,
+    region_id: RegionId,
     liveness: &HashMap<ValueId, LiveInterval>,
 ) -> MemoryPlan {
     let mut plan = MemoryPlan::default();
     let mut slots: Vec<ArenaSlot> = Vec::new();
     let mut seen = HashSet::new();
     let mut ordered_values = Vec::new();
-    collect_ordered_region_values(module, module.root_region, &mut seen, &mut ordered_values);
+    collect_ordered_region_values(module, region_id, &mut seen, &mut ordered_values);
 
     for val_id in ordered_values {
         let Some(val) = module.values.get(val_id) else {
@@ -964,5 +966,44 @@ mod tests {
         assert_plans_identical(&actual, &expected);
         assert!(actual.reusable_slot_count > 0);
         assert!(actual.saved_activation_bytes() > 0);
+    }
+
+    #[test]
+    fn test_build_function_memory_plan_scoped_to_function_region() {
+        let mlir = concat!(
+            "module @scoped_fns {\n",
+            "  func.func @f1(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    func.return %a : tensor<8xf32>\n",
+            "  }\n",
+            "  func.func @f2(%y: tensor<16xf32>) -> tensor<16xf32> {\n",
+            "    %c = stablehlo.exponential %y : tensor<16xf32>\n",
+            "    %d = stablehlo.negate %c : tensor<16xf32>\n",
+            "    func.return %d : tensor<16xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(mlir).expect("parse scoped_fns");
+        let fns = module.functions();
+        assert_eq!(fns.len(), 2);
+
+        let f1_plan = build_function_memory_plan(&module, fns[0]);
+        let f2_plan = build_function_memory_plan(&module, fns[1]);
+
+        let f1_ids: HashSet<ValueId> = f1_plan
+            .allocations
+            .iter()
+            .filter_map(|a| a.value_id)
+            .collect();
+        let f2_ids: HashSet<ValueId> = f2_plan
+            .allocations
+            .iter()
+            .filter_map(|a| a.value_id)
+            .collect();
+        assert_eq!(f1_ids.len(), 2);
+        assert_eq!(f2_ids.len(), 3);
+        assert!(f1_ids.is_disjoint(&f2_ids));
+        assert_eq!(f1_plan.arena_workspace_bytes, 32);
+        assert_eq!(f2_plan.arena_workspace_bytes, 128);
     }
 }

@@ -12,9 +12,9 @@ use super::c_composites::{
 };
 use crate::codegen::{
     ConcatenateInput, DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS,
-    MatmulEpilogue, ReduceWindowGeneralPlan, ReduceWindowNchwPool2dPlan, ReduceWindowPlan,
-    ReduceWindowReducer, ReduceWindowSpec, STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig,
-    broadcast_in_dim_index_expr, build_function_memory_plan, build_memory_plan,
+    MatmulEpilogue, MemoryPlan, ReduceWindowGeneralPlan, ReduceWindowNchwPool2dPlan,
+    ReduceWindowPlan, ReduceWindowReducer, ReduceWindowSpec, STACK_ARENA_MAX_ELEMS, SimdIsa,
+    SlicePlan, TargetConfig, broadcast_in_dim_index_expr, build_function_memory_plan,
     collect_module_profiled_ops, compute_strides, concatenate_plan, conv2d_params,
     dot_general_plan, estimate_module_output_capacity, format_c_f32, fused_attention_params,
     im2col_params, is_profiled_codegen_op, matmul_dims_ex, norm_params, packed_rhs_index_expr,
@@ -293,6 +293,14 @@ fn emit_c_simd_mkn_inner(
 /// Portable C99 Code Generator parameterized by `TargetConfig`.
 pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
     module.verify_strict()?;
+    emit_c_module_with_config_verified(module, base_cfg)
+}
+
+/// Internal C99 code generator entry point for callers that have already run `verify_strict()`.
+pub(crate) fn emit_c_module_with_config_verified(
+    module: &Module,
+    base_cfg: &TargetConfig,
+) -> Result<String> {
     crate::codegen::ensure_static_tensor_shapes(module, "C99")?;
     let mod_cfg = base_cfg.with_module_attributes(module);
     let config = &mod_cfg;
@@ -303,11 +311,26 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
             config.dense_const_fast_threshold,
         );
     }
-    let plan = build_memory_plan(module);
-    let mut out = String::with_capacity(estimate_module_output_capacity(module));
     let funcs = module.functions();
-    let needs_stdlib = funcs.iter().any(|&fn_op_id| {
-        let fn_plan = build_function_memory_plan(module, fn_op_id);
+    let fn_plans: Vec<MemoryPlan> = funcs
+        .iter()
+        .map(|&fn_op_id| build_function_memory_plan(module, fn_op_id))
+        .collect();
+    let mut total_constant_bytes = 0usize;
+    let mut total_activation_bytes = 0usize;
+    let mut naive_activation_bytes = 0usize;
+    let mut reusable_slot_count = 0usize;
+    for fn_plan in &fn_plans {
+        total_constant_bytes = total_constant_bytes.saturating_add(fn_plan.total_constant_bytes);
+        total_activation_bytes =
+            total_activation_bytes.saturating_add(fn_plan.total_activation_bytes);
+        naive_activation_bytes =
+            naive_activation_bytes.saturating_add(fn_plan.naive_activation_bytes);
+        reusable_slot_count = reusable_slot_count.saturating_add(fn_plan.reusable_slot_count);
+    }
+    let saved_activation_bytes = naive_activation_bytes.saturating_sub(total_activation_bytes);
+    let mut out = String::with_capacity(estimate_module_output_capacity(module));
+    let needs_stdlib = funcs.iter().zip(&fn_plans).any(|(&fn_op_id, fn_plan)| {
         if fn_plan.arena_f32_len() > STACK_ARENA_MAX_ELEMS {
             return true;
         }
@@ -344,13 +367,10 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
     )?;
     writeln!(
         out,
-        "/* Constant Weights: {} B | Activation Workspace: {} B \
-         (Naive: {} B, Saved: {} B across {} arena slots) */",
-        plan.total_constant_bytes,
-        plan.total_activation_bytes,
-        plan.naive_activation_bytes,
-        plan.saved_activation_bytes(),
-        plan.reusable_slot_count
+        "/* Constant Weights: {total_constant_bytes} B | \
+         Activation Workspace: {total_activation_bytes} B \
+         (Naive: {naive_activation_bytes} B, Saved: {saved_activation_bytes} B \
+         across {reusable_slot_count} arena slots) */"
     )?;
     if config.is_tiled() {
         writeln!(
@@ -521,7 +541,6 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
         SimdIsa::Scalar => writeln!(out)?,
     }
 
-    let funcs = module.functions();
     if funcs.len() > 1 {
         for &fn_op_id in &funcs {
             let fn_op = &module.ops[fn_op_id];
@@ -558,8 +577,15 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
     }
 
     let mut prof_slot = 0usize;
-    for fn_op_id in funcs {
-        emit_c_func(module, fn_op_id, base_cfg, &mut prof_slot, &mut out)?;
+    for (&fn_op_id, fn_plan) in funcs.iter().zip(&fn_plans) {
+        emit_c_func(
+            module,
+            fn_op_id,
+            fn_plan,
+            base_cfg,
+            &mut prof_slot,
+            &mut out,
+        )?;
     }
 
     Ok(out)
@@ -654,12 +680,11 @@ fn c_func_output_count(
 fn emit_c_func(
     module: &Module,
     fn_op_id: OpId,
+    plan: &MemoryPlan,
     config: &TargetConfig,
     prof_slot: &mut usize,
     out: &mut String,
 ) -> Result<()> {
-    let plan = build_function_memory_plan(module, fn_op_id);
-    let plan = &plan;
     let fn_op = &module.ops[fn_op_id];
     let fn_cfg = config.with_op_attributes(fn_op);
     let config = &fn_cfg;
@@ -3655,5 +3680,29 @@ module @bad_im2col {
             emit_c_module(&im2col_mod).is_err(),
             "under-allocated castforge.im2col must be rejected"
         );
+    }
+
+    #[test]
+    fn test_emit_c_module_with_config_verified_matches_public_api() {
+        let mlir = concat!(
+            "module @verified_multi {\n",
+            "  func.func @helper(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %t = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    func.return %t : tensor<8xf32>\n",
+            "  }\n",
+            "  func.func @main(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %a = stablehlo.negate %x : tensor<8xf32>\n",
+            "    %b = stablehlo.exponential %a : tensor<8xf32>\n",
+            "    func.return %b : tensor<8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(mlir).expect("parse multi-func mlir");
+        let cfg = TargetConfig::default();
+        let checked = emit_c_module_with_config(&module, &cfg).expect("emit checked");
+        let verified = emit_c_module_with_config_verified(&module, &cfg).expect("emit verified");
+        assert_eq!(checked, verified);
+        assert!(verified.contains("void helper("));
+        assert!(verified.contains("void main("));
     }
 }
