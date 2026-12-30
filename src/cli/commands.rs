@@ -3363,38 +3363,27 @@ fn json_float(v: f64) -> serde_json::Value {
     }
 }
 
-fn format_numeric_diff_output(rep: &NumericDiffReport, json: bool) -> Result<String> {
-    if json {
-        let worst_mismatch = rep.verification.worst_mismatch.map(|m| {
-            serde_json::json!({
-                "output_index": m.output_index,
-                "element_index": m.element_index,
-                "expected": json_float(f64::from(m.expected)),
-                "actual": json_float(f64::from(m.actual)),
-                "abs_diff": json_float(f64::from(m.abs_diff)),
-                "non_finite_kind": m.non_finite_kind,
-            })
-        });
-        let payload = serde_json::json!({
-            "passed": rep.passed,
-            "tolerance_passed": rep.verification.passed,
-            "rmse_passed": rep.rmse_passed,
-            "cosine_passed": rep.cosine_passed,
-            "max_abs_diff": json_float(f64::from(rep.verification.max_abs_diff)),
-            "max_rel_diff": json_float(f64::from(rep.verification.max_rel_diff)),
-            "rmse": json_float(rep.rmse),
-            "cosine_similarity": json_float(rep.cosine_similarity),
-            "atol": rep.verification.atol,
-            "rtol": rep.verification.rtol,
-            "min_cosine": rep.min_cosine,
-            "max_rmse": rep.max_rmse,
-            "num_outputs_checked": rep.verification.num_outputs_checked,
-            "worst_mismatch": worst_mismatch,
-        });
-        return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
-    }
+fn format_numeric_diff_base_json(rep: &NumericDiffReport, passed: bool) -> serde_json::Value {
+    serde_json::json!({
+        "passed": passed,
+        "tolerance_passed": rep.verification.passed,
+        "rmse_passed": rep.rmse_passed,
+        "cosine_passed": rep.cosine_passed,
+        "max_abs_diff": json_float(f64::from(rep.verification.max_abs_diff)),
+        "max_rel_diff": json_float(f64::from(rep.verification.max_rel_diff)),
+        "rmse": json_float(rep.rmse),
+        "cosine_similarity": json_float(rep.cosine_similarity),
+        "atol": rep.verification.atol,
+        "rtol": rep.verification.rtol,
+        "min_cosine": rep.min_cosine,
+        "max_rmse": rep.max_rmse,
+        "num_outputs_checked": rep.verification.num_outputs_checked,
+        "worst_mismatch": format_worst_mismatch_json(rep.verification.worst_mismatch),
+    })
+}
 
-    let status = if rep.passed { "PASSED" } else { "FAILED" };
+fn format_numeric_diff_summary_text(rep: &NumericDiffReport, passed: bool) -> String {
+    let status = if passed { "PASSED" } else { "FAILED" };
     let rmse_thresh = rep
         .max_rmse
         .map(|limit| format!(" (max_rmse = {limit:.2e})"))
@@ -3403,7 +3392,7 @@ fn format_numeric_diff_output(rep: &NumericDiffReport, json: bool) -> Result<Str
         .min_cosine
         .map(|limit| format!(" (min_cosine = {limit:.6})"))
         .unwrap_or_default();
-    Ok(format!(
+    format!(
         "Numeric diff: {status}\n\
          \x20 max_abs_diff:      {:.6e} (atol = {:.2e})\n\
          \x20 max_rel_diff:      {:.6e} (rtol = {:.2e})\n\
@@ -3417,7 +3406,16 @@ fn format_numeric_diff_output(rep: &NumericDiffReport, json: bool) -> Result<Str
         rep.rmse,
         rep.cosine_similarity,
         rep.verification.num_outputs_checked,
-    ))
+    )
+}
+
+fn format_numeric_diff_output(rep: &NumericDiffReport, json: bool) -> Result<String> {
+    if json {
+        let payload = format_numeric_diff_base_json(rep, rep.passed);
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
+    }
+
+    Ok(format_numeric_diff_summary_text(rep, rep.passed))
 }
 
 fn format_worst_mismatch_json(
@@ -3483,56 +3481,35 @@ fn format_all_tensors_numeric_diff_output(
             }
             None => serde_json::Value::Null,
         };
-        let payload = serde_json::json!({
-            "passed": overall_passed,
-            "final_output_passed": rep.passed,
-            "tolerance_passed": rep.verification.passed,
-            "rmse_passed": rep.rmse_passed,
-            "cosine_passed": rep.cosine_passed,
-            "max_abs_diff": json_float(f64::from(rep.verification.max_abs_diff)),
-            "max_rel_diff": json_float(f64::from(rep.verification.max_rel_diff)),
-            "rmse": json_float(rep.rmse),
-            "cosine_similarity": json_float(rep.cosine_similarity),
-            "atol": rep.verification.atol,
-            "rtol": rep.verification.rtol,
-            "min_cosine": rep.min_cosine,
-            "max_rmse": rep.max_rmse,
-            "num_outputs_checked": rep.verification.num_outputs_checked,
-            "worst_mismatch": format_worst_mismatch_json(rep.verification.worst_mismatch),
-            "tensors_checked": inter.tensors.len(),
-            "stopped_early": inter.stopped_early,
-            "tensors": tensors_json,
-            "first_mismatch": first_mismatch_json,
-            "unmatched_tensors": inter.unmatched_tensors,
-        });
+        let mut payload = format_numeric_diff_base_json(rep, overall_passed);
+        if let Some(map) = payload.as_object_mut() {
+            map.insert(
+                "final_output_passed".to_string(),
+                serde_json::json!(rep.passed),
+            );
+            map.insert(
+                "tensors_checked".to_string(),
+                serde_json::json!(inter.tensors.len()),
+            );
+            map.insert(
+                "stopped_early".to_string(),
+                serde_json::json!(inter.stopped_early),
+            );
+            map.insert(
+                "tensors".to_string(),
+                serde_json::Value::Array(tensors_json),
+            );
+            map.insert("first_mismatch".to_string(), first_mismatch_json);
+            map.insert(
+                "unmatched_tensors".to_string(),
+                serde_json::json!(inter.unmatched_tensors),
+            );
+        }
         return Ok(format!("{}\n", serde_json::to_string_pretty(&payload)?));
     }
 
     use std::fmt::Write as _;
-    let status = if overall_passed { "PASSED" } else { "FAILED" };
-    let rmse_thresh = rep
-        .max_rmse
-        .map(|limit| format!(" (max_rmse = {limit:.2e})"))
-        .unwrap_or_default();
-    let cos_thresh = rep
-        .min_cosine
-        .map(|limit| format!(" (min_cosine = {limit:.6})"))
-        .unwrap_or_default();
-    let mut out = format!(
-        "Numeric diff: {status}\n\
-         \x20 max_abs_diff:      {:.6e} (atol = {:.2e})\n\
-         \x20 max_rel_diff:      {:.6e} (rtol = {:.2e})\n\
-         \x20 rmse:              {:.6e}{rmse_thresh}\n\
-         \x20 cosine_similarity: {:.6}{cos_thresh}\n\
-         \x20 elements_checked:  {}\n",
-        rep.verification.max_abs_diff,
-        rep.verification.atol,
-        rep.verification.max_rel_diff,
-        rep.verification.rtol,
-        rep.rmse,
-        rep.cosine_similarity,
-        rep.verification.num_outputs_checked,
-    );
+    let mut out = format_numeric_diff_summary_text(rep, overall_passed);
 
     let early_note = if inter.stopped_early {
         ", stopped early on first mismatch"
@@ -5522,6 +5499,33 @@ enum RunChunkOutput {
     Json(serde_json::Value),
 }
 
+fn run_module_pass_pipeline(
+    module: &mut Module,
+    spec: &str,
+    cfg: &RunExecConfig<'_>,
+    baseline: NumericBaseline<'_>,
+) -> Result<()> {
+    let registry = PassRegistry::with_builtin_passes();
+    let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+    if cfg.bisect {
+        run_pipeline_with_bisect_func(
+            &registry,
+            &mut pm,
+            module,
+            cfg.func,
+            Some(baseline),
+            cfg.atol_val,
+            cfg.rtol_val,
+            false,
+            cfg.bisect_cmd,
+            true,
+        )?;
+    } else {
+        pm.run(module)?;
+    }
+    Ok(())
+}
+
 fn execute_run_module(
     module: &mut Module,
     cfg: &RunExecConfig<'_>,
@@ -5532,24 +5536,7 @@ fn execute_run_module(
     if cfg.target == Some(CodegenTarget::Wgsl) {
         let baseline = evaluate_function(module, fn_id, &inputs)?;
         if let Some(spec) = cfg.passes {
-            let registry = PassRegistry::with_builtin_passes();
-            let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
-            if cfg.bisect {
-                run_pipeline_with_bisect_func(
-                    &registry,
-                    &mut pm,
-                    module,
-                    cfg.func,
-                    Some((&inputs, &baseline)),
-                    cfg.atol_val,
-                    cfg.rtol_val,
-                    false,
-                    cfg.bisect_cmd,
-                    true,
-                )?;
-            } else {
-                pm.run(module)?;
-            }
+            run_module_pass_pipeline(module, spec, cfg, (&inputs, &baseline))?;
         }
         let target_fn_id = resolve_target_func(module, cfg.func)?;
         let fn_name = module.ops[target_fn_id]
@@ -5654,24 +5641,7 @@ fn execute_run_module(
     }
     if let Some(spec) = cfg.passes {
         let baseline = evaluate_function(module, fn_id, &inputs)?;
-        let registry = PassRegistry::with_builtin_passes();
-        let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
-        if cfg.bisect {
-            run_pipeline_with_bisect_func(
-                &registry,
-                &mut pm,
-                module,
-                cfg.func,
-                Some((&inputs, &baseline)),
-                cfg.atol_val,
-                cfg.rtol_val,
-                false,
-                cfg.bisect_cmd,
-                true,
-            )?;
-        } else {
-            pm.run(module)?;
-        }
+        run_module_pass_pipeline(module, spec, cfg, (&inputs, &baseline))?;
         let opt_fn_id = resolve_target_func(module, cfg.func)?;
         let mut profiler = cfg.enable_profile.then(OpProfiler::new);
         let optimized_out = if let Some(prof) = profiler.as_mut() {
