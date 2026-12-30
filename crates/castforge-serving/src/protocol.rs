@@ -476,59 +476,15 @@ pub struct InferenceResponse {
     pub outputs: Vec<ResponseOutput>,
 }
 
-/// Parsed or deferred `data` field inside a [`StreamingRequestInput`].
-#[derive(Debug)]
-pub(crate) enum StreamingInputData<'a> {
-    /// Already streamed directly into little-endian bytes during single-pass JSON parsing.
-    Encoded(Vec<u8>),
-    /// Deferred raw JSON slice used only when `"data"` precedes `"name"`, `"shape"`, or
-    /// `"datatype"` in the JSON object (or when those fields are invalid and need metadata
-    /// validation first).
-    Deferred(&'a RawValue),
-}
-
-struct OptionalJsonTensorArraySeed<'a, 'b> {
-    state: &'a mut StreamingEncodeState<'b>,
-}
-
-impl<'de> DeserializeSeed<'de> for OptionalJsonTensorArraySeed<'_, '_> {
-    type Value = bool;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_option(self)
-    }
-}
-
-impl<'de> Visitor<'de> for OptionalJsonTensorArraySeed<'_, '_> {
-    type Value = bool;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON array or null")
-    }
-
-    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(false)
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(false)
-    }
-
-    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        JsonTensorArraySeed { state: self.state }.deserialize(deserializer)?;
-        Ok(true)
-    }
-}
-
-/// Internal borrowed KServe v2 input tensor entry that streams `data` directly into little-endian
-/// bytes in a single pass whenever `"name"`, `"shape"`, and `"datatype"` precede `"data"`.
+/// Internal borrowed KServe v2 input tensor entry that captures any non-null `data` field as a
+/// borrowed [`RawValue`] slice for post-parse metadata validation and zero-DOM streaming decode.
 #[derive(Debug)]
 pub(crate) struct StreamingRequestInput<'a> {
     pub name: String,
     pub shape: Vec<i64>,
     pub datatype: String,
     pub parameters: Option<Map<String, Value>>,
-    pub data: Option<StreamingInputData<'a>>,
+    pub data: Option<&'a RawValue>,
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for StreamingRequestInput<'a> {
@@ -547,7 +503,8 @@ impl<'de: 'a, 'a> Deserialize<'de> for StreamingRequestInput<'a> {
                 let mut shape: Option<Vec<i64>> = None;
                 let mut datatype: Option<String> = None;
                 let mut parameters: Option<Map<String, Value>> = None;
-                let mut data: Option<StreamingInputData<'a>> = None;
+                let mut data: Option<&'a RawValue> = None;
+                let mut saw_parameters = false;
                 let mut saw_data = false;
 
                 #[derive(Deserialize)]
@@ -561,8 +518,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for StreamingRequestInput<'a> {
                     #[serde(other)]
                     Other,
                 }
-
-                const MAX_STREAMING_PREALLOC_BYTES: usize = 4096;
 
                 while let Some(key) = map.next_key::<InputField>()? {
                     match key {
@@ -585,9 +540,10 @@ impl<'de: 'a, 'a> Deserialize<'de> for StreamingRequestInput<'a> {
                             datatype = Some(map.next_value()?);
                         }
                         InputField::Parameters => {
-                            if parameters.is_some() {
+                            if saw_parameters {
                                 return Err(de::Error::duplicate_field("parameters"));
                             }
+                            saw_parameters = true;
                             parameters = map.next_value()?;
                         }
                         InputField::Data => {
@@ -595,54 +551,9 @@ impl<'de: 'a, 'a> Deserialize<'de> for StreamingRequestInput<'a> {
                                 return Err(de::Error::duplicate_field("data"));
                             }
                             saw_data = true;
-                            let has_binary_param = parameters
-                                .as_ref()
-                                .is_some_and(|p| p.contains_key("binary_data_size"));
-                            let fast_params = if has_binary_param {
-                                None
-                            } else {
-                                match (&name, &shape, &datatype) {
-                                    (Some(n), Some(s), Some(dt)) => {
-                                        KServeDataType::parse(dt).ok().and_then(|dtype| {
-                                            checked_shape_elements(s)
-                                                .map(|elems| (n.as_str(), dtype, elems))
-                                        })
-                                    }
-                                    _ => None,
-                                }
-                            };
-                            if let Some((tensor_name, dtype, expected_elems)) = fast_params {
-                                let mut out = Vec::with_capacity(
-                                    expected_elems
-                                        .saturating_mul(dtype.byte_size())
-                                        .min(MAX_STREAMING_PREALLOC_BYTES),
-                                );
-                                let mut state = StreamingEncodeState {
-                                    dtype,
-                                    tensor_name,
-                                    max_elements: expected_elems,
-                                    count: 0,
-                                    out: &mut out,
-                                    error: None,
-                                };
-                                let present = map.next_value_seed(OptionalJsonTensorArraySeed {
-                                    state: &mut state,
-                                })?;
-                                if present {
-                                    if state.count != expected_elems {
-                                        return Err(de::Error::custom(format!(
-                                            "element count mismatch for input `{tensor_name}`: \
-                                             expected {expected_elems}, got {}",
-                                            state.count
-                                        )));
-                                    }
-                                    data = Some(StreamingInputData::Encoded(out));
-                                }
-                            } else {
-                                let raw: &'de RawValue = map.next_value()?;
-                                if raw.get() != "null" {
-                                    data = Some(StreamingInputData::Deferred(raw));
-                                }
+                            let raw: &'de RawValue = map.next_value()?;
+                            if raw.get() != "null" {
+                                data = Some(raw);
                             }
                         }
                         InputField::Other => {
@@ -666,15 +577,6 @@ impl<'de: 'a, 'a> Deserialize<'de> for StreamingRequestInput<'a> {
 
         deserializer.deserialize_map(InputVisitor(std::marker::PhantomData))
     }
-}
-
-fn checked_shape_elements(shape: &[i64]) -> Option<usize> {
-    let mut total: usize = 1;
-    for &dim in shape {
-        let dim_usize = usize::try_from(dim).ok()?;
-        total = total.checked_mul(dim_usize)?;
-    }
-    Some(total)
 }
 
 /// Internal borrowed KServe v2 inference request used by `handle_infer` to avoid DOM allocation.
@@ -1173,12 +1075,7 @@ pub(crate) fn validate_and_extract_streaming_inputs(
                 expected_elems,
                 req_input.data,
                 binary_size,
-                |data| match data {
-                    StreamingInputData::Encoded(buf) => Ok(buf),
-                    StreamingInputData::Deferred(raw) => {
-                        dtype.encode_json_raw_data(raw, &req_input.name, expected_elems)
-                    }
-                },
+                |raw| dtype.encode_json_raw_data(raw, &req_input.name, expected_elems),
             )
         },
     )?;
@@ -2526,14 +2423,8 @@ mod tests {
         .expect("serialize canonical");
         let parsed: StreamingInferenceRequest<'_> =
             serde_json::from_slice(&canonical).expect("parse canonical");
-        assert!(matches!(
-            parsed.inputs[0].data,
-            Some(StreamingInputData::Encoded(_))
-        ));
-        assert!(matches!(
-            parsed.inputs[1].data,
-            Some(StreamingInputData::Encoded(_))
-        ));
+        assert!(parsed.inputs[0].data.is_some());
+        assert!(parsed.inputs[1].data.is_some());
         let (canon_bytes, canon_outputs) =
             validate_and_extract_streaming_inputs(parsed, &meta, None).expect("validate canonical");
         assert_eq!(
@@ -2544,7 +2435,7 @@ mod tests {
             }]
         );
 
-        // Out-of-order keys ("data" before "name"/"shape"/"datatype") takes Deferred fallback.
+        // Out-of-order keys ("data" before "name"/"shape"/"datatype") take the same deferred path.
         let deferred = br#"{
             "inputs": [
                 {"data": [1, 2, 3, 4], "datatype": "FP32", "shape": [2, 2], "name": "a"},
@@ -2558,14 +2449,8 @@ mod tests {
         }"#;
         let parsed_def: StreamingInferenceRequest<'_> =
             serde_json::from_slice(deferred).expect("parse deferred");
-        assert!(matches!(
-            parsed_def.inputs[0].data,
-            Some(StreamingInputData::Deferred(_))
-        ));
-        assert!(matches!(
-            parsed_def.inputs[1].data,
-            Some(StreamingInputData::Deferred(_))
-        ));
+        assert!(parsed_def.inputs[0].data.is_some());
+        assert!(parsed_def.inputs[1].data.is_some());
         let (def_bytes, def_outputs) =
             validate_and_extract_streaming_inputs(parsed_def, &meta, None)
                 .expect("validate deferred");
@@ -2810,23 +2695,60 @@ mod tests {
 
     #[test]
     fn test_streaming_input_rejects_huge_shape_without_oom_and_accepts_escaped_keys() {
-        // Malicious tiny payload claiming a giant shape must fail cleanly without OOM.
-        let oom_payload = r#"{"name":"x","shape":[1000000000],"datatype":"FP64","data":[1.0]}"#;
-        let err = serde_json::from_str::<StreamingRequestInput<'_>>(oom_payload)
+        // Malicious tiny payload claiming a giant shape must fail cleanly without OOM through
+        // `validate_and_extract_streaming_inputs`.
+        let giant_meta = ModelMetadataResponse {
+            name: "giant".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: "FP64".to_string(),
+                shape: vec![1_000_000_000],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP64".to_string(),
+                shape: vec![1],
+            }],
+        };
+        let oom_req =
+            r#"{"inputs":[{"name":"x","shape":[1000000000],"datatype":"FP64","data":[1.0]}]}"#;
+        let parsed_oom: StreamingInferenceRequest<'_> =
+            serde_json::from_str(oom_req).expect("valid JSON defers data to RawValue");
+        assert!(parsed_oom.inputs[0].data.is_some());
+        let err = validate_and_extract_streaming_inputs(parsed_oom, &giant_meta, None)
             .expect_err("giant shape with 1 element must fail");
         assert!(err.to_string().contains("element count mismatch"));
 
-        // RFC 8259 Unicode-escaped keys must deserialize identically to plain keys.
-        let escaped_payload =
-            r#"{"\u006eame":"x","shape":[2],"datatype":"FP32","\u0064ata":[1.5,2.5]}"#;
-        let parsed: StreamingRequestInput<'_> =
-            serde_json::from_str(escaped_payload).expect("escaped keys should deserialize");
-        assert_eq!(parsed.name, "x");
-        assert_eq!(parsed.shape, vec![2]);
-        assert!(matches!(
-            parsed.data,
-            Some(StreamingInputData::Encoded(ref b)) if b.len() == 8
-        ));
+        // RFC 8259 Unicode-escaped keys must deserialize and decode identically to plain keys.
+        let small_meta = ModelMetadataResponse {
+            name: "small".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: KSERVE_DATATYPE_FP32.to_string(),
+                shape: vec![2],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: KSERVE_DATATYPE_FP32.to_string(),
+                shape: vec![2],
+            }],
+        };
+        let escaped_req = concat!(
+            r#"{"inputs":[{"\u006eame":"x","shape":[2],"datatype":"FP32","#,
+            r#""\u0064ata":[1.5,2.5]}]}"#,
+        );
+        let parsed: StreamingInferenceRequest<'_> =
+            serde_json::from_str(escaped_req).expect("escaped keys should deserialize");
+        assert_eq!(parsed.inputs[0].name, "x");
+        assert_eq!(parsed.inputs[0].shape, vec![2]);
+        assert!(parsed.inputs[0].data.is_some());
+        let (bytes, _) = validate_and_extract_streaming_inputs(parsed, &small_meta, None)
+            .expect("escaped keys should validate and decode");
+        assert_eq!(bytes[0].len(), 8);
 
         // binary_data input (no `data` field) coexists cleanly with streaming JSON.
         let binary_payload = concat!(
@@ -2882,18 +2804,32 @@ mod tests {
             .expect("finite f16 samples must encode");
         assert_eq!(eager_bytes, expected_bytes);
 
-        // Streaming JSON encoding (datatype & shape before data) matches eager encoding.
+        // Post-parse streaming validation matches eager encoding.
         let data_json = serde_json::to_string(&finite_samples).expect("serialize samples");
-        let stream_payload = format!(
-            r#"{{"name":"h","shape":[{}],"datatype":"FP16","data":{data_json}}}"#,
+        let stream_meta = ModelMetadataResponse {
+            name: "f16_model".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "h".to_string(),
+                datatype: "FP16".to_string(),
+                shape: vec![finite_samples.len() as i64],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP16".to_string(),
+                shape: vec![finite_samples.len() as i64],
+            }],
+        };
+        let stream_req = format!(
+            r#"{{"inputs":[{{"name":"h","shape":[{}],"datatype":"FP16","data":{data_json}}}]}}"#,
             finite_samples.len()
         );
-        let parsed: StreamingRequestInput<'_> =
-            serde_json::from_str(&stream_payload).expect("streaming f16 must deserialize");
-        assert!(matches!(
-            parsed.data,
-            Some(StreamingInputData::Encoded(ref b)) if b == &expected_bytes
-        ));
+        let parsed: StreamingInferenceRequest<'_> =
+            serde_json::from_str(&stream_req).expect("streaming f16 must deserialize");
+        let (stream_inputs, _) = validate_and_extract_streaming_inputs(parsed, &stream_meta, None)
+            .expect("streaming f16 must validate");
+        assert_eq!(stream_inputs, vec![expected_bytes]);
 
         // Decoding bytes back to JSON matches castforge_ir::f16_bits_to_f32.
         let decoded = KServeDataType::Fp16
@@ -2906,6 +2842,21 @@ mod tests {
         assert_eq!(decoded, expected_json);
 
         // Values that round to +/-inf under round-to-nearest-even must be rejected.
+        let ovf_meta = ModelMetadataResponse {
+            name: "f16_ovf".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "h_ovf".to_string(),
+                datatype: "FP16".to_string(),
+                shape: vec![1],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP16".to_string(),
+                shape: vec![1],
+            }],
+        };
         for overflow_val in [65520.0_f64, -65520.0_f64, 65536.0_f64] {
             let err = KServeDataType::Fp16
                 .encode_json_data(&json!([overflow_val]), "h_ovf", 1)
@@ -2916,10 +2867,16 @@ mod tests {
             );
 
             let stream_ovf = format!(
-                r#"{{"name":"h_ovf","shape":[1],"datatype":"FP16","data":[{overflow_val}]}}"#
+                concat!(
+                    r#"{{"inputs":[{{"name":"h_ovf","shape":[1],"datatype":"FP16","#,
+                    r#""data":[{}]}}]}}"#
+                ),
+                overflow_val
             );
-            let stream_err = serde_json::from_str::<StreamingRequestInput<'_>>(&stream_ovf)
-                .expect_err("value rounding to inf must fail streaming encoding");
+            let parsed_ovf: StreamingInferenceRequest<'_> =
+                serde_json::from_str(&stream_ovf).expect("streaming overflow JSON parses");
+            let stream_err = validate_and_extract_streaming_inputs(parsed_ovf, &ovf_meta, None)
+                .expect_err("value rounding to inf must fail streaming validation");
             assert!(
                 stream_err
                     .to_string()
@@ -2959,6 +2916,114 @@ mod tests {
                 ServingError::InvalidArgument(msg) if msg.contains("duplicate output tensor")
             ),
             "unexpected error from validate_and_extract_f32_inputs: {err_f32:?}"
+        );
+    }
+
+    #[test]
+    fn test_streaming_validation_errors_are_identical_across_json_key_orders() {
+        let meta = ModelMetadataResponse {
+            name: "typed_model".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: "INT8".to_string(),
+                shape: vec![2],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "INT8".to_string(),
+                shape: vec![2],
+            }],
+        };
+        let fp16_meta = ModelMetadataResponse {
+            name: "fp16_model".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: "FP16".to_string(),
+                shape: vec![2],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP16".to_string(),
+                shape: vec![2],
+            }],
+        };
+
+        let assert_same_error = |model: &ModelMetadataResponse,
+                                 canonical: &str,
+                                 reordered: &str,
+                                 expected_substr: &str| {
+            let parsed_a: StreamingInferenceRequest<'_> =
+                serde_json::from_str(canonical).expect("canonical JSON should parse");
+            let parsed_b: StreamingInferenceRequest<'_> =
+                serde_json::from_str(reordered).expect("reordered JSON should parse");
+            let err_a = validate_and_extract_streaming_inputs(parsed_a, model, None)
+                .expect_err("canonical should fail");
+            let err_b = validate_and_extract_streaming_inputs(parsed_b, model, None)
+                .expect_err("reordered should fail");
+            assert_eq!(err_a.message(), err_b.message());
+            assert!(
+                err_a.message().contains(expected_substr),
+                "expected `{expected_substr}` in `{}`",
+                err_a.message()
+            );
+        };
+
+        // 1. Shape mismatch takes precedence over data element count mismatch in all key orders.
+        assert_same_error(
+            &meta,
+            r#"{"inputs":[{"name":"x","shape":[1],"datatype":"INT8","data":[1,2]}]}"#,
+            r#"{"inputs":[{"data":[1,2],"datatype":"INT8","shape":[1],"name":"x"}]}"#,
+            "shape mismatch for input `x`",
+        );
+
+        // 2. Mixed JSON `data` and `parameters.binary_data_size` with `parameters` before/after.
+        assert_same_error(
+            &meta,
+            concat!(
+                r#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT8","#,
+                r#""data":[1,2],"parameters":{"binary_data_size":2}}]}"#,
+            ),
+            concat!(
+                r#"{"inputs":[{"parameters":{"binary_data_size":2},"data":[1,2],"#,
+                r#""datatype":"INT8","shape":[2],"name":"x"}]}"#,
+            ),
+            "cannot specify both JSON `data` and `parameters.binary_data_size`",
+        );
+
+        // 3. Out-of-range integer.
+        assert_same_error(
+            &meta,
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT8","data":[1,200]}]}"#,
+            r#"{"inputs":[{"data":[1,200],"name":"x","datatype":"INT8","shape":[2]}]}"#,
+            "value `200` out of range for `INT8` input `x`",
+        );
+
+        // 4. Overflowing / non-finite float.
+        assert_same_error(
+            &fp16_meta,
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP16","data":[1.0,70000.0]}]}"#,
+            r#"{"inputs":[{"data":[1.0,70000.0],"datatype":"FP16","shape":[2],"name":"x"}]}"#,
+            "overflows finite `FP16` range",
+        );
+
+        // 5. Wrong scalar type.
+        assert_same_error(
+            &meta,
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT8","data":[1,"bad"]}]}"#,
+            r#"{"inputs":[{"data":[1,"bad"],"shape":[2],"name":"x","datatype":"INT8"}]}"#,
+            "must contain only integers for `INT8`",
+        );
+
+        // 6. Element count mismatch.
+        assert_same_error(
+            &meta,
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT8","data":[1]}]}"#,
+            r#"{"inputs":[{"data":[1],"datatype":"INT8","name":"x","shape":[2]}]}"#,
+            "element count mismatch for input `x`",
         );
     }
 }
