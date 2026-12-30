@@ -985,6 +985,13 @@ class CastForge:
                 ctypes.c_size_t,
             ]
             self._lib.castforge_free_tensors.restype = None
+
+            if hasattr(self._lib, "castforge_list_devices"):
+                self._lib.castforge_list_devices.argtypes = [
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_list_devices.restype = ctypes.c_int32
         except AttributeError as exc:
             raise CastForgeError(
                 f"Loaded native library `{self._lib_path}` is missing required CastForge C ABI "
@@ -1272,6 +1279,32 @@ class CastForge:
             self._free_ptr(out_result)
             self._free_ptr(out_err)
 
+    def list_devices(self) -> list[dict[str, Any]]:
+        """Enumerate live host `wgpu` GPU and software compute adapters."""
+        if not hasattr(self._lib, "castforge_list_devices"):
+            raise CastForgeError("Loaded libcastforge does not export `castforge_list_devices`")
+        out_devices = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        try:
+            rc = self._lib.castforge_list_devices(
+                ctypes.byref(out_devices),
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                err_msg = self._take_string(out_err)
+                raise CastForgeError(err_msg or f"castforge_list_devices failed (rc={rc})")
+            raw_json = self._take_string(out_devices)
+            payload: dict[str, Any] = json.loads(raw_json) if raw_json else {}
+            devices = payload.get("devices", [])
+            if not isinstance(devices, list) or not all(isinstance(d, dict) for d in devices):
+                raise CastForgeError(
+                    "Invalid `castforge_list_devices` payload: expected `devices` list of objects"
+                )
+            return [dict(d) for d in devices]
+        finally:
+            self._free_ptr(out_devices)
+            self._free_ptr(out_err)
+
     def create_session(
         self,
         model: str | bytes | os.PathLike[str],
@@ -1285,6 +1318,8 @@ class CastForge:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        device: str | None = None,
+        allow_cpu_fallback: bool | None = None,
     ) -> InferenceSession:
         """Create a reusable `InferenceSession` backed by this `CastForge` native library.
 
@@ -1302,6 +1337,8 @@ class CastForge:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            device=device,
+            allow_cpu_fallback=allow_cpu_fallback,
             client=self,
         )
 
@@ -1343,6 +1380,8 @@ class InferenceSession:
         arch: str | None,
         intra_op_num_threads: int | None,
         cache_dir: str | os.PathLike[str] | None,
+        device: str | None = None,
+        allow_cpu_fallback: bool | None = None,
     ) -> dict[str, Any]:
         cfg_dict: dict[str, Any] = {}
         if isinstance(config, TargetConfig):
@@ -1357,6 +1396,14 @@ class InferenceSession:
             cfg_dict["intra_op_num_threads"] = intra_op_num_threads
         if cache_dir is not None:
             cfg_dict["cache_dir"] = os.fspath(cache_dir)
+        if device is not None:
+            if not isinstance(device, str):
+                raise CastForgeError("Invalid device: expected a string")
+            cfg_dict["device"] = device
+        if allow_cpu_fallback is not None:
+            if not isinstance(allow_cpu_fallback, bool):
+                raise CastForgeError("Invalid allow_cpu_fallback: expected a boolean")
+            cfg_dict["allow_cpu_fallback"] = allow_cpu_fallback
         cfg_dict["execution_mode"] = execution_mode
         return cfg_dict
 
@@ -1502,6 +1549,8 @@ class InferenceSession:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        device: str | None = None,
+        allow_cpu_fallback: bool | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> None:
@@ -1513,6 +1562,8 @@ class InferenceSession:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            device=device,
+            allow_cpu_fallback=allow_cpu_fallback,
         )
 
         if isinstance(model, os.PathLike):
@@ -1598,6 +1649,8 @@ class InferenceSession:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        device: str | None = None,
+        allow_cpu_fallback: bool | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -1611,6 +1664,8 @@ class InferenceSession:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            device=device,
+            allow_cpu_fallback=allow_cpu_fallback,
         )
         self._init_from_file(
             path,
@@ -1637,6 +1692,8 @@ class InferenceSession:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        device: str | None = None,
+        allow_cpu_fallback: bool | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -1652,6 +1709,8 @@ class InferenceSession:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            device=device,
+            allow_cpu_fallback=allow_cpu_fallback,
         )
         self._init_from_bytes(
             bytes(data),
@@ -1709,6 +1768,19 @@ class InferenceSession:
         meta = self._fetch_metadata()
         self._function_name: str = str(meta.get("function", ""))
         self._execution_mode: str = str(meta.get("execution_mode", default_mode))
+        raw_device_uri = meta.get("device_uri")
+        self._device_uri: str | None = str(raw_device_uri) if raw_device_uri is not None else None
+        raw_adapter_name = meta.get("adapter_name")
+        self._adapter_name: str | None = (
+            str(raw_adapter_name) if raw_adapter_name is not None else None
+        )
+        self._openmp_enabled: bool = bool(meta.get("openmp_enabled", False))
+        raw_threads = meta.get("intra_op_num_threads")
+        self._intra_op_num_threads: int | None = (
+            int(raw_threads)
+            if raw_threads is not None and not isinstance(raw_threads, bool)
+            else None
+        )
         self._inputs: tuple[TensorSpec, ...] = tuple(
             self._parse_spec(item) for item in meta.get("inputs", [])
         )
@@ -1754,8 +1826,28 @@ class InferenceSession:
 
     @property
     def execution_mode(self) -> str:
-        """Execution backend (`interpreter` or `compiled`)."""
+        """Execution backend (`interpreter`, `compiled`, or `wgpu`)."""
         return self._execution_mode
+
+    @property
+    def device_uri(self) -> str | None:
+        """Resolved `wgpu` device URI, or `None` for non-`wgpu` sessions."""
+        return self._device_uri
+
+    @property
+    def adapter_name(self) -> str | None:
+        """Resolved `wgpu` adapter name, or `None` for non-`wgpu` sessions."""
+        return self._adapter_name
+
+    @property
+    def openmp_enabled(self) -> bool:
+        """Whether OpenMP multi-threading is enabled for this session."""
+        return self._openmp_enabled
+
+    @property
+    def intra_op_num_threads(self) -> int | None:
+        """Configured intra-op thread count, or `None` if unset."""
+        return self._intra_op_num_threads
 
     def get_inputs(self) -> list[TensorSpec]:
         """Return metadata specs for all session input tensors."""
@@ -2169,6 +2261,11 @@ class InferenceSession:
             self._client._free_ptr(out_err)
 
 
+def list_devices(lib_path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
+    """Enumerate live host `wgpu` GPU and software compute adapters."""
+    return CastForge(lib_path=lib_path).list_devices()
+
+
 __all__ = [
     "CastForge",
     "CastForgeDType",
@@ -2178,4 +2275,5 @@ __all__ = [
     "SUPPORTED_ABI_VERSION",
     "TargetConfig",
     "TensorSpec",
+    "list_devices",
 ]
