@@ -3689,4 +3689,128 @@ mod tests {
             .collect();
         assert_eq!(decoded, vec![1.5, 1.0, 0.0, 6.0]);
     }
+
+    #[test]
+    fn test_handle_infer_key_order_independent_clean_domain_errors() {
+        let int_backend = MultiTypedBackend::new();
+        let fp_backend = AddBackend::new();
+
+        let assert_identical_domain_400 =
+            |backend: &dyn InferenceBackend,
+             canonical: &[u8],
+             reordered: &[u8],
+             expected_substr: &str| {
+                let resp_a = handle_infer(canonical, None, backend, None);
+                let resp_b = handle_infer(reordered, None, backend, None);
+                assert_eq!(resp_a.status, 400);
+                assert_eq!(resp_b.status, 400);
+                let body_a: Value = serde_json::from_slice(&resp_a.body).expect("json error a");
+                let body_b: Value = serde_json::from_slice(&resp_b.body).expect("json error b");
+                let err_a = body_a["error"].as_str().expect("error string a");
+                let err_b = body_b["error"].as_str().expect("error string b");
+                assert_eq!(err_a, err_b, "key order changed HTTP 400 error message");
+                assert!(
+                    !err_a.contains("invalid JSON payload"),
+                    "domain error must not have invalid JSON payload prefix: {err_a}"
+                );
+                assert!(
+                    !err_a.contains(" at line "),
+                    "domain error must not have serde line/column suffix: {err_a}"
+                );
+                assert!(
+                    err_a.contains(expected_substr),
+                    "expected `{expected_substr}` in `{err_a}`"
+                );
+            };
+
+        // 1. Client shape mismatch with extra elements returns `shape mismatch for input`
+        //    instead of `invalid JSON payload: too many elements`.
+        assert_identical_domain_400(
+            &int_backend,
+            br#"{"inputs":[{"name":"x","shape":[1],"datatype":"INT32","data":[1,2]}]}"#,
+            br#"{"inputs":[{"data":[1,2],"datatype":"INT32","shape":[1],"name":"x"}]}"#,
+            "shape mismatch for input `x`",
+        );
+
+        // 2. Mixed JSON `data` and `parameters.binary_data_size` with `parameters` after/before.
+        assert_identical_domain_400(
+            &int_backend,
+            concat!(
+                r#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT32","#,
+                r#""data":[1,2],"parameters":{"binary_data_size":8}}]}"#,
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"inputs":[{"parameters":{"binary_data_size":8},"data":[1,2],"#,
+                r#""datatype":"INT32","shape":[2],"name":"x"}]}"#,
+            )
+            .as_bytes(),
+            "cannot specify both JSON `data` and `parameters.binary_data_size`",
+        );
+
+        // 3. Out-of-range integer.
+        assert_identical_domain_400(
+            &int_backend,
+            br#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT32","data":[1,3000000000]}]}"#,
+            br#"{"inputs":[{"data":[1,3000000000],"name":"x","datatype":"INT32","shape":[2]}]}"#,
+            "value `3000000000` out of range for `INT32` input `x`",
+        );
+
+        // 4. Non-finite / overflowing float (1e40 overflows f32).
+        assert_identical_domain_400(
+            &fp_backend,
+            concat!(
+                r#"{"inputs":[{"name":"a","shape":[4],"datatype":"FP32","#,
+                r#""data":[1.0,2.0,3.0,1e40]},"#,
+                r#"{"name":"b","shape":[4],"datatype":"FP32","data":[1.0,2.0,3.0,4.0]}]}"#,
+            )
+            .as_bytes(),
+            concat!(
+                r#"{"inputs":[{"data":[1.0,2.0,3.0,1e40],"datatype":"FP32","#,
+                r#""shape":[4],"name":"a"},"#,
+                r#"{"data":[1.0,2.0,3.0,4.0],"shape":[4],"name":"b","datatype":"FP32"}]}"#,
+            )
+            .as_bytes(),
+            "non-finite f32 value",
+        );
+
+        // 5. Wrong scalar type.
+        assert_identical_domain_400(
+            &int_backend,
+            br#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT32","data":[1,"bad"]}]}"#,
+            br#"{"inputs":[{"data":[1,"bad"],"shape":[2],"name":"x","datatype":"INT32"}]}"#,
+            "must contain only integers for `INT32`",
+        );
+
+        // 6. Element count mismatch (too few and too many).
+        assert_identical_domain_400(
+            &int_backend,
+            br#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT32","data":[1]}]}"#,
+            br#"{"inputs":[{"data":[1],"datatype":"INT32","name":"x","shape":[2]}]}"#,
+            "element count mismatch for input `x`",
+        );
+        assert_identical_domain_400(
+            &int_backend,
+            br#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT32","data":[1,2,3]}]}"#,
+            br#"{"inputs":[{"data":[1,2,3],"datatype":"INT32","name":"x","shape":[2]}]}"#,
+            "too many elements for input `x`",
+        );
+
+        // 7. Malformed JSON syntax and missing required fields still return `invalid JSON payload`.
+        for bad_json in [
+            br#"{"inputs":[{"name":"x","shape":[2],"datatype":"INT32","data":[1,2,]}"#.as_slice(),
+            br#"{"inputs":[{"shape":[2],"datatype":"INT32","data":[1,2]}]}"#.as_slice(),
+            br#"{"inputs":[{"name":"x","datatype":"INT32","data":[1,2]}]}"#.as_slice(),
+            br#"{"inputs":[{"name":"x","shape":[2],"data":[1,2]}]}"#.as_slice(),
+        ] {
+            let resp = handle_infer(bad_json, None, &int_backend, None);
+            assert_eq!(resp.status, 400);
+            let body: Value = serde_json::from_slice(&resp.body).expect("json error");
+            let err = body["error"].as_str().expect("error string");
+            assert!(
+                err.starts_with("invalid JSON payload: "),
+                "expected invalid JSON payload prefix, got: {err}"
+            );
+        }
+    }
 }
