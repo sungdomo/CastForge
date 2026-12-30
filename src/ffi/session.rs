@@ -25,6 +25,16 @@ use std::sync::{Arc, Mutex};
 
 const DEFAULT_SHAPE_CACHE_SIZE: usize = 16;
 const MAX_SHAPE_CACHE_SIZE: usize = 256;
+const F32_MAX_EXACT_INT_I64: i64 = 1 << 24;
+const F32_MIN_EXACT_INT_I64: i64 = -(1 << 24);
+const F32_MAX_EXACT_INT_U64: u64 = 1 << 24;
+const F32_MAX_EXACT_INT_I32: i32 = 1 << 24;
+const F32_MIN_EXACT_INT_I32: i32 = -(1 << 24);
+const F32_MAX_EXACT_INT_U32: u32 = 1 << 24;
+const F32_MAX_EXACT_INT_F32: f32 = 16_777_216.0;
+const F32_MIN_EXACT_INT_F32: f32 = -16_777_216.0;
+const LOSSY_NARROWING_REMEDIATION: &str = "Use `execution_mode: \"compiled\"` for native \
+    64-bit precision or set `allow_lossy_narrowing: true` to opt in to f32 approximation";
 
 type ShapeKey = Vec<Vec<i64>>;
 
@@ -177,12 +187,12 @@ impl CastForgeDType {
 
     /// Encodes a slice of `f32` values into contiguous little-endian bytes for this dtype.
     pub fn encode_f32_slice(self, values: &[f32]) -> Result<Vec<u8>, String> {
-        f32_slice_to_bytes(values, self)
+        f32_slice_to_bytes(values, self, true, 0, "tensor")
     }
 
     /// Decodes contiguous little-endian bytes for this dtype into `f32` values.
     pub fn decode_to_f32_vec(self, bytes: &[u8]) -> Result<Vec<f32>, String> {
-        bytes_to_f32_vec(bytes, self)
+        bytes_to_f32_vec(bytes, self, true, 0, "tensor")
     }
 
     /// Returns the required C99 scalar alignment in bytes for native compiled kernels.
@@ -267,7 +277,7 @@ pub struct SessionTensorData {
 impl SessionTensorData {
     /// Decodes the raw little-endian bytes into `f32` values.
     pub fn to_f32_vec(&self) -> Result<Vec<f32>, String> {
-        bytes_to_f32_vec(&self.bytes, self.dtype)
+        bytes_to_f32_vec(&self.bytes, self.dtype, true, 0, &self.name)
     }
 }
 
@@ -306,6 +316,7 @@ struct ParsedSessionConfig {
     wgpu_device: crate::codegen::WgpuDeviceOptions,
     free_dim_overrides: IndexMap<String, i64>,
     shape_cache_size: usize,
+    allow_lossy_narrowing: bool,
 }
 
 /// Snapshot of per-session shape-specialized JIT cache statistics.
@@ -730,7 +741,7 @@ impl CompiledExecutionWorkspace {
             ));
         };
         let bytes = self.output_bytes(index).unwrap_or(&[]);
-        bytes_to_f32_vec(bytes, sig.dtype)
+        bytes_to_f32_vec(bytes, sig.dtype, true, index, "output")
     }
 }
 
@@ -740,6 +751,7 @@ pub struct CastForgeSession {
     interpreter_state: Option<(Module, OpId)>,
     function_name: String,
     execution_mode: ExecutionMode,
+    allow_lossy_narrowing: bool,
     openmp_enabled: bool,
     intra_op_num_threads: Option<usize>,
     inputs: Vec<SessionTensorSpec>,
@@ -828,6 +840,7 @@ impl CastForgeSession {
             interpreter_state: None,
             function_name: meta.function,
             execution_mode: ExecutionMode::Compiled,
+            allow_lossy_narrowing: false,
             openmp_enabled: meta.openmp_enabled,
             intra_op_num_threads: effective_threads,
             inputs,
@@ -1263,7 +1276,7 @@ impl CastForgeSession {
         let input_shapes: Vec<&[i64]> = validated_inputs.iter().map(|(_, s, _)| *s).collect();
         let (specialized, spec_inputs, spec_outputs) =
             specialize_module_for_runtime(jit, &input_shapes, sym_bindings)?;
-        validate_wgpu_specs(&spec_inputs, &spec_outputs)?;
+        validate_wgpu_specs(&spec_inputs, &spec_outputs, self.allow_lossy_narrowing)?;
         verify_specialized_outputs(&self.outputs, &spec_outputs, sym_bindings)?;
         let executor = crate::codegen::WgpuExecutor::compile_with_device(
             &specialized,
@@ -1272,7 +1285,12 @@ impl CastForgeSession {
             &jit.wgpu_device,
         )
         .map_err(|e| e.to_string())?;
-        validate_wgpu_storage_compatibility(&spec_inputs, &spec_outputs, executor.plan())?;
+        validate_wgpu_storage_compatibility(
+            &spec_inputs,
+            &spec_outputs,
+            executor.plan(),
+            self.allow_lossy_narrowing,
+        )?;
         let entry = Arc::new(WgpuShapeEntry {
             executor,
             outputs: spec_outputs,
@@ -1495,6 +1513,7 @@ fn invoke_wgpu_with_executor(
     inputs: &[SessionTensorSpec],
     outputs: &[SessionTensorSpec],
     validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+    allow_lossy_narrowing: bool,
 ) -> Result<Vec<CastForgeTensor>, String> {
     if outputs.is_empty() {
         return Err("Wgpu session has no output specification".to_string());
@@ -1526,6 +1545,7 @@ fn invoke_wgpu_with_executor(
             storage_type,
             idx,
             &spec.name,
+            allow_lossy_narrowing,
         )?);
     }
     let raw_input_slices: Vec<&[u8]> = marshaled_inputs.iter().map(Cow::as_ref).collect();
@@ -1842,9 +1862,43 @@ fn validate_compiled_specs(
     validate_compiled_specs_dtypes(inputs, outputs)
 }
 
+fn validate_interpreter_specs_dtypes(
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+    allow_lossy_narrowing: bool,
+) -> Result<(), String> {
+    if allow_lossy_narrowing {
+        return Ok(());
+    }
+    for (idx, spec) in inputs.iter().enumerate() {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if dtype == CastForgeDType::F64 {
+            return Err(format!(
+                "Interpreter input {idx} (`{}`) has dtype `f64`, which cannot be evaluated \
+                 without precision loss in f32 interpreter mode (f32 has 24-bit significand \
+                 precision). {LOSSY_NARROWING_REMEDIATION}",
+                spec.name
+            ));
+        }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if dtype == CastForgeDType::F64 {
+            return Err(format!(
+                "Interpreter output {idx} (`{}`) has dtype `f64`, which cannot be evaluated \
+                 without precision loss in f32 interpreter mode (f32 has 24-bit significand \
+                 precision). {LOSSY_NARROWING_REMEDIATION}",
+                spec.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_wgpu_specs_dtypes(
     inputs: &[SessionTensorSpec],
     outputs: &[SessionTensorSpec],
+    allow_lossy_narrowing: bool,
 ) -> Result<(), String> {
     for (idx, spec) in inputs.iter().enumerate() {
         let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
@@ -1854,6 +1908,14 @@ fn validate_wgpu_specs_dtypes(
                 spec.dtype, spec.name
             ));
         }
+        if dtype == CastForgeDType::F64 && !allow_lossy_narrowing {
+            return Err(format!(
+                "Wgpu input {idx} (`{}`) has dtype `f64`, which requires lossy narrowing to \
+                 WGSL `f32` storage (f32 has 24-bit significand precision). \
+                 {LOSSY_NARROWING_REMEDIATION}",
+                spec.name
+            ));
+        }
     }
     for (idx, spec) in outputs.iter().enumerate() {
         let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
@@ -1861,6 +1923,14 @@ fn validate_wgpu_specs_dtypes(
             return Err(format!(
                 "Unsupported dtype `{}` for wgpu session output {idx} (`{}`)",
                 spec.dtype, spec.name
+            ));
+        }
+        if dtype == CastForgeDType::F64 && !allow_lossy_narrowing {
+            return Err(format!(
+                "Wgpu output {idx} (`{}`) has dtype `f64`, which requires lossy narrowing \
+                 through WGSL `f32` storage (f32 has 24-bit significand precision). \
+                 {LOSSY_NARROWING_REMEDIATION}",
+                spec.name
             ));
         }
     }
@@ -1873,6 +1943,7 @@ fn validate_wgpu_specs_dtypes(
 fn validate_wgpu_specs(
     inputs: &[SessionTensorSpec],
     outputs: &[SessionTensorSpec],
+    allow_lossy_narrowing: bool,
 ) -> Result<(), String> {
     for (idx, spec) in inputs.iter().enumerate() {
         if spec.shape.iter().any(|&d| d < 0) {
@@ -1892,7 +1963,7 @@ fn validate_wgpu_specs(
             ));
         }
     }
-    validate_wgpu_specs_dtypes(inputs, outputs)
+    validate_wgpu_specs_dtypes(inputs, outputs, allow_lossy_narrowing)
 }
 
 /// Creates a reusable inference session by parsing `input_mlir`, optionally loading `.safetensors`
@@ -2220,6 +2291,7 @@ unsafe fn build_session_from_module(
         wgpu_device,
         free_dim_overrides,
         shape_cache_size,
+        allow_lossy_narrowing,
     } = parsed_cfg;
 
     if !free_dim_overrides.is_empty() {
@@ -2295,6 +2367,7 @@ unsafe fn build_session_from_module(
                 (Some(loaded), effective_openmp, effective_threads)
             }
         } else if execution_mode == ExecutionMode::Interpreter {
+            validate_interpreter_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)?;
             (None, false, Some(1))
         } else {
             (None, false, None)
@@ -2302,7 +2375,7 @@ unsafe fn build_session_from_module(
 
     let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
         if is_dynamic {
-            validate_wgpu_specs_dtypes(&inputs, &outputs)?;
+            validate_wgpu_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)?;
             #[cfg(not(feature = "gpu-wgpu"))]
             {
                 let _ = crate::codegen::list_wgpu_devices().map_err(|e| e.to_string())?;
@@ -2320,7 +2393,7 @@ unsafe fn build_session_from_module(
             }
             None
         } else {
-            validate_wgpu_specs(&inputs, &outputs)?;
+            validate_wgpu_specs(&inputs, &outputs, allow_lossy_narrowing)?;
             let mod_ref = module
                 .as_ref()
                 .ok_or_else(|| "IR module was unexpectedly moved".to_string())?;
@@ -2331,7 +2404,12 @@ unsafe fn build_session_from_module(
                 &wgpu_device,
             )
             .map_err(|e| e.to_string())?;
-            validate_wgpu_storage_compatibility(&inputs, &outputs, exec.plan())?;
+            validate_wgpu_storage_compatibility(
+                &inputs,
+                &outputs,
+                exec.plan(),
+                allow_lossy_narrowing,
+            )?;
             Some(exec)
         }
     } else {
@@ -2349,6 +2427,7 @@ unsafe fn build_session_from_module(
         interpreter_state,
         function_name,
         execution_mode,
+        allow_lossy_narrowing,
         openmp_enabled,
         intra_op_num_threads,
         inputs,
@@ -2625,8 +2704,16 @@ unsafe fn session_run_inner(
                 "Interpreter IR module is not loaded for this session".to_string()
             })?;
             let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (bytes, _, dtype) in &validated_inputs {
-                f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
+            for (idx, ((bytes, _, dtype), spec)) in
+                validated_inputs.iter().zip(sess.inputs.iter()).enumerate()
+            {
+                f32_inputs.push(bytes_to_f32_vec(
+                    bytes,
+                    *dtype,
+                    sess.allow_lossy_narrowing,
+                    idx,
+                    &spec.name,
+                )?);
             }
             let f32_outputs =
                 evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?;
@@ -2638,10 +2725,11 @@ unsafe fn session_run_inner(
                 ));
             }
             let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
-            for (vals, spec) in f32_outputs.iter().zip(sess.outputs.iter()) {
+            for (idx, (vals, spec)) in f32_outputs.iter().zip(sess.outputs.iter()).enumerate() {
                 let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
                 let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
-                let raw_bytes = f32_slice_to_bytes(vals, dtype)?;
+                let raw_bytes =
+                    f32_slice_to_bytes(vals, dtype, sess.allow_lossy_narrowing, idx, &spec.name)?;
                 staged_outputs.push((raw_bytes, resolved_shape, dtype));
             }
             staged_outputs
@@ -2681,7 +2769,13 @@ unsafe fn session_run_inner(
         }
         ExecutionMode::Wgpu => {
             if let Some(executor) = sess.wgpu_executor.as_ref() {
-                invoke_wgpu_with_executor(executor, &sess.inputs, &sess.outputs, &validated_inputs)?
+                invoke_wgpu_with_executor(
+                    executor,
+                    &sess.inputs,
+                    &sess.outputs,
+                    &validated_inputs,
+                    sess.allow_lossy_narrowing,
+                )?
             } else {
                 let jit = sess
                     .shape_jit
@@ -2703,6 +2797,7 @@ unsafe fn session_run_inner(
                     &sess.inputs,
                     &entry.outputs,
                     &validated_inputs,
+                    sess.allow_lossy_narrowing,
                 )?
             }
         }
@@ -2730,6 +2825,7 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
             wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
             free_dim_overrides: IndexMap::new(),
             shape_cache_size: DEFAULT_SHAPE_CACHE_SIZE,
+            allow_lossy_narrowing: false,
         });
     }
     let mut val: serde_json::Value =
@@ -2851,6 +2947,16 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
         }
     };
 
+    let allow_lossy_narrowing = match obj.remove("allow_lossy_narrowing") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(
+                "Invalid `allow_lossy_narrowing` in config_json: expected boolean".to_string(),
+            );
+        }
+    };
+
     let target_cfg = if obj.is_empty() {
         TargetConfig::default()
     } else {
@@ -2867,6 +2973,7 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
         },
         free_dim_overrides,
         shape_cache_size,
+        allow_lossy_narrowing,
     })
 }
 
@@ -3530,6 +3637,7 @@ fn validate_wgpu_storage_compatibility(
     inputs: &[SessionTensorSpec],
     outputs: &[SessionTensorSpec],
     plan: &crate::codegen::WgslKernelDispatchPlan,
+    allow_lossy_narrowing: bool,
 ) -> Result<(), String> {
     for binding in &plan.bindings {
         match binding.kind {
@@ -3543,6 +3651,17 @@ fn validate_wgpu_storage_compatibility(
                             spec.name,
                             dtype.as_str(),
                             wgsl_storage_type_label(binding.storage_type)
+                        ));
+                    }
+                    if dtype == CastForgeDType::F64
+                        && binding.storage_type == WgslStorageType::F32
+                        && !allow_lossy_narrowing
+                    {
+                        return Err(format!(
+                            "Wgpu input {param_index} (`{}`) with dtype `f64` requires lossy \
+                             narrowing to WGSL `f32` storage (f32 has 24-bit significand \
+                             precision). {LOSSY_NARROWING_REMEDIATION}",
+                            spec.name
                         ));
                     }
                 }
@@ -3559,6 +3678,17 @@ fn validate_wgpu_storage_compatibility(
                             wgsl_storage_type_label(binding.storage_type)
                         ));
                     }
+                    if dtype == CastForgeDType::F64
+                        && binding.storage_type == WgslStorageType::F32
+                        && !allow_lossy_narrowing
+                    {
+                        return Err(format!(
+                            "Wgpu output {output_index} (`{}`) with dtype `f64` requires lossy \
+                             narrowing through WGSL `f32` storage (f32 has 24-bit significand \
+                             precision). {LOSSY_NARROWING_REMEDIATION}",
+                            spec.name
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -3573,6 +3703,7 @@ fn marshal_host_bytes_to_wgsl<'a>(
     storage_type: WgslStorageType,
     input_idx: usize,
     input_name: &str,
+    allow_lossy_narrowing: bool,
 ) -> Result<Cow<'a, [u8]>, String> {
     let elem_size = dtype.byte_size();
     if !bytes.len().is_multiple_of(elem_size) {
@@ -3682,6 +3813,13 @@ fn marshal_host_bytes_to_wgsl<'a>(
             Ok(Cow::Owned(out))
         }
         (CastForgeDType::F64, WgslStorageType::F32) => {
+            if !allow_lossy_narrowing {
+                return Err(format!(
+                    "Wgpu input {input_idx} (`{input_name}`) with dtype `f64` requires lossy \
+                     narrowing to WGSL `f32` storage (f32 has 24-bit significand precision). \
+                     {LOSSY_NARROWING_REMEDIATION}"
+                ));
+            }
             let mut out = Vec::with_capacity(wgsl_byte_len);
             for &chunk in bytes.as_chunks::<8>().0 {
                 let v = f64::from_le_bytes(chunk) as f32;
@@ -3811,7 +3949,13 @@ fn unmarshal_wgsl_bytes_to_host(
     }
 }
 
-fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, String> {
+fn bytes_to_f32_vec(
+    bytes: &[u8],
+    dtype: CastForgeDType,
+    allow_lossy_narrowing: bool,
+    input_idx: usize,
+    input_name: &str,
+) -> Result<Vec<f32>, String> {
     let elem_size = dtype.byte_size();
     if !bytes.len().is_multiple_of(elem_size) {
         return Err(format!(
@@ -3848,6 +3992,13 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
             }
         }
         CastForgeDType::F64 => {
+            if !allow_lossy_narrowing {
+                return Err(format!(
+                    "Interpreter input {input_idx} (`{input_name}`) has dtype `f64`, which \
+                     cannot be narrowed to `f32` without precision loss (f32 has 24-bit \
+                     significand precision). {LOSSY_NARROWING_REMEDIATION}"
+                ));
+            }
             for &chunk in bytes.as_chunks::<8>().0 {
                 out.push(f64::from_le_bytes(chunk) as f32);
             }
@@ -3878,13 +4029,36 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
             }
         }
         CastForgeDType::I32 => {
-            for &chunk in bytes.as_chunks::<4>().0 {
-                out.push(i32::from_le_bytes(chunk) as f32);
+            for (elem_idx, &chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let v = i32::from_le_bytes(chunk);
+                if !allow_lossy_narrowing
+                    && !(F32_MIN_EXACT_INT_I32..=F32_MAX_EXACT_INT_I32).contains(&v)
+                {
+                    return Err(format!(
+                        "Interpreter input {input_idx} (`{input_name}`) with dtype `i32` \
+                         element {elem_idx} value {v} exceeds exact f32 24-bit integer range \
+                         ({F32_MIN_EXACT_INT_I32}..={F32_MAX_EXACT_INT_I32}). \
+                         {LOSSY_NARROWING_REMEDIATION}"
+                    ));
+                }
+                out.push(v as f32);
             }
         }
         CastForgeDType::I64 | CastForgeDType::Index => {
-            for &chunk in bytes.as_chunks::<8>().0 {
-                out.push(i64::from_le_bytes(chunk) as f32);
+            for (elem_idx, &chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                let v = i64::from_le_bytes(chunk);
+                if !allow_lossy_narrowing
+                    && !(F32_MIN_EXACT_INT_I64..=F32_MAX_EXACT_INT_I64).contains(&v)
+                {
+                    return Err(format!(
+                        "Interpreter input {input_idx} (`{input_name}`) with dtype `{}` \
+                         element {elem_idx} value {v} exceeds exact f32 24-bit integer range \
+                         ({F32_MIN_EXACT_INT_I64}..={F32_MAX_EXACT_INT_I64}). \
+                         {LOSSY_NARROWING_REMEDIATION}",
+                        dtype.as_str()
+                    ));
+                }
+                out.push(v as f32);
             }
         }
         CastForgeDType::U8 => {
@@ -3908,20 +4082,42 @@ fn bytes_to_f32_vec(bytes: &[u8], dtype: CastForgeDType) -> Result<Vec<f32>, Str
             }
         }
         CastForgeDType::U32 => {
-            for &chunk in bytes.as_chunks::<4>().0 {
-                out.push(u32::from_le_bytes(chunk) as f32);
+            for (elem_idx, &chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let v = u32::from_le_bytes(chunk);
+                if !allow_lossy_narrowing && v > F32_MAX_EXACT_INT_U32 {
+                    return Err(format!(
+                        "Interpreter input {input_idx} (`{input_name}`) with dtype `ui32` \
+                         element {elem_idx} value {v} exceeds exact f32 24-bit unsigned integer \
+                         range (0..={F32_MAX_EXACT_INT_U32}). {LOSSY_NARROWING_REMEDIATION}"
+                    ));
+                }
+                out.push(v as f32);
             }
         }
         CastForgeDType::U64 => {
-            for &chunk in bytes.as_chunks::<8>().0 {
-                out.push(u64::from_le_bytes(chunk) as f32);
+            for (elem_idx, &chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                let v = u64::from_le_bytes(chunk);
+                if !allow_lossy_narrowing && v > F32_MAX_EXACT_INT_U64 {
+                    return Err(format!(
+                        "Interpreter input {input_idx} (`{input_name}`) with dtype `ui64` \
+                         element {elem_idx} value {v} exceeds exact f32 24-bit unsigned integer \
+                         range (0..={F32_MAX_EXACT_INT_U64}). {LOSSY_NARROWING_REMEDIATION}"
+                    ));
+                }
+                out.push(v as f32);
             }
         }
     }
     Ok(out)
 }
 
-fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, String> {
+fn f32_slice_to_bytes(
+    values: &[f32],
+    dtype: CastForgeDType,
+    allow_lossy_narrowing: bool,
+    output_idx: usize,
+    output_name: &str,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(values.len() * dtype.byte_size());
     match dtype {
         CastForgeDType::F32 => {
@@ -3945,6 +4141,13 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
             }
         }
         CastForgeDType::F64 => {
+            if !allow_lossy_narrowing {
+                return Err(format!(
+                    "Interpreter output {output_idx} (`{output_name}`) has dtype `f64`, which \
+                     cannot be reconstructed from `f32` evaluation without precision loss (f32 \
+                     has 24-bit significand precision). {LOSSY_NARROWING_REMEDIATION}"
+                ));
+            }
             for &v in values {
                 out.extend_from_slice(&f64::from(v).to_le_bytes());
             }
@@ -3977,12 +4180,35 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
             }
         }
         CastForgeDType::I32 => {
-            for &v in values {
+            for (elem_idx, &v) in values.iter().enumerate() {
+                if !allow_lossy_narrowing
+                    && (!v.is_finite()
+                        || !(F32_MIN_EXACT_INT_F32..=F32_MAX_EXACT_INT_F32).contains(&v))
+                {
+                    return Err(format!(
+                        "Interpreter output {output_idx} (`{output_name}`) with dtype `i32` \
+                         element {elem_idx} value {v} is non-finite or exceeds exact f32 24-bit \
+                         integer range ({F32_MIN_EXACT_INT_I32}..={F32_MAX_EXACT_INT_I32}). \
+                         {LOSSY_NARROWING_REMEDIATION}"
+                    ));
+                }
                 out.extend_from_slice(&(v.round() as i32).to_le_bytes());
             }
         }
         CastForgeDType::I64 | CastForgeDType::Index => {
-            for &v in values {
+            for (elem_idx, &v) in values.iter().enumerate() {
+                if !allow_lossy_narrowing
+                    && (!v.is_finite()
+                        || !(F32_MIN_EXACT_INT_F32..=F32_MAX_EXACT_INT_F32).contains(&v))
+                {
+                    return Err(format!(
+                        "Interpreter output {output_idx} (`{output_name}`) with dtype `{}` \
+                         element {elem_idx} value {v} is non-finite or exceeds exact f32 24-bit \
+                         integer range ({F32_MIN_EXACT_INT_I64}..={F32_MAX_EXACT_INT_I64}). \
+                         {LOSSY_NARROWING_REMEDIATION}",
+                        dtype.as_str()
+                    ));
+                }
                 out.extend_from_slice(&(v.round() as i64).to_le_bytes());
             }
         }
@@ -4008,12 +4234,32 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
             }
         }
         CastForgeDType::U32 => {
-            for &v in values {
+            for (elem_idx, &v) in values.iter().enumerate() {
+                if !allow_lossy_narrowing
+                    && (!v.is_finite() || !(0.0..=F32_MAX_EXACT_INT_F32).contains(&v))
+                {
+                    return Err(format!(
+                        "Interpreter output {output_idx} (`{output_name}`) with dtype `ui32` \
+                         element {elem_idx} value {v} is non-finite or outside exact f32 24-bit \
+                         unsigned integer range (0..={F32_MAX_EXACT_INT_U32}). \
+                         {LOSSY_NARROWING_REMEDIATION}"
+                    ));
+                }
                 out.extend_from_slice(&(v.round().max(0.0) as u32).to_le_bytes());
             }
         }
         CastForgeDType::U64 => {
-            for &v in values {
+            for (elem_idx, &v) in values.iter().enumerate() {
+                if !allow_lossy_narrowing
+                    && (!v.is_finite() || !(0.0..=F32_MAX_EXACT_INT_F32).contains(&v))
+                {
+                    return Err(format!(
+                        "Interpreter output {output_idx} (`{output_name}`) with dtype `ui64` \
+                         element {elem_idx} value {v} is non-finite or outside exact f32 24-bit \
+                         unsigned integer range (0..={F32_MAX_EXACT_INT_U64}). \
+                         {LOSSY_NARROWING_REMEDIATION}"
+                    ));
+                }
                 out.extend_from_slice(&(v.round().max(0.0) as u64).to_le_bytes());
             }
         }
@@ -4647,11 +4893,11 @@ mod tests {
             CastForgeDType::U4,
             CastForgeDType::QuantUniform,
         ] {
-            let err_in = bytes_to_f32_vec(&[0x3c, 0x40], unsupported)
+            let err_in = bytes_to_f32_vec(&[0x3c, 0x40], unsupported, false, 0, "x")
                 .expect_err("bytes_to_f32_vec must reject unsupported dtype");
             assert!(err_in.contains(unsupported.as_str()));
 
-            let err_out = f32_slice_to_bytes(&[1.0, 2.0], unsupported)
+            let err_out = f32_slice_to_bytes(&[1.0, 2.0], unsupported, false, 0, "y")
                 .expect_err("f32_slice_to_bytes must reject unsupported dtype");
             assert!(err_out.contains(unsupported.as_str()));
         }
@@ -4674,9 +4920,12 @@ mod tests {
         ];
 
         for &(dtype, vals) in cases {
-            let encoded = f32_slice_to_bytes(vals, dtype).expect("encode supported dtype");
+            let allow_lossy = dtype == CastForgeDType::F64;
+            let encoded = f32_slice_to_bytes(vals, dtype, allow_lossy, 0, "out")
+                .expect("encode supported dtype");
             assert_eq!(encoded.len(), vals.len() * dtype.byte_size());
-            let decoded = bytes_to_f32_vec(&encoded, dtype).expect("decode supported dtype");
+            let decoded = bytes_to_f32_vec(&encoded, dtype, allow_lossy, 0, "in")
+                .expect("decode supported dtype");
             assert_eq!(decoded, vals, "round-trip mismatch for {dtype:?}");
         }
     }
@@ -5273,9 +5522,11 @@ mod tests {
     #[test]
     fn test_compiled_session_run_aligned_partial_overlap_and_bulk_f32_copy() {
         // Bulk f32 conversion roundtrip with empty, aligned, and unaligned buffers.
-        let empty_in = bytes_to_f32_vec(&[], CastForgeDType::F32).expect("empty bytes_to_f32");
+        let empty_in =
+            bytes_to_f32_vec(&[], CastForgeDType::F32, false, 0, "x").expect("empty bytes_to_f32");
         assert!(empty_in.is_empty());
-        let empty_out = f32_slice_to_bytes(&[], CastForgeDType::F32).expect("empty f32_to_bytes");
+        let empty_out = f32_slice_to_bytes(&[], CastForgeDType::F32, false, 0, "y")
+            .expect("empty f32_to_bytes");
         assert!(empty_out.is_empty());
 
         let special = [
@@ -5287,11 +5538,12 @@ mod tests {
             f32::MAX,
             f32::MIN_POSITIVE,
         ];
-        let encoded = f32_slice_to_bytes(&special, CastForgeDType::F32).expect("encode special");
+        let encoded = f32_slice_to_bytes(&special, CastForgeDType::F32, false, 0, "y")
+            .expect("encode special");
         let mut padded = vec![0x5Au8; 1 + encoded.len()];
         padded[1..].copy_from_slice(&encoded);
-        let decoded =
-            bytes_to_f32_vec(&padded[1..], CastForgeDType::F32).expect("decode unaligned");
+        let decoded = bytes_to_f32_vec(&padded[1..], CastForgeDType::F32, false, 0, "x")
+            .expect("decode unaligned");
         for (got, exp) in decoded.iter().zip(special.iter()) {
             assert_eq!(got.to_bits(), exp.to_bits());
         }
@@ -5518,8 +5770,8 @@ mod tests {
             assert!(msg.contains(dtype_label), "missing dtype: {msg}");
         }
 
-        // Verify supported non-f32 dtypes (i32, ui32, i64, f64) pass validation and create
-        // wgpu sessions when gpu-wgpu is enabled.
+        // Verify supported non-f32 dtypes (i32, ui32, i64) pass validation and create
+        // wgpu sessions by default, while f64 requires allow_lossy_narrowing: true.
         #[cfg(feature = "gpu-wgpu")]
         {
             let supported_cases = [
@@ -5530,8 +5782,6 @@ mod tests {
                  func.return %c : tensor<4xui32> } }",
                 "module @m { func.func @f(%a: tensor<4xi64>, %b: tensor<4xi64>) -> tensor<4xi64> \
                  { %c = stablehlo.add %a, %b : tensor<4xi64> func.return %c : tensor<4xi64> } }",
-                "module @m { func.func @f(%a: tensor<4xf64>, %b: tensor<4xf64>) -> tensor<4xf64> \
-                 { %c = stablehlo.add %a, %b : tensor<4xf64> func.return %c : tensor<4xf64> } }",
                 "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi32> \
                  { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi32> \
                  func.return %y : tensor<4xi32> } }",
@@ -5558,6 +5808,48 @@ mod tests {
                 assert!(!sess.is_null());
                 unsafe { castforge_session_destroy(sess) };
             }
+
+            let f64_mlir = CString::new(
+                "module @m { func.func @f(%a: tensor<4xf64>, %b: tensor<4xf64>) -> tensor<4xf64> \
+                 { %c = stablehlo.add %a, %b : tensor<4xf64> func.return %c : tensor<4xf64> } }",
+            )
+            .expect("f64 mlir");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc_default = unsafe {
+                castforge_session_create(
+                    f64_mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_ne!(rc_default, 0, "wgpu f64 must be rejected by default");
+            assert!(sess.is_null());
+            let msg = take_c_string(err);
+            assert!(msg.contains("f64"), "got: {msg}");
+            assert!(msg.contains("allow_lossy_narrowing"), "got: {msg}");
+
+            let opt_in_cfg =
+                CString::new(r#"{"execution_mode":"wgpu","allow_lossy_narrowing":true}"#)
+                    .expect("opt-in cfg");
+            let rc_opt_in = unsafe {
+                castforge_session_create(
+                    f64_mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    opt_in_cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_opt_in, 0, "wgpu f64 must succeed with opt-in");
+            assert!(!sess.is_null());
+            unsafe { castforge_session_destroy(sess) };
         }
     }
 
@@ -6079,7 +6371,9 @@ mod tests {
             results
         };
 
-        let interp_out = run_mode(std::ptr::null());
+        let interp_opt_in_cfg =
+            CString::new(r#"{"allow_lossy_narrowing":true}"#).expect("interp opt-in cfg");
+        let interp_out = run_mode(interp_opt_in_cfg.as_ptr());
         let compiled_cold = run_mode(compiled_cfg.as_ptr());
         let compiled_cached = run_mode(compiled_cfg.as_ptr());
 
@@ -6452,8 +6746,29 @@ mod tests {
                 num_elements: 4,
                 byte_len: 4 * dtype.byte_size(),
             };
-            validate_wgpu_specs(std::slice::from_ref(&spec), std::slice::from_ref(&spec))
+            if dtype == CastForgeDType::F64 {
+                let f64_err = validate_wgpu_specs(
+                    std::slice::from_ref(&spec),
+                    std::slice::from_ref(&spec),
+                    false,
+                )
+                .expect_err("F64 should be rejected by default in validate_wgpu_specs");
+                assert!(f64_err.contains("f64"), "got: {f64_err}");
+                assert!(f64_err.contains("allow_lossy_narrowing"), "got: {f64_err}");
+                validate_wgpu_specs(
+                    std::slice::from_ref(&spec),
+                    std::slice::from_ref(&spec),
+                    true,
+                )
+                .expect("F64 should pass validate_wgpu_specs with allow_lossy_narrowing");
+            } else {
+                validate_wgpu_specs(
+                    std::slice::from_ref(&spec),
+                    std::slice::from_ref(&spec),
+                    false,
+                )
                 .expect("supported dtype should pass validate_wgpu_specs");
+            }
         }
 
         // Unsupported dtype (I4) is rejected.
@@ -6469,6 +6784,7 @@ mod tests {
         let err = validate_wgpu_specs(
             std::slice::from_ref(&bad_spec),
             std::slice::from_ref(&bad_spec),
+            false,
         )
         .expect_err("I4 should be rejected");
         assert!(err.contains("Unsupported dtype"), "got: {err}");
@@ -6486,6 +6802,7 @@ mod tests {
         let dyn_err = validate_wgpu_specs(
             std::slice::from_ref(&dyn_spec),
             std::slice::from_ref(&dyn_spec),
+            false,
         )
         .expect_err("dynamic shape should be rejected");
         assert!(dyn_err.contains("static shapes"), "got: {dyn_err}");
@@ -6499,8 +6816,8 @@ mod tests {
             num_elements: 4,
             byte_len: 16,
         };
-        let empty_out_err =
-            validate_wgpu_specs(&[ok_spec], &[]).expect_err("empty outputs should be rejected");
+        let empty_out_err = validate_wgpu_specs(&[ok_spec], &[], false)
+            .expect_err("empty outputs should be rejected");
         assert!(empty_out_err.contains("at least 1"), "got: {empty_out_err}");
     }
 
@@ -6515,6 +6832,7 @@ mod tests {
             WgslStorageType::I32,
             0,
             "x",
+            false,
         )
         .expect("marshal i32");
         assert!(matches!(i32_wgsl, Cow::Borrowed(_)));
@@ -6536,6 +6854,7 @@ mod tests {
             WgslStorageType::U32,
             0,
             "x",
+            false,
         )
         .expect("marshal u32");
         assert!(matches!(u32_wgsl, Cow::Borrowed(_)));
@@ -6556,6 +6875,7 @@ mod tests {
             WgslStorageType::U32,
             0,
             "mask",
+            false,
         )
         .expect("marshal i1");
         let expected_i1_wgsl: Vec<u8> = [0u32, 1u32, 1u32, 1u32]
@@ -6584,6 +6904,7 @@ mod tests {
             WgslStorageType::I32,
             0,
             "i8",
+            false,
         )
         .expect("marshal i8");
         let i8_words: Vec<i32> = i8_wgsl
@@ -6613,6 +6934,7 @@ mod tests {
             WgslStorageType::U32,
             0,
             "u16",
+            false,
         )
         .expect("marshal u16");
         let u16_words: Vec<u32> = u16_wgsl
@@ -6634,7 +6956,7 @@ mod tests {
             u16_bytes
         );
 
-        // Checked narrowing for i64, index, and u64.
+        // Checked narrowing for i64, index, and u64 stays active even with allow_lossy_narrowing.
         let i64_oob: Vec<u8> = [0_i64, i64::from(i32::MAX) + 1]
             .iter()
             .flat_map(|v| v.to_le_bytes())
@@ -6645,6 +6967,7 @@ mod tests {
             WgslStorageType::I32,
             2,
             "token_ids",
+            true,
         )
         .expect_err("out-of-range i64 must fail");
         assert!(i64_err.contains("input 2"), "got: {i64_err}");
@@ -6660,6 +6983,7 @@ mod tests {
             WgslStorageType::I32,
             1,
             "idx",
+            true,
         )
         .expect_err("out-of-range index must fail");
         assert!(idx_err.contains("input 1"), "got: {idx_err}");
@@ -6675,19 +6999,26 @@ mod tests {
             WgslStorageType::U32,
             3,
             "u64_in",
+            true,
         )
         .expect_err("out-of-range u64 must fail");
         assert!(u64_err.contains("input 3"), "got: {u64_err}");
         assert!(u64_err.contains("ui64"), "got: {u64_err}");
 
-        // F16, BF16, and F64 round-trips through f32 storage.
+        // F16 and BF16 round-trip through f32 storage without opt-in; F64 requires opt-in.
         let f16_in: Vec<u8> = [1.5_f32, -2.25_f32, 0.0_f32]
             .iter()
             .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect();
-        let f16_wgsl =
-            marshal_host_bytes_to_wgsl(&f16_in, CastForgeDType::F16, WgslStorageType::F32, 0, "h")
-                .expect("marshal f16");
+        let f16_wgsl = marshal_host_bytes_to_wgsl(
+            &f16_in,
+            CastForgeDType::F16,
+            WgslStorageType::F32,
+            0,
+            "h",
+            false,
+        )
+        .expect("marshal f16");
         let f16_back = unmarshal_wgsl_bytes_to_host(
             f16_wgsl.into_owned(),
             CastForgeDType::F16,
@@ -6708,6 +7039,7 @@ mod tests {
             WgslStorageType::F32,
             0,
             "bf",
+            false,
         )
         .expect("marshal bf16");
         let bf16_back = unmarshal_wgsl_bytes_to_host(
@@ -6724,9 +7056,38 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let f64_wgsl =
-            marshal_host_bytes_to_wgsl(&f64_in, CastForgeDType::F64, WgslStorageType::F32, 0, "d")
-                .expect("marshal f64");
+        let f64_err = marshal_host_bytes_to_wgsl(
+            &f64_in,
+            CastForgeDType::F64,
+            WgslStorageType::F32,
+            0,
+            "d",
+            false,
+        )
+        .expect_err("marshal f64 must fail without allow_lossy_narrowing");
+        assert!(
+            f64_err.contains("input 0") && f64_err.contains("`d`"),
+            "got: {f64_err}"
+        );
+        assert!(f64_err.contains("f64"), "got: {f64_err}");
+        assert!(
+            f64_err.contains("execution_mode: \"compiled\""),
+            "got: {f64_err}"
+        );
+        assert!(
+            f64_err.contains("allow_lossy_narrowing: true"),
+            "got: {f64_err}"
+        );
+
+        let f64_wgsl = marshal_host_bytes_to_wgsl(
+            &f64_in,
+            CastForgeDType::F64,
+            WgslStorageType::F32,
+            0,
+            "d",
+            true,
+        )
+        .expect("marshal f64 with opt-in");
         let f64_back = unmarshal_wgsl_bytes_to_host(
             f64_wgsl.into_owned(),
             CastForgeDType::F64,
@@ -7185,6 +7546,7 @@ mod tests {
             wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
             free_dim_overrides: IndexMap::new(),
             shape_cache_size: DEFAULT_SHAPE_CACHE_SIZE,
+            allow_lossy_narrowing: false,
         };
 
         // Cold session populates the cache and stages into a private 0o700 temp dir.
@@ -7368,7 +7730,7 @@ mod tests {
             std::slice::from_raw_parts(out_slice[0].data, out_slice[0].byte_len).to_vec()
         };
         unsafe { castforge_free_tensors(out_ptr, out_count) };
-        let out_vals = bytes_to_f32_vec(&out_bytes, CastForgeDType::F32)?;
+        let out_vals = bytes_to_f32_vec(&out_bytes, CastForgeDType::F32, false, 0, "out")?;
         Ok((out_shape, out_vals))
     }
 
@@ -7747,9 +8109,11 @@ mod tests {
             .collect();
 
         // Check f32_slice_to_bytes -> bytes_to_f32_vec.
-        let encoded = f32_slice_to_bytes(&samples, CastForgeDType::F16).expect("encode f16");
+        let encoded = f32_slice_to_bytes(&samples, CastForgeDType::F16, true, 0, "f16_out")
+            .expect("encode f16");
         assert_eq!(encoded, expected_bytes);
-        let decoded = bytes_to_f32_vec(&encoded, CastForgeDType::F16).expect("decode f16");
+        let decoded =
+            bytes_to_f32_vec(&encoded, CastForgeDType::F16, true, 0, "f16_in").expect("decode f16");
         let expected_f32: Vec<f32> = expected_bits
             .iter()
             .map(|&bits| f16_bits_to_f32(bits))
@@ -7777,10 +8141,553 @@ mod tests {
             WgslStorageType::F32,
             0,
             "f16_in",
+            true,
         )
         .expect("marshal f16");
         let expected_wgsl_bytes: Vec<u8> =
             expected_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(marshaled_wgsl.as_ref(), expected_wgsl_bytes.as_slice());
+    }
+
+    #[test]
+    fn test_parse_session_config_allow_lossy_narrowing() {
+        let def = parse_session_config("").expect("empty config");
+        assert!(!def.allow_lossy_narrowing);
+
+        let omitted =
+            parse_session_config(r#"{"execution_mode": "interpreter"}"#).expect("omitted");
+        assert!(!omitted.allow_lossy_narrowing);
+
+        let null_val = parse_session_config(r#"{"allow_lossy_narrowing": null}"#).expect("null");
+        assert!(!null_val.allow_lossy_narrowing);
+
+        let enabled = parse_session_config(r#"{"allow_lossy_narrowing": true}"#).expect("true");
+        assert!(enabled.allow_lossy_narrowing);
+
+        let disabled = parse_session_config(r#"{"allow_lossy_narrowing": false}"#).expect("false");
+        assert!(!disabled.allow_lossy_narrowing);
+
+        let bad = parse_session_config(r#"{"allow_lossy_narrowing": "yes"}"#)
+            .expect_err("non-bool allow_lossy_narrowing must fail");
+        assert!(
+            bad.contains("Invalid `allow_lossy_narrowing` in config_json"),
+            "got: {bad}"
+        );
+    }
+
+    #[test]
+    fn test_exactness_guards_bytes_to_f32_and_f32_to_bytes_boundaries() {
+        // Signed 32/64-bit integer exact boundary: +/-16_777_216 passes; +/-16_777_217 fails.
+        let i64_exact: Vec<u8> = [0_i64, 16_777_216, -16_777_216]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        for dtype in [CastForgeDType::I64, CastForgeDType::Index] {
+            let decoded = bytes_to_f32_vec(&i64_exact, dtype, false, 1, "ids")
+                .expect("exact i64/index boundary must succeed");
+            assert_eq!(decoded, vec![0.0, 16_777_216.0, -16_777_216.0]);
+
+            for bad_val in [16_777_217_i64, -16_777_217_i64, i64::MAX, i64::MIN] {
+                let bytes: Vec<u8> = [0_i64, bad_val]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let err = bytes_to_f32_vec(&bytes, dtype, false, 1, "ids")
+                    .expect_err("out-of-exact-range i64/index must fail");
+                assert!(
+                    err.contains("input 1") && err.contains("`ids`"),
+                    "got: {err}"
+                );
+                assert!(err.contains("element 1"), "got: {err}");
+                assert!(err.contains(&bad_val.to_string()), "got: {err}");
+                assert!(err.contains(dtype.as_str()), "got: {err}");
+                assert!(err.contains("execution_mode: \"compiled\""), "got: {err}");
+                assert!(err.contains("allow_lossy_narrowing: true"), "got: {err}");
+
+                // Opt-in succeeds with lossy narrowing.
+                let opt = bytes_to_f32_vec(&bytes, dtype, true, 1, "ids")
+                    .expect("opt-in must allow narrowing");
+                assert_eq!(opt[1], bad_val as f32);
+            }
+        }
+
+        let i32_exact: Vec<u8> = [16_777_216_i32, -16_777_216]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&i32_exact, CastForgeDType::I32, false, 0, "x").expect("i32 exact"),
+            vec![16_777_216.0, -16_777_216.0]
+        );
+        let i32_oob: Vec<u8> = [16_777_217_i32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let i32_err = bytes_to_f32_vec(&i32_oob, CastForgeDType::I32, false, 2, "counts")
+            .expect_err("16_777_217 i32 must fail");
+        assert!(
+            i32_err.contains("input 2") && i32_err.contains("`counts`"),
+            "got: {i32_err}"
+        );
+        assert!(
+            i32_err.contains("element 0") && i32_err.contains("16777217"),
+            "got: {i32_err}"
+        );
+        assert!(
+            i32_err.contains("execution_mode: \"compiled\""),
+            "got: {i32_err}"
+        );
+        assert!(
+            i32_err.contains("allow_lossy_narrowing: true"),
+            "got: {i32_err}"
+        );
+
+        // Unsigned 32/64-bit integer exact boundary: 16_777_216 passes; 16_777_217 fails.
+        let u32_exact: Vec<u8> = [0_u32, 16_777_216]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&u32_exact, CastForgeDType::U32, false, 0, "u").expect("u32 exact"),
+            vec![0.0, 16_777_216.0]
+        );
+        let u32_oob: Vec<u8> = [16_777_217_u32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u32_err = bytes_to_f32_vec(&u32_oob, CastForgeDType::U32, false, 0, "u32_in")
+            .expect_err("16_777_217 u32 must fail");
+        assert!(
+            u32_err.contains("16777217") && u32_err.contains("ui32"),
+            "got: {u32_err}"
+        );
+
+        let u64_exact: Vec<u8> = [0_u64, 16_777_216]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            bytes_to_f32_vec(&u64_exact, CastForgeDType::U64, false, 0, "u").expect("u64 exact"),
+            vec![0.0, 16_777_216.0]
+        );
+        let u64_oob: Vec<u8> = [16_777_217_u64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u64_err = bytes_to_f32_vec(&u64_oob, CastForgeDType::U64, false, 3, "u64_in")
+            .expect_err("16_777_217 u64 must fail");
+        assert!(
+            u64_err.contains("input 3") && u64_err.contains("`u64_in`"),
+            "got: {u64_err}"
+        );
+        assert!(
+            u64_err.contains("16777217") && u64_err.contains("ui64"),
+            "got: {u64_err}"
+        );
+
+        // F64 input/output rejected when allow_lossy_narrowing is false.
+        let f64_bytes = 1.5_f64.to_le_bytes();
+        let f64_in_err = bytes_to_f32_vec(&f64_bytes, CastForgeDType::F64, false, 0, "weights")
+            .expect_err("f64 input must fail by default");
+        assert!(
+            f64_in_err.contains("`weights`") && f64_in_err.contains("f64"),
+            "got: {f64_in_err}"
+        );
+        assert!(
+            f64_in_err.contains("execution_mode: \"compiled\""),
+            "got: {f64_in_err}"
+        );
+        assert!(
+            f64_in_err.contains("allow_lossy_narrowing: true"),
+            "got: {f64_in_err}"
+        );
+
+        let f64_out_err = f32_slice_to_bytes(&[1.5], CastForgeDType::F64, false, 0, "out_0")
+            .expect_err("f64 output must fail by default");
+        assert!(
+            f64_out_err.contains("`out_0`") && f64_out_err.contains("f64"),
+            "got: {f64_out_err}"
+        );
+        assert!(
+            f64_out_err.contains("allow_lossy_narrowing: true"),
+            "got: {f64_out_err}"
+        );
+
+        // Output exactness checks: non-finite, out-of-range, and negative unsigned fail by default.
+        for dtype in [
+            CastForgeDType::I32,
+            CastForgeDType::I64,
+            CastForgeDType::Index,
+        ] {
+            f32_slice_to_bytes(&[-16_777_216.0, 16_777_216.0], dtype, false, 0, "y")
+                .expect("exact signed output boundary must succeed");
+            for bad in [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                16_777_218.0,
+                -16_777_218.0,
+            ] {
+                let err = f32_slice_to_bytes(&[0.0, bad], dtype, false, 0, "y")
+                    .expect_err("non-finite or out-of-range signed output must fail");
+                assert!(
+                    err.contains("output 0") && err.contains("`y`"),
+                    "got: {err}"
+                );
+                assert!(err.contains("element 1"), "got: {err}");
+                assert!(err.contains("allow_lossy_narrowing: true"), "got: {err}");
+            }
+            f32_slice_to_bytes(&[16_777_218.0], dtype, true, 0, "y")
+                .expect("opt-in signed output must succeed");
+        }
+        for dtype in [CastForgeDType::U32, CastForgeDType::U64] {
+            f32_slice_to_bytes(&[0.0, 16_777_216.0], dtype, false, 0, "uy")
+                .expect("exact unsigned output boundary must succeed");
+            for bad in [f32::NAN, f32::INFINITY, -1.0, 16_777_218.0] {
+                let err = f32_slice_to_bytes(&[bad], dtype, false, 1, "uy")
+                    .expect_err("non-finite, negative, or out-of-range unsigned output must fail");
+                assert!(
+                    err.contains("output 1") && err.contains("`uy`"),
+                    "got: {err}"
+                );
+                assert!(err.contains("allow_lossy_narrowing: true"), "got: {err}");
+            }
+            f32_slice_to_bytes(&[-1.0, 16_777_218.0], dtype, true, 1, "uy")
+                .expect("opt-in unsigned output must succeed");
+        }
+    }
+
+    #[test]
+    fn test_interpreter_session_f64_and_i64_exactness_and_opt_in() {
+        // 1. Default interpreter session rejects f64 at creation; opt-in and compiled succeed.
+        let f64_mlir = CString::new(
+            "module @f64_mod {\n\
+               func.func @add(%a: tensor<2xf64>, %b: tensor<2xf64>) -> tensor<2xf64> {\n\
+                 %c = stablehlo.add %a, %b : tensor<2xf64>\n\
+                 func.return %c : tensor<2xf64>\n\
+               }\n\
+             }\n",
+        )
+        .expect("f64 mlir");
+
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc_default = unsafe {
+            castforge_session_create(
+                f64_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_ne!(rc_default, 0, "default interpreter must reject f64");
+        assert!(sess.is_null());
+        let f64_msg = take_c_string(err);
+        assert!(f64_msg.contains("f64"), "got: {f64_msg}");
+        assert!(
+            f64_msg.contains("execution_mode: \"compiled\""),
+            "got: {f64_msg}"
+        );
+        assert!(
+            f64_msg.contains("allow_lossy_narrowing: true"),
+            "got: {f64_msg}"
+        );
+
+        // Opt-in interpreter session succeeds for f64.
+        let opt_in_cfg = CString::new(r#"{"allow_lossy_narrowing":true}"#).expect("cfg");
+        let rc_opt = unsafe {
+            castforge_session_create(
+                f64_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opt_in_cfg.as_ptr(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_opt, 0, "opt-in f64 failed: {}", take_c_string(err));
+        unsafe { castforge_session_destroy(sess) };
+        sess = std::ptr::null_mut();
+
+        // 2. Default interpreter session allows exact i64 (16_777_216) and rejects 16_777_217.
+        let i64_mlir = CString::new(
+            "module @i64_mod {\n\
+               func.func @id(%x: tensor<2xi64>) -> tensor<2xi64> {\n\
+                 func.return %x : tensor<2xi64>\n\
+               }\n\
+             }\n",
+        )
+        .expect("i64 mlir");
+        let rc_i64 = unsafe {
+            castforge_session_create(
+                i64_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_i64, 0, "i64 create failed: {}", take_c_string(err));
+
+        let mut exact_bytes: Vec<u8> = [16_777_216_i64, -16_777_216]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut shape = [2_i64];
+        let exact_in = CastForgeTensor {
+            data: exact_bytes.as_mut_ptr(),
+            byte_len: exact_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::I64 as i32,
+        };
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_count: usize = 0;
+        let rc_ok = unsafe {
+            castforge_session_run(
+                sess,
+                &raw const exact_in,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_count,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc_ok,
+            0,
+            "exact boundary run failed: {}",
+            take_c_string(err)
+        );
+        unsafe { castforge_free_tensors(out_ptr, out_count) };
+
+        let mut oob_bytes: Vec<u8> = [16_777_216_i64, 16_777_217]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let oob_in = CastForgeTensor {
+            data: oob_bytes.as_mut_ptr(),
+            byte_len: oob_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::I64 as i32,
+        };
+        let rc_oob = unsafe {
+            castforge_session_run(
+                sess,
+                &raw const oob_in,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_count,
+                &raw mut err,
+            )
+        };
+        assert_ne!(
+            rc_oob, 0,
+            "16_777_217 must be rejected in default interpreter"
+        );
+        let oob_msg = take_c_string(err);
+        assert!(
+            oob_msg.contains("input 0") && oob_msg.contains("element 1"),
+            "got: {oob_msg}"
+        );
+        assert!(oob_msg.contains("16777217"), "got: {oob_msg}");
+        assert!(
+            oob_msg.contains("execution_mode: \"compiled\""),
+            "got: {oob_msg}"
+        );
+        assert!(
+            oob_msg.contains("allow_lossy_narrowing: true"),
+            "got: {oob_msg}"
+        );
+        unsafe { castforge_session_destroy(sess) };
+        sess = std::ptr::null_mut();
+
+        // 3. Opt-in interpreter session allows 16_777_217.
+        let rc_opt_i64 = unsafe {
+            castforge_session_create(
+                i64_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opt_in_cfg.as_ptr(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc_opt_i64,
+            0,
+            "opt-in i64 create failed: {}",
+            take_c_string(err)
+        );
+        let rc_opt_run = unsafe {
+            castforge_session_run(
+                sess,
+                &raw const oob_in,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_count,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc_opt_run,
+            0,
+            "opt-in i64 run failed: {}",
+            take_c_string(err)
+        );
+        unsafe {
+            castforge_free_tensors(out_ptr, out_count);
+            castforge_session_destroy(sess);
+        }
+
+        // 4. Compiled session preserves exact 64-bit values without opt-in.
+        let compiled_cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("cfg");
+        let mut comp_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let rc_comp = unsafe {
+            castforge_session_create(
+                i64_mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                compiled_cfg.as_ptr(),
+                &raw mut comp_sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc_comp,
+            0,
+            "compiled i64 create failed: {}",
+            take_c_string(err)
+        );
+        let rc_comp_run = unsafe {
+            castforge_session_run(
+                comp_sess,
+                &raw const oob_in,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_count,
+                &raw mut err,
+            )
+        };
+        assert_eq!(
+            rc_comp_run,
+            0,
+            "compiled i64 run failed: {}",
+            take_c_string(err)
+        );
+        let out_slice = unsafe { std::slice::from_raw_parts(out_ptr, out_count) };
+        let out_raw =
+            unsafe { std::slice::from_raw_parts(out_slice[0].data, out_slice[0].byte_len) };
+        let got_i64: Vec<i64> = out_raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| i64::from_le_bytes(c))
+            .collect();
+        assert_eq!(got_i64, vec![16_777_216, 16_777_217]);
+        unsafe {
+            castforge_free_tensors(out_ptr, out_count);
+            castforge_session_destroy(comp_sess);
+        }
+    }
+
+    #[test]
+    fn test_validate_wgpu_storage_compatibility_guards_f64() {
+        let f64_spec = SessionTensorSpec {
+            name: "weights".to_string(),
+            shape: vec![4],
+            dims: vec![Dim::Static(4)],
+            dtype: "f64".to_string(),
+            dtype_code: CastForgeDType::F64 as i32,
+            num_elements: 4,
+            byte_len: 32,
+        };
+        let plan = crate::codegen::WgslKernelDispatchPlan {
+            kernel_name: "main".to_string(),
+            group: 0,
+            workgroup_size: 64,
+            bindings: vec![
+                crate::codegen::WgslBindingDesc {
+                    group: 0,
+                    binding: 0,
+                    name: "weights".to_string(),
+                    kind: WgslBindingKind::Input { param_index: 0 },
+                    storage_type: WgslStorageType::F32,
+                    elem_count: 4,
+                    byte_size: 16,
+                    read_only: true,
+                },
+                crate::codegen::WgslBindingDesc {
+                    group: 0,
+                    binding: 1,
+                    name: "out_0".to_string(),
+                    kind: WgslBindingKind::Output { output_index: 0 },
+                    storage_type: WgslStorageType::F32,
+                    elem_count: 4,
+                    byte_size: 16,
+                    read_only: false,
+                },
+            ],
+            arena_elems: 0,
+            non_arena_workspaces: vec![],
+            outputs: vec![],
+            stages: vec![],
+        };
+        let err = validate_wgpu_storage_compatibility(
+            std::slice::from_ref(&f64_spec),
+            std::slice::from_ref(&f64_spec),
+            &plan,
+            false,
+        )
+        .expect_err("wgpu f64 storage narrowing must fail by default");
+        assert!(
+            err.contains("input 0") && err.contains("`weights`"),
+            "got: {err}"
+        );
+        assert!(err.contains("f64") && err.contains("f32"), "got: {err}");
+        assert!(err.contains("execution_mode: \"compiled\""), "got: {err}");
+        assert!(err.contains("allow_lossy_narrowing: true"), "got: {err}");
+
+        let f32_spec = SessionTensorSpec {
+            name: "x".to_string(),
+            shape: vec![4],
+            dims: vec![Dim::Static(4)],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 4,
+            byte_len: 16,
+        };
+        let out_err = validate_wgpu_storage_compatibility(
+            std::slice::from_ref(&f32_spec),
+            std::slice::from_ref(&f64_spec),
+            &plan,
+            false,
+        )
+        .expect_err("wgpu f64 output narrowing must fail by default");
+        assert!(
+            out_err.contains("output 0") && out_err.contains("`weights`"),
+            "got: {out_err}"
+        );
+        assert!(
+            out_err.contains("allow_lossy_narrowing: true"),
+            "got: {out_err}"
+        );
+
+        validate_wgpu_storage_compatibility(
+            std::slice::from_ref(&f64_spec),
+            std::slice::from_ref(&f64_spec),
+            &plan,
+            true,
+        )
+        .expect("wgpu f64 storage narrowing must succeed with opt-in");
     }
 }

@@ -1320,6 +1320,7 @@ class CastForge:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
     ) -> InferenceSession:
@@ -1341,6 +1342,7 @@ class CastForge:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
             client=self,
@@ -1386,6 +1388,7 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
     ) -> dict[str, Any]:
@@ -1410,6 +1413,10 @@ class InferenceSession:
             if not isinstance(allow_cpu_fallback, bool):
                 raise CastForgeError("Invalid allow_cpu_fallback: expected a boolean")
             cfg_dict["allow_cpu_fallback"] = allow_cpu_fallback
+        if allow_lossy_narrowing is not None:
+            if not isinstance(allow_lossy_narrowing, bool):
+                raise CastForgeError("Invalid allow_lossy_narrowing: expected a boolean")
+            cfg_dict["allow_lossy_narrowing"] = allow_lossy_narrowing
         if free_dim_overrides is not None:
             if not isinstance(free_dim_overrides, Mapping):
                 raise CastForgeError(
@@ -1585,6 +1592,7 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
@@ -1600,6 +1608,7 @@ class InferenceSession:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
         )
@@ -1689,6 +1698,7 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
@@ -1706,6 +1716,7 @@ class InferenceSession:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
         )
@@ -1736,6 +1747,7 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
@@ -1755,6 +1767,7 @@ class InferenceSession:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
         )
