@@ -1448,6 +1448,116 @@ module @py_gguf_quant {
             InferenceSession(b"\x00\xff\xfe\xfdnot a model", client=self.cf)
         self.assertIn("Unable to auto-detect model format", str(bad_bytes_ctx.exception))
 
+    def test_session_free_dim_overrides_and_shape_jit_cache(self) -> None:
+        sym_mlir = (
+            "module @py_sym {\n"
+            "  func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) "
+            "-> tensor<batchxseqx4xf32> {\n"
+            "    %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n"
+            "    func.return %c : tensor<batchxseqx4xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        # 1. Fixed free_dim_overrides on inline MLIR and from_file
+        with tempfile.TemporaryDirectory(prefix="castforge_py_sym_") as tmp:
+            mlir_path = Path(tmp) / "sym.mlir"
+            mlir_path.write_text(sym_mlir, encoding="utf-8")
+
+            for sess in (
+                InferenceSession(
+                    sym_mlir,
+                    execution_mode="compiled",
+                    free_dim_overrides={"batch": 2, "seq": 3},
+                    client=self.cf,
+                ),
+                InferenceSession.from_file(
+                    mlir_path,
+                    execution_mode="compiled",
+                    free_dim_overrides={"batch": 2, "seq": 3},
+                    client=self.cf,
+                ),
+            ):
+                with sess:
+                    self.assertEqual(sess.get_inputs()[0].shape, (2, 3, 4))
+                    self.assertEqual(sess.get_outputs()[0].shape, (2, 3, 4))
+                    a = array.array("f", [float(i) for i in range(24)])
+                    b = array.array("f", [float(i) * 0.5 for i in range(24)])
+                    mv_a = memoryview(a).cast("B").cast("f", (2, 3, 4))
+                    mv_b = memoryview(b).cast("B").cast("f", (2, 3, 4))
+                    outs = sess.run([mv_a, mv_b])
+                    self.assertEqual(len(outs), 1)
+                    self.assertEqual(
+                        list(outs[0].cast("B").cast("f")),
+                        [a[i] + b[i] for i in range(24)],
+                    )
+                    with self.assertRaises(CastForgeError) as mismatch_ctx:
+                        bad_a = (
+                            memoryview(array.array("f", [1.0] * 36))
+                            .cast("B")
+                            .cast("f", (3, 3, 4))
+                        )
+                        bad_b = (
+                            memoryview(array.array("f", [2.0] * 36))
+                            .cast("B")
+                            .cast("f", (3, 3, 4))
+                        )
+                        sess.run([bad_a, bad_b])
+                    self.assertIn("shape mismatch", str(mismatch_ctx.exception))
+
+        # 2. Dynamic multi-shape JIT cache without overrides
+        with InferenceSession(
+            sym_mlir,
+            execution_mode="compiled",
+            shape_cache_size=2,
+            client=self.cf,
+        ) as jit_sess:
+            for shape in ((2, 3, 4), (2, 3, 4), (3, 2, 4), (4, 1, 4)):
+                n = shape[0] * shape[1] * shape[2]
+                a = array.array("f", [float(i) * 0.25 for i in range(n)])
+                b = array.array("f", [float(i) + 1.0 for i in range(n)])
+                mv_a = memoryview(a).cast("B").cast("f", shape)
+                mv_b = memoryview(b).cast("B").cast("f", shape)
+                got = jit_sess.run([mv_a, mv_b])
+                with InferenceSession(
+                    sym_mlir,
+                    execution_mode="interpreter",
+                    free_dim_overrides={"batch": shape[0], "seq": shape[1]},
+                    client=self.cf,
+                ) as ref_sess:
+                    ref = ref_sess.run([mv_a, mv_b])
+                self.assertEqual(
+                    list(got[0].cast("B").cast("f")),
+                    list(ref[0].cast("B").cast("f")),
+                )
+
+        # 3. Validation errors for invalid overrides and shape_cache_size
+        with self.assertRaises(CastForgeError) as zero_ctx:
+            InferenceSession(sym_mlir, free_dim_overrides={"batch": 0}, client=self.cf)
+        self.assertIn("batch", str(zero_ctx.exception))
+
+        with self.assertRaises(CastForgeError) as bool_ctx:
+            InferenceSession(sym_mlir, free_dim_overrides={"seq": True}, client=self.cf)
+        self.assertIn("seq", str(bool_ctx.exception))
+
+        with self.assertRaises(CastForgeError) as cache_ctx:
+            InferenceSession(sym_mlir, shape_cache_size=0, client=self.cf)
+        self.assertIn("shape_cache_size", str(cache_ctx.exception))
+
+        with self.assertRaises(CastForgeError) as max_cache_ctx:
+            InferenceSession(sym_mlir, shape_cache_size=257, client=self.cf)
+        self.assertIn("shape_cache_size", str(max_cache_ctx.exception))
+
+        # CastForge.create_session forwards free_dim_overrides and shape_cache_size
+        with self.cf.create_session(
+            sym_mlir,
+            execution_mode="compiled",
+            pipeline="O3",
+            free_dim_overrides={"batch": 2, "seq": 3},
+            shape_cache_size=4,
+        ) as via_client:
+            self.assertEqual(via_client.get_inputs()[0].shape, (2, 3, 4))
+            self.assertEqual(via_client.get_outputs()[0].shape, (2, 3, 4))
+
     def test_list_devices_json_decoding_errors_and_cleanup(self) -> None:
         import castforge as cf_mod
 

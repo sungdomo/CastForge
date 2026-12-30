@@ -2774,6 +2774,90 @@ fn bench_disk_cache_16mib_and_144mib() {
     );
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn test_codegen_lib_free_dim_overrides_sidecar_and_precompiled_session() {
+    let dir = fresh_temp_dir("codegen_free_dim_override");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("sym_add.mlir");
+    let so_path = dir.join("sym_add.so");
+    fs::write(
+        &mlir_path,
+        "module @sym_aot {\n\
+           func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) \
+               -> tensor<batchxseqx4xf32> {\n\
+             %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n\
+             func.return %c : tensor<batchxseqx4xf32>\n\
+           }\n\
+         }\n",
+    )
+    .expect("write sym_add.mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let out = Command::new(bin)
+        .args([
+            "codegen",
+            "-t",
+            "lib",
+            "--free-dim-override",
+            "batch=2",
+            "--free-dim-override",
+            "seq=3",
+            "-p",
+            "O3",
+            "-o",
+        ])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("run codegen -t lib with free-dim-override and -p o3");
+    assert!(
+        out.status.success(),
+        "codegen -t lib --free-dim-override -p o3 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(so_path.is_file());
+    let sidecar = sidecar_path_for_lib(&so_path);
+    assert!(
+        sidecar.is_file(),
+        "expected sidecar at {}",
+        sidecar.display()
+    );
+
+    let sess =
+        CastForgeSession::from_precompiled_lib(&so_path, None).expect("load precompiled lib");
+    assert_eq!(sess.input_specs_summary()[0].1, vec![2, 3, 4]);
+    assert_eq!(sess.output_specs_summary()[0].1, vec![2, 3, 4]);
+    let a: Vec<f32> = (0..24).map(|i| i as f32).collect();
+    let b: Vec<f32> = (0..24).map(|i| (i as f32) * 2.0 + 1.0).collect();
+    let res = sess.run_f32(&[a.clone(), b.clone()]).expect("run_f32");
+    assert_eq!(res.len(), 24);
+    for i in 0..24 {
+        assert!((res[i] - (a[i] + b[i])).abs() < 1e-5);
+    }
+
+    // Invalid zero override must fail naming the offending dimension.
+    let bad = Command::new(bin)
+        .args([
+            "codegen",
+            "-t",
+            "lib",
+            "--free-dim-override",
+            "batch=0",
+            "-o",
+        ])
+        .arg(dir.join("bad.so"))
+        .arg(&mlir_path)
+        .output()
+        .expect("run codegen with zero override");
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("batch"),
+        "expected dim name in error: {bad_err}"
+    );
+}
+
 #[cfg(all(unix, feature = "cli"))]
 #[test]
 fn test_aot_bench_artifact_baseline_comparison_and_regression_gate() {
