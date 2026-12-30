@@ -7890,3 +7890,439 @@ fn test_cli_viz_loads_onnx_gguf_safetensors_hf_dir_and_stdin() {
     let _ = fs::remove_dir_all(&hf_dir);
     let _ = fs::remove_file(&hf_html);
 }
+
+#[test]
+fn test_cli_bench_baseline_comparison_formats_warnings_and_regression_gates() {
+    let mlir_src = r#"
+module @bench_cmp {
+  func.func @main(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %a = stablehlo.add %x, %y : tensor<4x4xf32>
+    %b = stablehlo.multiply %a, %x : tensor<4x4xf32>
+    func.return %b : tensor<4x4xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("bench_cmp_model", "mlir");
+    let base_path = unique_tmp_path("bench_cmp_base", "json");
+    let slow_base_path = unique_tmp_path("bench_cmp_slow_base", "json");
+    let fast_base_path = unique_tmp_path("bench_cmp_fast_base", "json");
+    let mismatch_base_path = unique_tmp_path("bench_cmp_mismatch_base", "json");
+    fs::write(&mlir_path, mlir_src).expect("write bench_cmp_model.mlir");
+
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+    let base_s = base_path.to_str().expect("base path utf8");
+    let slow_s = slow_base_path.to_str().expect("slow base path utf8");
+    let fast_s = fast_base_path.to_str().expect("fast base path utf8");
+    let mismatch_s = mismatch_base_path
+        .to_str()
+        .expect("mismatch base path utf8");
+
+    // 1. Capture a real baseline JSON via `castforge bench --json -o base.json`.
+    let capture = run_cli(
+        &[
+            "bench", mlir_s, "--target", "c", "--warmup", "1", "--iters", "3", "--json", "-o",
+            base_s,
+        ],
+        None,
+    );
+    assert!(
+        capture.status.success(),
+        "baseline capture failed: {}",
+        String::from_utf8_lossy(&capture.stderr)
+    );
+    let base_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&base_path).expect("read base.json"))
+            .expect("parse base.json");
+    assert!(base_val.get("p50_latency_ns").is_some());
+
+    // 2. Compare in human-readable text mode.
+    let human_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            base_s,
+        ],
+        None,
+    );
+    assert!(
+        human_out.status.success(),
+        "bench --baseline human failed: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human_stdout.contains("=== Baseline Comparison"),
+        "missing comparison header:\n{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("p50_latency_ns") && human_stdout.contains("throughput_ips"),
+        "missing comparison metrics:\n{human_stdout}"
+    );
+
+    // 3. Compare in structured JSON mode ({baseline, candidate, comparison}).
+    let json_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            base_s,
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        json_out.status.success(),
+        "bench --baseline --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let cmp_json: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse comparison json");
+    assert!(cmp_json.get("baseline").is_some());
+    assert!(cmp_json.get("candidate").is_some());
+    assert_eq!(cmp_json["comparison"]["mode"], "baseline");
+    assert_eq!(cmp_json["comparison"]["compare_metric"], "p50");
+    assert!(cmp_json["comparison"]["p50_latency_ns"]["delta_pct"].is_number());
+    assert!(cmp_json["comparison"]["p50_latency_ns"]["speedup"].is_number());
+    assert!(cmp_json["comparison"]["throughput_ips"]["speedup"].is_number());
+
+    // 4. Compare in CSV mode.
+    let csv_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            base_s,
+            "--csv",
+        ],
+        None,
+    );
+    assert!(
+        csv_out.status.success(),
+        "bench --baseline --csv failed: {}",
+        String::from_utf8_lossy(&csv_out.stderr)
+    );
+    let csv_stdout = String::from_utf8_lossy(&csv_out.stdout);
+    assert!(csv_stdout.lines().any(|l| l.starts_with("baseline,")));
+    assert!(csv_stdout.lines().any(|l| l.starts_with("delta_pct,")));
+    assert!(csv_stdout.lines().any(|l| l.starts_with("speedup,")));
+    for line in csv_stdout.lines() {
+        assert_eq!(
+            line.split(',').count(),
+            16,
+            "expected 16 CSV columns: {line}"
+        );
+    }
+
+    // 5. Deterministic regression gate PASS (baseline artificially huge -> speedup).
+    let mut slow_base = base_val.clone();
+    slow_base["avg_latency_ns"] = serde_json::json!(1.0e12);
+    slow_base["p50_latency_ns"] = serde_json::json!(1.0e12);
+    slow_base["p95_latency_ns"] = serde_json::json!(1.0e12);
+    slow_base["p99_latency_ns"] = serde_json::json!(1.0e12);
+    fs::write(
+        &slow_base_path,
+        serde_json::to_string_pretty(&slow_base).expect("serialize slow base"),
+    )
+    .expect("write slow base");
+    let gate_pass = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            slow_s,
+            "--max-regression",
+            "0.0",
+        ],
+        None,
+    );
+    assert!(
+        gate_pass.status.success(),
+        "expected regression gate pass: {}",
+        String::from_utf8_lossy(&gate_pass.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&gate_pass.stdout).contains("Regression Gate: PASSED"),
+        "expected PASSED line in stdout"
+    );
+
+    // 6. Deterministic regression gate FAIL (baseline artificially tiny -> regression).
+    //    Verify stdout still contains full report and stderr names metric, delta, and threshold.
+    let mut fast_base = base_val.clone();
+    fast_base["avg_latency_ns"] = serde_json::json!(0.001);
+    fast_base["p50_latency_ns"] = serde_json::json!(0.001);
+    fast_base["p95_latency_ns"] = serde_json::json!(0.001);
+    fast_base["p99_latency_ns"] = serde_json::json!(0.001);
+    fs::write(
+        &fast_base_path,
+        serde_json::to_string_pretty(&fast_base).expect("serialize fast base"),
+    )
+    .expect("write fast base");
+    let gate_fail = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            fast_s,
+            "--compare-metric",
+            "mean",
+            "--max-regression",
+            "5.0",
+        ],
+        None,
+    );
+    assert!(
+        !gate_fail.status.success(),
+        "expected regression gate failure"
+    );
+    let fail_stdout = String::from_utf8_lossy(&gate_fail.stdout);
+    assert!(
+        fail_stdout.contains("=== Baseline Comparison")
+            && fail_stdout.contains("Regression Gate: FAILED"),
+        "full report must be written before failing:\n{fail_stdout}"
+    );
+    let fail_stderr = String::from_utf8_lossy(&gate_fail.stderr);
+    assert!(
+        fail_stderr.contains("mean")
+            && fail_stderr.contains("avg_latency_ns")
+            && fail_stderr.contains("+5.00%"),
+        "stderr must name regressed metric and threshold, got: {fail_stderr}"
+    );
+
+    // 7. Metadata mismatch warnings on stderr.
+    let mut mismatch_base = base_val;
+    mismatch_base["target"] = serde_json::json!("Rust");
+    mismatch_base["function_name"] = serde_json::json!("other_fn");
+    fs::write(
+        &mismatch_base_path,
+        serde_json::to_string_pretty(&mismatch_base).expect("serialize mismatch base"),
+    )
+    .expect("write mismatch base");
+    let warn_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            mismatch_s,
+        ],
+        None,
+    );
+    assert!(warn_out.status.success());
+    let warn_stderr = String::from_utf8_lossy(&warn_out.stderr);
+    assert!(
+        warn_stderr.contains("target differs") && warn_stderr.contains("function_name differs"),
+        "expected metadata mismatch warnings on stderr, got: {warn_stderr}"
+    );
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&base_path);
+    let _ = fs::remove_file(&slow_base_path);
+    let _ = fs::remove_file(&fast_base_path);
+    let _ = fs::remove_file(&mismatch_base_path);
+}
+
+#[test]
+fn test_cli_bench_compare_passes_and_validation_errors() {
+    let mlir_src = r#"
+module @bench_passes_cmp {
+  func.func @main(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %dead = stablehlo.subtract %x, %y : tensor<4x4xf32>
+    %a = stablehlo.add %x, %y : tensor<4x4xf32>
+    func.return %a : tensor<4x4xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("bench_passes_cmp", "mlir");
+    fs::write(&mlir_path, mlir_src).expect("write bench_passes_cmp.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+
+    // 1. `--compare-passes` with `-p dce` in JSON and human modes.
+    let cmp_json_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "-p",
+            "dce",
+            "--compare-passes",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        cmp_json_out.status.success(),
+        "bench --compare-passes --json failed: {}",
+        String::from_utf8_lossy(&cmp_json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&cmp_json_out.stdout).expect("parse compare-passes json");
+    assert!(parsed.get("baseline").is_some());
+    assert!(parsed.get("candidate").is_some());
+    assert_eq!(parsed["comparison"]["mode"], "compare_passes");
+    assert_eq!(parsed["comparison"]["passes"], "dce");
+
+    let cmp_human_out = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "-p",
+            "dce",
+            "--compare-passes",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+        ],
+        None,
+    );
+    assert!(cmp_human_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&cmp_human_out.stdout)
+            .contains("=== Pass Comparison (unoptimized vs -p dce) ===")
+    );
+
+    // 2. Argument validation errors.
+    let conflict = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "-p",
+            "dce",
+            "--baseline",
+            "base.json",
+            "--compare-passes",
+        ],
+        None,
+    );
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("--baseline and --compare-passes cannot be combined")
+    );
+
+    let orphan_gate = run_cli(&["bench", mlir_s, "--max-regression", "5.0"], None);
+    assert!(!orphan_gate.status.success());
+    assert!(
+        String::from_utf8_lossy(&orphan_gate.stderr)
+            .contains("--max-regression requires either --baseline")
+    );
+
+    let neg_gate = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "-p",
+            "dce",
+            "--compare-passes",
+            "--max-regression",
+            "-1.0",
+        ],
+        None,
+    );
+    assert!(!neg_gate.status.success());
+    assert!(String::from_utf8_lossy(&neg_gate.stderr).contains("Invalid --max-regression"));
+
+    let nan_gate = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "-p",
+            "dce",
+            "--compare-passes",
+            "--max-regression",
+            "NaN",
+        ],
+        None,
+    );
+    assert!(!nan_gate.status.success());
+    assert!(String::from_utf8_lossy(&nan_gate.stderr).contains("Invalid --max-regression"));
+
+    let no_passes = run_cli(&["bench", mlir_s, "--compare-passes"], None);
+    assert!(!no_passes.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_passes.stderr)
+            .contains("--compare-passes requires -p/--passes")
+    );
+
+    let artifact_cmp = run_cli(
+        &[
+            "bench",
+            "--artifact",
+            "dummy.so",
+            "-p",
+            "dce",
+            "--compare-passes",
+        ],
+        None,
+    );
+    assert!(!artifact_cmp.status.success());
+    assert!(
+        String::from_utf8_lossy(&artifact_cmp.stderr)
+            .contains("--compare-passes cannot be combined with --artifact")
+    );
+
+    let missing_base = unique_tmp_path("missing_bench_base", "json");
+    let missing_base_s = missing_base.to_str().expect("missing base path utf8");
+    let missing_out = run_cli(&["bench", mlir_s, "--baseline", missing_base_s], None);
+    assert!(!missing_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_out.stderr)
+            .contains("Failed to read benchmark baseline file")
+    );
+
+    let bad_json = unique_tmp_path("invalid_bench_base", "json");
+    fs::write(&bad_json, "{ invalid json").expect("write invalid json");
+    let bad_json_s = bad_json.to_str().expect("bad json path utf8");
+    let bad_out = run_cli(&["bench", mlir_s, "--baseline", bad_json_s], None);
+    assert!(!bad_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr)
+            .contains("Failed to parse benchmark baseline JSON")
+    );
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&bad_json);
+}

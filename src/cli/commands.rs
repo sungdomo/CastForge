@@ -5,6 +5,11 @@ use crate::cli::args::{
     DiffArgs, ExportArgs, MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs,
     SplitInputArgs,
 };
+use crate::cli::bench_compare::{
+    BenchComparisonMode, build_bench_comparison, emit_metadata_warnings, enforce_regression_gate,
+    format_bench_comparison_csv_rows, format_bench_comparison_human, format_bench_comparison_json,
+    load_bench_baseline,
+};
 use crate::cli::chain::{
     build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
@@ -1245,6 +1250,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                 artifact,
                 device,
                 no_cpu_fallback,
+                baseline,
+                compare_passes,
+                compare_metric,
+                max_regression,
             } = *args;
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
@@ -1255,6 +1264,27 @@ fn run_cli(cli: Cli) -> Result<()> {
                      output omits per-operator profiling tables; use --json or default text \
                      output with --profile-ops, or use --trace-out to write a Chrome Trace file"
                 );
+            }
+            if baseline.is_some() && compare_passes {
+                anyhow::bail!(
+                    "Conflicting flags: --baseline and --compare-passes cannot be combined"
+                );
+            }
+            if let Some(pct) = max_regression {
+                if !pct.is_finite() || pct < 0.0 {
+                    anyhow::bail!("Invalid --max-regression `{pct}`: must be finite and >= 0.0");
+                }
+                if baseline.is_none() && !compare_passes {
+                    anyhow::bail!(
+                        "--max-regression requires either --baseline <PATH> or --compare-passes"
+                    );
+                }
+            }
+            if compare_passes && artifact.is_some() {
+                anyhow::bail!("--compare-passes cannot be combined with --artifact");
+            }
+            if compare_passes && passes.is_none() {
+                anyhow::bail!("--compare-passes requires -p/--passes <PIPELINE>");
             }
             if repetitions == 0 {
                 anyhow::bail!("Invalid --repetitions `0`: must be >= 1");
@@ -1314,6 +1344,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                          use `castforge bench --threads {valid}` in JIT mode."
                     );
                 }
+                let loaded_baseline = baseline.as_deref().map(load_bench_baseline).transpose()?;
                 let bench = benchmark_precompiled_artifact(
                     artifact_path,
                     raw_inputs.as_deref(),
@@ -1325,7 +1356,39 @@ fn run_cli(cli: Cli) -> Result<()> {
                     atol_val,
                     rtol_val,
                 )?;
-                let text = if json {
+                let comparison = loaded_baseline.as_ref().map(|base| {
+                    build_bench_comparison(
+                        base,
+                        &bench,
+                        BenchComparisonMode::Baseline,
+                        baseline.as_ref().map(|p| p.display().to_string()),
+                        None,
+                        compare_metric,
+                        max_regression,
+                    )
+                });
+                if let Some(cmp) = comparison.as_ref() {
+                    emit_metadata_warnings(cmp);
+                }
+                let text = if let (Some(base), Some(cmp)) =
+                    (loaded_baseline.as_ref(), comparison.as_ref())
+                {
+                    if json {
+                        format_bench_comparison_json(base, &bench, cmp)?
+                    } else if csv {
+                        format!(
+                            "{}{}",
+                            format_bench_csv(&bench),
+                            format_bench_comparison_csv_rows(base, &bench, cmp)
+                        )
+                    } else {
+                        format!(
+                            "{}\n{}",
+                            format_bench_human(&bench, warmup),
+                            format_bench_comparison_human(cmp)
+                        )
+                    }
+                } else if json {
                     format!("{}\n", serde_json::to_string_pretty(&bench)?)
                 } else if csv {
                     format_bench_csv(&bench)
@@ -1333,10 +1396,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                     format_bench_human(&bench, warmup)
                 };
                 write_text_output(output.as_ref(), &text)?;
+                if let Some(cmp) = comparison.as_ref() {
+                    enforce_regression_gate(cmp)?;
+                }
                 return Ok(());
             }
+            let loaded_baseline = baseline.as_deref().map(load_bench_baseline).transpose()?;
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
+            let unopt_module = compare_passes.then(|| module.clone());
+            let passes_spec = passes.clone();
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
                 let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
@@ -1407,7 +1476,46 @@ fn run_cli(cli: Cli) -> Result<()> {
                 no_cache,
                 wgpu_device,
             };
+            let baseline_result = if let Some(base_mod) = unopt_module {
+                let base_fn_id = resolve_target_func(&base_mod, func.as_deref())?;
+                let base_opts = JitBenchmarkOptions {
+                    func: Some(base_fn_id),
+                    ..bench_opts.clone()
+                };
+                Some(jit_execute_and_benchmark_with_options(
+                    &base_mod, tgt, &cfg, &base_opts,
+                )?)
+            } else {
+                loaded_baseline
+            };
             let bench = jit_execute_and_benchmark_with_options(&module, tgt, &cfg, &bench_opts)?;
+            let comparison = baseline_result.as_ref().map(|base| {
+                let (mode, source, pass_label) = if compare_passes {
+                    (
+                        BenchComparisonMode::ComparePasses,
+                        Some("unoptimized".to_string()),
+                        passes_spec,
+                    )
+                } else {
+                    (
+                        BenchComparisonMode::Baseline,
+                        baseline.as_ref().map(|p| p.display().to_string()),
+                        None,
+                    )
+                };
+                build_bench_comparison(
+                    base,
+                    &bench,
+                    mode,
+                    source,
+                    pass_label,
+                    compare_metric,
+                    max_regression,
+                )
+            });
+            if let Some(cmp) = comparison.as_ref() {
+                emit_metadata_warnings(cmp);
+            }
             let mut written_trace: Option<&PathBuf> = None;
             if let Some(trace_path) = trace_out.as_ref() {
                 if let Some(records) = bench.op_profiles.as_deref() {
@@ -1423,12 +1531,20 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
             }
             let text = if json {
-                format!("{}\n", serde_json::to_string_pretty(&bench)?)
+                if let (Some(base), Some(cmp)) = (baseline_result.as_ref(), comparison.as_ref()) {
+                    format_bench_comparison_json(base, &bench, cmp)?
+                } else {
+                    format!("{}\n", serde_json::to_string_pretty(&bench)?)
+                }
             } else if csv {
                 if let Some(trace_path) = written_trace {
                     eprintln!("Chrome Trace written to: {}", trace_path.display());
                 }
-                format_bench_csv(&bench)
+                let mut s = format_bench_csv(&bench);
+                if let (Some(base), Some(cmp)) = (baseline_result.as_ref(), comparison.as_ref()) {
+                    s.push_str(&format_bench_comparison_csv_rows(base, &bench, cmp));
+                }
+                s
             } else {
                 let mut s = format_bench_human(&bench, warmup);
                 if let Some(records) = bench.op_profiles.as_deref() {
@@ -1444,11 +1560,25 @@ fn run_cli(cli: Cli) -> Result<()> {
                         trace_path.display()
                     ));
                 }
+                if let Some(cmp) = comparison.as_ref() {
+                    s.push('\n');
+                    s.push_str(&format_bench_comparison_human(cmp));
+                }
                 s
             };
             write_text_output(output.as_ref(), &text)?;
             if !bench.verification_skipped && !bench.numerics_verified {
                 anyhow::bail!("JIT benchmark {}", bench.format_failure());
+            }
+            if compare_passes
+                && let Some(base) = baseline_result.as_ref()
+                && !base.verification_skipped
+                && !base.numerics_verified
+            {
+                anyhow::bail!("JIT baseline benchmark {}", base.format_failure());
+            }
+            if let Some(cmp) = comparison.as_ref() {
+                enforce_regression_gate(cmp)?;
             }
         }
 
