@@ -6,8 +6,6 @@ use crate::{Attribute, DType, Dim, TensorType};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-#[cfg(test)]
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
@@ -690,70 +688,6 @@ pub fn parse_dense_f32_literal(raw_literal: &str, expected_len: usize) -> Option
         ParsedDenseF32::Splat(val) => Some(vec![val; expected_len.max(1)]),
         ParsedDenseF32::Dense(vals) => Some(vals),
     }
-}
-
-/// Iteratively formats a flat slice of tensor values as nested MLIR dense literal brackets
-/// matching `dims` in a single linear pass using O(1) call stack depth.
-#[cfg(test)]
-pub(crate) fn format_nd_slice<T, F>(values: &[T], dims: &[usize], mut write_elem: F) -> String
-where
-    F: FnMut(&T, &mut String),
-{
-    let rank = dims.len();
-    if rank <= 1 {
-        let mut out = String::from("[");
-        for (i, val) in values.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            write_elem(val, &mut out);
-        }
-        out.push(']');
-        return out;
-    }
-
-    let mut block_sizes = vec![0usize; rank];
-    let mut prod: usize = 1;
-    let mut overflow = false;
-    for (k, &d) in dims.iter().enumerate().rev() {
-        match prod.checked_mul(d) {
-            Some(next) => {
-                prod = next;
-                block_sizes[k] = prod;
-            }
-            None => {
-                overflow = true;
-                break;
-            }
-        }
-    }
-
-    if !overflow && prod == 0 {
-        return "[]".to_string();
-    }
-
-    if overflow || values.len() != prod {
-        let mut out = String::from("[");
-        for (i, val) in values.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            write_elem(val, &mut out);
-        }
-        out.push(']');
-        return out;
-    }
-
-    let mut out = String::with_capacity(
-        values
-            .len()
-            .saturating_mul(6)
-            .saturating_add(rank.saturating_mul(2)),
-    );
-    write_nd_static_brackets(&mut out, values.len(), &block_sizes, |out, i| {
-        write_elem(&values[i], out);
-    });
-    out
 }
 
 #[inline]
@@ -5747,7 +5681,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iterative_format_nd_slice_equivalence_and_high_rank() {
+    fn test_iterative_write_nd_indexed_and_high_rank() {
         // 0-D / empty / splat / 1-D / 2-D / 3-D / unit-dim cases
         assert_eq!(format_dense_f32_literal(&[], &[]), "0.0");
         assert_eq!(format_dense_f32_literal(&[1.5], &[]), "[1.5]");
@@ -5782,42 +5716,46 @@ mod tests {
         assert_eq!(format_dense_i8_literal(&[5, 5], &[Dim::Static(2)]), "5");
 
         // Zero-sized dimensions and overflow must not panic.
-        assert_eq!(
-            format_nd_slice::<i32, _>(&[], &[2, 0, 3], |v, o| {
-                let _ = write!(o, "{v}");
-            }),
-            "[]"
+        let mut out = String::new();
+        write_nd_indexed(
+            &mut out,
+            0,
+            &[Dim::Static(2), Dim::Static(0), Dim::Static(3)],
+            0,
+            &mut |o, idx| o.push_str(&idx.to_string()),
         );
-        assert_eq!(
-            format_nd_slice::<i32, _>(&[], &[0, 3], |v, o| {
-                let _ = write!(o, "{v}");
-            }),
-            "[]"
+        assert_eq!(out, "[]");
+
+        out.clear();
+        write_nd_indexed(
+            &mut out,
+            0,
+            &[Dim::Static(0), Dim::Static(3)],
+            0,
+            &mut |o, idx| o.push_str(&idx.to_string()),
         );
-        assert_eq!(
-            format_nd_slice(&[1, 2], &[usize::MAX, 2], |v, o| {
-                let _ = write!(o, "{v}");
-            }),
-            "[1, 2]"
+        assert_eq!(out, "[]");
+
+        out.clear();
+        write_nd_indexed(
+            &mut out,
+            2,
+            &[Dim::Static(i64::MAX), Dim::Static(3)],
+            0,
+            &mut |o, idx| o.push_str(if idx == 0 { "1" } else { "2" }),
         );
+        assert_eq!(out, "[1, 2]");
 
         // High-rank tensor (rank 50_001) must format iteratively without stack overflow.
-        let mut high_dims = vec![1usize; 50_000];
-        high_dims.push(2);
-        let formatted = format_nd_slice(&[1i32, 2], &high_dims, |v, o| {
-            let _ = write!(o, "{v}");
-        });
-        assert!(formatted.starts_with(&"[".repeat(50_001)));
-        assert!(formatted.ends_with(&"]".repeat(50_001)));
-        assert!(formatted.contains("1, 2"));
-
         let mut high_dim_enums = vec![Dim::Static(1); 50_000];
         high_dim_enums.push(Dim::Static(2));
         let mut streamed = String::new();
         write_nd_indexed(&mut streamed, 2, &high_dim_enums, 0, &mut |out, idx| {
             out.push_str(if idx == 0 { "1" } else { "2" });
         });
-        assert_eq!(streamed, formatted);
+        assert!(streamed.starts_with(&"[".repeat(50_001)));
+        assert!(streamed.ends_with(&"]".repeat(50_001)));
+        assert!(streamed.contains("1, 2"));
     }
 
     #[test]
