@@ -8584,3 +8584,356 @@ module @bench_passes_cmp {
     let _ = fs::remove_file(&mlir_path);
     let _ = fs::remove_file(&bad_json);
 }
+
+#[test]
+fn test_cli_bench_chained_comparison_json_csv_gate_and_compare_passes_config_isolation() {
+    let mlir_src = r#"
+module @bench_parity {
+  func.func @main(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %dead = stablehlo.subtract %x, %y : tensor<4x4xf32>
+    %a = stablehlo.dot_general %x, %y, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    func.return %a : tensor<4x4xf32>
+  }
+}
+"#;
+    let mlir_path = unique_tmp_path("bench_parity_model", "mlir");
+    let run1_path = unique_tmp_path("bench_parity_run1", "json");
+    let run2_path = unique_tmp_path("bench_parity_run2", "json");
+    let pass_cmp_path = unique_tmp_path("bench_parity_pass_cmp", "json");
+    let unrelated_path = unique_tmp_path("bench_parity_unrelated", "json");
+    let db_path = unique_tmp_path("bench_parity_tuning_db", "jsonl");
+    fs::write(&mlir_path, mlir_src).expect("write bench_parity_model.mlir");
+
+    let mlir_s = mlir_path.to_str().expect("mlir path utf8");
+    let run1_s = run1_path.to_str().expect("run1 path utf8");
+    let run2_s = run2_path.to_str().expect("run2 path utf8");
+    let pass_cmp_s = pass_cmp_path.to_str().expect("pass_cmp path utf8");
+    let unrelated_s = unrelated_path.to_str().expect("unrelated path utf8");
+    let db_s = db_path.to_str().expect("db path utf8");
+
+    // 1. Capture flat baseline run1.json, then comparison run2.json, then chain run2.json into
+    //    --baseline for run3.
+    let run1 = run_cli(
+        &[
+            "bench", mlir_s, "--target", "c", "--warmup", "1", "--iters", "3", "--json", "-o",
+            run1_s,
+        ],
+        None,
+    );
+    assert!(
+        run1.status.success(),
+        "run1 failed: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    let run2 = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            run1_s,
+            "--json",
+            "-o",
+            run2_s,
+        ],
+        None,
+    );
+    assert!(
+        run2.status.success(),
+        "run2 failed: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    let run2_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&run2_path).expect("read run2.json"))
+            .expect("parse run2.json");
+
+    let run3 = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            run2_s,
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        run3.status.success(),
+        "chaining comparison JSON into --baseline failed: {}",
+        String::from_utf8_lossy(&run3.stderr)
+    );
+    let run3_val: serde_json::Value =
+        serde_json::from_slice(&run3.stdout).expect("parse run3 json");
+    assert_eq!(
+        run3_val["baseline"]["p50_latency_ns"], run2_val["candidate"]["p50_latency_ns"],
+        "chained baseline must extract prior candidate"
+    );
+
+    // 2. Also chain `--compare-passes --json` output back into `--baseline`.
+    let pass_cmp = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "-p",
+            "dce",
+            "--compare-passes",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--json",
+            "-o",
+            pass_cmp_s,
+        ],
+        None,
+    );
+    assert!(
+        pass_cmp.status.success(),
+        "compare-passes capture failed: {}",
+        String::from_utf8_lossy(&pass_cmp.stderr)
+    );
+    let pass_cmp_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&pass_cmp_path).expect("read pass_cmp.json"))
+            .expect("parse pass_cmp.json");
+
+    let chained_pass_cmp = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            pass_cmp_s,
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        chained_pass_cmp.status.success(),
+        "chaining compare-passes JSON into --baseline failed: {}",
+        String::from_utf8_lossy(&chained_pass_cmp.stderr)
+    );
+    let chained_pass_val: serde_json::Value =
+        serde_json::from_slice(&chained_pass_cmp.stdout).expect("parse chained pass cmp json");
+    assert_eq!(
+        chained_pass_val["baseline"]["avg_latency_ns"],
+        pass_cmp_val["candidate"]["avg_latency_ns"]
+    );
+
+    // 3. Unrelated JSON fails with actionable format message (not raw serde missing-field error).
+    fs::write(&unrelated_path, r#"{"hello": "world"}"#).expect("write unrelated json");
+    let unrelated_out = run_cli(&["bench", mlir_s, "--baseline", unrelated_s], None);
+    assert!(!unrelated_out.status.success());
+    let unrelated_err = String::from_utf8_lossy(&unrelated_out.stderr);
+    assert!(
+        unrelated_err.contains("JitBenchmarkResult")
+            && unrelated_err.contains("{baseline, candidate, comparison}"),
+        "expected actionable format error, got: {unrelated_err}"
+    );
+    assert!(
+        !unrelated_err.contains("missing field"),
+        "must not leak raw serde missing-field error: {unrelated_err}"
+    );
+
+    // 4. CSV comparison mode with --max-regression emits 16-column regression_gate row;
+    //    without --max-regression omits it.
+    let mut slow_wrapped = run2_val;
+    slow_wrapped["candidate"]["p50_latency_ns"] = serde_json::json!(1.0e12);
+    let slow_wrapped_path = unique_tmp_path("bench_parity_slow_wrapped", "json");
+    let slow_wrapped_s = slow_wrapped_path.to_str().expect("slow wrapped utf8");
+    fs::write(
+        &slow_wrapped_path,
+        serde_json::to_string_pretty(&slow_wrapped).expect("serialize slow wrapped"),
+    )
+    .expect("write slow wrapped");
+
+    let csv_with_gate = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            slow_wrapped_s,
+            "--max-regression",
+            "5.0",
+            "--csv",
+        ],
+        None,
+    );
+    assert!(
+        csv_with_gate.status.success(),
+        "csv with regression gate failed: {}",
+        String::from_utf8_lossy(&csv_with_gate.stderr)
+    );
+    let csv_text = String::from_utf8_lossy(&csv_with_gate.stdout);
+    let gate_line = csv_text
+        .lines()
+        .find(|l| l.starts_with("regression_gate,"))
+        .expect("expected regression_gate CSV row");
+    let gate_cols: Vec<&str> = gate_line.split(',').collect();
+    assert_eq!(gate_cols.len(), 16, "regression_gate row must have 16 cols");
+    assert_eq!(gate_cols[3], "p50");
+    assert_eq!(gate_cols[14], "passed");
+    assert_eq!(gate_cols[15], "5.000");
+
+    let csv_no_gate = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--baseline",
+            slow_wrapped_s,
+            "--csv",
+        ],
+        None,
+    );
+    assert!(csv_no_gate.status.success());
+    assert!(
+        !String::from_utf8_lossy(&csv_no_gate.stdout)
+            .lines()
+            .any(|l| l.starts_with("regression_gate,")),
+        "CSV without --max-regression must omit regression_gate row"
+    );
+
+    // 5. `--compare-passes` with `--tuning-records` isolates untuned baseline.config from tuned
+    //    candidate.config.
+    let mut opt_mod = castforge::ir::parse_mlir(mlir_src).expect("parse mlir");
+    let registry = castforge::passes::PassRegistry::with_builtin_passes();
+    let mut pm = castforge::passes::PassManager::from_pipeline_str(&registry, "dce")
+        .expect("build dce pipeline");
+    pm.run(&mut opt_mod).expect("run dce");
+    let opt_hash = castforge::codegen::compute_workload_hash(&opt_mod);
+    let tuned_cfg = castforge::codegen::TargetConfig {
+        tile_m: 32,
+        unroll_factor: 4,
+        loop_order: castforge::codegen::GemmLoopOrder::Mkn,
+        vectorize: true,
+        ..castforge::codegen::TargetConfig::default()
+    };
+    let rec = castforge::codegen::TuningRecord {
+        schema_version: castforge::codegen::TUNING_RECORD_SCHEMA_VERSION,
+        workload_hash: opt_hash,
+        target: castforge::codegen::CodegenTarget::C,
+        roofline: castforge::codegen::HardwareRoofline::default(),
+        config: tuned_cfg,
+        min_latency_ns: Some(10.0),
+        avg_latency_ns: Some(12.0),
+        status: castforge::codegen::AutotuneCandidateStatus::JitVerified,
+        recorded_at_unix_s: 1_700_000_000,
+    };
+    castforge::codegen::TuningDatabase::append_record_to_path(&db_path, &rec)
+        .expect("write tuning db");
+
+    let cmp_tuned = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "-p",
+            "dce",
+            "--compare-passes",
+            "--tuning-records",
+            db_s,
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        cmp_tuned.status.success(),
+        "compare-passes with --tuning-records failed: {}",
+        String::from_utf8_lossy(&cmp_tuned.stderr)
+    );
+    let cmp_tuned_val: serde_json::Value =
+        serde_json::from_slice(&cmp_tuned.stdout).expect("parse compare-passes tuned json");
+    let default_cfg = castforge::codegen::TargetConfig::default();
+    assert_eq!(
+        cmp_tuned_val["baseline"]["config"]["tile_m"],
+        serde_json::json!(default_cfg.tile_m)
+    );
+    assert_eq!(
+        cmp_tuned_val["baseline"]["config"]["unroll_factor"],
+        serde_json::json!(default_cfg.unroll_factor)
+    );
+    assert_eq!(
+        cmp_tuned_val["candidate"]["config"]["tile_m"],
+        serde_json::json!(32)
+    );
+    assert_eq!(
+        cmp_tuned_val["candidate"]["config"]["unroll_factor"],
+        serde_json::json!(4)
+    );
+
+    // 6. `--compare-passes` with `--autotune` also keeps baseline.config untuned.
+    let cmp_auto = run_cli(
+        &[
+            "bench",
+            mlir_s,
+            "--target",
+            "c",
+            "-p",
+            "dce",
+            "--compare-passes",
+            "--autotune",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        cmp_auto.status.success(),
+        "compare-passes with --autotune failed: {}",
+        String::from_utf8_lossy(&cmp_auto.stderr)
+    );
+    let cmp_auto_val: serde_json::Value =
+        serde_json::from_slice(&cmp_auto.stdout).expect("parse compare-passes autotune json");
+    let base_cfg_json = serde_json::to_value(default_cfg).expect("serialize default TargetConfig");
+    assert_eq!(
+        cmp_auto_val["baseline"]["config"], base_cfg_json,
+        "baseline.config must stay untuned when --compare-passes is combined with --autotune"
+    );
+
+    let _ = fs::remove_file(&mlir_path);
+    let _ = fs::remove_file(&run1_path);
+    let _ = fs::remove_file(&run2_path);
+    let _ = fs::remove_file(&pass_cmp_path);
+    let _ = fs::remove_file(&unrelated_path);
+    let _ = fs::remove_file(&slow_wrapped_path);
+    let _ = fs::remove_file(&db_path);
+}

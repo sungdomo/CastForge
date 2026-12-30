@@ -2,7 +2,7 @@
 //! `castforge bench`.
 
 use crate::cli::args::BenchCompareMetric;
-use crate::codegen::{JitBenchmarkResult, VerificationSkipReason};
+use crate::codegen::{JitBenchmarkResult, TargetConfig, VerificationSkipReason};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -88,7 +88,12 @@ pub(crate) struct BenchComparisonJsonOutput<'a> {
     pub comparison: &'a BenchComparisonSummary,
 }
 
-/// Loads and validates a saved `JitBenchmarkResult` JSON file for `--baseline`.
+/// Loads and validates a saved benchmark JSON file for `--baseline`.
+///
+/// Accepts either a flat [`JitBenchmarkResult`] JSON object (from `castforge bench --json`) or a
+/// wrapped `{baseline, candidate, comparison}` comparison JSON envelope (from
+/// `castforge bench --baseline ... --json` or `--compare-passes --json`), extracting `candidate`
+/// when an envelope is present.
 pub(crate) fn load_bench_baseline(path: &Path) -> Result<JitBenchmarkResult> {
     let raw = std::fs::read_to_string(path).with_context(|| {
         format!(
@@ -96,12 +101,46 @@ pub(crate) fn load_bench_baseline(path: &Path) -> Result<JitBenchmarkResult> {
             path.display()
         )
     })?;
-    let result: JitBenchmarkResult = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "Failed to parse benchmark baseline JSON `{}` as JitBenchmarkResult",
-            path.display()
-        )
-    })?;
+    let expected_formats = "expected a flat `JitBenchmarkResult` JSON object (from \
+         `castforge bench --json`) or a `{baseline, candidate, comparison}` comparison JSON \
+         object (from `castforge bench --baseline ... --json` or `--compare-passes --json`)";
+    let value: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            anyhow::bail!(
+                "Failed to parse benchmark baseline JSON `{}`: invalid JSON ({err}); \
+                 {expected_formats}",
+                path.display()
+            );
+        }
+    };
+    let result: JitBenchmarkResult = match value {
+        serde_json::Value::Object(mut map)
+            if map.contains_key("baseline")
+                && map.contains_key("candidate")
+                && map.contains_key("comparison") =>
+        {
+            let Some(candidate) = map.remove("candidate") else {
+                anyhow::bail!(
+                    "Failed to parse benchmark baseline JSON `{}`: {expected_formats}",
+                    path.display()
+                );
+            };
+            serde_json::from_value(candidate).map_err(|_| {
+                anyhow::anyhow!(
+                    "Failed to parse benchmark baseline JSON `{}`: comparison envelope \
+                     `candidate` is not a valid `JitBenchmarkResult`; {expected_formats}",
+                    path.display()
+                )
+            })?
+        }
+        other => serde_json::from_value(other).map_err(|_| {
+            anyhow::anyhow!(
+                "Failed to parse benchmark baseline JSON `{}`: {expected_formats}",
+                path.display()
+            )
+        })?,
+    };
     let checks = [
         ("avg_latency_ns", result.avg_latency_ns),
         ("p50_latency_ns", result.p50_latency_ns),
@@ -160,7 +199,153 @@ pub(crate) fn collect_bench_metadata_warnings(
             format_opt_str(candidate.device_uri.as_deref())
         ));
     }
+    if baseline.adapter_name != candidate.adapter_name {
+        warnings.push(format!(
+            "adapter_name differs (baseline={}, candidate={})",
+            format_opt_str(baseline.adapter_name.as_deref()),
+            format_opt_str(candidate.adapter_name.as_deref())
+        ));
+    }
+    if baseline.iterations != candidate.iterations {
+        warnings.push(format!(
+            "iterations differs (baseline={}, candidate={})",
+            baseline.iterations, candidate.iterations
+        ));
+    }
+    if baseline.repetition_aggregates.repetitions != candidate.repetition_aggregates.repetitions {
+        warnings.push(format!(
+            "repetitions differs (baseline={}, candidate={})",
+            baseline.repetition_aggregates.repetitions, candidate.repetition_aggregates.repetitions
+        ));
+    }
+    if baseline.config != candidate.config {
+        let diffs = diff_target_config(&baseline.config, &candidate.config);
+        warnings.push(format!("config differs ({})", diffs.join(", ")));
+    }
     warnings
+}
+
+fn diff_target_config(baseline: &TargetConfig, candidate: &TargetConfig) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if baseline.tile_m != candidate.tile_m {
+        diffs.push(format!("tile_m={}->{}", baseline.tile_m, candidate.tile_m));
+    }
+    if baseline.tile_n != candidate.tile_n {
+        diffs.push(format!("tile_n={}->{}", baseline.tile_n, candidate.tile_n));
+    }
+    if baseline.tile_k != candidate.tile_k {
+        diffs.push(format!("tile_k={}->{}", baseline.tile_k, candidate.tile_k));
+    }
+    if baseline.simd_width != candidate.simd_width {
+        diffs.push(format!(
+            "simd_width={}->{}",
+            baseline.simd_width, candidate.simd_width
+        ));
+    }
+    if baseline.wgsl_workgroup_size != candidate.wgsl_workgroup_size {
+        diffs.push(format!(
+            "wgsl_workgroup_size={}->{}",
+            baseline.wgsl_workgroup_size, candidate.wgsl_workgroup_size
+        ));
+    }
+    if baseline.loop_order != candidate.loop_order {
+        diffs.push(format!(
+            "loop_order={:?}->{:?}",
+            baseline.loop_order, candidate.loop_order
+        ));
+    }
+    if baseline.unroll_factor != candidate.unroll_factor {
+        diffs.push(format!(
+            "unroll_factor={}->{}",
+            baseline.unroll_factor, candidate.unroll_factor
+        ));
+    }
+    if baseline.vectorize != candidate.vectorize {
+        diffs.push(format!(
+            "vectorize={}->{}",
+            baseline.vectorize, candidate.vectorize
+        ));
+    }
+    if baseline.reg_tile_m != candidate.reg_tile_m {
+        diffs.push(format!(
+            "reg_tile_m={}->{}",
+            baseline.reg_tile_m, candidate.reg_tile_m
+        ));
+    }
+    if baseline.reg_tile_n != candidate.reg_tile_n {
+        diffs.push(format!(
+            "reg_tile_n={}->{}",
+            baseline.reg_tile_n, candidate.reg_tile_n
+        ));
+    }
+    if baseline.collapse_loops != candidate.collapse_loops {
+        diffs.push(format!(
+            "collapse_loops={}->{}",
+            baseline.collapse_loops, candidate.collapse_loops
+        ));
+    }
+    if baseline.parallel != candidate.parallel {
+        diffs.push(format!(
+            "parallel={}->{}",
+            baseline.parallel, candidate.parallel
+        ));
+    }
+    if baseline.intra_op_num_threads != candidate.intra_op_num_threads {
+        diffs.push(format!(
+            "intra_op_num_threads={}->{}",
+            format_opt_usize(baseline.intra_op_num_threads),
+            format_opt_usize(candidate.intra_op_num_threads)
+        ));
+    }
+    if baseline.l2_tile_size != candidate.l2_tile_size {
+        diffs.push(format!(
+            "l2_tile_size={}->{}",
+            baseline.l2_tile_size, candidate.l2_tile_size
+        ));
+    }
+    if baseline.prefetch_distance != candidate.prefetch_distance {
+        diffs.push(format!(
+            "prefetch_distance={}->{}",
+            baseline.prefetch_distance, candidate.prefetch_distance
+        ));
+    }
+    if baseline.split_k != candidate.split_k {
+        diffs.push(format!(
+            "split_k={}->{}",
+            baseline.split_k, candidate.split_k
+        ));
+    }
+    if baseline.loop_skew != candidate.loop_skew {
+        diffs.push(format!(
+            "loop_skew={}->{}",
+            baseline.loop_skew, candidate.loop_skew
+        ));
+    }
+    if baseline.double_buffer != candidate.double_buffer {
+        diffs.push(format!(
+            "double_buffer={}->{}",
+            baseline.double_buffer, candidate.double_buffer
+        ));
+    }
+    if baseline.simd_isa != candidate.simd_isa {
+        diffs.push(format!(
+            "simd_isa={:?}->{:?}",
+            baseline.simd_isa, candidate.simd_isa
+        ));
+    }
+    if baseline.profile_ops != candidate.profile_ops {
+        diffs.push(format!(
+            "profile_ops={}->{}",
+            baseline.profile_ops, candidate.profile_ops
+        ));
+    }
+    if baseline.dense_const_fast_threshold != candidate.dense_const_fast_threshold {
+        diffs.push(format!(
+            "dense_const_fast_threshold={}->{}",
+            baseline.dense_const_fast_threshold, candidate.dense_const_fast_threshold
+        ));
+    }
+    diffs
 }
 
 fn format_opt_usize(v: Option<usize>) -> String {
@@ -447,15 +632,30 @@ pub(crate) fn format_bench_comparison_csv_rows(
         format_opt_csv_f64(comparison.p99_latency_ns.speedup),
         format_opt_csv_f64(comparison.throughput_ips.speedup),
     );
+    if let Some(gate) = &comparison.regression_gate {
+        let status = if gate.passed { "passed" } else { "failed" };
+        let metric = gate.metric.as_str();
+        let observed = format_opt_csv_f64(gate.observed_delta_pct);
+        let (mean_col, p50_col, p95_col, p99_col) = match gate.metric {
+            BenchCompareMetric::Mean => (observed.as_str(), "", "", ""),
+            BenchCompareMetric::P50 => ("", observed.as_str(), "", ""),
+            BenchCompareMetric::P95 => ("", "", observed.as_str(), ""),
+            BenchCompareMetric::P99 => ("", "", "", observed.as_str()),
+        };
+        let _ = writeln!(
+            out,
+            "regression_gate,{cand_target},{cand_func},{metric},,,,\
+             {mean_col},{p50_col},,{p95_col},{p99_col},,,{status},{:.3}",
+            gate.max_regression_pct
+        );
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::{
-        CodegenTarget, JitRepetitionAggregates, JitRepetitionResult, TargetConfig,
-    };
+    use crate::codegen::{CodegenTarget, JitRepetitionAggregates, JitRepetitionResult, SimdIsa};
 
     fn sample_bench_result(
         target: CodegenTarget,
@@ -656,10 +856,16 @@ mod tests {
 
         let csv_rows = format_bench_comparison_csv_rows(&base, &cand, &summary);
         let lines: Vec<&str> = csv_rows.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 4);
         assert!(lines[0].starts_with("baseline,"));
         assert!(lines[1].starts_with("delta_pct,"));
         assert!(lines[2].starts_with("speedup,"));
+        assert!(lines[3].starts_with("regression_gate,"));
+        let gate_cols: Vec<&str> = lines[3].split(',').collect();
+        assert_eq!(gate_cols[3], "mean");
+        assert_eq!(gate_cols[7], "-20.000");
+        assert_eq!(gate_cols[14], "passed");
+        assert_eq!(gate_cols[15], "5.000");
         for line in lines {
             assert_eq!(
                 line.split(',').count(),
@@ -667,5 +873,157 @@ mod tests {
                 "each CSV comparison row must have 16 columns: {line}"
             );
         }
+    }
+
+    #[test]
+    fn test_load_bench_baseline_accepts_wrapped_comparison_json_and_actionable_errors() {
+        let tmp_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let wrapped_path = tmp_dir.join(format!("castforge_wrapped_baseline_{pid}.json"));
+        let bad_cand_path = tmp_dir.join(format!("castforge_bad_cand_baseline_{pid}.json"));
+        let unrelated_path = tmp_dir.join(format!("castforge_unrelated_baseline_{pid}.json"));
+
+        let base = sample_bench_result(CodegenTarget::Rust, "main", 100.0, 100.0, 120.0, 140.0);
+        let cand = sample_bench_result(CodegenTarget::Rust, "main", 75.0, 72.0, 90.0, 110.0);
+        let summary = build_bench_comparison(
+            &base,
+            &cand,
+            BenchComparisonMode::Baseline,
+            Some("prev.json".to_string()),
+            None,
+            BenchCompareMetric::P50,
+            None,
+        );
+        let wrapped_json =
+            format_bench_comparison_json(&base, &cand, &summary).expect("format wrapped json");
+        std::fs::write(&wrapped_path, wrapped_json).expect("write wrapped baseline");
+
+        let loaded = load_bench_baseline(&wrapped_path).expect("load wrapped baseline");
+        assert!((loaded.avg_latency_ns - 75.0).abs() < 1e-9);
+        assert!((loaded.p50_latency_ns - 72.0).abs() < 1e-9);
+
+        // Wrapped comparison JSON with negative latency in candidate must still fail validation.
+        let mut neg_cand = cand;
+        neg_cand.p50_latency_ns = -1.0;
+        let bad_cand_json =
+            format_bench_comparison_json(&base, &neg_cand, &summary).expect("format bad cand json");
+        std::fs::write(&bad_cand_path, bad_cand_json).expect("write bad cand baseline");
+        let neg_err = load_bench_baseline(&bad_cand_path)
+            .expect_err("negative candidate latency must fail")
+            .to_string();
+        assert!(neg_err.contains("p50_latency_ns"));
+
+        // Unrelated JSON object must return actionable format guidance instead of raw serde error.
+        std::fs::write(&unrelated_path, r#"{"foo": "bar"}"#).expect("write unrelated json");
+        let unrelated_err = load_bench_baseline(&unrelated_path)
+            .expect_err("unrelated json must fail")
+            .to_string();
+        assert!(
+            unrelated_err.contains("JitBenchmarkResult")
+                && unrelated_err.contains("{baseline, candidate, comparison}"),
+            "expected actionable format error, got: {unrelated_err}"
+        );
+        assert!(
+            !unrelated_err.contains("missing field"),
+            "error should not expose raw serde missing-field error: {unrelated_err}"
+        );
+
+        let _ = std::fs::remove_file(&wrapped_path);
+        let _ = std::fs::remove_file(&bad_cand_path);
+        let _ = std::fs::remove_file(&unrelated_path);
+    }
+
+    #[test]
+    fn test_metadata_mismatch_warnings_cover_adapter_sampling_and_config() {
+        let mut base = sample_bench_result(CodegenTarget::Wgsl, "main", 100.0, 100.0, 110.0, 120.0);
+        base.adapter_name = Some("NVIDIA RTX 4090".to_string());
+        base.iterations = 20;
+        base.repetition_aggregates.repetitions = 1;
+
+        let mut cand = sample_bench_result(CodegenTarget::Wgsl, "main", 90.0, 90.0, 100.0, 110.0);
+        cand.adapter_name = Some("llvmpipe".to_string());
+        cand.iterations = 50;
+        cand.repetition_aggregates.repetitions = 5;
+        cand.config.tile_m = 64;
+        cand.config.unroll_factor = 4;
+        cand.config.simd_isa = SimdIsa::Avx2;
+
+        let warnings = collect_bench_metadata_warnings(&base, &cand);
+        assert_eq!(warnings.len(), 4, "expected 4 warnings, got: {warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("adapter_name") && w.contains("llvmpipe")),
+            "missing adapter_name warning: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("iterations") && w.contains("20") && w.contains("50")),
+            "missing iterations warning: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("repetitions") && w.contains("1") && w.contains("5")),
+            "missing repetitions warning: {warnings:?}"
+        );
+        let cfg_warn = warnings
+            .iter()
+            .find(|w| w.starts_with("config differs"))
+            .expect("missing config warning");
+        assert!(cfg_warn.contains("tile_m="), "missing tile_m: {cfg_warn}");
+        assert!(
+            cfg_warn.contains("unroll_factor="),
+            "missing unroll_factor: {cfg_warn}"
+        );
+        assert!(
+            cfg_warn.contains("simd_isa="),
+            "missing simd_isa: {cfg_warn}"
+        );
+    }
+
+    #[test]
+    fn test_comparison_csv_regression_gate_omitted_without_threshold_and_records_failure() {
+        let base = sample_bench_result(CodegenTarget::Rust, "main", 100.0, 100.0, 120.0, 140.0);
+        let cand = sample_bench_result(CodegenTarget::Rust, "main", 110.0, 125.0, 130.0, 150.0);
+
+        let no_gate = build_bench_comparison(
+            &base,
+            &cand,
+            BenchComparisonMode::Baseline,
+            Some("base.json".to_string()),
+            None,
+            BenchCompareMetric::P50,
+            None,
+        );
+        let no_gate_csv = format_bench_comparison_csv_rows(&base, &cand, &no_gate);
+        let no_gate_lines: Vec<&str> = no_gate_csv.lines().collect();
+        assert_eq!(no_gate_lines.len(), 3);
+        assert!(
+            !no_gate_lines
+                .iter()
+                .any(|l| l.starts_with("regression_gate,"))
+        );
+
+        let failed_gate = build_bench_comparison(
+            &base,
+            &cand,
+            BenchComparisonMode::Baseline,
+            Some("base.json".to_string()),
+            None,
+            BenchCompareMetric::P50,
+            Some(5.0),
+        );
+        let failed_csv = format_bench_comparison_csv_rows(&base, &cand, &failed_gate);
+        let failed_lines: Vec<&str> = failed_csv.lines().collect();
+        assert_eq!(failed_lines.len(), 4);
+        assert!(failed_lines[3].starts_with("regression_gate,"));
+        let cols: Vec<&str> = failed_lines[3].split(',').collect();
+        assert_eq!(cols.len(), 16);
+        assert_eq!(cols[3], "p50");
+        assert_eq!(cols[8], "25.000");
+        assert_eq!(cols[14], "failed");
+        assert_eq!(cols[15], "5.000");
     }
 }

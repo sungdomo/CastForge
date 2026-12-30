@@ -1440,13 +1440,21 @@ fn run_cli(cli: Cli) -> Result<()> {
                      `castforge bench`"
                 );
             }
-            let mut cfg = match &arch {
+            let mut base_cfg = match &arch {
                 Some(a) => {
                     validate_arch_profile(a)?;
                     TargetConfig::for_arch(a)
                 }
                 None => TargetConfig::default(),
             };
+            let valid_threads = threads.map(validate_thread_count).transpose()?;
+            base_cfg.profile_ops = enable_profile;
+            if let Some(valid) = valid_threads {
+                base_cfg.intra_op_num_threads = Some(valid);
+                base_cfg.parallel = valid > 1;
+                base_cfg.parallel_explicit = valid > 1;
+            }
+            let mut cfg = base_cfg;
             if let Some(records_path) = tuning_records.as_ref() {
                 resolve_schedule_from_records_or_autotune(
                     &module,
@@ -1463,8 +1471,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 apply_tuned_config_preserving_arch(&mut cfg, rep.best.config, arch.is_some());
             }
             cfg.profile_ops = enable_profile;
-            if let Some(n) = threads {
-                let valid = validate_thread_count(n)?;
+            if let Some(valid) = valid_threads {
                 cfg.intra_op_num_threads = Some(valid);
                 cfg.parallel = valid > 1;
                 cfg.parallel_explicit = valid > 1;
@@ -1494,7 +1501,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     ..bench_opts.clone()
                 };
                 Some(jit_execute_and_benchmark_with_options(
-                    &base_mod, tgt, &cfg, &base_opts,
+                    &base_mod, tgt, &base_cfg, &base_opts,
                 )?)
             } else {
                 loaded_baseline

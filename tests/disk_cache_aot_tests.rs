@@ -2929,6 +2929,36 @@ module @aot_cmp {
     assert!(parsed.get("candidate").is_some());
     assert_eq!(parsed["comparison"]["mode"], "baseline");
 
+    // 2b. Chain the wrapped comparison JSON back into `--artifact --baseline`.
+    let wrapped_path = dir.join("wrapped.json");
+    fs::write(&wrapped_path, &cmp_json.stdout).expect("write wrapped.json");
+    let chained_aot = Command::new(bin)
+        .args([
+            "bench",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--json",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .arg("--baseline")
+        .arg(&wrapped_path)
+        .output()
+        .expect("bench --artifact --baseline wrapped.json");
+    assert!(
+        chained_aot.status.success(),
+        "bench --artifact with wrapped comparison baseline failed: {}",
+        String::from_utf8_lossy(&chained_aot.stderr)
+    );
+    let chained_parsed: serde_json::Value =
+        serde_json::from_slice(&chained_aot.stdout).expect("parse chained artifact json");
+    assert_eq!(
+        chained_parsed["baseline"]["p50_latency_ns"],
+        parsed["candidate"]["p50_latency_ns"]
+    );
+
     // 3. Deterministic regression gate PASS on artifact.
     let mut slow_base = base_val.clone();
     slow_base["p50_latency_ns"] = serde_json::json!(1.0e12);
