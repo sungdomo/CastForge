@@ -1288,6 +1288,581 @@ fn write_bool_expr_typed(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatPrecision {
+    F32,
+    F64,
+}
+
+impl FloatPrecision {
+    fn compute_mode(self) -> ComputeMode {
+        match self {
+            Self::F32 => ComputeMode::F32,
+            Self::F64 => ComputeMode::F64,
+        }
+    }
+
+    fn rust_type(self) -> &'static str {
+        match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    fn c_type(self) -> &'static str {
+        match self {
+            Self::F32 => "float",
+            Self::F64 => "double",
+        }
+    }
+
+    fn c_lit_suffix(self) -> &'static str {
+        match self {
+            Self::F32 => "f",
+            Self::F64 => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExprEmitCtx<'a> {
+    dialect: LoopDialect,
+    buf_dtypes: &'a IndexMap<String, LoopDType>,
+    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+}
+
+impl ExprEmitCtx<'_> {
+    fn write_expr(&self, out: &mut String, expr: &LoopExpr, mode: ComputeMode) -> Result<()> {
+        write_expr_mode(
+            out,
+            expr,
+            self.dialect,
+            mode,
+            self.buf_dtypes,
+            self.arena_offsets,
+        )
+    }
+}
+
+fn rust_float_unary_method(op: UnaryLoopOp) -> Option<&'static str> {
+    match op {
+        UnaryLoopOp::Abs => Some(".abs()"),
+        UnaryLoopOp::Exp => Some(".exp()"),
+        UnaryLoopOp::Log => Some(".ln()"),
+        UnaryLoopOp::Tanh => Some(".tanh()"),
+        UnaryLoopOp::Sqrt => Some(".sqrt()"),
+        UnaryLoopOp::Sin => Some(".sin()"),
+        UnaryLoopOp::Cos => Some(".cos()"),
+        UnaryLoopOp::Floor => Some(".floor()"),
+        UnaryLoopOp::Ceil => Some(".ceil()"),
+        UnaryLoopOp::Trunc => Some(".trunc()"),
+        UnaryLoopOp::RoundNearestEven => Some(".round_ties_even()"),
+        _ => None,
+    }
+}
+
+fn float_unary_call_name(
+    op: UnaryLoopOp,
+    dialect: LoopDialect,
+    precision: FloatPrecision,
+) -> Option<&'static str> {
+    let (f64_name, f32_c_name, f32_wgsl_name) = match op {
+        UnaryLoopOp::Abs => ("fabs", "fabsf", "abs"),
+        UnaryLoopOp::Exp => ("exp", "expf", "exp"),
+        UnaryLoopOp::Log => ("log", "logf", "log"),
+        UnaryLoopOp::Tanh => ("tanh", "tanhf", "tanh"),
+        UnaryLoopOp::Sqrt => ("sqrt", "sqrtf", "sqrt"),
+        UnaryLoopOp::Sin => ("sin", "sinf", "sin"),
+        UnaryLoopOp::Cos => ("cos", "cosf", "cos"),
+        UnaryLoopOp::Floor => ("floor", "floorf", "floor"),
+        UnaryLoopOp::Ceil => ("ceil", "ceilf", "ceil"),
+        UnaryLoopOp::Trunc => {
+            if precision == FloatPrecision::F32
+                && matches!(
+                    dialect,
+                    LoopDialect::Wgsl | LoopDialect::Msl | LoopDialect::OpenCl
+                )
+            {
+                return Some("trunc");
+            }
+            ("trunc", "truncf", "trunc")
+        }
+        UnaryLoopOp::RoundNearestEven => {
+            ("cf_round_ties_even_f64", "cf_round_ties_even_f32", "round")
+        }
+        _ => return None,
+    };
+    Some(match (precision, dialect) {
+        (FloatPrecision::F64, _) => f64_name,
+        (FloatPrecision::F32, LoopDialect::Wgsl) => f32_wgsl_name,
+        (FloatPrecision::F32, _) => f32_c_name,
+    })
+}
+
+fn write_unary_expr_mode(
+    out: &mut String,
+    expr: &LoopExpr,
+    op: UnaryLoopOp,
+    arg: &LoopExpr,
+    mode: ComputeMode,
+    ctx: ExprEmitCtx<'_>,
+) -> Result<()> {
+    if op == UnaryLoopOp::Neg {
+        out.push_str("(-(");
+        ctx.write_expr(out, arg, mode)?;
+        out.push_str("))");
+        return Ok(());
+    }
+    match mode {
+        ComputeMode::Int(dt) => write_int_unary_expr(out, expr, op, arg, dt, ctx),
+        ComputeMode::F64 => write_float_unary_expr(out, op, arg, FloatPrecision::F64, ctx),
+        ComputeMode::F32 => write_float_unary_expr(out, op, arg, FloatPrecision::F32, ctx),
+    }
+}
+
+fn write_int_unary_expr(
+    out: &mut String,
+    expr: &LoopExpr,
+    op: UnaryLoopOp,
+    arg: &LoopExpr,
+    dt: LoopDType,
+    ctx: ExprEmitCtx<'_>,
+) -> Result<()> {
+    let mode = ComputeMode::Int(dt);
+    let dialect = ctx.dialect;
+    match (op, dialect) {
+        (UnaryLoopOp::Abs, LoopDialect::Rust) => {
+            write_paren_receiver(out, |o| ctx.write_expr(o, arg, mode))?;
+            out.push_str(".abs()");
+        }
+        (UnaryLoopOp::Abs, LoopDialect::Wgsl) => {
+            out.push_str("abs(");
+            ctx.write_expr(out, arg, mode)?;
+            out.push(')');
+        }
+        (UnaryLoopOp::Abs, _) => {
+            let zero = target_zero_lit(dt, dialect);
+            let ty = target_type_name(dt, dialect);
+            out.push_str("((");
+            ctx.write_expr(out, arg, mode)?;
+            write!(out, ") < {zero} ? ({ty})(-(")?;
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(")) : (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str("))");
+        }
+        (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+            out.push_str("(if (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") > ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str(" { ");
+            write_int_lit(out, 1, dt, dialect)?;
+            out.push_str(" } else if (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") < ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str(" { ");
+            write_int_lit(out, -1, dt, dialect)?;
+            out.push_str(" } else { ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str(" })");
+        }
+        (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
+            out.push_str("select(select(");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str(", ");
+            write_int_lit(out, -1, dt, dialect)?;
+            out.push_str(", (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") < ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str("), ");
+            write_int_lit(out, 1, dt, dialect)?;
+            out.push_str(", (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") > ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push(')');
+        }
+        (UnaryLoopOp::Sign, _) => {
+            out.push_str("(((");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") > ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str(") ? ");
+            write_int_lit(out, 1, dt, dialect)?;
+            out.push_str(" : (((");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") < ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str(") ? ");
+            write_int_lit(out, -1, dt, dialect)?;
+            out.push_str(" : ");
+            write_int_lit(out, 0, dt, dialect)?;
+            out.push_str("))");
+        }
+        (UnaryLoopOp::BitNot, LoopDialect::Wgsl) if dt == LoopDType::Bool => {
+            out.push_str("select(0u, 1u, (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") == 0u)");
+        }
+        (UnaryLoopOp::BitNot, _) if dt == LoopDType::Bool || dialect == LoopDialect::Rust => {
+            out.push_str("(!(");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str("))");
+        }
+        (UnaryLoopOp::BitNot, _) => {
+            out.push_str("(~(");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str("))");
+        }
+        _ => {
+            ctx.write_expr(out, expr, ComputeMode::F32)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_float_unary_expr(
+    out: &mut String,
+    op: UnaryLoopOp,
+    arg: &LoopExpr,
+    precision: FloatPrecision,
+    ctx: ExprEmitCtx<'_>,
+) -> Result<()> {
+    let mode = precision.compute_mode();
+    let dialect = ctx.dialect;
+    if dialect == LoopDialect::Rust
+        && let Some(method) = rust_float_unary_method(op)
+    {
+        write_paren_receiver(out, |o| ctx.write_expr(o, arg, mode))?;
+        out.push_str(method);
+        return Ok(());
+    }
+    if dialect != LoopDialect::Rust
+        && let Some(fn_name) = float_unary_call_name(op, dialect, precision)
+    {
+        out.push_str(fn_name);
+        out.push('(');
+        ctx.write_expr(out, arg, mode)?;
+        out.push(')');
+        return Ok(());
+    }
+    let rust_ty = precision.rust_type();
+    match (op, dialect) {
+        (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
+            write!(out, "(1.0_{rust_ty} / ")?;
+            write_paren_receiver(out, |o| ctx.write_expr(o, arg, mode))?;
+            out.push_str(".sqrt())");
+        }
+        (UnaryLoopOp::Rsqrt, _) => {
+            let (one, sqrt_fn) = match (precision, dialect) {
+                (FloatPrecision::F64, _) | (FloatPrecision::F32, LoopDialect::Wgsl) => {
+                    ("1.0", "sqrt")
+                }
+                (FloatPrecision::F32, _) => ("1.0f", "sqrtf"),
+            };
+            write!(out, "({one} / {sqrt_fn}(")?;
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str("))");
+        }
+        (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
+            write!(out, "(1.0_{rust_ty} / (1.0_{rust_ty} + (-(")?;
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(")).exp()))");
+        }
+        (UnaryLoopOp::Logistic, _) => {
+            let (one, exp_fn) = match (precision, dialect) {
+                (FloatPrecision::F64, _) | (FloatPrecision::F32, LoopDialect::Wgsl) => {
+                    ("1.0", "exp")
+                }
+                (FloatPrecision::F32, _) => ("1.0f", "expf"),
+            };
+            write!(out, "({one} / ({one} + {exp_fn}(-(")?;
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str("))))");
+        }
+        (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+            out.push_str("(if (");
+            ctx.write_expr(out, arg, mode)?;
+            write!(out, ") > 0.0_{rust_ty} {{ 1.0_{rust_ty} }} else if (")?;
+            ctx.write_expr(out, arg, mode)?;
+            write!(
+                out,
+                ") < 0.0_{rust_ty} {{ -1.0_{rust_ty} }} else {{ 0.0_{rust_ty} }})"
+            )?;
+        }
+        (UnaryLoopOp::Sign, LoopDialect::Wgsl) if precision == FloatPrecision::F32 => {
+            out.push_str("select(select(0.0, -1.0, (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") < 0.0), 1.0, (");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(") > 0.0)");
+        }
+        (UnaryLoopOp::Sign, _) => {
+            let sfx = precision.c_lit_suffix();
+            out.push_str("(((");
+            ctx.write_expr(out, arg, mode)?;
+            write!(out, ") > 0.0{sfx}) ? 1.0{sfx} : (((")?;
+            ctx.write_expr(out, arg, mode)?;
+            write!(out, ") < 0.0{sfx}) ? -1.0{sfx} : 0.0{sfx}))")?;
+        }
+        (UnaryLoopOp::BitNot, LoopDialect::Rust) => {
+            out.push_str("((!(");
+            ctx.write_expr(out, arg, mode)?;
+            write!(out, " as i32)) as {rust_ty})")?;
+        }
+        (UnaryLoopOp::BitNot, LoopDialect::Wgsl) => {
+            out.push_str("f32(~i32(");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str("))");
+        }
+        (UnaryLoopOp::BitNot, _) => {
+            let c_ty = precision.c_type();
+            write!(out, "(({c_ty})(~(int32_t)(")?;
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str(")))");
+        }
+        _ => {
+            out.push_str("(-(");
+            ctx.write_expr(out, arg, mode)?;
+            out.push_str("))");
+        }
+    }
+    Ok(())
+}
+
+fn binary_arith_symbol(op: BinaryLoopOp) -> Option<&'static str> {
+    match op {
+        BinaryLoopOp::Add => Some(" + "),
+        BinaryLoopOp::Sub => Some(" - "),
+        BinaryLoopOp::Mul => Some(" * "),
+        BinaryLoopOp::Div => Some(" / "),
+        _ => None,
+    }
+}
+
+fn write_infix_binary(
+    out: &mut String,
+    lhs: &LoopExpr,
+    sym: &str,
+    rhs: &LoopExpr,
+    mode: ComputeMode,
+    ctx: ExprEmitCtx<'_>,
+) -> Result<()> {
+    out.push('(');
+    ctx.write_expr(out, lhs, mode)?;
+    out.push_str(sym);
+    ctx.write_expr(out, rhs, mode)?;
+    out.push(')');
+    Ok(())
+}
+
+fn write_binary_expr_mode(
+    out: &mut String,
+    expr: &LoopExpr,
+    op: BinaryLoopOp,
+    lhs: &LoopExpr,
+    rhs: &LoopExpr,
+    mode: ComputeMode,
+    ctx: ExprEmitCtx<'_>,
+) -> Result<()> {
+    if let Some(sym) = binary_arith_symbol(op) {
+        return write_infix_binary(out, lhs, sym, rhs, mode, ctx);
+    }
+    if ctx.dialect == LoopDialect::Rust && matches!(op, BinaryLoopOp::Max | BinaryLoopOp::Min) {
+        let method = if op == BinaryLoopOp::Max {
+            ".max("
+        } else {
+            ".min("
+        };
+        write_paren_receiver(out, |o| ctx.write_expr(o, lhs, mode))?;
+        out.push_str(method);
+        ctx.write_expr(out, rhs, mode)?;
+        out.push(')');
+        return Ok(());
+    }
+    match mode {
+        ComputeMode::Int(dt) => write_int_binary_expr(out, expr, op, lhs, rhs, dt, ctx),
+        ComputeMode::F64 => write_float_binary_expr(out, op, lhs, rhs, FloatPrecision::F64, ctx),
+        ComputeMode::F32 => write_float_binary_expr(out, op, lhs, rhs, FloatPrecision::F32, ctx),
+    }
+}
+
+fn write_int_binary_expr(
+    out: &mut String,
+    expr: &LoopExpr,
+    op: BinaryLoopOp,
+    lhs: &LoopExpr,
+    rhs: &LoopExpr,
+    dt: LoopDType,
+    ctx: ExprEmitCtx<'_>,
+) -> Result<()> {
+    let mode = ComputeMode::Int(dt);
+    let dialect = ctx.dialect;
+    match (op, dialect) {
+        (BinaryLoopOp::Max, LoopDialect::Wgsl) => {
+            out.push_str("max(");
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(", ");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push(')');
+        }
+        (BinaryLoopOp::Max, _) => {
+            out.push_str("((");
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(") > (");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push_str(") ? (");
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(") : (");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push_str("))");
+        }
+        (BinaryLoopOp::Min, LoopDialect::Wgsl) => {
+            out.push_str("min(");
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(", ");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push(')');
+        }
+        (BinaryLoopOp::Min, _) => {
+            out.push_str("((");
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(") < (");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push_str(") ? (");
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(") : (");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push_str("))");
+        }
+        (BinaryLoopOp::Pow, _) => {
+            ctx.write_expr(out, expr, ComputeMode::F32)?;
+        }
+        (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, LoopDialect::Wgsl)
+            if dt == LoopDType::Bool =>
+        {
+            let cmp = match op {
+                BinaryLoopOp::BitAnd => ") != 0u) && ((",
+                BinaryLoopOp::BitOr => ") != 0u) || ((",
+                _ => ") != 0u) != ((",
+            };
+            out.push_str("select(0u, 1u, ((");
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(cmp);
+            ctx.write_expr(out, rhs, mode)?;
+            out.push_str(") != 0u))");
+        }
+        (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _)
+            if dt == LoopDType::Bool && dialect != LoopDialect::Rust =>
+        {
+            match op {
+                BinaryLoopOp::BitAnd => write_infix_binary(out, lhs, " && ", rhs, mode, ctx)?,
+                BinaryLoopOp::BitOr => write_infix_binary(out, lhs, " || ", rhs, mode, ctx)?,
+                _ => {
+                    out.push_str("(((");
+                    ctx.write_expr(out, lhs, mode)?;
+                    out.push_str(") != 0) != ((");
+                    ctx.write_expr(out, rhs, mode)?;
+                    out.push_str(") != 0))");
+                }
+            }
+        }
+        (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
+            let sym = match op {
+                BinaryLoopOp::BitAnd => " & ",
+                BinaryLoopOp::BitOr => " | ",
+                _ => " ^ ",
+            };
+            write_infix_binary(out, lhs, sym, rhs, mode, ctx)?;
+        }
+        _ => {
+            if let Some(sym) = binary_arith_symbol(op) {
+                write_infix_binary(out, lhs, sym, rhs, mode, ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_float_binary_expr(
+    out: &mut String,
+    op: BinaryLoopOp,
+    lhs: &LoopExpr,
+    rhs: &LoopExpr,
+    precision: FloatPrecision,
+    ctx: ExprEmitCtx<'_>,
+) -> Result<()> {
+    let mode = precision.compute_mode();
+    let dialect = ctx.dialect;
+    match (op, dialect) {
+        (BinaryLoopOp::Pow, LoopDialect::Rust) => {
+            write_paren_receiver(out, |o| ctx.write_expr(o, lhs, mode))?;
+            out.push_str(".powf(");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push(')');
+        }
+        (BinaryLoopOp::Max | BinaryLoopOp::Min | BinaryLoopOp::Pow, _) => {
+            let (f64_name, f32_c_name, f32_wgsl_name) = match op {
+                BinaryLoopOp::Max => ("fmax", "fmaxf", "max"),
+                BinaryLoopOp::Min => ("fmin", "fminf", "min"),
+                _ => ("pow", "powf", "pow"),
+            };
+            let fn_name = match (precision, dialect) {
+                (FloatPrecision::F64, _) => f64_name,
+                (FloatPrecision::F32, LoopDialect::Wgsl) => f32_wgsl_name,
+                (FloatPrecision::F32, _) => f32_c_name,
+            };
+            out.push_str(fn_name);
+            out.push('(');
+            ctx.write_expr(out, lhs, mode)?;
+            out.push_str(", ");
+            ctx.write_expr(out, rhs, mode)?;
+            out.push(')');
+        }
+        (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
+            let sym = match op {
+                BinaryLoopOp::BitAnd => "&",
+                BinaryLoopOp::BitOr => "|",
+                _ => "^",
+            };
+            match dialect {
+                LoopDialect::Rust => {
+                    let rust_ty = precision.rust_type();
+                    out.push_str("((((");
+                    ctx.write_expr(out, lhs, mode)?;
+                    write!(out, ") as i32) {sym} ((")?;
+                    ctx.write_expr(out, rhs, mode)?;
+                    write!(out, ") as i32)) as {rust_ty})")?;
+                }
+                LoopDialect::Wgsl => {
+                    out.push_str("f32(i32(");
+                    ctx.write_expr(out, lhs, mode)?;
+                    write!(out, ") {sym} i32(")?;
+                    ctx.write_expr(out, rhs, mode)?;
+                    out.push_str("))");
+                }
+                _ => {
+                    let c_ty = precision.c_type();
+                    write!(out, "(({c_ty})((int32_t)(")?;
+                    ctx.write_expr(out, lhs, mode)?;
+                    write!(out, ") {sym} (int32_t)(")?;
+                    ctx.write_expr(out, rhs, mode)?;
+                    out.push_str(")))");
+                }
+            }
+        }
+        _ => {
+            if let Some(sym) = binary_arith_symbol(op) {
+                write_infix_binary(out, lhs, sym, rhs, mode, ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_expr_mode(
     out: &mut String,
     expr: &LoopExpr,
@@ -1379,937 +1954,22 @@ fn write_expr_mode(
                 }
             })?;
         }
-        LoopExpr::Unary { op, arg } => match mode {
-            ComputeMode::Int(dt) => match (op, dialect) {
-                (UnaryLoopOp::Neg, _) => {
-                    out.push_str("(-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::Abs, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".abs()");
-                }
-                (UnaryLoopOp::Abs, LoopDialect::Wgsl) => {
-                    out.push_str("abs(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Abs, _) => {
-                    let zero = target_zero_lit(dt, dialect);
-                    let ty = target_type_name(dt, dialect);
-                    out.push_str("((");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    write!(out, ") < {zero} ? ({ty})(-(")?;
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(")) : (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::Sign, LoopDialect::Rust) => {
-                    out.push_str("(if (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str(" { ");
-                    write_int_lit(out, 1, dt, dialect)?;
-                    out.push_str(" } else if (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str(" { ");
-                    write_int_lit(out, -1, dt, dialect)?;
-                    out.push_str(" } else { ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str(" })");
-                }
-                (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
-                    out.push_str("select(select(");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str(", ");
-                    write_int_lit(out, -1, dt, dialect)?;
-                    out.push_str(", (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str("), ");
-                    write_int_lit(out, 1, dt, dialect)?;
-                    out.push_str(", (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Sign, _) => {
-                    out.push_str("(((");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str(") ? ");
-                    write_int_lit(out, 1, dt, dialect)?;
-                    out.push_str(" : (((");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str(") ? ");
-                    write_int_lit(out, -1, dt, dialect)?;
-                    out.push_str(" : ");
-                    write_int_lit(out, 0, dt, dialect)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::BitNot, LoopDialect::Wgsl) if dt == LoopDType::Bool => {
-                    out.push_str("select(0u, 1u, (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") == 0u)");
-                }
-                (UnaryLoopOp::BitNot, _) if dt == LoopDType::Bool => {
-                    out.push_str("(!(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::BitNot, LoopDialect::Rust) => {
-                    out.push_str("(!(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::BitNot, _) => {
-                    out.push_str("(~(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                _ => {
-                    write_expr_mode(
-                        out,
-                        expr,
-                        dialect,
-                        ComputeMode::F32,
-                        buf_dtypes,
-                        arena_offsets,
-                    )?;
-                }
-            },
-            ComputeMode::F64 => match (op, dialect) {
-                (UnaryLoopOp::Neg, _) => {
-                    out.push_str("(-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::Abs, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".abs()");
-                }
-                (UnaryLoopOp::Abs, _) => {
-                    out.push_str("fabs(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Exp, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".exp()");
-                }
-                (UnaryLoopOp::Exp, _) => {
-                    out.push_str("exp(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Log, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".ln()");
-                }
-                (UnaryLoopOp::Log, _) => {
-                    out.push_str("log(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".tanh()");
-                }
-                (UnaryLoopOp::Tanh, _) => {
-                    out.push_str("tanh(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".sqrt()");
-                }
-                (UnaryLoopOp::Sqrt, _) => {
-                    out.push_str("sqrt(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
-                    out.push_str("(1.0_f64 / ");
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".sqrt())");
-                }
-                (UnaryLoopOp::Rsqrt, _) => {
-                    out.push_str("(1.0 / sqrt(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::Sin, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".sin()");
-                }
-                (UnaryLoopOp::Sin, _) => {
-                    out.push_str("sin(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Cos, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".cos()");
-                }
-                (UnaryLoopOp::Cos, _) => {
-                    out.push_str("cos(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
-                    out.push_str("(1.0_f64 / (1.0_f64 + (-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(")).exp()))");
-                }
-                (UnaryLoopOp::Logistic, _) => {
-                    out.push_str("(1.0 / (1.0 + exp(-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))))");
-                }
-                (UnaryLoopOp::Floor, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".floor()");
-                }
-                (UnaryLoopOp::Floor, _) => {
-                    out.push_str("floor(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".ceil()");
-                }
-                (UnaryLoopOp::Ceil, _) => {
-                    out.push_str("ceil(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".trunc()");
-                }
-                (UnaryLoopOp::Trunc, _) => {
-                    out.push_str("trunc(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".round_ties_even()");
-                }
-                (UnaryLoopOp::RoundNearestEven, _) => {
-                    out.push_str("cf_round_ties_even_f64(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Sign, LoopDialect::Rust) => {
-                    out.push_str("(if (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > 0.0_f64 { 1.0_f64 } else if (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < 0.0_f64 { -1.0_f64 } else { 0.0_f64 })");
-                }
-                (UnaryLoopOp::Sign, _) => {
-                    out.push_str("(((");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > 0.0) ? 1.0 : (((");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < 0.0) ? -1.0 : 0.0))");
-                }
-                (UnaryLoopOp::BitNot, LoopDialect::Rust) => {
-                    out.push_str("((!(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(" as i32)) as f64)");
-                }
-                (UnaryLoopOp::BitNot, LoopDialect::Wgsl) => {
-                    out.push_str("f32(~i32(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::BitNot, _) => {
-                    out.push_str("((double)(~(int32_t)(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(")))");
-                }
-            },
-            ComputeMode::F32 => match (op, dialect) {
-                (UnaryLoopOp::Neg, _) => {
-                    out.push_str("(-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::Abs, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".abs()");
-                }
-                (UnaryLoopOp::Abs, LoopDialect::Wgsl) => {
-                    out.push_str("abs(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Abs, _) => {
-                    out.push_str("fabsf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Exp, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".exp()");
-                }
-                (UnaryLoopOp::Exp, LoopDialect::Wgsl) => {
-                    out.push_str("exp(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Exp, _) => {
-                    out.push_str("expf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Log, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".ln()");
-                }
-                (UnaryLoopOp::Log, LoopDialect::Wgsl) => {
-                    out.push_str("log(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Log, _) => {
-                    out.push_str("logf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Tanh, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".tanh()");
-                }
-                (UnaryLoopOp::Tanh, LoopDialect::Wgsl) => {
-                    out.push_str("tanh(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Tanh, _) => {
-                    out.push_str("tanhf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Sqrt, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".sqrt()");
-                }
-                (UnaryLoopOp::Sqrt, LoopDialect::Wgsl) => {
-                    out.push_str("sqrt(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Sqrt, _) => {
-                    out.push_str("sqrtf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => {
-                    out.push_str("(1.0_f32 / ");
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".sqrt())");
-                }
-                (UnaryLoopOp::Rsqrt, LoopDialect::Wgsl) => {
-                    out.push_str("(1.0 / sqrt(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::Rsqrt, _) => {
-                    out.push_str("(1.0f / sqrtf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::Sin, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".sin()");
-                }
-                (UnaryLoopOp::Sin, LoopDialect::Wgsl) => {
-                    out.push_str("sin(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Sin, _) => {
-                    out.push_str("sinf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Cos, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".cos()");
-                }
-                (UnaryLoopOp::Cos, LoopDialect::Wgsl) => {
-                    out.push_str("cos(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Cos, _) => {
-                    out.push_str("cosf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
-                    out.push_str("(1.0_f32 / (1.0_f32 + (-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(")).exp()))");
-                }
-                (UnaryLoopOp::Logistic, LoopDialect::Wgsl) => {
-                    out.push_str("(1.0 / (1.0 + exp(-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))))");
-                }
-                (UnaryLoopOp::Logistic, _) => {
-                    out.push_str("(1.0f / (1.0f + expf(-(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))))");
-                }
-                (UnaryLoopOp::Floor, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".floor()");
-                }
-                (UnaryLoopOp::Floor, LoopDialect::Wgsl) => {
-                    out.push_str("floor(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Floor, _) => {
-                    out.push_str("floorf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Ceil, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".ceil()");
-                }
-                (UnaryLoopOp::Ceil, LoopDialect::Wgsl) => {
-                    out.push_str("ceil(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Ceil, _) => {
-                    out.push_str("ceilf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Trunc, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".trunc()");
-                }
-                (
-                    UnaryLoopOp::Trunc,
-                    LoopDialect::Wgsl | LoopDialect::Msl | LoopDialect::OpenCl,
-                ) => {
-                    out.push_str("trunc(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Trunc, _) => {
-                    out.push_str("truncf(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, arg, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".round_ties_even()");
-                }
-                (UnaryLoopOp::RoundNearestEven, LoopDialect::Wgsl) => {
-                    out.push_str("round(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::RoundNearestEven, _) => {
-                    out.push_str("cf_round_ties_even_f32(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (UnaryLoopOp::Sign, LoopDialect::Rust) => {
-                    out.push_str("(if (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > 0.0_f32 { 1.0_f32 } else if (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < 0.0_f32 { -1.0_f32 } else { 0.0_f32 })");
-                }
-                (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
-                    out.push_str("select(select(0.0, -1.0, (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < 0.0), 1.0, (");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > 0.0)");
-                }
-                (UnaryLoopOp::Sign, _) => {
-                    out.push_str("(((");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > 0.0f) ? 1.0f : (((");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < 0.0f) ? -1.0f : 0.0f))");
-                }
-                (UnaryLoopOp::BitNot, LoopDialect::Rust) => {
-                    out.push_str("((!(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(" as i32)) as f32)");
-                }
-                (UnaryLoopOp::BitNot, LoopDialect::Wgsl) => {
-                    out.push_str("f32(~i32(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (UnaryLoopOp::BitNot, _) => {
-                    out.push_str("((float)(~(int32_t)(");
-                    write_expr_mode(out, arg, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(")))");
-                }
-            },
-        },
-        LoopExpr::Binary { op, lhs, rhs } => match mode {
-            ComputeMode::Int(dt) => match (op, dialect) {
-                (
-                    BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div,
-                    _,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::Add => " + ",
-                        BinaryLoopOp::Sub => " - ",
-                        BinaryLoopOp::Mul => " * ",
-                        _ => " / ",
-                    };
-                    out.push('(');
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".max(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, LoopDialect::Wgsl) => {
-                    out.push_str("max(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, _) => {
-                    out.push_str("((");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") > (");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") ? (");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") : (");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (BinaryLoopOp::Min, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".min(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Min, LoopDialect::Wgsl) => {
-                    out.push_str("min(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Min, _) => {
-                    out.push_str("((");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") < (");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") ? (");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") : (");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (BinaryLoopOp::Pow, _) => {
-                    write_expr_mode(
-                        out,
-                        expr,
-                        dialect,
-                        ComputeMode::F32,
-                        buf_dtypes,
-                        arena_offsets,
-                    )?;
-                }
-                (
-                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
-                    LoopDialect::Wgsl,
-                ) if dt == LoopDType::Bool => {
-                    let cmp = match op {
-                        BinaryLoopOp::BitAnd => ") != 0u) && ((",
-                        BinaryLoopOp::BitOr => ") != 0u) || ((",
-                        _ => ") != 0u) != ((",
-                    };
-                    out.push_str("select(0u, 1u, ((");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(cmp);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") != 0u))");
-                }
-                (
-                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
-                    LoopDialect::Rust,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => " & ",
-                        BinaryLoopOp::BitOr => " | ",
-                        _ => " ^ ",
-                    };
-                    out.push('(');
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _)
-                    if dt == LoopDType::Bool =>
-                {
-                    match op {
-                        BinaryLoopOp::BitAnd => {
-                            out.push('(');
-                            write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                            out.push_str(" && ");
-                            write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                            out.push(')');
-                        }
-                        BinaryLoopOp::BitOr => {
-                            out.push('(');
-                            write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                            out.push_str(" || ");
-                            write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                            out.push(')');
-                        }
-                        _ => {
-                            out.push_str("(((");
-                            write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                            out.push_str(") != 0) != ((");
-                            write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                            out.push_str(") != 0))");
-                        }
-                    }
-                }
-                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => " & ",
-                        BinaryLoopOp::BitOr => " | ",
-                        _ => " ^ ",
-                    };
-                    out.push('(');
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-            },
-            ComputeMode::F64 => match (op, dialect) {
-                (
-                    BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div,
-                    _,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::Add => " + ",
-                        BinaryLoopOp::Sub => " - ",
-                        BinaryLoopOp::Mul => " * ",
-                        _ => " / ",
-                    };
-                    out.push('(');
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".max(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, _) => {
-                    out.push_str("fmax(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Min, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".min(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Min, _) => {
-                    out.push_str("fmin(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Pow, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".powf(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Pow, _) => {
-                    out.push_str("pow(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (
-                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
-                    LoopDialect::Rust,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => ") & (",
-                        BinaryLoopOp::BitOr => ") | (",
-                        _ => ") ^ (",
-                    };
-                    out.push_str("((((");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") as i32");
-                    out.push_str(sym);
-                    out.push('(');
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") as i32)) as f64)");
-                }
-                (
-                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
-                    LoopDialect::Wgsl,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => ") & i32(",
-                        BinaryLoopOp::BitOr => ") | i32(",
-                        _ => ") ^ i32(",
-                    };
-                    out.push_str("f32(i32(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => ") & (int32_t)(",
-                        BinaryLoopOp::BitOr => ") | (int32_t)(",
-                        _ => ") ^ (int32_t)(",
-                    };
-                    out.push_str("((double)((int32_t)(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(")))");
-                }
-            },
-            ComputeMode::F32 => match (op, dialect) {
-                (
-                    BinaryLoopOp::Add | BinaryLoopOp::Sub | BinaryLoopOp::Mul | BinaryLoopOp::Div,
-                    _,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::Add => " + ",
-                        BinaryLoopOp::Sub => " - ",
-                        BinaryLoopOp::Mul => " * ",
-                        _ => " / ",
-                    };
-                    out.push('(');
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".max(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, LoopDialect::Wgsl) => {
-                    out.push_str("max(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Max, _) => {
-                    out.push_str("fmaxf(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Min, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".min(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Min, LoopDialect::Wgsl) => {
-                    out.push_str("min(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Min, _) => {
-                    out.push_str("fminf(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Pow, LoopDialect::Rust) => {
-                    write_paren_receiver(out, |o| {
-                        write_expr_mode(o, lhs, dialect, mode, buf_dtypes, arena_offsets)
-                    })?;
-                    out.push_str(".powf(");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Pow, LoopDialect::Wgsl) => {
-                    out.push_str("pow(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (BinaryLoopOp::Pow, _) => {
-                    out.push_str("powf(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(", ");
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push(')');
-                }
-                (
-                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
-                    LoopDialect::Rust,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => ") & (",
-                        BinaryLoopOp::BitOr => ") | (",
-                        _ => ") ^ (",
-                    };
-                    out.push_str("((((");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") as i32");
-                    out.push_str(sym);
-                    out.push('(');
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(") as i32)) as f32)");
-                }
-                (
-                    BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor,
-                    LoopDialect::Wgsl,
-                ) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => ") & i32(",
-                        BinaryLoopOp::BitOr => ") | i32(",
-                        _ => ") ^ i32(",
-                    };
-                    out.push_str("f32(i32(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str("))");
-                }
-                (BinaryLoopOp::BitAnd | BinaryLoopOp::BitOr | BinaryLoopOp::BitXor, _) => {
-                    let sym = match op {
-                        BinaryLoopOp::BitAnd => ") & (int32_t)(",
-                        BinaryLoopOp::BitOr => ") | (int32_t)(",
-                        _ => ") ^ (int32_t)(",
-                    };
-                    out.push_str("((float)((int32_t)(");
-                    write_expr_mode(out, lhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(sym);
-                    write_expr_mode(out, rhs, dialect, mode, buf_dtypes, arena_offsets)?;
-                    out.push_str(")))");
-                }
-            },
-        },
+        LoopExpr::Unary { op, arg } => {
+            let ctx = ExprEmitCtx {
+                dialect,
+                buf_dtypes,
+                arena_offsets,
+            };
+            write_unary_expr_mode(out, expr, *op, arg, mode, ctx)?;
+        }
+        LoopExpr::Binary { op, lhs, rhs } => {
+            let ctx = ExprEmitCtx {
+                dialect,
+                buf_dtypes,
+                arena_offsets,
+            };
+            write_binary_expr_mode(out, expr, *op, lhs, rhs, mode, ctx)?;
+        }
         LoopExpr::Compare { op, lhs, rhs } => {
             let sym = op.symbol();
             let write_one = |o: &mut String| -> Result<()> {
@@ -3707,4 +3367,465 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
         dense_const_fast_threshold,
     };
     emitter.emit_stmt(stmt, indent, map_outer_to_gid, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_DIALECTS: [LoopDialect; 7] = [
+        LoopDialect::C99,
+        LoopDialect::Cuda,
+        LoopDialect::Hip,
+        LoopDialect::Msl,
+        LoopDialect::OpenCl,
+        LoopDialect::Rust,
+        LoopDialect::Wgsl,
+    ];
+
+    const ALL_UNARY_OPS: [UnaryLoopOp; 16] = [
+        UnaryLoopOp::Neg,
+        UnaryLoopOp::Abs,
+        UnaryLoopOp::Exp,
+        UnaryLoopOp::Log,
+        UnaryLoopOp::Tanh,
+        UnaryLoopOp::Sqrt,
+        UnaryLoopOp::Rsqrt,
+        UnaryLoopOp::Sin,
+        UnaryLoopOp::Cos,
+        UnaryLoopOp::Logistic,
+        UnaryLoopOp::Floor,
+        UnaryLoopOp::Ceil,
+        UnaryLoopOp::Trunc,
+        UnaryLoopOp::RoundNearestEven,
+        UnaryLoopOp::Sign,
+        UnaryLoopOp::BitNot,
+    ];
+
+    const ALL_BINARY_OPS: [BinaryLoopOp; 10] = [
+        BinaryLoopOp::Add,
+        BinaryLoopOp::Sub,
+        BinaryLoopOp::Mul,
+        BinaryLoopOp::Div,
+        BinaryLoopOp::Max,
+        BinaryLoopOp::Min,
+        BinaryLoopOp::Pow,
+        BinaryLoopOp::BitAnd,
+        BinaryLoopOp::BitOr,
+        BinaryLoopOp::BitXor,
+    ];
+
+    fn render_expr(expr: &LoopExpr, dialect: LoopDialect, mode: ComputeMode) -> Result<String> {
+        let mut out = String::new();
+        let dtypes = IndexMap::new();
+        write_expr_mode(&mut out, expr, dialect, mode, &dtypes, None)?;
+        Ok(out)
+    }
+
+    fn unary_var(op: UnaryLoopOp) -> LoopExpr {
+        LoopExpr::Unary {
+            op,
+            arg: Box::new(LoopExpr::Var("x".to_string())),
+        }
+    }
+
+    fn binary_vars(op: BinaryLoopOp) -> LoopExpr {
+        LoopExpr::Binary {
+            op,
+            lhs: Box::new(LoopExpr::Var("a".to_string())),
+            rhs: Box::new(LoopExpr::Var("b".to_string())),
+        }
+    }
+
+    #[test]
+    fn test_unary_ops_f32_all_dialects() -> Result<()> {
+        for dialect in ALL_DIALECTS {
+            for op in ALL_UNARY_OPS {
+                let got = render_expr(&unary_var(op), dialect, ComputeMode::F32)?;
+                let expected = match (op, dialect) {
+                    (UnaryLoopOp::Neg, _) => "(-(x))",
+                    (UnaryLoopOp::Abs, LoopDialect::Rust) => "(x).abs()",
+                    (UnaryLoopOp::Abs, LoopDialect::Wgsl) => "abs(x)",
+                    (UnaryLoopOp::Abs, _) => "fabsf(x)",
+                    (UnaryLoopOp::Exp, LoopDialect::Rust) => "(x).exp()",
+                    (UnaryLoopOp::Exp, LoopDialect::Wgsl) => "exp(x)",
+                    (UnaryLoopOp::Exp, _) => "expf(x)",
+                    (UnaryLoopOp::Log, LoopDialect::Rust) => "(x).ln()",
+                    (UnaryLoopOp::Log, LoopDialect::Wgsl) => "log(x)",
+                    (UnaryLoopOp::Log, _) => "logf(x)",
+                    (UnaryLoopOp::Tanh, LoopDialect::Rust) => "(x).tanh()",
+                    (UnaryLoopOp::Tanh, LoopDialect::Wgsl) => "tanh(x)",
+                    (UnaryLoopOp::Tanh, _) => "tanhf(x)",
+                    (UnaryLoopOp::Sqrt, LoopDialect::Rust) => "(x).sqrt()",
+                    (UnaryLoopOp::Sqrt, LoopDialect::Wgsl) => "sqrt(x)",
+                    (UnaryLoopOp::Sqrt, _) => "sqrtf(x)",
+                    (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => "(1.0_f32 / (x).sqrt())",
+                    (UnaryLoopOp::Rsqrt, LoopDialect::Wgsl) => "(1.0 / sqrt(x))",
+                    (UnaryLoopOp::Rsqrt, _) => "(1.0f / sqrtf(x))",
+                    (UnaryLoopOp::Sin, LoopDialect::Rust) => "(x).sin()",
+                    (UnaryLoopOp::Sin, LoopDialect::Wgsl) => "sin(x)",
+                    (UnaryLoopOp::Sin, _) => "sinf(x)",
+                    (UnaryLoopOp::Cos, LoopDialect::Rust) => "(x).cos()",
+                    (UnaryLoopOp::Cos, LoopDialect::Wgsl) => "cos(x)",
+                    (UnaryLoopOp::Cos, _) => "cosf(x)",
+                    (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
+                        "(1.0_f32 / (1.0_f32 + (-(x)).exp()))"
+                    }
+                    (UnaryLoopOp::Logistic, LoopDialect::Wgsl) => "(1.0 / (1.0 + exp(-(x))))",
+                    (UnaryLoopOp::Logistic, _) => "(1.0f / (1.0f + expf(-(x))))",
+                    (UnaryLoopOp::Floor, LoopDialect::Rust) => "(x).floor()",
+                    (UnaryLoopOp::Floor, LoopDialect::Wgsl) => "floor(x)",
+                    (UnaryLoopOp::Floor, _) => "floorf(x)",
+                    (UnaryLoopOp::Ceil, LoopDialect::Rust) => "(x).ceil()",
+                    (UnaryLoopOp::Ceil, LoopDialect::Wgsl) => "ceil(x)",
+                    (UnaryLoopOp::Ceil, _) => "ceilf(x)",
+                    (UnaryLoopOp::Trunc, LoopDialect::Rust) => "(x).trunc()",
+                    (
+                        UnaryLoopOp::Trunc,
+                        LoopDialect::Wgsl | LoopDialect::Msl | LoopDialect::OpenCl,
+                    ) => "trunc(x)",
+                    (UnaryLoopOp::Trunc, _) => "truncf(x)",
+                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => "(x).round_ties_even()",
+                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Wgsl) => "round(x)",
+                    (UnaryLoopOp::RoundNearestEven, _) => "cf_round_ties_even_f32(x)",
+                    (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+                        "(if (x) > 0.0_f32 { 1.0_f32 } else if (x) < 0.0_f32 { -1.0_f32 } \
+                         else { 0.0_f32 })"
+                    }
+                    (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
+                        "select(select(0.0, -1.0, (x) < 0.0), 1.0, (x) > 0.0)"
+                    }
+                    (UnaryLoopOp::Sign, _) => {
+                        "(((x) > 0.0f) ? 1.0f : (((x) < 0.0f) ? -1.0f : 0.0f))"
+                    }
+                    (UnaryLoopOp::BitNot, LoopDialect::Rust) => "((!(x as i32)) as f32)",
+                    (UnaryLoopOp::BitNot, LoopDialect::Wgsl) => "f32(~i32(x))",
+                    (UnaryLoopOp::BitNot, _) => "((float)(~(int32_t)(x)))",
+                };
+                assert_eq!(got, expected, "F32 unary {op:?} on {dialect:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_unary_ops_f64_all_dialects() -> Result<()> {
+        for dialect in ALL_DIALECTS {
+            for op in ALL_UNARY_OPS {
+                let got = render_expr(&unary_var(op), dialect, ComputeMode::F64)?;
+                let expected = match (op, dialect) {
+                    (UnaryLoopOp::Neg, _) => "(-(x))",
+                    (UnaryLoopOp::Abs, LoopDialect::Rust) => "(x).abs()",
+                    (UnaryLoopOp::Abs, _) => "fabs(x)",
+                    (UnaryLoopOp::Exp, LoopDialect::Rust) => "(x).exp()",
+                    (UnaryLoopOp::Exp, _) => "exp(x)",
+                    (UnaryLoopOp::Log, LoopDialect::Rust) => "(x).ln()",
+                    (UnaryLoopOp::Log, _) => "log(x)",
+                    (UnaryLoopOp::Tanh, LoopDialect::Rust) => "(x).tanh()",
+                    (UnaryLoopOp::Tanh, _) => "tanh(x)",
+                    (UnaryLoopOp::Sqrt, LoopDialect::Rust) => "(x).sqrt()",
+                    (UnaryLoopOp::Sqrt, _) => "sqrt(x)",
+                    (UnaryLoopOp::Rsqrt, LoopDialect::Rust) => "(1.0_f64 / (x).sqrt())",
+                    (UnaryLoopOp::Rsqrt, _) => "(1.0 / sqrt(x))",
+                    (UnaryLoopOp::Sin, LoopDialect::Rust) => "(x).sin()",
+                    (UnaryLoopOp::Sin, _) => "sin(x)",
+                    (UnaryLoopOp::Cos, LoopDialect::Rust) => "(x).cos()",
+                    (UnaryLoopOp::Cos, _) => "cos(x)",
+                    (UnaryLoopOp::Logistic, LoopDialect::Rust) => {
+                        "(1.0_f64 / (1.0_f64 + (-(x)).exp()))"
+                    }
+                    (UnaryLoopOp::Logistic, _) => "(1.0 / (1.0 + exp(-(x))))",
+                    (UnaryLoopOp::Floor, LoopDialect::Rust) => "(x).floor()",
+                    (UnaryLoopOp::Floor, _) => "floor(x)",
+                    (UnaryLoopOp::Ceil, LoopDialect::Rust) => "(x).ceil()",
+                    (UnaryLoopOp::Ceil, _) => "ceil(x)",
+                    (UnaryLoopOp::Trunc, LoopDialect::Rust) => "(x).trunc()",
+                    (UnaryLoopOp::Trunc, _) => "trunc(x)",
+                    (UnaryLoopOp::RoundNearestEven, LoopDialect::Rust) => "(x).round_ties_even()",
+                    (UnaryLoopOp::RoundNearestEven, _) => "cf_round_ties_even_f64(x)",
+                    (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+                        "(if (x) > 0.0_f64 { 1.0_f64 } else if (x) < 0.0_f64 { -1.0_f64 } \
+                         else { 0.0_f64 })"
+                    }
+                    (UnaryLoopOp::Sign, _) => "(((x) > 0.0) ? 1.0 : (((x) < 0.0) ? -1.0 : 0.0))",
+                    (UnaryLoopOp::BitNot, LoopDialect::Rust) => "((!(x as i32)) as f64)",
+                    (UnaryLoopOp::BitNot, LoopDialect::Wgsl) => "f32(~i32(x))",
+                    (UnaryLoopOp::BitNot, _) => "((double)(~(int32_t)(x)))",
+                };
+                assert_eq!(got, expected, "F64 unary {op:?} on {dialect:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_unary_ops_int_and_bool_all_dialects() -> Result<()> {
+        for dialect in ALL_DIALECTS {
+            for op in ALL_UNARY_OPS {
+                let got_i32 =
+                    render_expr(&unary_var(op), dialect, ComputeMode::Int(LoopDType::I32))?;
+                let expected_i32 = match (op, dialect) {
+                    (UnaryLoopOp::Neg, _) => "(-(x))".to_string(),
+                    (UnaryLoopOp::Abs, LoopDialect::Rust) => "(x).abs()".to_string(),
+                    (UnaryLoopOp::Abs, LoopDialect::Wgsl) => "abs(x)".to_string(),
+                    (UnaryLoopOp::Abs, _) => {
+                        let ty = target_type_name(LoopDType::I32, dialect);
+                        format!("((x) < 0 ? ({ty})(-(x)) : (x))")
+                    }
+                    (UnaryLoopOp::Sign, LoopDialect::Rust) => {
+                        "(if (x) > 0_i32 { 1_i32 } else if (x) < 0_i32 { -1_i32 } \
+                         else { 0_i32 })"
+                            .to_string()
+                    }
+                    (UnaryLoopOp::Sign, LoopDialect::Wgsl) => {
+                        "select(select(i32(0), i32(-1), (x) < i32(0)), i32(1), (x) > i32(0))"
+                            .to_string()
+                    }
+                    (UnaryLoopOp::Sign, _) => {
+                        let ty = target_type_name(LoopDType::I32, dialect);
+                        format!(
+                            "(((x) > (({ty})0)) ? (({ty})1) : \
+                             (((x) < (({ty})0)) ? (({ty})-1) : (({ty})0)))"
+                        )
+                    }
+                    (UnaryLoopOp::BitNot, LoopDialect::Rust) => "(!(x))".to_string(),
+                    (UnaryLoopOp::BitNot, _) => "(~(x))".to_string(),
+                    _ => render_expr(&unary_var(op), dialect, ComputeMode::F32)?,
+                };
+                assert_eq!(got_i32, expected_i32, "I32 unary {op:?} on {dialect:?}");
+            }
+
+            let got_bool_not = render_expr(
+                &unary_var(UnaryLoopOp::BitNot),
+                dialect,
+                ComputeMode::Int(LoopDType::Bool),
+            )?;
+            let expected_bool_not = match dialect {
+                LoopDialect::Wgsl => "select(0u, 1u, (x) == 0u)",
+                _ => "(!(x))",
+            };
+            assert_eq!(
+                got_bool_not, expected_bool_not,
+                "Bool BitNot on {dialect:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_binary_ops_f32_all_dialects() -> Result<()> {
+        for dialect in ALL_DIALECTS {
+            for op in ALL_BINARY_OPS {
+                let got = render_expr(&binary_vars(op), dialect, ComputeMode::F32)?;
+                let expected = match (op, dialect) {
+                    (BinaryLoopOp::Add, _) => "(a + b)",
+                    (BinaryLoopOp::Sub, _) => "(a - b)",
+                    (BinaryLoopOp::Mul, _) => "(a * b)",
+                    (BinaryLoopOp::Div, _) => "(a / b)",
+                    (BinaryLoopOp::Max, LoopDialect::Rust) => "(a).max(b)",
+                    (BinaryLoopOp::Max, LoopDialect::Wgsl) => "max(a, b)",
+                    (BinaryLoopOp::Max, _) => "fmaxf(a, b)",
+                    (BinaryLoopOp::Min, LoopDialect::Rust) => "(a).min(b)",
+                    (BinaryLoopOp::Min, LoopDialect::Wgsl) => "min(a, b)",
+                    (BinaryLoopOp::Min, _) => "fminf(a, b)",
+                    (BinaryLoopOp::Pow, LoopDialect::Rust) => "(a).powf(b)",
+                    (BinaryLoopOp::Pow, LoopDialect::Wgsl) => "pow(a, b)",
+                    (BinaryLoopOp::Pow, _) => "powf(a, b)",
+                    (BinaryLoopOp::BitAnd, LoopDialect::Rust) => {
+                        "((((a) as i32) & ((b) as i32)) as f32)"
+                    }
+                    (BinaryLoopOp::BitAnd, LoopDialect::Wgsl) => "f32(i32(a) & i32(b))",
+                    (BinaryLoopOp::BitAnd, _) => "((float)((int32_t)(a) & (int32_t)(b)))",
+                    (BinaryLoopOp::BitOr, LoopDialect::Rust) => {
+                        "((((a) as i32) | ((b) as i32)) as f32)"
+                    }
+                    (BinaryLoopOp::BitOr, LoopDialect::Wgsl) => "f32(i32(a) | i32(b))",
+                    (BinaryLoopOp::BitOr, _) => "((float)((int32_t)(a) | (int32_t)(b)))",
+                    (BinaryLoopOp::BitXor, LoopDialect::Rust) => {
+                        "((((a) as i32) ^ ((b) as i32)) as f32)"
+                    }
+                    (BinaryLoopOp::BitXor, LoopDialect::Wgsl) => "f32(i32(a) ^ i32(b))",
+                    (BinaryLoopOp::BitXor, _) => "((float)((int32_t)(a) ^ (int32_t)(b)))",
+                };
+                assert_eq!(got, expected, "F32 binary {op:?} on {dialect:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_binary_ops_f64_all_dialects() -> Result<()> {
+        for dialect in ALL_DIALECTS {
+            for op in ALL_BINARY_OPS {
+                let got = render_expr(&binary_vars(op), dialect, ComputeMode::F64)?;
+                let expected = match (op, dialect) {
+                    (BinaryLoopOp::Add, _) => "(a + b)",
+                    (BinaryLoopOp::Sub, _) => "(a - b)",
+                    (BinaryLoopOp::Mul, _) => "(a * b)",
+                    (BinaryLoopOp::Div, _) => "(a / b)",
+                    (BinaryLoopOp::Max, LoopDialect::Rust) => "(a).max(b)",
+                    (BinaryLoopOp::Max, _) => "fmax(a, b)",
+                    (BinaryLoopOp::Min, LoopDialect::Rust) => "(a).min(b)",
+                    (BinaryLoopOp::Min, _) => "fmin(a, b)",
+                    (BinaryLoopOp::Pow, LoopDialect::Rust) => "(a).powf(b)",
+                    (BinaryLoopOp::Pow, _) => "pow(a, b)",
+                    (BinaryLoopOp::BitAnd, LoopDialect::Rust) => {
+                        "((((a) as i32) & ((b) as i32)) as f64)"
+                    }
+                    (BinaryLoopOp::BitAnd, LoopDialect::Wgsl) => "f32(i32(a) & i32(b))",
+                    (BinaryLoopOp::BitAnd, _) => "((double)((int32_t)(a) & (int32_t)(b)))",
+                    (BinaryLoopOp::BitOr, LoopDialect::Rust) => {
+                        "((((a) as i32) | ((b) as i32)) as f64)"
+                    }
+                    (BinaryLoopOp::BitOr, LoopDialect::Wgsl) => "f32(i32(a) | i32(b))",
+                    (BinaryLoopOp::BitOr, _) => "((double)((int32_t)(a) | (int32_t)(b)))",
+                    (BinaryLoopOp::BitXor, LoopDialect::Rust) => {
+                        "((((a) as i32) ^ ((b) as i32)) as f64)"
+                    }
+                    (BinaryLoopOp::BitXor, LoopDialect::Wgsl) => "f32(i32(a) ^ i32(b))",
+                    (BinaryLoopOp::BitXor, _) => "((double)((int32_t)(a) ^ (int32_t)(b)))",
+                };
+                assert_eq!(got, expected, "F64 binary {op:?} on {dialect:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_binary_ops_int_and_bool_all_dialects() -> Result<()> {
+        for dialect in ALL_DIALECTS {
+            for op in ALL_BINARY_OPS {
+                let got_i32 =
+                    render_expr(&binary_vars(op), dialect, ComputeMode::Int(LoopDType::I32))?;
+                let expected_i32 = match (op, dialect) {
+                    (BinaryLoopOp::Add, _) => "(a + b)".to_string(),
+                    (BinaryLoopOp::Sub, _) => "(a - b)".to_string(),
+                    (BinaryLoopOp::Mul, _) => "(a * b)".to_string(),
+                    (BinaryLoopOp::Div, _) => "(a / b)".to_string(),
+                    (BinaryLoopOp::Max, LoopDialect::Rust) => "(a).max(b)".to_string(),
+                    (BinaryLoopOp::Max, LoopDialect::Wgsl) => "max(a, b)".to_string(),
+                    (BinaryLoopOp::Max, _) => "((a) > (b) ? (a) : (b))".to_string(),
+                    (BinaryLoopOp::Min, LoopDialect::Rust) => "(a).min(b)".to_string(),
+                    (BinaryLoopOp::Min, LoopDialect::Wgsl) => "min(a, b)".to_string(),
+                    (BinaryLoopOp::Min, _) => "((a) < (b) ? (a) : (b))".to_string(),
+                    (BinaryLoopOp::Pow, _) => {
+                        render_expr(&binary_vars(op), dialect, ComputeMode::F32)?
+                    }
+                    (BinaryLoopOp::BitAnd, _) => "(a & b)".to_string(),
+                    (BinaryLoopOp::BitOr, _) => "(a | b)".to_string(),
+                    (BinaryLoopOp::BitXor, _) => "(a ^ b)".to_string(),
+                };
+                assert_eq!(got_i32, expected_i32, "I32 binary {op:?} on {dialect:?}");
+            }
+
+            for op in [
+                BinaryLoopOp::BitAnd,
+                BinaryLoopOp::BitOr,
+                BinaryLoopOp::BitXor,
+            ] {
+                let got_bool =
+                    render_expr(&binary_vars(op), dialect, ComputeMode::Int(LoopDType::Bool))?;
+                let expected_bool = match (op, dialect) {
+                    (BinaryLoopOp::BitAnd, LoopDialect::Wgsl) => {
+                        "select(0u, 1u, ((a) != 0u) && ((b) != 0u))"
+                    }
+                    (BinaryLoopOp::BitOr, LoopDialect::Wgsl) => {
+                        "select(0u, 1u, ((a) != 0u) || ((b) != 0u))"
+                    }
+                    (BinaryLoopOp::BitXor, LoopDialect::Wgsl) => {
+                        "select(0u, 1u, ((a) != 0u) != ((b) != 0u))"
+                    }
+                    (BinaryLoopOp::BitAnd, LoopDialect::Rust) => "(a & b)",
+                    (BinaryLoopOp::BitOr, LoopDialect::Rust) => "(a | b)",
+                    (BinaryLoopOp::BitXor, LoopDialect::Rust) => "(a ^ b)",
+                    (BinaryLoopOp::BitAnd, _) => "(a && b)",
+                    (BinaryLoopOp::BitOr, _) => "(a || b)",
+                    (BinaryLoopOp::BitXor, _) => "(((a) != 0) != ((b) != 0))",
+                    _ => "",
+                };
+                assert_eq!(got_bool, expected_bool, "Bool binary {op:?} on {dialect:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dialect_edge_cases_trunc_and_float_bitwise() -> Result<()> {
+        let trunc = unary_var(UnaryLoopOp::Trunc);
+        assert_eq!(
+            render_expr(&trunc, LoopDialect::Wgsl, ComputeMode::F32)?,
+            "trunc(x)"
+        );
+        assert_eq!(
+            render_expr(&trunc, LoopDialect::Msl, ComputeMode::F32)?,
+            "trunc(x)"
+        );
+        assert_eq!(
+            render_expr(&trunc, LoopDialect::OpenCl, ComputeMode::F32)?,
+            "trunc(x)"
+        );
+        assert_eq!(
+            render_expr(&trunc, LoopDialect::C99, ComputeMode::F32)?,
+            "truncf(x)"
+        );
+
+        let bit_not = unary_var(UnaryLoopOp::BitNot);
+        assert_eq!(
+            render_expr(&bit_not, LoopDialect::Rust, ComputeMode::F64)?,
+            "((!(x as i32)) as f64)"
+        );
+        assert_eq!(
+            render_expr(&bit_not, LoopDialect::Wgsl, ComputeMode::F64)?,
+            "f32(~i32(x))"
+        );
+        assert_eq!(
+            render_expr(&bit_not, LoopDialect::C99, ComputeMode::F64)?,
+            "((double)(~(int32_t)(x)))"
+        );
+        assert_eq!(
+            render_expr(&bit_not, LoopDialect::Rust, ComputeMode::F32)?,
+            "((!(x as i32)) as f32)"
+        );
+        assert_eq!(
+            render_expr(&bit_not, LoopDialect::Wgsl, ComputeMode::F32)?,
+            "f32(~i32(x))"
+        );
+        assert_eq!(
+            render_expr(&bit_not, LoopDialect::C99, ComputeMode::F32)?,
+            "((float)(~(int32_t)(x)))"
+        );
+
+        for (op, sym) in [
+            (BinaryLoopOp::BitAnd, "&"),
+            (BinaryLoopOp::BitOr, "|"),
+            (BinaryLoopOp::BitXor, "^"),
+        ] {
+            let expr = binary_vars(op);
+            assert_eq!(
+                render_expr(&expr, LoopDialect::Rust, ComputeMode::F64)?,
+                format!("((((a) as i32) {sym} ((b) as i32)) as f64)")
+            );
+            assert_eq!(
+                render_expr(&expr, LoopDialect::Wgsl, ComputeMode::F64)?,
+                format!("f32(i32(a) {sym} i32(b))")
+            );
+            assert_eq!(
+                render_expr(&expr, LoopDialect::C99, ComputeMode::F64)?,
+                format!("((double)((int32_t)(a) {sym} (int32_t)(b)))")
+            );
+            assert_eq!(
+                render_expr(&expr, LoopDialect::Rust, ComputeMode::F32)?,
+                format!("((((a) as i32) {sym} ((b) as i32)) as f32)")
+            );
+            assert_eq!(
+                render_expr(&expr, LoopDialect::Wgsl, ComputeMode::F32)?,
+                format!("f32(i32(a) {sym} i32(b))")
+            );
+            assert_eq!(
+                render_expr(&expr, LoopDialect::C99, ComputeMode::F32)?,
+                format!("((float)((int32_t)(a) {sym} (int32_t)(b)))")
+            );
+        }
+        Ok(())
+    }
 }
