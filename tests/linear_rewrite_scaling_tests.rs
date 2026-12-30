@@ -2,10 +2,12 @@
 //! `sanitize-numerics`, `instrument-profiling`, `shard-spmd`, `coalesce-all-reduce`,
 //! and `flatten-elementwise`.
 
+use castforge::codegen::evaluate_module;
 use castforge::ir::{import_hf_config_json_with_options, parse_mlir, print_mlir};
 use castforge::passes::{
-    CoalesceAllReducePass, FlattenElementwisePass, InstrumentProfilingPass, Pass,
-    SanitizeNumericsPass, ShardSpmdPass,
+    AutodiffPass, CoalesceAllReducePass, DecomposeCompositesPass, FlattenElementwisePass,
+    InstrumentProfilingPass, LowerMixedPrecisionPass, Pass, PassManager, PassRegistry,
+    QuantizeWeightsPass, RotateHadamardPass, SanitizeNumericsPass, ShardSpmdPass,
 };
 use std::fmt::Write as _;
 
@@ -201,4 +203,117 @@ fn test_flatten_elementwise_and_fold_reshapes_scale_linearly_on_long_chain() {
     assert!(llama_res.changed);
     assert_eq!(llama_res.ops_modified, 576);
     m_llama.verify().expect("flattened 64L module must verify");
+}
+
+#[test]
+fn test_rotate_hadamard_caches_matrix_constants_and_preserves_numerics() {
+    let src = r#"
+module @hadamard_cache {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w1 = stablehlo.constant dense<[[1.0, 2.0, 3.0, 4.0],
+                                    [0.5, -1.0, 1.5, -0.5],
+                                    [2.0, 0.0, -1.0, 1.0],
+                                    [-0.5, 1.0, 0.5, 2.0]]> : tensor<4x4xf32>
+    %h1 = stablehlo.dot_general %x, %w1 : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %w2 = stablehlo.constant dense<[[0.25, -0.5, 1.0, 0.75],
+                                    [-1.0, 0.5, 0.25, -0.25],
+                                    [0.5, 1.5, -0.5, 1.0],
+                                    [1.25, -0.75, 0.5, 0.5]]> : tensor<4x4xf32>
+    %h2 = stablehlo.dot_general %h1, %w2 : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %h2 : tensor<2x4xf32>
+  }
+}
+"#;
+    let m_orig = parse_mlir(src).expect("parse hadamard_cache");
+    let mut m_rot = m_orig.clone();
+    let res = RotateHadamardPass { block_size: 4 }
+        .run(&mut m_rot)
+        .expect("run rotate-hadamard");
+    assert!(res.changed);
+    assert_eq!(res.ops_modified, 2);
+    // 1 shared 4x4 Hadamard constant + 2 activation rotation dot_generals = 3 created ops.
+    assert_eq!(res.ops_created, 3);
+    let h_mat_count = m_rot
+        .ops
+        .values()
+        .filter(|op| {
+            op.attributes
+                .get("castforge.hadamard_matrix")
+                .and_then(|a| a.as_bool())
+                == Some(true)
+        })
+        .count();
+    assert_eq!(
+        h_mat_count, 1,
+        "weights sharing (k, b, dtype) in the same block must reuse one Hadamard constant"
+    );
+    m_rot.verify().expect("rotated module must verify");
+
+    let inp = vec![vec![1.0_f32, -2.0, 0.5, 3.0, -1.0, 0.0, 2.0, 1.5]];
+    let out_orig = evaluate_module(&m_orig, &inp).expect("eval orig");
+    let out_rot = evaluate_module(&m_rot, &inp).expect("eval rot");
+    for (a, b) in out_orig[0].iter().zip(out_rot[0].iter()) {
+        assert!((a - b).abs() < 1e-4, "mismatch {a} vs {b}");
+    }
+}
+
+#[test]
+fn test_five_migrated_passes_verify_on_64l_llama() {
+    let base = import_hf_config_json_with_options(&llama_config_json(64), None, true)
+        .expect("import 64L LLaMA");
+    let registry = PassRegistry::with_builtin_passes();
+
+    // 1. DecomposeCompositesPass after O3 fusion
+    let mut m_dec = base.clone();
+    let mut pm_o3 = PassManager::from_pipeline_str(&registry, "O3").expect("O3 pm");
+    pm_o3.run(&mut m_dec).expect("run O3");
+    let dec_res = DecomposeCompositesPass
+        .run(&mut m_dec)
+        .expect("decompose-composites");
+    assert!(dec_res.changed);
+    m_dec.verify().expect("decomposed 64L module must verify");
+
+    // 2. AutodiffPass
+    let mut m_ad = base.clone();
+    let ad_res = AutodiffPass::default().run(&mut m_ad).expect("autodiff");
+    assert!(ad_res.changed);
+    m_ad.verify().expect("autodiff 64L module must verify");
+
+    // 3. LowerMixedPrecisionPass
+    let mut m_amp = base.clone();
+    let amp_res = LowerMixedPrecisionPass::default()
+        .run(&mut m_amp)
+        .expect("lower-mixed-precision");
+    assert!(amp_res.changed);
+    m_amp.verify().expect("amp 64L module must verify");
+
+    // 4. QuantizeWeightsPass
+    let mut m_qw = base.clone();
+    let qw_res = QuantizeWeightsPass::default()
+        .run(&mut m_qw)
+        .expect("quantize-weights");
+    assert!(qw_res.changed);
+    m_qw.verify().expect("quantized 64L module must verify");
+
+    // 5. RotateHadamardPass (verifies Hadamard constant caching across 64 layers)
+    let mut m_had = base;
+    let had_res = RotateHadamardPass { block_size: 4 }
+        .run(&mut m_had)
+        .expect("rotate-hadamard");
+    assert!(had_res.changed);
+    let h_mat_count = m_had
+        .ops
+        .values()
+        .filter(|op| {
+            op.attributes
+                .get("castforge.hadamard_matrix")
+                .and_then(|a| a.as_bool())
+                == Some(true)
+        })
+        .count();
+    assert!(
+        h_mat_count <= 4,
+        "expected <= 4 cached Hadamard matrices for 64L LLaMA, got {h_mat_count}"
+    );
+    m_had.verify().expect("hadamard 64L module must verify");
 }

@@ -1,10 +1,10 @@
 //! Submodule `formats` of `quantize`.
 
 use crate::ir::{
-    Attribute, BlockId, ConstantWriteOptions, DType, Dim, Module, OpId, OpName, TensorType, Type,
-    ValueDef, ValueId,
+    Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Dim, Module, OpId, OpName,
+    TensorType, Type, ValueDef, ValueId,
 };
-use crate::passes::{Pass, PassResult, insert_op_before};
+use crate::passes::{Pass, PassResult, insert_op_before, rewriter_insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -249,6 +249,8 @@ impl Pass for RotateHadamardPass {
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
+            let mut h_cache: HashMap<(usize, usize, DType), ValueId> = HashMap::new();
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
@@ -285,18 +287,22 @@ impl Pass for RotateHadamardPass {
                     continue;
                 };
                 let b = self.block_size.next_power_of_two().min(k).max(2);
-                if !k.is_multiple_of(b) {
+                if !b.is_power_of_two() || !k.is_multiple_of(b) {
                     continue;
                 }
 
                 // Only rotate when all consumers are compatible 2D dot_general RHS uses
                 let mut consumers = Vec::new();
                 let mut all_compatible = true;
-                for &blk_op_id in &module.blocks[block_id].ops {
-                    let blk_op = &module.ops[blk_op_id];
-                    if !blk_op.operands.contains(&res_id) {
-                        continue;
+                for blk_op_id in module.users_of(res_id) {
+                    if !rewriter.contains_initial(blk_op_id) {
+                        all_compatible = false;
+                        break;
                     }
+                    let Some(blk_op) = module.ops.get(blk_op_id) else {
+                        all_compatible = false;
+                        break;
+                    };
                     let compatible = matches!(
                         StableHloOp::from_op(blk_op),
                         Some(StableHloOp::DotGeneral {
@@ -328,6 +334,10 @@ impl Pass for RotateHadamardPass {
                 {
                     continue;
                 }
+                if consumers.len() > 1 {
+                    consumers
+                        .sort_by_key(|&id| rewriter.initial_position(id).unwrap_or(usize::MAX));
+                }
 
                 let Some(val_attr) = op.attributes.get("value").cloned() else {
                     continue;
@@ -339,45 +349,44 @@ impl Pass for RotateHadamardPass {
                 };
 
                 let norm = 1.0_f32 / (b as f32).sqrt();
-                let mut buf = vec![0.0_f32; b];
-                for col in 0..n {
-                    for k_base in (0..k).step_by(b) {
-                        for (i, slot) in buf.iter_mut().enumerate() {
-                            *slot = w_data[(k_base + i) * n + col];
-                        }
-                        fwht_in_place(&mut buf);
-                        for (i, &val) in buf.iter().enumerate() {
-                            w_data[(k_base + i) * n + col] = val * norm;
-                        }
-                    }
-                }
+                fwht_rows_tiled(&mut w_data, k, n, b, norm);
 
-                let mut h_mat = vec![0.0_f32; k * k];
-                for r in 0..b {
-                    buf.fill(0.0);
-                    buf[r] = 1.0;
-                    fwht_in_place(&mut buf);
-                    for (c, &v) in buf.iter().enumerate() {
-                        let scaled = v * norm;
-                        for k_base in (0..k).step_by(b) {
-                            h_mat[(k_base + r) * k + (k_base + c)] = scaled;
+                let cache_key = (k, b, t_ty.dtype.clone());
+                let cached_h_val = h_cache.get(&cache_key).copied();
+                let pending_h = match cached_h_val {
+                    Some(_) => None,
+                    None => {
+                        let mut buf = vec![0.0_f32; b];
+                        let mut h_mat = vec![0.0_f32; k * k];
+                        for r in 0..b {
+                            buf.fill(0.0);
+                            buf[r] = 1.0;
+                            fwht_in_place(&mut buf);
+                            for (c, &v) in buf.iter().enumerate() {
+                                let scaled = v * norm;
+                                for k_base in (0..k).step_by(b) {
+                                    h_mat[(k_base + r) * k + (k_base + c)] = scaled;
+                                }
+                            }
                         }
+                        let h_ty = TensorType::new(
+                            vec![Dim::Static(k as i64), Dim::Static(k as i64)],
+                            t_ty.dtype.clone(),
+                        );
+                        let h_name = format!("hadamard_{b}_{modified}");
+                        let Ok(h_val_attr) = module.tensor_store.write_f32_constant(
+                            &h_name,
+                            None,
+                            h_ty.clone(),
+                            h_mat,
+                            ConstantWriteOptions::default(),
+                        ) else {
+                            continue;
+                        };
+                        Some((h_name, h_ty, h_val_attr))
                     }
-                }
-                let h_ty = TensorType::new(
-                    vec![Dim::Static(k as i64), Dim::Static(k as i64)],
-                    t_ty.dtype.clone(),
-                );
-                let h_name = format!("hadamard_{b}_{modified}");
-                let Ok(h_val_attr) = module.tensor_store.write_f32_constant(
-                    &h_name,
-                    None,
-                    h_ty.clone(),
-                    h_mat,
-                    ConstantWriteOptions::default(),
-                ) else {
-                    continue;
                 };
+
                 let ssa = module.values[res_id].ssa_name.clone();
                 let w_key_hint = match &val_attr {
                     Attribute::TensorRef { key, .. } => key.clone(),
@@ -400,31 +409,39 @@ impl Pass for RotateHadamardPass {
                             && w_ref_count <= 1,
                     },
                 ) else {
-                    if let Attribute::TensorRef { key, .. } = &h_val_attr {
+                    if let Some((_, _, Attribute::TensorRef { key, .. })) = &pending_h {
                         module.tensor_store.remove(key);
                     }
                     continue;
                 };
 
-                let mut h_attrs = IndexMap::new();
-                h_attrs.insert("value".to_string(), h_val_attr);
-                h_attrs.insert(
-                    "castforge.hadamard_matrix".to_string(),
-                    Attribute::Bool(true),
-                );
-                let h_const_id = module.add_operation(
-                    block_id,
-                    OpName::new("stablehlo", "constant"),
-                    SmallVec::new(),
-                    vec![(Some(h_name), Type::Tensor(h_ty))],
-                    h_attrs,
-                    Vec::new(),
-                    true,
-                    op_loc,
-                );
-                let h_val = module.ops[h_const_id].results[0];
-                module.move_op_after(block_id, h_const_id, op_id);
-                created += 1;
+                let h_val = if let Some(existing) = cached_h_val {
+                    existing
+                } else if let Some((h_name, h_ty, h_val_attr)) = pending_h {
+                    let mut h_attrs = IndexMap::new();
+                    h_attrs.insert("value".to_string(), h_val_attr);
+                    h_attrs.insert(
+                        "castforge.hadamard_matrix".to_string(),
+                        Attribute::Bool(true),
+                    );
+                    let h_const_id = rewriter.create_and_insert_after(
+                        module,
+                        op_id,
+                        OpName::new("stablehlo", "constant"),
+                        SmallVec::new(),
+                        vec![(Some(h_name), Type::Tensor(h_ty))],
+                        h_attrs,
+                        Vec::new(),
+                        true,
+                        op_loc,
+                    );
+                    let val = module.ops[h_const_id].results[0];
+                    h_cache.insert(cache_key, val);
+                    created += 1;
+                    val
+                } else {
+                    continue;
+                };
 
                 let op_mut = &mut module.ops[op_id];
                 op_mut.attributes.insert("value".to_string(), new_val);
@@ -445,8 +462,8 @@ impl Pass for RotateHadamardPass {
                         "rhs_contracting_dimensions".to_string(),
                         Attribute::DenseIntArray(vec![0]),
                     );
-                    let x_rot_id = module.insert_operation_before(
-                        block_id,
+                    let x_rot_id = rewriter.create_and_insert_before(
+                        module,
                         user_id,
                         OpName::new("stablehlo", "dot_general"),
                         SmallVec::from_slice(&[lhs_id, h_val]),
@@ -471,6 +488,7 @@ impl Pass for RotateHadamardPass {
                 }
                 modified += 1;
             }
+            rewriter.apply(module);
         }
         Ok(PassResult {
             pass_name: self.name().to_string(),
@@ -479,6 +497,43 @@ impl Pass for RotateHadamardPass {
             ops_modified: modified,
             ops_created: created,
         })
+    }
+}
+
+fn fwht_rows_tiled(w_data: &mut [f32], k: usize, n: usize, b: usize, norm: f32) {
+    const COL_TILE: usize = 64;
+    for k_base in (0..k).step_by(b) {
+        let block_slice = &mut w_data[k_base * n..(k_base + b) * n];
+        for col_start in (0..n).step_by(COL_TILE) {
+            let col_end = (col_start + COL_TILE).min(n);
+            let mut h = 1;
+            while h < b {
+                let is_last = h * 2 >= b;
+                for i in (0..b).step_by(h * 2) {
+                    for j in i..(i + h) {
+                        let (top, bot) = block_slice.split_at_mut((j + h) * n);
+                        let row0 = &mut top[j * n + col_start..j * n + col_end];
+                        let row1 = &mut bot[col_start..col_end];
+                        if is_last {
+                            for (a, b_val) in row0.iter_mut().zip(row1.iter_mut()) {
+                                let x = *a;
+                                let y = *b_val;
+                                *a = (x + y) * norm;
+                                *b_val = (x - y) * norm;
+                            }
+                        } else {
+                            for (a, b_val) in row0.iter_mut().zip(row1.iter_mut()) {
+                                let x = *a;
+                                let y = *b_val;
+                                *a = x + y;
+                                *b_val = x - y;
+                            }
+                        }
+                    }
+                }
+                h *= 2;
+            }
+        }
     }
 }
 
@@ -683,6 +738,7 @@ impl Pass for LowerMixedPrecisionPass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
@@ -714,8 +770,10 @@ impl Pass for LowerMixedPrecisionPass {
                     });
                     let f32_ty = Type::Tensor(t_ty);
 
-                    let down_val = insert_convert_before(module, block_id, op_id, orig_val, low_ty);
-                    let up_val = insert_convert_before(module, block_id, op_id, down_val, f32_ty);
+                    let down_val =
+                        insert_convert_before(&mut rewriter, module, op_id, orig_val, low_ty);
+                    let up_val =
+                        insert_convert_before(&mut rewriter, module, op_id, down_val, f32_ty);
                     *opnd_slot = up_val;
                     created += 2;
                 }
@@ -728,6 +786,7 @@ impl Pass for LowerMixedPrecisionPass {
                 );
                 modified += 1;
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {
@@ -741,17 +800,17 @@ impl Pass for LowerMixedPrecisionPass {
 }
 
 fn insert_convert_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     input_val: ValueId,
     out_ty: Type,
 ) -> ValueId {
     let mut attrs = IndexMap::new();
     attrs.insert("amp_cast".to_string(), Attribute::Bool(true));
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "convert"),
         &[input_val],
@@ -925,5 +984,30 @@ pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> PassResult {
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    #[test]
+    fn test_rotate_hadamard_skips_non_power_of_two_k_below_block_size() {
+        let mlir = r#"
+module @hadamard_non_pow2 {
+  func.func @main(%x: tensor<1x6xf32>) -> tensor<1x4xf32> {
+    %w = stablehlo.constant dense<1.0> : tensor<6x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<1x6xf32>, tensor<6x4xf32>) -> tensor<1x4xf32>
+    func.return %y : tensor<1x4xf32>
+  }
+}
+"#;
+        let mut module = parse_mlir(mlir).expect("parse hadamard_non_pow2");
+        let mut pass = RotateHadamardPass { block_size: 8 };
+        let res = pass.run(&mut module).expect("rotate hadamard run");
+        assert!(!res.changed);
+        assert!(module.verify_strict().is_ok());
     }
 }

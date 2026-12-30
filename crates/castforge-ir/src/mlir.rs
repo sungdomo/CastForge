@@ -1096,6 +1096,8 @@ pub struct Module {
     #[serde(skip)]
     pub(crate) block_shift_hint: SecondaryMap<BlockId, isize>,
     #[serde(skip)]
+    pub(crate) block_tail_drift: SecondaryMap<BlockId, u8>,
+    #[serde(skip)]
     pub(crate) value_uses: SecondaryMap<ValueId, ValueUseEntry>,
     #[serde(skip)]
     pub(crate) region_ref_counts: SecondaryMap<RegionId, usize>,
@@ -1131,6 +1133,7 @@ impl<'de> Deserialize<'de> for Module {
             op_parent_block: SecondaryMap::new(),
             op_block_pos: SecondaryMap::new(),
             block_shift_hint: SecondaryMap::new(),
+            block_tail_drift: SecondaryMap::new(),
             value_uses: SecondaryMap::new(),
             region_ref_counts: SecondaryMap::new(),
         };
@@ -1159,6 +1162,7 @@ impl Module {
             op_parent_block: SecondaryMap::new(),
             op_block_pos: SecondaryMap::new(),
             block_shift_hint: SecondaryMap::new(),
+            block_tail_drift: SecondaryMap::new(),
             value_uses: SecondaryMap::new(),
             region_ref_counts: SecondaryMap::new(),
         };
@@ -1174,6 +1178,7 @@ impl Module {
         self.op_parent_block.clear();
         self.op_block_pos.clear();
         self.block_shift_hint.clear();
+        self.block_tail_drift.clear();
         self.value_uses.clear();
         self.region_ref_counts.clear();
 
@@ -1331,6 +1336,7 @@ impl Module {
 
     fn reindex_block_positions(&mut self, block: BlockId) {
         self.block_shift_hint.remove(block);
+        self.block_tail_drift.remove(block);
         if let Some(blk) = self.blocks.get(block) {
             for (pos, &op_id) in blk.ops.iter().enumerate() {
                 self.op_parent_block.insert(op_id, block);
@@ -1496,6 +1502,26 @@ impl Module {
             } else {
                 self.op_block_pos
                     .insert(op_id, (clamped as isize).saturating_sub(delta));
+                let tail_len = blk_ops.len() - 1 - clamped;
+                if tail_len <= 32 {
+                    for (offset, &tail_op) in blk_ops[clamped + 1..].iter().enumerate() {
+                        let pos = clamped + 1 + offset;
+                        self.op_block_pos
+                            .insert(tail_op, (pos as isize).saturating_sub(delta));
+                    }
+                } else {
+                    let drift = self
+                        .block_tail_drift
+                        .get(block)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    if drift > 16 {
+                        need_reindex = true;
+                    } else {
+                        self.block_tail_drift.insert(block, drift);
+                    }
+                }
             }
         }
         self.op_parent_block.insert(op_id, block);
@@ -1859,6 +1885,26 @@ impl Module {
                 } else {
                     self.op_block_pos
                         .insert(op_id, (clamped as isize).saturating_sub(delta));
+                    let tail_len = blk.ops.len() - 1 - clamped;
+                    if tail_len <= 32 {
+                        for (offset, &tail_op) in blk.ops[clamped + 1..].iter().enumerate() {
+                            let pos = clamped + 1 + offset;
+                            self.op_block_pos
+                                .insert(tail_op, (pos as isize).saturating_sub(delta));
+                        }
+                    } else {
+                        let drift = self
+                            .block_tail_drift
+                            .get(block)
+                            .copied()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        if drift > 16 {
+                            need_reindex = true;
+                        } else {
+                            self.block_tail_drift.insert(block, drift);
+                        }
+                    }
                 }
             }
             self.op_parent_block.insert(op_id, block);
@@ -2258,6 +2304,7 @@ impl Module {
         if let Some(region) = self.regions.remove(region_id) {
             for blk_id in region.blocks {
                 self.block_shift_hint.remove(blk_id);
+                self.block_tail_drift.remove(blk_id);
                 if let Some(blk) = self.blocks.remove(blk_id) {
                     for arg in blk.arguments {
                         self.values.remove(arg);
@@ -6826,5 +6873,91 @@ module @bad_rev_axis {
             Err(VerifyError::ShapeOrAttributeMismatch { ref op_name, .. })
                 if op_name == "stablehlo.reverse"
         ));
+    }
+
+    #[test]
+    fn test_insert_operation_at_tail_hints_and_bounded_reindex() {
+        let mut m = Module::new(Some("tail_hint_test".to_string()));
+        let blk = m.body_block();
+        let arg = m.add_block_argument(
+            blk,
+            Some("x".to_string()),
+            Type::Tensor(TensorType::new(vec![Dim::Static(4)], DType::F32)),
+        );
+        let ty = m.values[arg].ty.clone();
+
+        // Populate 100 ops plus a trailing return op.
+        let mut cur = arg;
+        for _ in 0..100 {
+            let id = m.add_operation(
+                blk,
+                OpName::new("stablehlo", "negate"),
+                SmallVec::from_slice(&[cur]),
+                vec![(None, ty.clone())],
+                IndexMap::new(),
+                Vec::new(),
+                true,
+                Location::Unknown,
+            );
+            cur = m.ops[id].results[0];
+        }
+        let ret_id = m.add_operation(
+            blk,
+            OpName::new("func", "return"),
+            SmallVec::from_slice(&[cur]),
+            Vec::new(),
+            IndexMap::new(),
+            Vec::new(),
+            true,
+            Location::Unknown,
+        );
+
+        // 1. Repeated near-tail inserts before ret_id (tail_len == 1 <= 32):
+        //    ret_id's position hint must stay exact on every insert with zero drift.
+        for _ in 0..64 {
+            let ins = m.insert_operation_before(
+                blk,
+                ret_id,
+                OpName::new("stablehlo", "abs"),
+                SmallVec::from_slice(&[cur]),
+                vec![(None, ty.clone())],
+                IndexMap::new(),
+                Vec::new(),
+                true,
+                Location::Unknown,
+            );
+            cur = m.ops[ins].results[0];
+            let expected_pos = m.blocks[blk].ops.len() - 1;
+            let delta = m.block_shift_hint.get(blk).copied().unwrap_or(0);
+            let hint = m.op_block_pos.get(ret_id).copied().unwrap_or(-1);
+            assert_eq!((hint + delta) as usize, expected_pos);
+            assert_eq!(m.locate_op_in_block(blk, ret_id), Some(expected_pos));
+        }
+
+        // 2. Repeated mid-right inserts (clamped >= half, tail_len > 32):
+        //    must trigger bounded reindexing so drift never exceeds 16.
+        let anchor_idx = (m.blocks[blk].ops.len() * 3) / 5;
+        let anchor_id = m.blocks[blk].ops[anchor_idx];
+        for _ in 0..40 {
+            m.insert_operation_before(
+                blk,
+                anchor_id,
+                OpName::new("stablehlo", "abs"),
+                SmallVec::from_slice(&[arg]),
+                vec![(None, ty.clone())],
+                IndexMap::new(),
+                Vec::new(),
+                true,
+                Location::Unknown,
+            );
+            let drift = m.block_tail_drift.get(blk).copied().unwrap_or(0);
+            assert!(drift <= 16, "tail drift {drift} exceeded bound 16");
+        }
+        let actual_ret_pos = m.blocks[blk]
+            .ops
+            .iter()
+            .position(|&id| id == ret_id)
+            .expect("ret_id in block");
+        assert_eq!(m.locate_op_in_block(blk, ret_id), Some(actual_ret_pos));
     }
 }

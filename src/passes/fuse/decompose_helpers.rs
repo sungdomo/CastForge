@@ -1,7 +1,9 @@
 //! Primitive StableHLO op builders used by [`super::decompose::DecomposeCompositesPass`].
 
-use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId};
-use crate::passes::insert_op_before;
+use crate::ir::{
+    Attribute, BlockRewriter, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId,
+};
+use crate::passes::rewriter_insert_op_before;
 use indexmap::IndexMap;
 
 pub(super) fn reduced_row_type(out_ty: &Type) -> (Type, i64, Vec<i64>) {
@@ -34,8 +36,8 @@ pub(super) fn reduced_row_type(out_ty: &Type) -> (Type, i64, Vec<i64>) {
 }
 
 pub(super) fn insert_silu_denom_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     x: ValueId,
     out_ty: &Type,
@@ -53,9 +55,9 @@ pub(super) fn insert_silu_denom_before(
             raw_literal: std::sync::Arc::from("0.0"),
         },
     );
-    let zero_val = insert_op_before(
+    let zero_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "constant"),
         &[],
@@ -70,36 +72,36 @@ pub(super) fn insert_silu_denom_before(
             raw_literal: std::sync::Arc::from("1.0"),
         },
     );
-    let one_val = insert_op_before(
+    let one_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "constant"),
         &[],
         one_attrs,
         out_ty.clone(),
     );
-    let neg_val = insert_op_before(
+    let neg_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "subtract"),
         &[zero_val, x],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let exp_val = insert_op_before(
+    let exp_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "exponential"),
         &[neg_val],
         IndexMap::new(),
         out_ty.clone(),
     );
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "add"),
         &[exp_val, one_val],
@@ -109,8 +111,8 @@ pub(super) fn insert_silu_denom_before(
 }
 
 pub(super) fn insert_scalar_const_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     val: f32,
 ) -> ValueId {
@@ -127,9 +129,9 @@ pub(super) fn insert_scalar_const_before(
             raw_literal: std::sync::Arc::from(format!("{val:.1}")),
         },
     );
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "constant"),
         &[],
@@ -164,8 +166,8 @@ pub(super) fn half_col_type(out_ty: &Type) -> (Type, i64, i64) {
 }
 
 pub(super) fn insert_slice_2d_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     operand: ValueId,
     starts: [i64; 2],
@@ -182,9 +184,9 @@ pub(super) fn insert_slice_2d_before(
         Attribute::DenseIntArray(limits.to_vec()),
     );
     attrs.insert("strides".to_string(), Attribute::DenseIntArray(vec![1, 1]));
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "slice"),
         &[operand],
@@ -194,8 +196,8 @@ pub(super) fn insert_slice_2d_before(
 }
 
 pub(super) fn insert_zero_tensor_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     ty: &Type,
 ) -> ValueId {
@@ -212,9 +214,9 @@ pub(super) fn insert_zero_tensor_before(
             raw_literal: std::sync::Arc::from("0.0"),
         },
     );
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "constant"),
         &[],
@@ -224,8 +226,8 @@ pub(super) fn insert_zero_tensor_before(
 }
 
 pub(super) fn insert_splat_tensor_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     ty: &Type,
     val: f32,
@@ -243,9 +245,9 @@ pub(super) fn insert_splat_tensor_before(
             raw_literal: std::sync::Arc::from(format!("{val}")),
         },
     );
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "constant"),
         &[],
@@ -255,16 +257,16 @@ pub(super) fn insert_splat_tensor_before(
 }
 
 pub(super) fn insert_rmsnorm_core_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     x: ValueId,
     eps: f32,
     out_ty: &Type,
 ) -> (ValueId, usize) {
-    let sq_val = insert_op_before(
+    let sq_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[x, x],
@@ -279,7 +281,7 @@ pub(super) fn insert_rmsnorm_core_before(
             _ => None,
         })
         .unwrap_or(1.0);
-    let zero_init = insert_scalar_const_before(module, block_id, before_op, 0.0);
+    let zero_init = insert_scalar_const_before(rewriter, module, before_op, 0.0);
     let mut red_attrs = IndexMap::new();
     red_attrs.insert(
         "dimensions".to_string(),
@@ -289,38 +291,38 @@ pub(super) fn insert_rmsnorm_core_before(
         "reducer".to_string(),
         Attribute::String("stablehlo.add".to_string()),
     );
-    let sum_val = insert_op_before(
+    let sum_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "reduce"),
         &[sq_val, zero_init],
         red_attrs,
         red_ty.clone(),
     );
-    let n_const = insert_splat_tensor_before(module, block_id, before_op, &red_ty, cols);
-    let mean_val = insert_op_before(
+    let n_const = insert_splat_tensor_before(rewriter, module, before_op, &red_ty, cols);
+    let mean_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "divide"),
         &[sum_val, n_const],
         IndexMap::new(),
         red_ty.clone(),
     );
-    let eps_const = insert_splat_tensor_before(module, block_id, before_op, &red_ty, eps);
-    let var_eps = insert_op_before(
+    let eps_const = insert_splat_tensor_before(rewriter, module, before_op, &red_ty, eps);
+    let var_eps = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "add"),
         &[mean_val, eps_const],
         IndexMap::new(),
         red_ty.clone(),
     );
-    let inv_rms = insert_op_before(
+    let inv_rms = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "rsqrt"),
         &[var_eps],
@@ -332,18 +334,18 @@ pub(super) fn insert_rmsnorm_core_before(
         "broadcast_dimensions".to_string(),
         Attribute::DenseIntArray(bcast_dims),
     );
-    let inv_bcast = insert_op_before(
+    let inv_bcast = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "broadcast_in_dim"),
         &[inv_rms],
         bcast_attrs,
         out_ty.clone(),
     );
-    let norm_val = insert_op_before(
+    let norm_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[x, inv_bcast],
@@ -354,8 +356,8 @@ pub(super) fn insert_rmsnorm_core_before(
 }
 
 pub(super) fn insert_layernorm_core_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     x: ValueId,
     eps: f32,
@@ -369,7 +371,7 @@ pub(super) fn insert_layernorm_core_before(
             _ => None,
         })
         .unwrap_or(1.0);
-    let zero_init = insert_scalar_const_before(module, block_id, before_op, 0.0);
+    let zero_init = insert_scalar_const_before(rewriter, module, before_op, 0.0);
     let mut red_attrs = IndexMap::new();
     red_attrs.insert(
         "dimensions".to_string(),
@@ -379,19 +381,19 @@ pub(super) fn insert_layernorm_core_before(
         "reducer".to_string(),
         Attribute::String("stablehlo.add".to_string()),
     );
-    let sum_x = insert_op_before(
+    let sum_x = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "reduce"),
         &[x, zero_init],
         red_attrs,
         red_ty.clone(),
     );
-    let n_const = insert_splat_tensor_before(module, block_id, before_op, &red_ty, cols);
-    let mean_x = insert_op_before(
+    let n_const = insert_splat_tensor_before(rewriter, module, before_op, &red_ty, cols);
+    let mean_x = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "divide"),
         &[sum_x, n_const],
@@ -403,18 +405,18 @@ pub(super) fn insert_layernorm_core_before(
         "broadcast_dimensions".to_string(),
         Attribute::DenseIntArray(bcast_dims),
     );
-    let mean_bcast = insert_op_before(
+    let mean_bcast = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "broadcast_in_dim"),
         &[mean_x],
         bcast_attrs,
         out_ty.clone(),
     );
-    let xc = insert_op_before(
+    let xc = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "subtract"),
         &[x, mean_bcast],
@@ -422,96 +424,96 @@ pub(super) fn insert_layernorm_core_before(
         out_ty.clone(),
     );
     let (norm_val, rms_cnt) =
-        insert_rmsnorm_core_before(module, block_id, before_op, xc, eps, out_ty);
+        insert_rmsnorm_core_before(rewriter, module, before_op, xc, eps, out_ty);
     (norm_val, 6 + rms_cnt)
 }
 
 pub(super) fn insert_gelu_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     x: ValueId,
     out_ty: &Type,
 ) -> ValueId {
-    let half = insert_splat_tensor_before(module, block_id, before_op, out_ty, 0.5);
-    let one = insert_splat_tensor_before(module, block_id, before_op, out_ty, 1.0);
-    let c_k = insert_splat_tensor_before(module, block_id, before_op, out_ty, 0.797_884_6);
-    let c_a = insert_splat_tensor_before(module, block_id, before_op, out_ty, 0.044715);
-    let x2 = insert_op_before(
+    let half = insert_splat_tensor_before(rewriter, module, before_op, out_ty, 0.5);
+    let one = insert_splat_tensor_before(rewriter, module, before_op, out_ty, 1.0);
+    let c_k = insert_splat_tensor_before(rewriter, module, before_op, out_ty, 0.797_884_6);
+    let c_a = insert_splat_tensor_before(rewriter, module, before_op, out_ty, 0.044715);
+    let x2 = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[x, x],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let x3 = insert_op_before(
+    let x3 = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[x2, x],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let ax3 = insert_op_before(
+    let ax3 = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[c_a, x3],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let poly = insert_op_before(
+    let poly = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "add"),
         &[x, ax3],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let inner = insert_op_before(
+    let inner = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[c_k, poly],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let th = insert_op_before(
+    let th = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "tanh"),
         &[inner],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let one_p = insert_op_before(
+    let one_p = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "add"),
         &[one, th],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let hx = insert_op_before(
+    let hx = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[half, x],
         IndexMap::new(),
         out_ty.clone(),
     );
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "multiply"),
         &[hx, one_p],

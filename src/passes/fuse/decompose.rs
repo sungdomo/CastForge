@@ -6,8 +6,10 @@ use super::decompose_helpers::{
     insert_scalar_const_before, insert_silu_denom_before, insert_slice_2d_before,
     insert_splat_tensor_before, insert_zero_tensor_before, reduced_row_type,
 };
-use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId};
-use crate::passes::{Pass, PassResult, insert_op_before};
+use crate::ir::{
+    Attribute, BlockId, BlockRewriter, DType, Dim, Module, OpId, OpName, TensorType, Type, ValueId,
+};
+use crate::passes::{Pass, PassResult, rewriter_insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -29,16 +31,16 @@ fn replace_op_in_place(module: &mut Module, op_id: OpId, stablehlo_op: &str, ope
 }
 
 fn insert_silu_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     op_id: OpId,
     x: ValueId,
     out_ty: &Type,
 ) -> ValueId {
-    let denom = insert_silu_denom_before(module, block_id, op_id, x, out_ty);
-    insert_op_before(
+    let denom = insert_silu_denom_before(rewriter, module, op_id, x, out_ty);
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         op_id,
         OpName::new("stablehlo", "divide"),
         &[x, denom],
@@ -48,29 +50,29 @@ fn insert_silu_before(
 }
 
 fn insert_gated_activation_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     op_id: OpId,
     x: ValueId,
     ty: &Type,
     is_gelu: bool,
 ) -> (ValueId, usize) {
     if is_gelu {
-        (insert_gelu_before(module, block_id, op_id, x, ty), 8)
+        (insert_gelu_before(rewriter, module, op_id, x, ty), 8)
     } else {
-        (insert_silu_before(module, block_id, op_id, x, ty), 6)
+        (insert_silu_before(rewriter, module, op_id, x, ty), 6)
     }
 }
 
 fn insert_softmax_row_reduction_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     op_id: OpId,
     x: ValueId,
     out_ty: &Type,
 ) -> SoftmaxRowReduction {
     let (red_ty, axis, bcast_dims) = reduced_row_type(out_ty);
-    let neg_inf_init = insert_scalar_const_before(module, block_id, op_id, f32::NEG_INFINITY);
+    let neg_inf_init = insert_scalar_const_before(rewriter, module, op_id, f32::NEG_INFINITY);
     let mut max_attrs = IndexMap::new();
     max_attrs.insert(
         "dimensions".to_string(),
@@ -80,9 +82,9 @@ fn insert_softmax_row_reduction_before(
         "reducer".to_string(),
         Attribute::String("stablehlo.maximum".to_string()),
     );
-    let max_val = insert_op_before(
+    let max_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         op_id,
         OpName::new("stablehlo", "reduce"),
         &[x, neg_inf_init],
@@ -94,34 +96,34 @@ fn insert_softmax_row_reduction_before(
         "broadcast_dimensions".to_string(),
         Attribute::DenseIntArray(bcast_dims),
     );
-    let max_bcast = insert_op_before(
+    let max_bcast = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         op_id,
         OpName::new("stablehlo", "broadcast_in_dim"),
         &[max_val],
         bcast_attrs.clone(),
         out_ty.clone(),
     );
-    let shifted = insert_op_before(
+    let shifted = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         op_id,
         OpName::new("stablehlo", "subtract"),
         &[x, max_bcast],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let exp_val = insert_op_before(
+    let exp_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         op_id,
         OpName::new("stablehlo", "exponential"),
         &[shifted],
         IndexMap::new(),
         out_ty.clone(),
     );
-    let zero_init = insert_scalar_const_before(module, block_id, op_id, 0.0);
+    let zero_init = insert_scalar_const_before(rewriter, module, op_id, 0.0);
     let mut red_attrs = IndexMap::new();
     red_attrs.insert(
         "dimensions".to_string(),
@@ -131,9 +133,9 @@ fn insert_softmax_row_reduction_before(
         "reducer".to_string(),
         Attribute::String("stablehlo.add".to_string()),
     );
-    let sum_val = insert_op_before(
+    let sum_val = rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         op_id,
         OpName::new("stablehlo", "reduce"),
         &[exp_val, zero_init],
@@ -150,18 +152,18 @@ fn insert_softmax_row_reduction_before(
 }
 
 fn decompose_matmul_non_residual_epilogue(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     op_id: OpId,
     base_ep: &str,
     dot_val: ValueId,
     inputs: &[ValueId],
     out_ty: &Type,
 ) -> usize {
-    let insert_bias_add = |module: &mut Module| {
-        insert_op_before(
+    let insert_bias_add = |rewriter: &mut BlockRewriter, module: &mut Module| {
+        rewriter_insert_op_before(
+            rewriter,
             module,
-            block_id,
             op_id,
             OpName::new("stablehlo", "add"),
             &[dot_val, inputs[2]],
@@ -172,30 +174,30 @@ fn decompose_matmul_non_residual_epilogue(
 
     match base_ep {
         "bias_relu" if inputs.len() >= 4 => {
-            let add_val = insert_bias_add(module);
+            let add_val = insert_bias_add(rewriter, module);
             replace_op_in_place(module, op_id, "maximum", &[add_val, inputs[3]]);
             1
         }
         "bias_tanh" => {
-            let add_val = insert_bias_add(module);
+            let add_val = insert_bias_add(rewriter, module);
             replace_op_in_place(module, op_id, "tanh", &[add_val]);
             1
         }
         "bias_silu" => {
-            let add_val = insert_bias_add(module);
-            let denom_val = insert_silu_denom_before(module, block_id, op_id, add_val, out_ty);
+            let add_val = insert_bias_add(rewriter, module);
+            let denom_val = insert_silu_denom_before(rewriter, module, op_id, add_val, out_ty);
             replace_op_in_place(module, op_id, "divide", &[add_val, denom_val]);
             6
         }
         "bias_gelu" => {
-            let add_val = insert_bias_add(module);
-            let gelu_val = insert_gelu_before(module, block_id, op_id, add_val, out_ty);
-            let zero_t = insert_zero_tensor_before(module, block_id, op_id, out_ty);
+            let add_val = insert_bias_add(rewriter, module);
+            let gelu_val = insert_gelu_before(rewriter, module, op_id, add_val, out_ty);
+            let zero_t = insert_zero_tensor_before(rewriter, module, op_id, out_ty);
             replace_op_in_place(module, op_id, "add", &[gelu_val, zero_t]);
             10
         }
         "bias_scale" if inputs.len() >= 4 => {
-            let add_val = insert_bias_add(module);
+            let add_val = insert_bias_add(rewriter, module);
             replace_op_in_place(module, op_id, "multiply", &[add_val, inputs[3]]);
             1
         }
@@ -228,6 +230,7 @@ impl Pass for DecomposeCompositesPass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for op_id in ops {
                 let Some(op_ref) = module.ops.get(op_id) else {
                     continue;
@@ -252,9 +255,9 @@ impl Pass for DecomposeCompositesPass {
 
                 match name.as_str() {
                     "castforge.fused_add_max" if inputs.len() == 3 => {
-                        let add_val = insert_op_before(
+                        let add_val = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "add"),
                             &[inputs[0], inputs[1]],
@@ -289,9 +292,9 @@ impl Pass for DecomposeCompositesPass {
                                 dot_attrs.insert(k.to_string(), v.clone());
                             }
                         }
-                        let dot_val = insert_op_before(
+                        let dot_val = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "dot_general"),
                             &[inputs[0], inputs[1]],
@@ -302,13 +305,19 @@ impl Pass for DecomposeCompositesPass {
 
                         if !has_residual {
                             created += decompose_matmul_non_residual_epilogue(
-                                module, block_id, op_id, base_ep, dot_val, &inputs, &out_ty,
+                                &mut rewriter,
+                                module,
+                                op_id,
+                                base_ep,
+                                dot_val,
+                                &inputs,
+                                &out_ty,
                             );
                             modified += 1;
                         } else if let Some(&res_in) = inputs.last() {
-                            let add_val = insert_op_before(
+                            let add_val = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "add"),
                                 &[dot_val, inputs[2]],
@@ -319,9 +328,9 @@ impl Pass for DecomposeCompositesPass {
                             let act_val = match base_ep {
                                 "bias_relu" if inputs.len() >= 5 => {
                                     created += 1;
-                                    insert_op_before(
+                                    rewriter_insert_op_before(
+                                        &mut rewriter,
                                         module,
-                                        block_id,
                                         op_id,
                                         OpName::new("stablehlo", "maximum"),
                                         &[add_val, inputs[3]],
@@ -331,9 +340,9 @@ impl Pass for DecomposeCompositesPass {
                                 }
                                 "bias_tanh" => {
                                     created += 1;
-                                    insert_op_before(
+                                    rewriter_insert_op_before(
+                                        &mut rewriter,
                                         module,
-                                        block_id,
                                         op_id,
                                         OpName::new("stablehlo", "tanh"),
                                         &[add_val],
@@ -343,17 +352,29 @@ impl Pass for DecomposeCompositesPass {
                                 }
                                 "bias_silu" => {
                                     created += 6;
-                                    insert_silu_before(module, block_id, op_id, add_val, &out_ty)
+                                    insert_silu_before(
+                                        &mut rewriter,
+                                        module,
+                                        op_id,
+                                        add_val,
+                                        &out_ty,
+                                    )
                                 }
                                 "bias_gelu" => {
                                     created += 8;
-                                    insert_gelu_before(module, block_id, op_id, add_val, &out_ty)
+                                    insert_gelu_before(
+                                        &mut rewriter,
+                                        module,
+                                        op_id,
+                                        add_val,
+                                        &out_ty,
+                                    )
                                 }
                                 "bias_scale" if inputs.len() >= 5 => {
                                     created += 1;
-                                    insert_op_before(
+                                    rewriter_insert_op_before(
+                                        &mut rewriter,
                                         module,
-                                        block_id,
                                         op_id,
                                         OpName::new("stablehlo", "multiply"),
                                         &[add_val, inputs[3]],
@@ -370,18 +391,23 @@ impl Pass for DecomposeCompositesPass {
                     "castforge.fused_swiglu" if inputs.len() >= 2 => {
                         let gate = inputs[0];
                         let up = inputs[1];
-                        let silu_val = insert_silu_before(module, block_id, op_id, gate, &out_ty);
+                        let silu_val =
+                            insert_silu_before(&mut rewriter, module, op_id, gate, &out_ty);
                         replace_op_in_place(module, op_id, "multiply", &[silu_val, up]);
                         created += 6;
                         modified += 1;
                     }
                     "castforge.fused_softmax" if !inputs.is_empty() => {
                         let red = insert_softmax_row_reduction_before(
-                            module, block_id, op_id, inputs[0], &out_ty,
-                        );
-                        let denom_val = insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
+                            op_id,
+                            inputs[0],
+                            &out_ty,
+                        );
+                        let denom_val = rewriter_insert_op_before(
+                            &mut rewriter,
+                            module,
                             op_id,
                             OpName::new("stablehlo", "broadcast_in_dim"),
                             &[red.sum_val],
@@ -436,28 +462,29 @@ impl Pass for DecomposeCompositesPass {
                             a.insert("strides".to_string(), Attribute::DenseIntArray(st));
                             a
                         };
-                        let x_lo = insert_op_before(
+                        let x_lo = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "slice"),
                             &[x],
                             make_slice_attrs(vec![0i64; rank], lo_limits, strides.clone()),
                             half_ty.clone(),
                         );
-                        let x_hi = insert_op_before(
+                        let x_hi = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "slice"),
                             &[x],
                             make_slice_attrs(hi_starts, hi_limits, strides),
                             half_ty.clone(),
                         );
-                        let zero_hi = insert_zero_tensor_before(module, block_id, op_id, &half_ty);
-                        let neg_hi = insert_op_before(
+                        let zero_hi =
+                            insert_zero_tensor_before(&mut rewriter, module, op_id, &half_ty);
+                        let neg_hi = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "subtract"),
                             &[zero_hi, x_hi],
@@ -466,27 +493,27 @@ impl Pass for DecomposeCompositesPass {
                         );
                         let mut cat_attrs = IndexMap::new();
                         cat_attrs.insert("dimension".to_string(), Attribute::Int(last_axis as i64));
-                        let rot_x = insert_op_before(
+                        let rot_x = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "concatenate"),
                             &[neg_hi, x_lo],
                             cat_attrs,
                             out_ty.clone(),
                         );
-                        let mul_cos = insert_op_before(
+                        let mul_cos = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "multiply"),
                             &[x, cos_v],
                             IndexMap::new(),
                             out_ty.clone(),
                         );
-                        let mul_sin = insert_op_before(
+                        let mul_sin = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "multiply"),
                             &[rot_x, sin_v],
@@ -503,15 +530,25 @@ impl Pass for DecomposeCompositesPass {
                             _ => 1e-5,
                         };
                         let (norm_val, c_cnt) = insert_rmsnorm_core_before(
-                            module, block_id, op_id, inputs[0], eps, &out_ty,
+                            &mut rewriter,
+                            module,
+                            op_id,
+                            inputs[0],
+                            eps,
+                            &out_ty,
                         );
                         created += c_cnt;
                         if let Some(&w_val) = inputs.get(1) {
                             replace_op_in_place(module, op_id, "multiply", &[norm_val, w_val]);
                             modified += 1;
                         } else {
-                            let one_t =
-                                insert_splat_tensor_before(module, block_id, op_id, &out_ty, 1.0);
+                            let one_t = insert_splat_tensor_before(
+                                &mut rewriter,
+                                module,
+                                op_id,
+                                &out_ty,
+                                1.0,
+                            );
                             replace_op_in_place(module, op_id, "multiply", &[norm_val, one_t]);
                             created += 1;
                             modified += 1;
@@ -522,9 +559,9 @@ impl Pass for DecomposeCompositesPass {
                             Some(Attribute::Float(f)) => *f as f32,
                             _ => 1e-5,
                         };
-                        let h_val = insert_op_before(
+                        let h_val = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "add"),
                             &[inputs[0], inputs[1]],
@@ -532,11 +569,16 @@ impl Pass for DecomposeCompositesPass {
                             out_ty.clone(),
                         );
                         let (norm_val, c_cnt) = insert_rmsnorm_core_before(
-                            module, block_id, op_id, h_val, eps, &out_ty,
+                            &mut rewriter,
+                            module,
+                            op_id,
+                            h_val,
+                            eps,
+                            &out_ty,
                         );
                         created += 1 + c_cnt;
                         let w_val = inputs.get(2).copied().unwrap_or_else(|| {
-                            insert_splat_tensor_before(module, block_id, op_id, &out_ty, 1.0)
+                            insert_splat_tensor_before(&mut rewriter, module, op_id, &out_ty, 1.0)
                         });
                         replace_op_in_place(module, op_id, "multiply", &[norm_val, w_val]);
                         modified += 1;
@@ -547,17 +589,22 @@ impl Pass for DecomposeCompositesPass {
                             _ => 1e-5,
                         };
                         let (norm_val, c_cnt) = insert_layernorm_core_before(
-                            module, block_id, op_id, inputs[0], eps, &out_ty,
+                            &mut rewriter,
+                            module,
+                            op_id,
+                            inputs[0],
+                            eps,
+                            &out_ty,
                         );
                         created += c_cnt;
                         let w_val = inputs.get(1).copied().unwrap_or_else(|| {
                             created += 1;
-                            insert_splat_tensor_before(module, block_id, op_id, &out_ty, 1.0)
+                            insert_splat_tensor_before(&mut rewriter, module, op_id, &out_ty, 1.0)
                         });
                         if let Some(&b_val) = inputs.get(2) {
-                            let scaled = insert_op_before(
+                            let scaled = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "multiply"),
                                 &[norm_val, w_val],
@@ -614,9 +661,9 @@ impl Pass for DecomposeCompositesPass {
                             "rhs_contracting_dimensions".to_string(),
                             Attribute::DenseIntArray(vec![if packed { 1 } else { 0 }]),
                         );
-                        let gu_val = insert_op_before(
+                        let gu_val = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "dot_general"),
                             &[x, w_gu],
@@ -624,8 +671,8 @@ impl Pass for DecomposeCompositesPass {
                             gu_ty,
                         );
                         let gate = insert_slice_2d_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             gu_val,
                             [0, 0],
@@ -633,8 +680,8 @@ impl Pass for DecomposeCompositesPass {
                             out_ty.clone(),
                         );
                         let up = insert_slice_2d_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             gu_val,
                             [0, cols],
@@ -643,7 +690,12 @@ impl Pass for DecomposeCompositesPass {
                         );
                         created += 3;
                         let (act_val, act_created) = insert_gated_activation_before(
-                            module, block_id, op_id, gate, &out_ty, is_gelu,
+                            &mut rewriter,
+                            module,
+                            op_id,
+                            gate,
+                            &out_ty,
+                            is_gelu,
                         );
                         created += act_created;
                         replace_op_in_place(module, op_id, "multiply", &[act_val, up]);
@@ -680,18 +732,18 @@ impl Pass for DecomposeCompositesPass {
                             "rhs_contracting_dimensions".to_string(),
                             Attribute::DenseIntArray(vec![0]),
                         );
-                        let gate = insert_op_before(
+                        let gate = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "dot_general"),
                             &[x, w_gate],
                             dot_attrs.clone(),
                             hid_ty.clone(),
                         );
-                        let up = insert_op_before(
+                        let up = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "dot_general"),
                             &[x, w_up],
@@ -700,12 +752,17 @@ impl Pass for DecomposeCompositesPass {
                         );
                         created += 2;
                         let (act_val, act_created) = insert_gated_activation_before(
-                            module, block_id, op_id, gate, &hid_ty, is_gelu,
+                            &mut rewriter,
+                            module,
+                            op_id,
+                            gate,
+                            &hid_ty,
+                            is_gelu,
                         );
                         created += act_created;
-                        let hidden = insert_op_before(
+                        let hidden = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "multiply"),
                             &[act_val, up],
@@ -721,15 +778,16 @@ impl Pass for DecomposeCompositesPass {
                     }
                     "castforge.fused_gelu" if !inputs.is_empty() => {
                         let gelu_val =
-                            insert_gelu_before(module, block_id, op_id, inputs[0], &out_ty);
-                        let zero_t = insert_zero_tensor_before(module, block_id, op_id, &out_ty);
+                            insert_gelu_before(&mut rewriter, module, op_id, inputs[0], &out_ty);
+                        let zero_t =
+                            insert_zero_tensor_before(&mut rewriter, module, op_id, &out_ty);
                         replace_op_in_place(module, op_id, "add", &[gelu_val, zero_t]);
                         created += 9;
                         modified += 1;
                     }
                     "castforge.fused_geglu" if inputs.len() >= 2 => {
                         let gelu_val =
-                            insert_gelu_before(module, block_id, op_id, inputs[0], &out_ty);
+                            insert_gelu_before(&mut rewriter, module, op_id, inputs[0], &out_ty);
                         replace_op_in_place(module, op_id, "multiply", &[gelu_val, inputs[1]]);
                         created += 8;
                         modified += 1;
@@ -745,9 +803,9 @@ impl Pass for DecomposeCompositesPass {
                         } else {
                             out_ty.clone()
                         };
-                        let deq_val = insert_op_before(
+                        let deq_val = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "uniform_dequantize"),
                             &[w_q],
@@ -783,9 +841,9 @@ impl Pass for DecomposeCompositesPass {
                             .to_string();
                         let x_ty = module.values[inputs[0]].ty.clone();
                         let mapped_val = if map_op == "square" {
-                            insert_op_before(
+                            rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "multiply"),
                                 &[inputs[0], inputs[0]],
@@ -793,9 +851,9 @@ impl Pass for DecomposeCompositesPass {
                                 x_ty,
                             )
                         } else {
-                            insert_op_before(
+                            rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", &map_op),
                                 &[inputs[0]],
@@ -819,20 +877,24 @@ impl Pass for DecomposeCompositesPass {
                     }
                     "castforge.fused_log_softmax" if !inputs.is_empty() => {
                         let red = insert_softmax_row_reduction_before(
-                            module, block_id, op_id, inputs[0], &out_ty,
-                        );
-                        let log_sum = insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
+                            op_id,
+                            inputs[0],
+                            &out_ty,
+                        );
+                        let log_sum = rewriter_insert_op_before(
+                            &mut rewriter,
+                            module,
                             op_id,
                             OpName::new("stablehlo", "log"),
                             &[red.sum_val],
                             IndexMap::new(),
                             red.red_ty,
                         );
-                        let lse_bcast = insert_op_before(
+                        let lse_bcast = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "broadcast_in_dim"),
                             &[log_sum],
@@ -845,9 +907,9 @@ impl Pass for DecomposeCompositesPass {
                     }
                     "castforge.fma" if inputs.len() >= 3 => {
                         let (a, b, c) = (inputs[0], inputs[1], inputs[2]);
-                        let prod = insert_op_before(
+                        let prod = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "multiply"),
                             &[a, b],
@@ -870,36 +932,36 @@ impl Pass for DecomposeCompositesPass {
                             "rhs_contracting_dimensions".to_string(),
                             Attribute::Array(vec![Attribute::Int(0)]),
                         );
-                        let e0 = insert_op_before(
+                        let e0 = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "dot_general"),
                             &[x, w0],
                             dot_attrs.clone(),
                             out_ty.clone(),
                         );
-                        let e1 = insert_op_before(
+                        let e1 = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "dot_general"),
                             &[x, w1],
                             dot_attrs,
                             out_ty.clone(),
                         );
-                        let m0 = insert_op_before(
+                        let m0 = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "multiply"),
                             &[e0, g0],
                             IndexMap::new(),
                             out_ty.clone(),
                         );
-                        let m1 = insert_op_before(
+                        let m1 = rewriter_insert_op_before(
+                            &mut rewriter,
                             module,
-                            block_id,
                             op_id,
                             OpName::new("stablehlo", "multiply"),
                             &[e1, g1],
@@ -941,9 +1003,9 @@ impl Pass for DecomposeCompositesPass {
                                     Attribute::DenseIntArray(vec![1, 0]),
                                 );
                                 created += 1;
-                                insert_op_before(
+                                rewriter_insert_op_before(
+                                    &mut rewriter,
                                     module,
-                                    block_id,
                                     op_id,
                                     OpName::new("stablehlo", "transpose"),
                                     &[k],
@@ -964,9 +1026,9 @@ impl Pass for DecomposeCompositesPass {
                                 "rhs_contracting_dimensions".to_string(),
                                 Attribute::Array(vec![Attribute::Int(0)]),
                             );
-                            let qk = insert_op_before(
+                            let qk = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "dot_general"),
                                 &[q, k_for_dot],
@@ -974,11 +1036,15 @@ impl Pass for DecomposeCompositesPass {
                                 scores_ty.clone(),
                             );
                             let sc_c = insert_splat_tensor_before(
-                                module, block_id, op_id, &scores_ty, scale,
-                            );
-                            let mut scaled = insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
+                                op_id,
+                                &scores_ty,
+                                scale,
+                            );
+                            let mut scaled = rewriter_insert_op_before(
+                                &mut rewriter,
+                                module,
                                 op_id,
                                 OpName::new("stablehlo", "multiply"),
                                 &[qk, sc_c],
@@ -987,9 +1053,9 @@ impl Pass for DecomposeCompositesPass {
                             );
                             created += 3;
                             if let Some(&mask) = inputs.get(3) {
-                                scaled = insert_op_before(
+                                scaled = rewriter_insert_op_before(
+                                    &mut rewriter,
                                     module,
-                                    block_id,
                                     op_id,
                                     OpName::new("stablehlo", "add"),
                                     &[scaled, mask],
@@ -999,10 +1065,14 @@ impl Pass for DecomposeCompositesPass {
                                 created += 1;
                             }
                             let (red_ty, red_axis, bcast_dims) = reduced_row_type(&scores_ty);
-                            let neg_inf =
-                                insert_scalar_const_before(module, block_id, op_id, -1.0e9_f32);
+                            let neg_inf = insert_scalar_const_before(
+                                &mut rewriter,
+                                module,
+                                op_id,
+                                -1.0e9_f32,
+                            );
                             let zero_s =
-                                insert_scalar_const_before(module, block_id, op_id, 0.0_f32);
+                                insert_scalar_const_before(&mut rewriter, module, op_id, 0.0_f32);
                             let mut max_attrs = IndexMap::new();
                             max_attrs.insert(
                                 "dimensions".to_string(),
@@ -1012,9 +1082,9 @@ impl Pass for DecomposeCompositesPass {
                                 "reducer".to_string(),
                                 Attribute::String("stablehlo.maximum".to_string()),
                             );
-                            let max1d = insert_op_before(
+                            let max1d = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "reduce"),
                                 &[scaled, neg_inf],
@@ -1026,27 +1096,27 @@ impl Pass for DecomposeCompositesPass {
                                 "broadcast_dimensions".to_string(),
                                 Attribute::DenseIntArray(bcast_dims),
                             );
-                            let max_b = insert_op_before(
+                            let max_b = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "broadcast_in_dim"),
                                 &[max1d],
                                 b_attrs.clone(),
                                 scores_ty.clone(),
                             );
-                            let shifted = insert_op_before(
+                            let shifted = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "subtract"),
                                 &[scaled, max_b],
                                 IndexMap::new(),
                                 scores_ty.clone(),
                             );
-                            let ex = insert_op_before(
+                            let ex = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "exponential"),
                                 &[shifted],
@@ -1062,27 +1132,27 @@ impl Pass for DecomposeCompositesPass {
                                 "reducer".to_string(),
                                 Attribute::String("stablehlo.add".to_string()),
                             );
-                            let sum1d = insert_op_before(
+                            let sum1d = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "reduce"),
                                 &[ex, zero_s],
                                 sum_attrs,
                                 red_ty,
                             );
-                            let sum_b = insert_op_before(
+                            let sum_b = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "broadcast_in_dim"),
                                 &[sum1d],
                                 b_attrs,
                                 scores_ty.clone(),
                             );
-                            let probs = insert_op_before(
+                            let probs = rewriter_insert_op_before(
+                                &mut rewriter,
                                 module,
-                                block_id,
                                 op_id,
                                 OpName::new("stablehlo", "divide"),
                                 &[ex, sum_b],
@@ -1155,9 +1225,9 @@ impl Pass for DecomposeCompositesPass {
                                         replace_op_in_place(module, op_id, short, &ops_in);
                                         modified += 1;
                                     } else {
-                                        let v_new = insert_op_before(
+                                        let v_new = rewriter_insert_op_before(
+                                            &mut rewriter,
                                             module,
-                                            block_id,
                                             op_id,
                                             OpName::new("stablehlo", *short),
                                             &ops_in,
@@ -1184,6 +1254,7 @@ impl Pass for DecomposeCompositesPass {
                     _ => {}
                 }
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {

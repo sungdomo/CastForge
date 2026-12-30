@@ -1,9 +1,10 @@
 //! Submodule `autodiff` of `shard_distributed`.
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Module, OpId, OpName, TensorStore, TensorType, Type, ValueId,
+    Attribute, BlockId, BlockRewriter, DType, Dim, Module, OpId, OpName, TensorStore, TensorType,
+    Type, ValueId,
 };
-use crate::passes::{Pass, PassResult, insert_op_before};
+use crate::passes::{Pass, PassResult, rewriter_insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -431,7 +432,7 @@ impl Pass for AutodiffPass {
                 }
                 modified += 1;
             }
-            created += builder.created;
+            created += builder.finish();
         }
 
         Ok(PassResult {
@@ -446,7 +447,7 @@ impl Pass for AutodiffPass {
 
 struct VjpBuilder<'a> {
     module: &'a mut Module,
-    block_id: BlockId,
+    rewriter: BlockRewriter,
     before_op: OpId,
     grads: HashMap<ValueId, ValueId>,
     created: usize,
@@ -454,13 +455,19 @@ struct VjpBuilder<'a> {
 
 impl<'a> VjpBuilder<'a> {
     fn new(module: &'a mut Module, block_id: BlockId, before_op: OpId) -> Self {
+        let rewriter = BlockRewriter::new(module, block_id);
         Self {
             module,
-            block_id,
+            rewriter,
             before_op,
             grads: HashMap::new(),
             created: 0,
         }
+    }
+
+    fn finish(self) -> usize {
+        self.rewriter.apply(self.module);
+        self.created
     }
 
     fn emit_op(
@@ -476,9 +483,9 @@ impl<'a> VjpBuilder<'a> {
                 Attribute::String("vjp_grad".to_string()),
             );
         }
-        let val = insert_op_before(
+        let val = rewriter_insert_op_before(
+            &mut self.rewriter,
             self.module,
-            self.block_id,
             self.before_op,
             name,
             operands,

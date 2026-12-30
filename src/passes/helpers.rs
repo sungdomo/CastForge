@@ -24,3 +24,29 @@ pub(crate) fn insert_op_before(
     );
     module.ops[op_id].results[0]
 }
+
+/// Allocates a single-result operation with `custom_syntax = true` and `Location::Unknown`,
+/// schedules it for insertion immediately before `before_op` in `rewriter`, and returns its
+/// result `ValueId`.
+pub(crate) fn rewriter_insert_op_before(
+    rewriter: &mut crate::ir::BlockRewriter,
+    module: &mut crate::ir::Module,
+    before_op: crate::ir::OpId,
+    name: crate::ir::OpName,
+    operands: &[crate::ir::ValueId],
+    attrs: indexmap::IndexMap<String, crate::ir::Attribute>,
+    out_ty: crate::ir::Type,
+) -> crate::ir::ValueId {
+    let op_id = rewriter.create_and_insert_before(
+        module,
+        before_op,
+        name,
+        smallvec::SmallVec::from_slice(operands),
+        vec![(None, out_ty)],
+        attrs,
+        Vec::new(),
+        true,
+        crate::ir::Location::Unknown,
+    );
+    module.ops[op_id].results[0]
+}
