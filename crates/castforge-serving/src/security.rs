@@ -7,11 +7,11 @@ use aes_gcm::{
     aead::{AeadInOut, common::Generate},
 };
 use hkdf::Hkdf;
-use indexmap::IndexMap;
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroize;
 
 /// Wire format version for authenticated encryption frames
@@ -139,7 +139,8 @@ pub struct HkdfTenantKeyProvider {
     master_key: Vec<u8>,
     key_len: usize,
     info_prefix: Vec<u8>,
-    cache: IndexMap<String, CachedTenantEntry>,
+    cache: HashMap<Arc<str>, CachedTenantEntry>,
+    order: VecDeque<Arc<str>>,
 }
 
 impl fmt::Debug for HkdfTenantKeyProvider {
@@ -176,7 +177,8 @@ impl HkdfTenantKeyProvider {
             master_key,
             key_len: aes_bits / 8,
             info_prefix,
-            cache: IndexMap::new(),
+            cache: HashMap::new(),
+            order: VecDeque::new(),
         })
     }
 
@@ -202,19 +204,23 @@ impl HkdfTenantKeyProvider {
                 return Err(e);
             }
         };
-        if self.cache.len() >= MAX_CACHED_TENANTS {
-            let _ = self.cache.shift_remove_index(0);
+        if self.cache.len() >= MAX_CACHED_TENANTS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.cache.remove(&oldest);
         }
-        let (idx, _) = self.cache.insert_full(
-            cache_salt.to_string(),
+        let key: Arc<str> = Arc::from(cache_salt);
+        self.order.push_back(Arc::clone(&key));
+        self.cache.insert(
+            key,
             CachedTenantEntry {
                 dek: derived,
                 cipher,
             },
         );
+        debug_assert_eq!(self.cache.len(), self.order.len());
         self.cache
-            .get_index(idx)
-            .map(|(_, entry)| entry)
+            .get(cache_salt)
             .ok_or_else(|| ServingError::auth("aesgcm: failed to retrieve cached tenant entry"))
     }
 
@@ -405,22 +411,16 @@ fn validate_header_token(key: &str, source: &str) -> ServingResult<String> {
     Ok(key.to_string())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let da = Sha256::digest(a);
-    let db = Sha256::digest(b);
-    bool::from(da.as_slice().ct_eq(db.as_slice()))
-}
-
 /// Constant-time bearer-token verifier supporting key rotation without exposing key material.
 #[derive(Clone)]
 pub struct ApiKeyVerifier {
-    api_keys: Vec<Vec<u8>>,
+    key_digests: Vec<[u8; 32]>,
 }
 
 impl Drop for ApiKeyVerifier {
     fn drop(&mut self) {
-        for key in &mut self.api_keys {
-            zeroize_slice(key);
+        for digest in &mut self.key_digests {
+            zeroize_slice(digest);
         }
     }
 }
@@ -432,22 +432,24 @@ impl ApiKeyVerifier {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut encoded = Vec::new();
+        let mut key_digests = Vec::new();
         for key in api_keys {
-            let s = validate_header_token(key.as_ref(), "verifier")?;
-            encoded.push(s.into_bytes());
+            let mut validated = validate_header_token(key.as_ref(), "verifier")?.into_bytes();
+            let digest: [u8; 32] = Sha256::digest(&validated).into();
+            zeroize_slice(&mut validated);
+            key_digests.push(digest);
         }
-        Ok(Self { api_keys: encoded })
+        Ok(Self { key_digests })
     }
 
     #[must_use]
     pub fn enabled(&self) -> bool {
-        !self.api_keys.is_empty()
+        !self.key_digests.is_empty()
     }
 
     #[must_use]
     pub fn key_count(&self) -> usize {
-        self.api_keys.len()
+        self.key_digests.len()
     }
 
     /// Verifies `token` in constant time against every configured API key without short-circuiting.
@@ -456,12 +458,13 @@ impl ApiKeyVerifier {
         let Some(tok_str) = token else {
             return false;
         };
-        let tok_bytes = tok_str.as_bytes();
-        let mut matched = false;
-        for expected in &self.api_keys {
-            matched |= constant_time_eq(tok_bytes, expected);
+        let mut tok_digest: [u8; 32] = Sha256::digest(tok_str.as_bytes()).into();
+        let mut matched = Choice::from(0u8);
+        for expected in &self.key_digests {
+            matched |= tok_digest.ct_eq(expected);
         }
-        matched
+        zeroize_slice(&mut tok_digest);
+        bool::from(matched)
     }
 }
 
@@ -484,5 +487,99 @@ impl fmt::Display for ApiKeyVerifier {
             self.enabled(),
             self.key_count()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hkdf_cache_evicts_in_fifo_order_and_stays_bounded() {
+        let master = vec![0x33u8; 32];
+        let mut provider =
+            HkdfTenantKeyProvider::new(master, 256, b"cf-fifo".to_vec()).expect("provider");
+
+        // Fill cache to exact capacity.
+        for i in 0..MAX_CACHED_TENANTS {
+            let salt = format!("tenant-{i}");
+            let _ = provider.get_key(&salt).expect("derive initial key");
+        }
+        assert_eq!(provider.cached_tenant_count(), MAX_CACHED_TENANTS);
+        assert_eq!(provider.order.len(), MAX_CACHED_TENANTS);
+        assert!(provider.cache.contains_key("tenant-0"));
+        assert!(provider.cache.contains_key("tenant-1"));
+
+        // Cache hit on tenant-0 must not change FIFO order or duplicate order entries.
+        let k0_before = provider.get_key("tenant-0").expect("cached hit");
+        assert_eq!(provider.cached_tenant_count(), MAX_CACHED_TENANTS);
+        assert_eq!(provider.order.len(), MAX_CACHED_TENANTS);
+
+        // Inserting additional tenants must evict oldest entries in strict FIFO order.
+        let churn = 64usize;
+        for i in 0..churn {
+            let salt = format!("tenant-{}", MAX_CACHED_TENANTS + i);
+            let _ = provider.get_key(&salt).expect("derive churn key");
+            assert_eq!(provider.cached_tenant_count(), MAX_CACHED_TENANTS);
+            assert_eq!(provider.order.len(), MAX_CACHED_TENANTS);
+        }
+
+        for i in 0..churn {
+            let evicted = format!("tenant-{i}");
+            assert!(
+                !provider.cache.contains_key(evicted.as_str()),
+                "expected {evicted} to be evicted in FIFO order"
+            );
+        }
+        let oldest_retained = format!("tenant-{churn}");
+        assert!(provider.cache.contains_key(oldest_retained.as_str()));
+        assert_eq!(
+            provider.order.front().map(AsRef::as_ref),
+            Some(oldest_retained.as_str())
+        );
+
+        // Re-deriving an evicted tenant succeeds deterministically and evicts oldest_retained.
+        let k0_after = provider.get_key("tenant-0").expect("re-derive tenant-0");
+        assert_eq!(k0_before, k0_after);
+        assert_eq!(provider.cached_tenant_count(), MAX_CACHED_TENANTS);
+        assert!(!provider.cache.contains_key(oldest_retained.as_str()));
+    }
+
+    #[test]
+    fn api_key_verifier_handles_empty_single_and_rotated_keys() {
+        // Empty verifier rejects everything.
+        let empty = ApiKeyVerifier::new(Vec::<&str>::new()).expect("empty verifier");
+        assert!(!empty.enabled());
+        assert_eq!(empty.key_count(), 0);
+        assert!(!empty.verify_token(None));
+        assert!(!empty.verify_token(Some("")));
+        assert!(!empty.verify_token(Some("sk-any")));
+
+        // Single-key verifier.
+        let single = ApiKeyVerifier::new(["sk-single-key"]).expect("single verifier");
+        assert!(single.enabled());
+        assert_eq!(single.key_count(), 1);
+        assert!(single.verify_token(Some("sk-single-key")));
+        assert!(!single.verify_token(Some("")));
+        assert!(!single.verify_token(Some("sk-single-ke")));
+        assert!(!single.verify_token(Some("sk-single-key-extra")));
+        assert!(!single.verify_token(None));
+
+        // Rotated multi-key set.
+        let keys: Vec<String> = (0..16).map(|i| format!("sk-rotated-key-{i}")).collect();
+        let rotated = ApiKeyVerifier::new(&keys).expect("rotated verifier");
+        assert!(rotated.enabled());
+        assert_eq!(rotated.key_count(), keys.len());
+        for key in &keys {
+            assert!(rotated.verify_token(Some(key)));
+        }
+        assert!(!rotated.verify_token(Some("")));
+        assert!(!rotated.verify_token(Some("sk-rotated-key-999")));
+        assert!(!rotated.verify_token(None));
+
+        // Invalid keys are rejected on construction.
+        assert!(ApiKeyVerifier::new([""]).is_err());
+        assert!(ApiKeyVerifier::new(["bad\nkey"]).is_err());
+        assert!(ApiKeyVerifier::new(["bad\0key"]).is_err());
     }
 }
