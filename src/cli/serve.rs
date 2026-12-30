@@ -195,29 +195,46 @@ impl Drop for SecretString {
     }
 }
 
-struct SecretStrings(Vec<String>);
+struct LabeledSecretKeys(Vec<(String, String)>);
 
-impl Drop for SecretStrings {
+impl Drop for LabeledSecretKeys {
     fn drop(&mut self) {
-        for s in &mut self.0 {
-            zeroize_string(s);
+        for (_, secret) in &mut self.0 {
+            zeroize_string(secret);
         }
     }
 }
 
-fn build_api_key_verifier(
+struct LoadedApiKeyAuth {
+    verifier: Arc<ApiKeyVerifier>,
+    sources: Vec<&'static str>,
+}
+
+fn load_api_key_auth(
     cli_keys: &[String],
     api_key_file: Option<&Path>,
     env_api_key: Option<&str>,
-) -> Result<Option<Arc<ApiKeyVerifier>>> {
-    let mut keys = SecretStrings(Vec::new());
-    keys.0.extend(cli_keys.iter().cloned());
+) -> Result<Option<LoadedApiKeyAuth>> {
+    let mut keys = LabeledSecretKeys(Vec::new());
+    let mut sources = Vec::new();
+
+    if !cli_keys.is_empty() {
+        sources.push("--api-key");
+        let multiple_cli_keys = cli_keys.len() > 1;
+        for (idx, key) in cli_keys.iter().enumerate() {
+            let label = if multiple_cli_keys {
+                format!("--api-key #{}", idx + 1)
+            } else {
+                "--api-key".to_string()
+            };
+            keys.0.push((label, key.clone()));
+        }
+    }
 
     if let Some(env_key) = env_api_key {
-        if env_key.is_empty() {
-            anyhow::bail!("{API_KEY_ENV_VAR} is set but empty; provide a non-empty API key");
-        }
-        keys.0.push(env_key.to_string());
+        sources.push(API_KEY_ENV_VAR);
+        keys.0
+            .push((API_KEY_ENV_VAR.to_string(), env_key.to_string()));
     }
 
     if let Some(path) = api_key_file {
@@ -226,27 +243,69 @@ fn build_api_key_verifier(
                 .with_context(|| format!("Failed to read API key file `{}`", path.display()))?,
         );
         let mut file_key_count = 0usize;
-        for line in contents.0.lines() {
+        for (idx, line) in contents.0.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            keys.0.push(trimmed.to_string());
+            let label = format!("--api-key-file `{}` line {}", path.display(), idx + 1);
+            keys.0.push((label, trimmed.to_string()));
             file_key_count += 1;
         }
         if file_key_count == 0 {
             anyhow::bail!("API key file `{}` contains no usable keys", path.display());
         }
+        sources.push("--api-key-file");
     }
 
     if keys.0.is_empty() {
         return Ok(None);
     }
 
-    let verifier = ApiKeyVerifier::new(keys.0.iter().map(String::as_str))
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("Failed to initialize API key verifier")?;
-    Ok(Some(Arc::new(verifier)))
+    let verifier = ApiKeyVerifier::from_labeled_keys(
+        keys.0
+            .iter()
+            .map(|(label, secret)| (label.as_str(), secret.as_str())),
+    )
+    .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+
+    Ok(Some(LoadedApiKeyAuth {
+        verifier: Arc::new(verifier),
+        sources,
+    }))
+}
+
+#[cfg(test)]
+fn build_api_key_verifier(
+    cli_keys: &[String],
+    api_key_file: Option<&Path>,
+    env_api_key: Option<&str>,
+) -> Result<Option<Arc<ApiKeyVerifier>>> {
+    Ok(load_api_key_auth(cli_keys, api_key_file, env_api_key)?.map(|auth| auth.verifier))
+}
+
+fn format_startup_banner(
+    model_name: &str,
+    addr: std::net::SocketAddr,
+    worker_count: usize,
+    auth: Option<&LoadedApiKeyAuth>,
+) -> String {
+    match auth {
+        Some(loaded) => {
+            let key_count = loaded.verifier.key_count();
+            let key_word = if key_count == 1 { "key" } else { "keys" };
+            let source_list = loaded.sources.join(", ");
+            format!(
+                "CastForge serving model `{model_name}` on http://{addr} \
+                 (workers: {worker_count}, auth: enabled; {key_count} {key_word} from \
+                 {source_list})"
+            )
+        }
+        None => format!(
+            "CastForge serving model `{model_name}` on http://{addr} \
+             (workers: {worker_count}, auth: disabled)"
+        ),
+    }
 }
 
 /// Loads a precompiled `.so` artifact with SHA-256 sidecar verification, binds the KServe v2 HTTP
@@ -259,13 +318,20 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             anyhow::bail!("{API_KEY_ENV_VAR} must contain valid UTF-8");
         }
     };
-    let api_key_verifier = build_api_key_verifier(
+    let loaded_auth = load_api_key_auth(
         opts.api_keys,
         opts.api_key_file,
         env_api_key.as_ref().map(|s| s.0.as_str()),
     )?;
 
-    if api_key_verifier.is_none() && !is_loopback_host(opts.host) {
+    if !opts.api_keys.is_empty() {
+        eprintln!(
+            "Warning: --api-key arguments can appear in process listings; prefer \
+             --api-key-file or {API_KEY_ENV_VAR} in production."
+        );
+    }
+
+    if loaded_auth.is_none() && !is_loopback_host(opts.host) {
         eprintln!(
             "Warning: binding CastForge HTTP server to non-loopback host `{}` without API key \
              authentication; set --api-key, --api-key-file, or {API_KEY_ENV_VAR} to protect \
@@ -286,7 +352,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     let model_name = session.function_name().to_string();
     let backend = Arc::new(SessionInferenceBackend::new(session)?);
 
-    let auth_enabled = api_key_verifier.is_some();
+    let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
     let keep_alive_timeout = (opts.keep_alive_timeout_secs > 0)
         .then(|| Duration::from_secs(opts.keep_alive_timeout_secs));
     let mut config = HttpServerConfig {
@@ -315,11 +381,8 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     #[cfg(not(unix))]
     SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
 
-    let auth_state = if auth_enabled { "enabled" } else { "disabled" };
-    println!(
-        "CastForge serving model `{model_name}` on http://{addr} \
-         (workers: {worker_count}, auth: {auth_state})"
-    );
+    let banner = format_startup_banner(&model_name, addr, worker_count, loaded_auth.as_ref());
+    println!("{banner}");
     let _ = std::io::stdout().flush();
 
     server
@@ -379,5 +442,126 @@ mod tests {
         assert!(build_api_key_verifier(&[], Some(&empty_file), None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_api_key_verifier_source_aware_whitespace_errors() {
+        let secret = "sk-secret-do-not-leak";
+
+        // Single --api-key with leading/trailing/internal whitespace or empty.
+        for bad in [
+            format!(" {secret}"),
+            format!("{secret} "),
+            format!("{secret} extra"),
+            "   ".to_string(),
+        ] {
+            let err = build_api_key_verifier(&[bad], None, None)
+                .expect_err("whitespace --api-key must fail");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("--api-key") && msg.contains("whitespace"),
+                "expected source-aware whitespace error for --api-key, got: {msg}"
+            );
+            assert!(
+                !msg.contains("verifier API key") && !msg.contains(secret),
+                "error must not contain verifier jargon or secret: {msg}"
+            );
+        }
+
+        // Repeated --api-key reports 1-based index of failing flag.
+        let repeated_err = build_api_key_verifier(
+            &["sk-valid-first".to_string(), format!("{secret} ")],
+            None,
+            None,
+        )
+        .expect_err("second repeated --api-key with trailing space must fail");
+        let repeated_msg = format!("{repeated_err:#}");
+        assert!(
+            repeated_msg.contains("--api-key #2") && repeated_msg.contains("whitespace"),
+            "expected --api-key #2 error, got: {repeated_msg}"
+        );
+        assert!(!repeated_msg.contains("verifier API key") && !repeated_msg.contains(secret));
+
+        // CASTFORGE_API_KEY with padding or whitespace-only.
+        for bad_env in [
+            format!(" {secret}"),
+            format!("{secret} "),
+            "   ".to_string(),
+        ] {
+            let err = build_api_key_verifier(&[], None, Some(&bad_env))
+                .expect_err("whitespace env key must fail");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(API_KEY_ENV_VAR) && msg.contains("whitespace"),
+                "expected CASTFORGE_API_KEY whitespace error, got: {msg}"
+            );
+            assert!(!msg.contains("verifier API key") && !msg.contains(secret));
+        }
+
+        // --api-key-file trims outer whitespace on valid lines and reports path + 1-based line
+        // number for internal whitespace.
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_api_key_whitespace_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let key_file = dir.join("rotated.txt");
+        std::fs::write(
+            &key_file,
+            format!("# rotated keys\n\n  sk-valid-indented  \n  {secret} broken  \n"),
+        )
+        .expect("write rotated key file");
+
+        let file_err = build_api_key_verifier(&[], Some(&key_file), None)
+            .expect_err("internal whitespace in key file must fail");
+        let file_msg = format!("{file_err:#}");
+        let expected_path = key_file.display().to_string();
+        assert!(
+            file_msg.contains("--api-key-file")
+                && file_msg.contains(&expected_path)
+                && file_msg.contains("line 4")
+                && file_msg.contains("whitespace"),
+            "expected file path and line 4 in error, got: {file_msg}"
+        );
+        assert!(!file_msg.contains("verifier API key") && !file_msg.contains(secret));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_format_startup_banner_with_and_without_auth() {
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().expect("parse addr");
+
+        let disabled = format_startup_banner("demo_model", addr, 2, None);
+        assert_eq!(
+            disabled,
+            "CastForge serving model `demo_model` on http://127.0.0.1:8080 \
+             (workers: 2, auth: disabled)"
+        );
+
+        let single_auth = load_api_key_auth(&[], None, Some("sk-env-secret"))
+            .expect("load env auth")
+            .expect("auth enabled");
+        let single_banner = format_startup_banner("demo_model", addr, 1, Some(&single_auth));
+        assert!(
+            single_banner.contains("auth: enabled; 1 key from CASTFORGE_API_KEY"),
+            "unexpected single-key banner: {single_banner}"
+        );
+        assert!(!single_banner.contains("sk-env-secret"));
+
+        let multi_auth = load_api_key_auth(
+            &["sk-cli-1".to_string(), "sk-cli-2".to_string()],
+            None,
+            Some("sk-env-secret"),
+        )
+        .expect("load multi auth")
+        .expect("auth enabled");
+        let multi_banner = format_startup_banner("demo_model", addr, 4, Some(&multi_auth));
+        assert!(
+            multi_banner.contains("auth: enabled; 3 keys from --api-key, CASTFORGE_API_KEY"),
+            "unexpected multi-key banner: {multi_banner}"
+        );
+        assert!(!multi_banner.contains("sk-cli-1"));
+        assert!(!multi_banner.contains("sk-env-secret"));
     }
 }

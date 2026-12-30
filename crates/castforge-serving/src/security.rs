@@ -397,18 +397,25 @@ impl AesGcmFrameSerde {
     }
 }
 
-fn validate_header_token(key: &str, source: &str) -> ServingResult<String> {
+fn validate_header_token(key: &str, source: Option<&str>) -> ServingResult<()> {
+    let prefix = match source.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(label) => format!("API key from {label}"),
+        None => "API key".to_string(),
+    };
     if key.is_empty() {
+        return Err(ServingError::auth(format!("{prefix} must not be empty")));
+    }
+    if key.chars().any(|c| c.is_control() && c != '\t') {
         return Err(ServingError::auth(format!(
-            "{source} API key must not be empty"
+            "{prefix} must not contain control characters or newlines"
         )));
     }
-    if key.chars().any(|c| c.is_control()) {
+    if key.chars().any(char::is_whitespace) {
         return Err(ServingError::auth(format!(
-            "{source} API key must not contain control characters or newlines"
+            "{prefix} must not contain whitespace"
         )));
     }
-    Ok(key.to_string())
+    Ok(())
 }
 
 /// Constant-time bearer-token verifier supporting key rotation without exposing key material.
@@ -432,11 +439,22 @@ impl ApiKeyVerifier {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
+        Self::from_labeled_keys(api_keys.into_iter().map(|key| ("", key)))
+    }
+
+    /// Creates a new [`ApiKeyVerifier`] from `(source_label, plaintext_key)` pairs so validation
+    /// errors name the caller's source without exposing secret values.
+    pub fn from_labeled_keys<I, L, S>(api_keys: I) -> ServingResult<Self>
+    where
+        I: IntoIterator<Item = (L, S)>,
+        L: AsRef<str>,
+        S: AsRef<str>,
+    {
         let mut key_digests = Vec::new();
-        for key in api_keys {
-            let mut validated = validate_header_token(key.as_ref(), "verifier")?.into_bytes();
-            let digest: [u8; 32] = Sha256::digest(&validated).into();
-            zeroize_slice(&mut validated);
+        for (source, key) in api_keys {
+            let key_str = key.as_ref();
+            validate_header_token(key_str, Some(source.as_ref()))?;
+            let digest: [u8; 32] = Sha256::digest(key_str.as_bytes()).into();
             key_digests.push(digest);
         }
         Ok(Self { key_digests })
@@ -581,5 +599,60 @@ mod tests {
         assert!(ApiKeyVerifier::new([""]).is_err());
         assert!(ApiKeyVerifier::new(["bad\nkey"]).is_err());
         assert!(ApiKeyVerifier::new(["bad\0key"]).is_err());
+    }
+
+    #[test]
+    fn api_key_verifier_rejects_whitespace_and_uses_plain_language_source_labels() {
+        let whitespace_cases = [
+            "   ",
+            " sk-leading",
+            "sk-trailing ",
+            "sk internal",
+            "sk\ttab",
+            "sk\u{00a0}nbsp",
+        ];
+        for bad_key in whitespace_cases {
+            let err = ApiKeyVerifier::new([bad_key]).expect_err("whitespace key must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("API key must not contain whitespace"),
+                "unexpected error for whitespace key: {msg}"
+            );
+            assert!(
+                !msg.contains("verifier"),
+                "error must not contain internal verifier jargon: {msg}"
+            );
+            assert!(
+                !msg.contains(bad_key.trim()) || bad_key.trim().is_empty(),
+                "error must not leak key material: {msg}"
+            );
+        }
+
+        let empty_err = ApiKeyVerifier::new([""]).expect_err("empty key must fail");
+        assert!(empty_err.to_string().contains("API key must not be empty"));
+        assert!(!empty_err.to_string().contains("verifier"));
+
+        for ctrl_key in ["sk\nnewline", "sk\rcarriage", "sk\0nul"] {
+            let err = ApiKeyVerifier::new([ctrl_key]).expect_err("control char key must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("API key must not contain control characters or newlines"),
+                "unexpected control char error: {msg}"
+            );
+            assert!(!msg.contains("verifier"));
+            assert!(!msg.contains("sk"));
+        }
+
+        let secret = "sk-super-secret-value";
+        let padded = format!(" {secret} ");
+        let labeled_err = ApiKeyVerifier::from_labeled_keys([("CASTFORGE_API_KEY", padded)])
+            .expect_err("padded labeled key must fail");
+        let labeled_msg = labeled_err.to_string();
+        assert!(
+            labeled_msg.contains("API key from CASTFORGE_API_KEY must not contain whitespace"),
+            "unexpected labeled error: {labeled_msg}"
+        );
+        assert!(!labeled_msg.contains("verifier"));
+        assert!(!labeled_msg.contains(secret));
     }
 }
