@@ -61,6 +61,7 @@ pub use cost_model::{
     analyze_module_cost, analyze_module_cost_with_roofline, validate_thread_count,
     validate_workgroup_size,
 };
+pub(crate) use disk_cache::read_regular_file_bounded;
 pub use disk_cache::{
     ARTIFACT_SESSION_ABI_VERSION, ArtifactMetadata, ArtifactTensorSpec, CACHE_DIR_ENV,
     CompiledArtifact, DiskArtifactCache, DiskCacheCleanReport, DiskCacheReport,

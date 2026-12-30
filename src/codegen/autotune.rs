@@ -2051,9 +2051,16 @@ fn compile_jit_benchmark_inner(
         let candidate_path = cache.artifact_path(key, "bench");
         let existed_before =
             fs::symlink_metadata(&candidate_path).is_ok_and(|m| m.file_type().is_file());
-        if let Some(cached_path) = cache.get_path(key, "bench") {
+        if let Some(cached_bytes) = cache.get_bytes(key, "bench")? {
+            let staged_path = tmp_dir.join("kernel_bench");
+            write_private_executable(&staged_path, &cached_bytes).with_context(|| {
+                format!(
+                    "Failed to stage verified JIT benchmark binary `{}`",
+                    staged_path.display()
+                )
+            })?;
             Some((
-                cached_path,
+                staged_path,
                 requested_omp,
                 JitCacheEntry {
                     cache_root: cache.root().to_path_buf(),
@@ -2192,7 +2199,7 @@ fn compile_jit_benchmark_inner(
                     bail!("Native CPU JIT execution supports Rust and C99 targets");
                 }
             }
-            let path = if let Some((cache, key)) = &cache_lookup {
+            if let Some((cache, key)) = &cache_lookup {
                 let store_key = if effective_openmp == requested_omp {
                     key.clone()
                 } else {
@@ -2200,15 +2207,12 @@ fn compile_jit_benchmark_inner(
                 };
                 let bin_bytes = fs::read(&bin_path)
                     .context("Failed to read compiled JIT benchmark binary for caching")?;
-                let stored = cache.put_atomic(&store_key, "bench", &bin_bytes, true)?;
+                let _ = cache.put_atomic(&store_key, "bench", &bin_bytes, true)?;
                 if let Some(bin) = compiler_bin {
                     cache.record_compiler_version(bin, &compiler_version);
                 }
-                stored
-            } else {
-                bin_path
-            };
-            (path, effective_openmp, None)
+            }
+            (bin_path, effective_openmp, None)
         };
 
     Ok(CompiledJitBinary {
@@ -2234,6 +2238,22 @@ fn compile_jit_benchmark_inner(
         rtol: options.rtol,
         cached_entry,
     })
+}
+
+fn write_private_executable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o700);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Executes a pre-compiled [`CompiledJitBinary`], collects latency statistics, and optionally
@@ -5288,5 +5308,88 @@ module @two_funcs {
             k_rs1, k_rs2,
             "rustc version change must produce distinct jit_cache_key"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cached_jit_benchmark_stages_in_private_temp_dir_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = create_secure_temp_dir("castforge_jit_stage").expect("temp dir");
+        let cache_dir = dir.join("cache");
+        let module = parse_mlir(SAMPLE_MATMUL).expect("parse sample matmul");
+        let cfg = TargetConfig::default();
+        let opts = JitBenchmarkOptions {
+            warmup: 1,
+            iterations: 2,
+            repetitions: 1,
+            cache_dir: Some(cache_dir.clone()),
+            ..JitBenchmarkOptions::default()
+        };
+
+        // Cold compile: bin_path must reside in private 0o700 tmp_dir, never inside cache_dir.
+        let cold = compile_jit_benchmark_with_context(&module, CodegenTarget::C, &cfg, &opts, None)
+            .expect("cold jit compile");
+        assert!(cold.cached_entry.is_none());
+        assert!(cold.bin_path.starts_with(&cold.tmp_guard.0));
+        assert!(!cold.bin_path.starts_with(&cache_dir));
+        assert_eq!(
+            fs::metadata(&cold.tmp_guard.0)
+                .expect("stat cold tmp_dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let cold_res = execute_compiled_jit_benchmark(&module, cold).expect("exec cold");
+        assert!(cold_res.numerics_verified);
+
+        // Warm cache hit: verified bytes must be staged into private 0o700 tmp_dir with 0o700 mode.
+        let warm = compile_jit_benchmark_with_context(&module, CodegenTarget::C, &cfg, &opts, None)
+            .expect("warm jit compile");
+        assert!(warm.cached_entry.is_some());
+        assert!(warm.bin_path.starts_with(&warm.tmp_guard.0));
+        assert!(!warm.bin_path.starts_with(&cache_dir));
+        assert_eq!(
+            fs::metadata(&warm.tmp_guard.0)
+                .expect("stat warm tmp_dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&warm.bin_path)
+                .expect("stat staged bench")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let warm_res = execute_compiled_jit_benchmark(&module, warm).expect("exec warm");
+        assert!(warm_res.numerics_verified);
+        assert_eq!(warm_res.outputs, cold_res.outputs);
+
+        // Replacing cached .bench with a symlink must be rejected.
+        let cached_bench = fs::read_dir(&cache_dir)
+            .expect("read cache dir")
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("bench"))
+            .expect("cached .bench must exist");
+        let external = dir.join("external.bench");
+        fs::rename(&cached_bench, &external).expect("move cached bench");
+        std::os::unix::fs::symlink(&external, &cached_bench).expect("symlink cached bench");
+
+        let Err(sym_err) =
+            compile_jit_benchmark_with_context(&module, CodegenTarget::C, &cfg, &opts, None)
+        else {
+            panic!("symlinked cached .bench must be rejected");
+        };
+        assert!(
+            sym_err.to_string().contains("non-regular or symlinked"),
+            "expected symlink rejection, got: {sym_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

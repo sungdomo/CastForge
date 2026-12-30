@@ -1153,12 +1153,53 @@ fn remove_regular_file_if_present(path: &Path) -> Result<Option<u64>> {
     }
 }
 
-fn read_regular_file_bounded(path: &Path, max_bytes: Option<u64>) -> std::io::Result<Vec<u8>> {
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid(2)` is a thread-safe POSIX syscall with no preconditions.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn validate_root_dir_metadata(root: &Path, meta: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        bail!(
+            "Refusing to use non-directory or symlinked disk cache path `{}`",
+            root.display()
+        );
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        bail!(
+            "Refusing to use disk cache directory `{}` owned by uid {} (expected uid {euid})",
+            root.display(),
+            meta.uid()
+        );
+    }
+    let mode = meta.mode() & 0o777;
+    if (mode & 0o022) != 0 {
+        bail!(
+            "Refusing to use group- or world-writable disk cache directory `{}` \
+             (mode {mode:04o}; expected no group/other write bits — run `chmod 700 {}`)",
+            root.display(),
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> std::io::Result<Vec<u8>> {
     let lmeta = fs::symlink_metadata(path)?;
     if !lmeta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "refusing to read non-regular or symlinked cache file",
+            "refusing to read non-regular or symlinked file",
         ));
     }
 
@@ -1182,13 +1223,18 @@ fn read_regular_file_bounded(path: &Path, max_bytes: Option<u64>) -> std::io::Re
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(0x10000); // O_NOFOLLOW
     }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
 
     let file = opts.open(path)?;
     let fmeta = file.metadata()?;
     if !fmeta.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "opened cache file is not a regular file",
+            "opened file is not a regular file",
         ));
     }
     #[cfg(unix)]
@@ -1197,7 +1243,7 @@ fn read_regular_file_bounded(path: &Path, max_bytes: Option<u64>) -> std::io::Re
         if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "cache file changed identity during open",
+                "file changed identity during open",
             ));
         }
     }
@@ -1440,6 +1486,9 @@ impl DiskArtifactCache {
     ) -> Result<Option<(PathBuf, Vec<u8>)>> {
         let path = self.validated_artifact_path(key, ext)?;
         let sidecar_path = self.validated_sidecar_path(key, ext)?;
+        if !self.validate_existing_root_dir_if_present()? {
+            return Ok(None);
+        }
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => meta,
             Ok(_) => bail!(
@@ -1509,6 +1558,9 @@ impl DiskArtifactCache {
     /// Returns the path to a cached artifact if it exists as a regular non-symlink file and
     /// passes size, binary magic header, and sidecar SHA-256 verification. Corrupt regular
     /// entries are evicted and reported as a cache miss (`None`).
+    #[deprecated(
+        note = "use get_bytes() and stage verified bytes in a private temp dir before execution"
+    )]
     pub fn get_path(&self, key: &str, ext: &str) -> Option<PathBuf> {
         self.verify_and_read_entry(key, ext)
             .ok()
@@ -1525,22 +1577,56 @@ impl DiskArtifactCache {
             .map(|(_, bytes)| bytes))
     }
 
+    /// Validates an existing cache root directory on Unix, rejecting symlinks, non-directories,
+    /// directories owned by another UID, and group/world-writable directories.
+    /// Returns `Ok(true)` if the directory exists and is safe, or `Ok(false)` if absent.
+    fn validate_existing_root_dir_if_present(&self) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            match fs::symlink_metadata(&self.root) {
+                Ok(meta) => {
+                    validate_root_dir_metadata(&self.root, &meta)?;
+                    Ok(true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e).with_context(|| {
+                    format!(
+                        "Failed to stat disk cache directory `{}`",
+                        self.root.display()
+                    )
+                }),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(self.root.exists())
+        }
+    }
+
     fn ensure_root_dir(&self) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            if !self.root.exists() {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&self.root)
-                    .with_context(|| {
-                        format!(
-                            "Failed to create disk cache directory `{}`",
-                            self.root.display()
-                        )
-                    })?;
+            if self.validate_existing_root_dir_if_present()? {
+                return Ok(());
             }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.root)
+                .with_context(|| {
+                    format!(
+                        "Failed to create disk cache directory `{}`",
+                        self.root.display()
+                    )
+                })?;
+            let meta = fs::symlink_metadata(&self.root).with_context(|| {
+                format!(
+                    "Failed to stat disk cache directory `{}`",
+                    self.root.display()
+                )
+            })?;
+            validate_root_dir_metadata(&self.root, &meta)?;
         }
         #[cfg(not(unix))]
         fs::create_dir_all(&self.root).with_context(|| {
@@ -2187,6 +2273,16 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .expect("create temp cache dir");
+        }
+        #[cfg(not(unix))]
         fs::create_dir_all(&dir).expect("create temp cache dir");
         dir
     }
@@ -2276,5 +2372,76 @@ mod tests {
         assert_eq!(report.entry_count, 1);
         assert_eq!(report.corrupt_entries, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ensure_root_dir_rejects_world_group_writable_and_symlinked_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_cache_dir("root_dir_perm");
+
+        // World-writable existing directory must be rejected on both write and read.
+        let world_dir = base.join("world_writable");
+        fs::create_dir(&world_dir).expect("create world_dir");
+        fs::set_permissions(&world_dir, fs::Permissions::from_mode(0o777))
+            .expect("chmod 0o777 world_dir");
+        let world_cache = DiskArtifactCache::new(&world_dir);
+        let err = world_cache
+            .ensure_root_dir()
+            .expect_err("world-writable cache root must be rejected");
+        assert!(
+            err.to_string().contains("group- or world-writable"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            world_cache
+                .put_atomic("a".repeat(64).as_str(), "so", b"\x7fELFtest", true)
+                .is_err()
+        );
+        assert!(
+            world_cache
+                .get_bytes("a".repeat(64).as_str(), "so")
+                .is_err()
+        );
+
+        // Group-writable existing directory must also be rejected.
+        let group_dir = base.join("group_writable");
+        fs::create_dir(&group_dir).expect("create group_dir");
+        fs::set_permissions(&group_dir, fs::Permissions::from_mode(0o770))
+            .expect("chmod 0o770 group_dir");
+        let group_cache = DiskArtifactCache::new(&group_dir);
+        assert!(group_cache.ensure_root_dir().is_err());
+
+        // Symlinked cache root must be rejected even when pointing to a 0o700 directory.
+        let real_dir = base.join("real_0700");
+        fs::create_dir(&real_dir).expect("create real_dir");
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod 0o700 real_dir");
+        let link_dir = base.join("symlink_cache");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink");
+        let link_cache = DiskArtifactCache::new(&link_dir);
+        let sym_err = link_cache
+            .ensure_root_dir()
+            .expect_err("symlinked cache root must be rejected");
+        assert!(
+            sym_err.to_string().contains("non-directory or symlinked"),
+            "unexpected error: {sym_err}"
+        );
+        assert!(link_cache.get_bytes("a".repeat(64).as_str(), "so").is_err());
+
+        // Regular file at cache root path must be rejected.
+        let file_path = base.join("not_a_dir");
+        fs::write(&file_path, b"not a directory").expect("write file");
+        assert!(
+            DiskArtifactCache::new(&file_path)
+                .ensure_root_dir()
+                .is_err()
+        );
+
+        // Private 0o700 owned directory succeeds.
+        assert!(DiskArtifactCache::new(&real_dir).ensure_root_dir().is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

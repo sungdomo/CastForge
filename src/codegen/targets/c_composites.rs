@@ -1398,13 +1398,36 @@ pub fn compile_shared_lib(module: &Module, config: &TargetConfig) -> Result<Vec<
     compile_native_artifact(module, config, &NativeCompileOptions::default())
 }
 
-/// Compiles `module` into a native shared library (`.so`), returning a persistent disk-cached
-/// path when `cache_dir` (or `CASTFORGE_CACHE_DIR`) is configured, or in-memory bytes otherwise.
+/// Cache origin metadata for a cached shared library hit so callers can evict and recompile
+/// once if `dlopen` fails on a corrupt-but-hash-matched entry.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSharedLibOrigin {
+    pub(crate) cache_root: std::path::PathBuf,
+    pub(crate) key: String,
+}
+
+/// Compiles `module` into a native shared library (`.so`), using the persistent disk cache when
+/// `cache_dir` (or `CASTFORGE_CACHE_DIR`) is configured and always returning verified in-memory
+/// bytes so callers stage into a private temporary directory before loading.
 pub fn compile_shared_lib_cached(
     module: &Module,
     config: &TargetConfig,
     cache_dir: Option<&Path>,
 ) -> Result<crate::codegen::CompiledArtifact> {
+    let (artifact, _) = compile_shared_lib_cached_inner(module, config, cache_dir, false)?;
+    Ok(artifact)
+}
+
+/// Compiles `module` into verified in-memory `.so` bytes together with optional disk-cache origin
+/// metadata when served from cache, enabling single-retry eviction on `dlopen` failure.
+pub(crate) fn compile_shared_lib_cached_for_session(
+    module: &Module,
+    config: &TargetConfig,
+    cache_dir: Option<&Path>,
+) -> Result<(
+    crate::codegen::CompiledArtifact,
+    Option<CachedSharedLibOrigin>,
+)> {
     compile_shared_lib_cached_inner(module, config, cache_dir, false)
 }
 
@@ -1415,7 +1438,8 @@ pub(crate) fn recompile_shared_lib_cached(
     config: &TargetConfig,
     cache_dir: Option<&Path>,
 ) -> Result<crate::codegen::CompiledArtifact> {
-    compile_shared_lib_cached_inner(module, config, cache_dir, true)
+    let (artifact, _) = compile_shared_lib_cached_inner(module, config, cache_dir, true)?;
+    Ok(artifact)
 }
 
 fn compile_shared_lib_cached_inner(
@@ -1423,7 +1447,10 @@ fn compile_shared_lib_cached_inner(
     config: &TargetConfig,
     cache_dir: Option<&Path>,
     skip_cache_read: bool,
-) -> Result<crate::codegen::CompiledArtifact> {
+) -> Result<(
+    crate::codegen::CompiledArtifact,
+    Option<CachedSharedLibOrigin>,
+)> {
     let options = NativeCompileOptions {
         cache_dir: cache_dir.map(Path::to_path_buf),
         ..NativeCompileOptions::default()
@@ -1439,11 +1466,17 @@ fn compile_shared_lib_cached_inner(
             let candidate_path = cache.artifact_path(&lookup_key, "so");
             let existed_before =
                 fs::symlink_metadata(&candidate_path).is_ok_and(|m| m.file_type().is_file());
-            if let Some(path) = cache.get_path(&lookup_key, "so") {
-                return Ok(crate::codegen::CompiledArtifact::CachedPath {
-                    path,
-                    openmp_enabled: requested_omp,
-                });
+            if let Some(bytes) = cache.get_bytes(&lookup_key, "so")? {
+                return Ok((
+                    crate::codegen::CompiledArtifact::InMemory {
+                        bytes,
+                        openmp_enabled: requested_omp,
+                    },
+                    Some(CachedSharedLibOrigin {
+                        cache_root: cache.root().to_path_buf(),
+                        key: lookup_key,
+                    }),
+                ));
             }
             if existed_before {
                 eprintln!(
@@ -1459,18 +1492,24 @@ fn compile_shared_lib_cached_inner(
         } else {
             native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled, &cc_version)
         };
-        let path = cache.put_atomic(&store_key, "so", &compiled.bytes, true)?;
+        let _ = cache.put_atomic(&store_key, "so", &compiled.bytes, true)?;
         cache.record_compiler_version(&plan.cc, &cc_version);
-        return Ok(crate::codegen::CompiledArtifact::CachedPath {
-            path,
-            openmp_enabled: compiled.openmp_enabled,
-        });
+        return Ok((
+            crate::codegen::CompiledArtifact::InMemory {
+                bytes: compiled.bytes,
+                openmp_enabled: compiled.openmp_enabled,
+            },
+            None,
+        ));
     }
     let compiled = compile_native_artifact_uncached(module, config, &plan)?;
-    Ok(crate::codegen::CompiledArtifact::InMemory {
-        bytes: compiled.bytes,
-        openmp_enabled: compiled.openmp_enabled,
-    })
+    Ok((
+        crate::codegen::CompiledArtifact::InMemory {
+            bytes: compiled.bytes,
+            openmp_enabled: compiled.openmp_enabled,
+        },
+        None,
+    ))
 }
 
 /// Emits portable C99 source code from a lowered [`LoopModule`].

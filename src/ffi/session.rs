@@ -8,8 +8,8 @@ use super::{
 };
 use crate::codegen::{
     ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, TargetConfig,
-    WgslBindingKind, WgslStorageType, compile_shared_lib_cached, create_secure_temp_dir,
-    current_host_triple, evaluate_function, sanitize_ident, sidecar_path_for_lib,
+    WgslBindingKind, WgslStorageType, create_secure_temp_dir, current_host_triple,
+    evaluate_function, read_regular_file_bounded, sanitize_ident, sidecar_path_for_lib,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type};
 use serde::Serialize;
@@ -454,25 +454,24 @@ impl CompiledNativeLib {
     }
 
     #[cfg(unix)]
-    fn load_path(lib_path: &Path, symbol_name: &str, uses_openmp: bool) -> Result<Self, String> {
-        Self::load_path_with_temp(lib_path, symbol_name, None, uses_openmp)
-    }
-
-    #[cfg(unix)]
     fn load(so_bytes: &[u8], symbol_name: &str, uses_openmp: bool) -> Result<Self, String> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+
         let temp_dir = create_secure_temp_dir("castforge_session_lib")
             .map_err(|e| format!("Failed to create temporary library directory: {e}"))?;
         let lib_path = temp_dir.join("libcastforge_session_kernel.so");
-        if let Err(e) = std::fs::write(&lib_path, so_bytes) {
+        let write_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&lib_path)
+            .and_then(|mut f| f.write_all(so_bytes));
+        if let Err(e) = write_res {
             let _ = std::fs::remove_dir_all(&temp_dir);
             return Err(format!("Failed to write compiled shared library: {e}"));
         }
         Self::load_path_with_temp(&lib_path, symbol_name, Some(temp_dir), uses_openmp)
-    }
-
-    #[cfg(not(unix))]
-    fn load_path(_lib_path: &Path, _symbol_name: &str, _uses_openmp: bool) -> Result<Self, String> {
-        Err("Compiled native session execution is only supported on Unix/Linux hosts".to_string())
     }
 
     #[cfg(not(unix))]
@@ -597,30 +596,38 @@ impl CastForgeSession {
         let sidecar = metadata_path
             .map(Path::to_path_buf)
             .unwrap_or_else(|| sidecar_path_for_lib(lib_path));
-        let meta_raw = std::fs::read_to_string(&sidecar).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                format!(
-                    "Failed to read artifact metadata sidecar `{}`: {e}. \
-                     Note: `castforge codegen -t lib` omits sidecar generation when \
-                     `--no-sidecar` is passed, or for dynamic-shape, zero-output, or \
-                     unsupported-dtype functions.",
-                    sidecar.display()
-                )
-            } else {
-                format!(
-                    "Failed to read artifact metadata sidecar `{}`: {e}",
-                    sidecar.display()
-                )
-            }
+        const MAX_ARTIFACT_SIDECAR_BYTES: u64 = 1024 * 1024;
+        let meta_bytes = read_regular_file_bounded(&sidecar, Some(MAX_ARTIFACT_SIDECAR_BYTES))
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    format!(
+                        "Failed to read artifact metadata sidecar `{}`: {e}. \
+                         Note: `castforge codegen -t lib` omits sidecar generation when \
+                         `--no-sidecar` is passed, or for dynamic-shape, zero-output, or \
+                         unsupported-dtype functions.",
+                        sidecar.display()
+                    )
+                } else {
+                    format!(
+                        "Failed to read artifact metadata sidecar `{}`: {e}",
+                        sidecar.display()
+                    )
+                }
+            })?;
+        let meta_raw = std::str::from_utf8(&meta_bytes).map_err(|e| {
+            format!(
+                "Invalid UTF-8 in artifact metadata sidecar `{}`: {e}",
+                sidecar.display()
+            )
         })?;
-        let meta: ArtifactMetadata = serde_json::from_str(&meta_raw).map_err(|e| {
+        let meta: ArtifactMetadata = serde_json::from_str(meta_raw).map_err(|e| {
             format!(
                 "Invalid artifact metadata sidecar `{}`: {e}",
                 sidecar.display()
             )
         })?;
         meta.validate_for_runtime()?;
-        let lib_bytes = std::fs::read(lib_path).map_err(|e| {
+        let lib_bytes = read_regular_file_bounded(lib_path, None).map_err(|e| {
             format!(
                 "Failed to read precompiled shared library `{}` for integrity check: {e}",
                 lib_path.display()
@@ -637,7 +644,7 @@ impl CastForgeSession {
         }
 
         let entry_sym = session_entry_symbol(&meta.symbol);
-        let lib = CompiledNativeLib::load_path(lib_path, &entry_sym, meta.openmp_enabled)?;
+        let lib = CompiledNativeLib::load(&lib_bytes, &entry_sym, meta.openmp_enabled)?;
         let inputs = meta
             .inputs
             .into_iter()
@@ -1619,65 +1626,94 @@ unsafe fn build_session_from_module(
         }
     }
 
-    let (compiled_lib, openmp_enabled, intra_op_num_threads) =
-        if execution_mode == ExecutionMode::Compiled {
-            validate_compiled_specs(&inputs, &outputs)?;
-            let artifact = compile_shared_lib_cached(&module, &target_cfg, cache_dir)
-                .map_err(|e| e.to_string())?;
-            let sym = session_entry_symbol(&sanitize_ident(&function_name));
-            let (loaded, effective_openmp) = match artifact {
-                CompiledArtifact::CachedPath {
-                    path,
-                    openmp_enabled,
-                } => match CompiledNativeLib::load_path(&path, &sym, openmp_enabled) {
-                    Ok(lib) => (lib, openmp_enabled),
-                    Err(first_err) => {
-                        let _ = DiskArtifactCache::evict_path(&path);
-                        eprintln!(
-                            "warning: failed to load cached shared library `{}` ({first_err}); \
-                             evicting entry and recompiling once from source",
-                            path.display()
-                        );
-                        let fresh = crate::codegen::targets::recompile_shared_lib_cached(
-                            &module,
-                            &target_cfg,
-                            cache_dir,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        match fresh {
-                            CompiledArtifact::CachedPath {
-                                path: fresh_path,
-                                openmp_enabled: fresh_omp,
-                            } => (
-                                CompiledNativeLib::load_path(&fresh_path, &sym, fresh_omp)?,
-                                fresh_omp,
-                            ),
-                            CompiledArtifact::InMemory {
-                                bytes,
-                                openmp_enabled: fresh_omp,
-                            } => (CompiledNativeLib::load(&bytes, &sym, fresh_omp)?, fresh_omp),
-                        }
-                    }
-                },
-                CompiledArtifact::InMemory {
-                    bytes,
-                    openmp_enabled,
-                } => (
-                    CompiledNativeLib::load(&bytes, &sym, openmp_enabled)?,
-                    openmp_enabled,
-                ),
-            };
-            let effective_threads = if effective_openmp {
-                target_cfg.intra_op_num_threads
-            } else {
-                Some(1)
-            };
-            (Some(loaded), effective_openmp, effective_threads)
-        } else if execution_mode == ExecutionMode::Interpreter {
-            (None, false, Some(1))
-        } else {
-            (None, false, None)
+    let (compiled_lib, openmp_enabled, intra_op_num_threads) = if execution_mode
+        == ExecutionMode::Compiled
+    {
+        validate_compiled_specs(&inputs, &outputs)?;
+        let (artifact, cache_origin) =
+            crate::codegen::targets::compile_shared_lib_cached_for_session(
+                &module,
+                &target_cfg,
+                cache_dir,
+            )
+            .map_err(|e| e.to_string())?;
+        let sym = session_entry_symbol(&sanitize_ident(&function_name));
+        let (bytes, openmp_enabled) = match artifact {
+            CompiledArtifact::InMemory {
+                bytes,
+                openmp_enabled,
+            } => (bytes, openmp_enabled),
+            CompiledArtifact::CachedPath {
+                path,
+                openmp_enabled,
+            } => {
+                let bytes = read_regular_file_bounded(&path, None).map_err(|e| {
+                    format!(
+                        "Failed to read cached shared library `{}`: {e}",
+                        path.display()
+                    )
+                })?;
+                (bytes, openmp_enabled)
+            }
         };
+        let (loaded, effective_openmp) = match CompiledNativeLib::load(&bytes, &sym, openmp_enabled)
+        {
+            Ok(lib) => (lib, openmp_enabled),
+            Err(first_err) => {
+                if let Some(origin) = cache_origin {
+                    let cache = DiskArtifactCache::new(&origin.cache_root);
+                    let cached_path = cache.artifact_path(&origin.key, "so");
+                    let _ = cache.evict(&origin.key, "so");
+                    eprintln!(
+                        "warning: failed to load cached shared library `{}` ({first_err}); \
+                                 evicting entry and recompiling once from source",
+                        cached_path.display()
+                    );
+                    let fresh = crate::codegen::targets::recompile_shared_lib_cached(
+                        &module,
+                        &target_cfg,
+                        cache_dir,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let (fresh_bytes, fresh_omp) = match fresh {
+                        CompiledArtifact::InMemory {
+                            bytes,
+                            openmp_enabled,
+                        } => (bytes, openmp_enabled),
+                        CompiledArtifact::CachedPath {
+                            path,
+                            openmp_enabled,
+                        } => {
+                            let bytes = read_regular_file_bounded(&path, None).map_err(|e| {
+                                format!(
+                                    "Failed to read recompiled shared library `{}`: \
+                                                 {e}",
+                                    path.display()
+                                )
+                            })?;
+                            (bytes, openmp_enabled)
+                        }
+                    };
+                    (
+                        CompiledNativeLib::load(&fresh_bytes, &sym, fresh_omp)?,
+                        fresh_omp,
+                    )
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+        let effective_threads = if effective_openmp {
+            target_cfg.intra_op_num_threads
+        } else {
+            Some(1)
+        };
+        (Some(loaded), effective_openmp, effective_threads)
+    } else if execution_mode == ExecutionMode::Interpreter {
+        (None, false, Some(1))
+    } else {
+        (None, false, None)
+    };
 
     let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
         validate_wgpu_specs(&inputs, &outputs)?;
@@ -6421,5 +6457,248 @@ mod tests {
             assert!(matches!(prepared[11], CompiledInput::Direct(_)));
             assert!(matches!(prepared[13], CompiledInput::Direct(_)));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_from_precompiled_lib_stages_in_private_temp_dir_and_rejects_symlink_or_tamper() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = create_secure_temp_dir("cf_precompiled_stage").expect("temp dir");
+        let mlir = "module {\n\
+            func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n\
+                %c = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>\n\
+                %r = stablehlo.add %arg0, %c : tensor<2xf32>\n\
+                return %r : tensor<2xf32>\n\
+            }\n\
+        }\n";
+        let module = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let cfg = TargetConfig::default();
+        let so_bytes =
+            crate::codegen::compile_shared_lib(&module, &cfg).expect("compile shared lib");
+        let lib_path = dir.join("kernel.so");
+        std::fs::write(&lib_path, &so_bytes).expect("write kernel.so");
+
+        let meta = ArtifactMetadata {
+            abi_version: crate::ffi::CASTFORGE_ABI_VERSION,
+            session_abi_version: crate::codegen::ARTIFACT_SESSION_ABI_VERSION,
+            host_triple: current_host_triple(),
+            function: "main".to_string(),
+            symbol: "main".to_string(),
+            lib_sha256: crate::codegen::sha256_hex(&so_bytes),
+            inputs: vec![ArtifactTensorSpec {
+                name: "arg0".to_string(),
+                shape: vec![2],
+                dtype: "f32".to_string(),
+                dtype_code: CastForgeDType::F32 as i32,
+                num_elements: 2,
+                byte_len: 8,
+            }],
+            outputs: vec![ArtifactTensorSpec {
+                name: "out0".to_string(),
+                shape: vec![2],
+                dtype: "f32".to_string(),
+                dtype_code: CastForgeDType::F32 as i32,
+                num_elements: 2,
+                byte_len: 8,
+            }],
+            openmp_enabled: false,
+            intra_op_num_threads: Some(1),
+        };
+        let sidecar = sidecar_path_for_lib(&lib_path);
+        std::fs::write(
+            &sidecar,
+            serde_json::to_string_pretty(&meta).expect("serialize meta"),
+        )
+        .expect("write sidecar");
+
+        // 1. Valid precompiled library is staged into a private 0o700 temp directory.
+        let session =
+            CastForgeSession::from_precompiled_lib(&lib_path, None).expect("load precompiled");
+        let staging_dir = session
+            .compiled_lib
+            .as_ref()
+            .and_then(|l| l.temp_dir.clone())
+            .expect("from_precompiled_lib must stage into a private temp_dir");
+        assert_ne!(staging_dir, dir);
+        let dir_mode = std::fs::metadata(&staging_dir)
+            .expect("stat staging dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "staging temp_dir must be 0o700");
+        let staged_so = staging_dir.join("libcastforge_session_kernel.so");
+        let file_mode = std::fs::metadata(&staged_so)
+            .expect("stat staged so")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o700, "staged .so must be 0o700");
+        let out = session
+            .run_f32(&[vec![10.0, 20.0]])
+            .expect("run precompiled");
+        assert_eq!(out, vec![11.0, 22.0]);
+        drop(session);
+        assert!(
+            !staging_dir.exists(),
+            "staging temp_dir must be removed on Drop"
+        );
+
+        // 2. Symlinked .so is rejected before SHA-256 / dlopen.
+        let link_path = dir.join("symlinked.so");
+        std::os::unix::fs::symlink(&lib_path, &link_path).expect("create symlink");
+        std::fs::copy(&sidecar, sidecar_path_for_lib(&link_path)).expect("copy sidecar");
+        let Err(sym_err) = CastForgeSession::from_precompiled_lib(&link_path, None) else {
+            panic!("symlinked precompiled .so must be rejected");
+        };
+        assert!(
+            sym_err.contains("non-regular or symlinked"),
+            "expected symlink rejection, got: {sym_err}"
+        );
+
+        // 3. Tampered .so fails integrity check before staging/dlopen.
+        let tampered_path = dir.join("tampered.so");
+        let mut tampered_bytes = so_bytes;
+        if let Some(last) = tampered_bytes.last_mut() {
+            *last ^= 0xff;
+        }
+        std::fs::write(&tampered_path, &tampered_bytes).expect("write tampered.so");
+        std::fs::copy(&sidecar, sidecar_path_for_lib(&tampered_path)).expect("copy sidecar");
+        let Err(tamper_err) = CastForgeSession::from_precompiled_lib(&tampered_path, None) else {
+            panic!("tampered precompiled .so must be rejected");
+        };
+        assert!(
+            tamper_err.contains("integrity mismatch"),
+            "expected integrity mismatch, got: {tamper_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cached_shared_lib_session_stages_in_private_temp_dir_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = create_secure_temp_dir("cf_cached_so_stage").expect("temp dir");
+        let cache_dir = dir.join("cache");
+        let mlir = "module {\n\
+            func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n\
+                %c = stablehlo.constant dense<[3.0, 4.0]> : tensor<2xf32>\n\
+                %r = stablehlo.add %arg0, %c : tensor<2xf32>\n\
+                return %r : tensor<2xf32>\n\
+            }\n\
+        }\n";
+        let wgpu_opts = crate::codegen::WgpuDeviceOptions::default();
+
+        // Cold session populates the cache and stages into a private 0o700 temp dir.
+        let module1 = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let mut raw1: *mut CastForgeSession = std::ptr::null_mut();
+        unsafe {
+            build_session_from_module(
+                module1,
+                None,
+                ExecutionMode::Compiled,
+                TargetConfig::default(),
+                Some(&cache_dir),
+                &wgpu_opts,
+                &raw mut raw1,
+            )
+            .expect("cold cached session");
+        }
+        let sess1 = unsafe { Box::from_raw(raw1) };
+        let cold_dir = sess1
+            .compiled_lib
+            .as_ref()
+            .and_then(|l| l.temp_dir.clone())
+            .expect("cold session must stage in private temp_dir");
+        assert!(!cold_dir.starts_with(&cache_dir));
+        assert_eq!(
+            std::fs::metadata(&cold_dir)
+                .expect("stat cold staging dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            sess1.run_f32(&[vec![1.0, 2.0]]).expect("run cold"),
+            vec![4.0, 6.0]
+        );
+        drop(sess1);
+
+        // Warm cache hit also stages into a private 0o700 temp dir (never dlopen cache path).
+        let module2 = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let mut raw2: *mut CastForgeSession = std::ptr::null_mut();
+        unsafe {
+            build_session_from_module(
+                module2,
+                None,
+                ExecutionMode::Compiled,
+                TargetConfig::default(),
+                Some(&cache_dir),
+                &wgpu_opts,
+                &raw mut raw2,
+            )
+            .expect("warm cached session");
+        }
+        let sess2 = unsafe { Box::from_raw(raw2) };
+        let warm_dir = sess2
+            .compiled_lib
+            .as_ref()
+            .and_then(|l| l.temp_dir.clone())
+            .expect("warm session must stage in private temp_dir");
+        assert!(!warm_dir.starts_with(&cache_dir));
+        assert_eq!(
+            std::fs::metadata(&warm_dir)
+                .expect("stat warm staging dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            sess2.run_f32(&[vec![5.0, 6.0]]).expect("run warm"),
+            vec![8.0, 10.0]
+        );
+        drop(sess2);
+
+        // Replacing cached .so with a symlink must be rejected.
+        let cached_so = std::fs::read_dir(&cache_dir)
+            .expect("read cache dir")
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+            .expect("cached .so must exist");
+        let external = dir.join("external.so");
+        std::fs::rename(&cached_so, &external).expect("move cached .so out");
+        std::os::unix::fs::symlink(&external, &cached_so).expect("symlink cached .so");
+
+        let module3 = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let mut raw3: *mut CastForgeSession = std::ptr::null_mut();
+        let sym_err = match unsafe {
+            build_session_from_module(
+                module3,
+                None,
+                ExecutionMode::Compiled,
+                TargetConfig::default(),
+                Some(&cache_dir),
+                &wgpu_opts,
+                &raw mut raw3,
+            )
+        } {
+            Ok(()) => {
+                unsafe {
+                    drop(Box::from_raw(raw3));
+                }
+                panic!("symlinked cached .so must be rejected");
+            }
+            Err(e) => e,
+        };
+        assert!(
+            sym_err.contains("non-regular or symlinked"),
+            "expected symlink rejection, got: {sym_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
