@@ -12,7 +12,7 @@ use crate::codegen::{
     WgslBindingKind, WgslStorageType, create_secure_temp_dir, current_host_triple,
     evaluate_function, read_regular_file_bounded, sanitize_ident, sidecar_path_for_lib,
 };
-use crate::ir::{DType, Dim, Module, OpId, Type};
+use crate::ir::{DType, Dim, Module, OpId, Type, f16_bits_to_f32, f32_to_f16_bits};
 use crate::passes::{Pass, SpecializeShapesPass};
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -4021,55 +4021,6 @@ fn f32_slice_to_bytes(values: &[f32], dtype: CastForgeDType) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = u32::from((h >> 15) & 1) << 31;
-    let exp = u32::from((h >> 10) & 0x1f);
-    let mant = u32::from(h & 0x03ff);
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            let f_exp = ((e + 127) as u32) << 23;
-            let f_mant = (m & 0x03ff) << 13;
-            sign | f_exp | f_mant
-        }
-    } else if exp == 0x1f {
-        sign | (0xff << 23) | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
-}
-
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-    if exp == 0xff {
-        let nan_mant = if mant != 0 { 0x0200 } else { 0 };
-        return sign | 0x7c00 | nan_mant;
-    }
-    let new_exp = exp - 112;
-    if new_exp >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (14 - new_exp);
-        return sign | (m as u16);
-    }
-    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6030,7 +5981,7 @@ mod tests {
             .collect();
         let mut f16_bytes: Vec<u8> = [1.0_f32, -2.5_f32, 0.5_f32, 4.0_f32]
             .iter()
-            .flat_map(|&v| crate::ir::f32_to_f16_bits(v).to_le_bytes())
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
             .collect();
         let mut bf16_bytes: Vec<u8> = [1.5_f32, -3.0_f32, 0.25_f32, 8.0_f32]
             .iter()
@@ -7746,5 +7697,90 @@ mod tests {
         let bad_err = build_artifact_metadata_with_overrides(&module, None, None, &bad)
             .expect_err("zero override must fail");
         assert!(bad_err.contains("seq"));
+    }
+
+    #[test]
+    fn test_ffi_f16_rounding_subnormals_and_overflow_match_ir() {
+        // Round-to-nearest-even midpoint ties, subnormals, and finite overflow boundaries.
+        let one_plus_half_ulp = 1.0_f32 + 2.0_f32.powi(-11);
+        let one_plus_three_half_ulps = 1.0_f32 + 3.0 * 2.0_f32.powi(-11);
+        let min_subnormal = 2.0_f32.powi(-24);
+        let half_min_subnormal = 0.5 * min_subnormal;
+        let one_half_min_subnormal = 1.5 * min_subnormal;
+        let two_half_min_subnormal = 2.5 * min_subnormal;
+        let max_subnormal = f16_bits_to_f32(0x03ff);
+
+        let samples = [
+            one_plus_half_ulp,
+            -one_plus_half_ulp,
+            one_plus_three_half_ulps,
+            -one_plus_three_half_ulps,
+            half_min_subnormal,
+            min_subnormal,
+            one_half_min_subnormal,
+            two_half_min_subnormal,
+            max_subnormal,
+            65504.0_f32,
+            65519.0_f32,
+            65520.0_f32,
+            -65520.0_f32,
+        ];
+        let expected_bits: Vec<u16> = samples.iter().map(|&v| f32_to_f16_bits(v)).collect();
+        // Verify specific IEEE 754 round-to-nearest-even bit patterns.
+        assert_eq!(expected_bits[0], 0x3c00); // 1.0 + 2^-11 -> ties to even (1.0)
+        assert_eq!(expected_bits[1], 0xbc00); // -(1.0 + 2^-11) -> ties to even (-1.0)
+        assert_eq!(expected_bits[2], 0x3c02); // 1.0 + 3*2^-11 -> ties to even (1.0 + 2^-9)
+        assert_eq!(expected_bits[3], 0xbc02); // -(1.0 + 3*2^-11) -> ties to even
+        assert_eq!(expected_bits[4], 0x0000); // 0.5 * 2^-24 -> ties to even (0.0)
+        assert_eq!(expected_bits[5], 0x0001); // 2^-24 -> smallest subnormal
+        assert_eq!(expected_bits[6], 0x0002); // 1.5 * 2^-24 -> ties to even (2 * 2^-24)
+        assert_eq!(expected_bits[7], 0x0002); // 2.5 * 2^-24 -> ties to even (2 * 2^-24)
+        assert_eq!(expected_bits[8], 0x03ff); // max subnormal
+        assert_eq!(expected_bits[9], 0x7bff); // max finite f16 (65504.0)
+        assert_eq!(expected_bits[10], 0x7bff); // 65519.0 rounds to 65504.0
+        assert_eq!(expected_bits[11], 0x7c00); // 65520.0 ties to +inf
+        assert_eq!(expected_bits[12], 0xfc00); // -65520.0 ties to -inf
+
+        let expected_bytes: Vec<u8> = expected_bits
+            .iter()
+            .flat_map(|bits| bits.to_le_bytes())
+            .collect();
+
+        // Check f32_slice_to_bytes -> bytes_to_f32_vec.
+        let encoded = f32_slice_to_bytes(&samples, CastForgeDType::F16).expect("encode f16");
+        assert_eq!(encoded, expected_bytes);
+        let decoded = bytes_to_f32_vec(&encoded, CastForgeDType::F16).expect("decode f16");
+        let expected_f32: Vec<f32> = expected_bits
+            .iter()
+            .map(|&bits| f16_bits_to_f32(bits))
+            .collect();
+        assert_eq!(decoded.len(), expected_f32.len());
+        for (actual, expect) in decoded.iter().zip(expected_f32.iter()) {
+            assert_eq!(actual.to_bits(), expect.to_bits());
+        }
+
+        // Check WGSL unmarshal (f32 -> f16) and marshal (f16 -> f32).
+        let wgsl_f32_bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let host_f16 = unmarshal_wgsl_bytes_to_host(
+            wgsl_f32_bytes,
+            CastForgeDType::F16,
+            WgslStorageType::F32,
+            0,
+            "f16_out",
+        )
+        .expect("unmarshal f16");
+        assert_eq!(host_f16, expected_bytes);
+
+        let marshaled_wgsl = marshal_host_bytes_to_wgsl(
+            &host_f16,
+            CastForgeDType::F16,
+            WgslStorageType::F32,
+            0,
+            "f16_in",
+        )
+        .expect("marshal f16");
+        let expected_wgsl_bytes: Vec<u8> =
+            expected_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(marshaled_wgsl.as_ref(), expected_wgsl_bytes.as_slice());
     }
 }
