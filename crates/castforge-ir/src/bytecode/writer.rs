@@ -428,7 +428,7 @@ impl<'a> MlirBytecodeWriter<'a> {
             return idx as u64;
         }
         let (idx, _) = self.types.insert_full(EncodedEntry {
-            bytes: self.scratch.as_slice().to_vec(),
+            bytes: self.scratch.clone(),
             has_custom_encoding,
         });
         idx as u64
@@ -443,7 +443,7 @@ impl<'a> MlirBytecodeWriter<'a> {
             return idx as u64;
         }
         let (idx, _) = self.attrs.insert_full(EncodedEntry {
-            bytes: self.scratch.as_slice().to_vec(),
+            bytes: self.scratch.clone(),
             has_custom_encoding,
         });
         idx as u64

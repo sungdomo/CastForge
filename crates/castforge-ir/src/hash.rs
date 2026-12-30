@@ -483,7 +483,7 @@ mod tests {
             hash_tensor_type(FNV_OFFSET_BASIS, &t_encoded)
         );
 
-        let types = vec![
+        let types = [
             Type::Tensor(t_plain.clone()),
             Type::Tensor(t_encoded),
             Type::Scalar(DType::F32),
@@ -498,7 +498,7 @@ mod tests {
                 Type::Tensor(t_plain.clone()),
             ]),
             Type::Function {
-                inputs: vec![Type::Tensor(t_plain.clone())],
+                inputs: vec![Type::Tensor(t_plain)],
                 results: vec![Type::Scalar(DType::F32)],
             },
             Type::Opaque("!cf.custom<1>".to_string()),
@@ -560,7 +560,7 @@ mod tests {
             },
             Attribute::TensorRef {
                 key: "w1".to_string(),
-                ty: tensor_ty.clone(),
+                ty: tensor_ty,
             },
             Attribute::TensorRef {
                 key: "w0".to_string(),
