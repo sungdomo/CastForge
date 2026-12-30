@@ -8,11 +8,12 @@ use super::{
 };
 use crate::codegen::{
     ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, TargetConfig,
-    compile_shared_lib_cached, create_secure_temp_dir, current_host_triple, evaluate_function,
-    sanitize_ident, sidecar_path_for_lib,
+    WgslBindingKind, WgslStorageType, compile_shared_lib_cached, create_secure_temp_dir,
+    current_host_triple, evaluate_function, sanitize_ident, sidecar_path_for_lib,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -960,11 +961,11 @@ fn validate_wgpu_specs(
                 spec.name, spec.shape
             ));
         }
-        if spec.dtype_code != CastForgeDType::F32 as i32 {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
             return Err(format!(
-                "Wgpu execution mode currently supports `f32` tensors only; \
-                 input {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
-                spec.name, spec.dtype
+                "Unsupported dtype `{}` for wgpu session input {idx} (`{}`)",
+                spec.dtype, spec.name
             ));
         }
     }
@@ -976,11 +977,11 @@ fn validate_wgpu_specs(
                 spec.name, spec.shape
             ));
         }
-        if spec.dtype_code != CastForgeDType::F32 as i32 {
+        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !dtype.is_supported_in_session() {
             return Err(format!(
-                "Wgpu execution mode currently supports `f32` tensors only; \
-                 output {idx} (`{}`) has dtype `{}` (use `execution_mode=\"interpreter\"`)",
-                spec.name, spec.dtype
+                "Unsupported dtype `{}` for wgpu session output {idx} (`{}`)",
+                spec.dtype, spec.name
             ));
         }
     }
@@ -1404,6 +1405,7 @@ unsafe fn build_session_from_module(
             wgpu_device,
         )
         .map_err(|e| e.to_string())?;
+        validate_wgpu_storage_compatibility(&inputs, &outputs, exec.plan())?;
         Some(exec)
     } else {
         None
@@ -1688,74 +1690,121 @@ unsafe fn session_run_inner(
         }
     }
 
-    let owned_outputs: Vec<CastForgeTensor> = match sess.execution_mode {
-        ExecutionMode::Interpreter => {
-            let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
-                "Interpreter IR module is not loaded for this session".to_string()
-            })?;
-            let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (bytes, _, dtype) in &validated_inputs {
-                f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
+    let owned_outputs: Vec<CastForgeTensor> =
+        match sess.execution_mode {
+            ExecutionMode::Interpreter => {
+                let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
+                    "Interpreter IR module is not loaded for this session".to_string()
+                })?;
+                let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
+                for (bytes, _, dtype) in &validated_inputs {
+                    f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
+                }
+                let f32_outputs =
+                    evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?;
+                if f32_outputs.len() != sess.outputs.len() {
+                    return Err(format!(
+                        "Interpreter returned {} output(s), expected {}",
+                        f32_outputs.len(),
+                        sess.outputs.len()
+                    ));
+                }
+                let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
+                for (vals, spec) in f32_outputs.iter().zip(sess.outputs.iter()) {
+                    let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+                    let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
+                    let raw_bytes = f32_slice_to_bytes(vals, dtype)?;
+                    staged_outputs.push((raw_bytes, resolved_shape, dtype));
+                }
+                staged_outputs
+                    .into_iter()
+                    .map(|(raw_bytes, resolved_shape, dtype)| {
+                        build_owned_tensor(raw_bytes, &resolved_shape, dtype)
+                    })
+                    .collect()
             }
-            let f32_outputs =
-                evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?;
-            if f32_outputs.len() != sess.outputs.len() {
-                return Err(format!(
-                    "Interpreter returned {} output(s), expected {}",
-                    f32_outputs.len(),
-                    sess.outputs.len()
-                ));
-            }
-            let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
-            for (vals, spec) in f32_outputs.iter().zip(sess.outputs.iter()) {
-                let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
-                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
-                let raw_bytes = f32_slice_to_bytes(vals, dtype)?;
-                staged_outputs.push((raw_bytes, resolved_shape, dtype));
-            }
-            staged_outputs
+            ExecutionMode::Compiled => sess
+                .invoke_compiled(&validated_inputs)?
                 .into_iter()
-                .map(|(raw_bytes, resolved_shape, dtype)| {
-                    build_owned_tensor(raw_bytes, &resolved_shape, dtype)
-                })
-                .collect()
-        }
-        ExecutionMode::Compiled => sess
-            .invoke_compiled(&validated_inputs)?
-            .into_iter()
-            .map(|out| build_owned_tensor(out.bytes, &out.shape, out.dtype))
-            .collect(),
-        ExecutionMode::Wgpu => {
-            let executor = sess
-                .wgpu_executor
-                .as_ref()
-                .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
-            if sess.outputs.is_empty() {
-                return Err("Wgpu session has no output specification".to_string());
+                .map(|out| build_owned_tensor(out.bytes, &out.shape, out.dtype))
+                .collect(),
+            ExecutionMode::Wgpu => {
+                let executor = sess
+                    .wgpu_executor
+                    .as_ref()
+                    .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
+                if sess.outputs.is_empty() {
+                    return Err("Wgpu session has no output specification".to_string());
+                }
+                let plan = executor.plan();
+                let mut input_storage_types: Vec<Option<WgslStorageType>> = vec![None; num_inputs];
+                for binding in &plan.bindings {
+                    if let WgslBindingKind::Input { param_index } = binding.kind
+                        && let Some(slot) = input_storage_types.get_mut(param_index)
+                    {
+                        *slot = Some(binding.storage_type);
+                    }
+                }
+                let mut marshaled_inputs: Vec<Cow<'_, [u8]>> = Vec::with_capacity(num_inputs);
+                for (idx, ((bytes, _, dtype), spec)) in
+                    validated_inputs.iter().zip(sess.inputs.iter()).enumerate()
+                {
+                    let storage_type = input_storage_types.get(idx).copied().flatten().ok_or_else(
+                        || {
+                            format!(
+                                "Wgpu dispatch plan missing input binding at parameter index {idx} \
+                             (`{}`)",
+                                spec.name
+                            )
+                        },
+                    )?;
+                    marshaled_inputs.push(marshal_host_bytes_to_wgsl(
+                        bytes,
+                        *dtype,
+                        storage_type,
+                        idx,
+                        &spec.name,
+                    )?);
+                }
+                let raw_input_slices: Vec<&[u8]> =
+                    marshaled_inputs.iter().map(Cow::as_ref).collect();
+                let out_raws = executor
+                    .execute_raw_bytes_all(&raw_input_slices)
+                    .map_err(|e| e.to_string())?;
+                if out_raws.len() != sess.outputs.len() {
+                    return Err(format!(
+                        "Wgpu executor returned {} output(s), expected {}",
+                        out_raws.len(),
+                        sess.outputs.len()
+                    ));
+                }
+                if plan.outputs.len() != sess.outputs.len() {
+                    return Err(format!(
+                        "Wgpu dispatch plan has {} output descriptor(s), expected {}",
+                        plan.outputs.len(),
+                        sess.outputs.len()
+                    ));
+                }
+                let mut tensors = Vec::with_capacity(out_raws.len());
+                for (idx, ((raw_bytes, out_spec), out_desc)) in out_raws
+                    .into_iter()
+                    .zip(sess.outputs.iter())
+                    .zip(plan.outputs.iter())
+                    .enumerate()
+                {
+                    let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+                    let out_bytes = unmarshal_wgsl_bytes_to_host(
+                        raw_bytes,
+                        out_dtype,
+                        out_desc.storage_type,
+                        idx,
+                        &out_spec.name,
+                    )?;
+                    tensors.push(build_owned_tensor(out_bytes, &out_spec.shape, out_dtype));
+                }
+                tensors
             }
-            let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (bytes, _, dtype) in &validated_inputs {
-                f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
-            }
-            let out_f32s = executor
-                .execute_all(&f32_inputs)
-                .map_err(|e| e.to_string())?;
-            if out_f32s.len() != sess.outputs.len() {
-                return Err(format!(
-                    "Wgpu executor returned {} output(s), expected {}",
-                    out_f32s.len(),
-                    sess.outputs.len()
-                ));
-            }
-            let mut tensors = Vec::with_capacity(out_f32s.len());
-            for (vals, out_spec) in out_f32s.iter().zip(sess.outputs.iter()) {
-                let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
-                let out_bytes = f32_slice_to_bytes(vals, out_dtype)?;
-                tensors.push(build_owned_tensor(out_bytes, &out_spec.shape, out_dtype));
-            }
-            tensors
-        }
-    };
+        };
 
     let out_count = owned_outputs.len();
     let out_arr_ptr = if out_count == 0 {
@@ -2294,6 +2343,319 @@ fn build_owned_tensor(data: Vec<u8>, shape: &[i64], dtype: CastForgeDType) -> Ca
         shape: shape_ptr,
         rank,
         dtype: dtype as i32,
+    }
+}
+
+fn wgsl_storage_type_label(storage_type: WgslStorageType) -> &'static str {
+    match storage_type {
+        WgslStorageType::F32 => "f32",
+        WgslStorageType::I32 => "i32",
+        WgslStorageType::U32 => "u32",
+    }
+}
+
+fn is_wgsl_storage_compatible(dtype: CastForgeDType, storage_type: WgslStorageType) -> bool {
+    matches!(
+        (dtype, storage_type),
+        (CastForgeDType::F32, WgslStorageType::F32)
+            | (CastForgeDType::F16, WgslStorageType::F32)
+            | (CastForgeDType::BF16, WgslStorageType::F32)
+            | (CastForgeDType::F64, WgslStorageType::F32)
+            | (CastForgeDType::I8, WgslStorageType::I32)
+            | (CastForgeDType::I16, WgslStorageType::I32)
+            | (CastForgeDType::I32, WgslStorageType::I32)
+            | (CastForgeDType::I64, WgslStorageType::I32)
+            | (CastForgeDType::Index, WgslStorageType::I32)
+            | (CastForgeDType::I1, WgslStorageType::U32)
+            | (CastForgeDType::U8, WgslStorageType::U32)
+            | (CastForgeDType::U16, WgslStorageType::U32)
+            | (CastForgeDType::U32, WgslStorageType::U32)
+            | (CastForgeDType::U64, WgslStorageType::U32)
+    )
+}
+
+fn validate_wgpu_storage_compatibility(
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+    plan: &crate::codegen::WgslKernelDispatchPlan,
+) -> Result<(), String> {
+    for binding in &plan.bindings {
+        match binding.kind {
+            WgslBindingKind::Input { param_index } => {
+                if let Some(spec) = inputs.get(param_index) {
+                    let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+                    if !is_wgsl_storage_compatible(dtype, binding.storage_type) {
+                        return Err(format!(
+                            "Wgpu input {param_index} (`{}`) with dtype `{}` cannot be marshaled \
+                             to WGSL `{}` storage",
+                            spec.name,
+                            dtype.as_str(),
+                            wgsl_storage_type_label(binding.storage_type)
+                        ));
+                    }
+                }
+            }
+            WgslBindingKind::Output { output_index } => {
+                if let Some(spec) = outputs.get(output_index) {
+                    let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+                    if !is_wgsl_storage_compatible(dtype, binding.storage_type) {
+                        return Err(format!(
+                            "Wgpu output {output_index} (`{}`) with dtype `{}` cannot be \
+                             unmarshaled from WGSL `{}` storage",
+                            spec.name,
+                            dtype.as_str(),
+                            wgsl_storage_type_label(binding.storage_type)
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn marshal_host_bytes_to_wgsl<'a>(
+    bytes: &'a [u8],
+    dtype: CastForgeDType,
+    storage_type: WgslStorageType,
+    input_idx: usize,
+    input_name: &str,
+) -> Result<Cow<'a, [u8]>, String> {
+    let elem_size = dtype.byte_size();
+    if !bytes.len().is_multiple_of(elem_size) {
+        return Err(format!(
+            "Wgpu input {input_idx} (`{input_name}`) with dtype `{}` has byte length {} \
+             not divisible by {elem_size}",
+            dtype.as_str(),
+            bytes.len()
+        ));
+    }
+    let count = bytes.len() / elem_size;
+    let wgsl_byte_len = count.checked_mul(storage_type.byte_size()).ok_or_else(|| {
+        format!(
+            "Wgpu input {input_idx} (`{input_name}`) element count {count} overflows storage \
+             byte size"
+        )
+    })?;
+
+    match (dtype, storage_type) {
+        (CastForgeDType::F32, WgslStorageType::F32)
+        | (CastForgeDType::I32, WgslStorageType::I32)
+        | (CastForgeDType::U32, WgslStorageType::U32) => Ok(Cow::Borrowed(bytes)),
+        (CastForgeDType::I1, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &b in bytes {
+                out.extend_from_slice(&u32::from(b != 0).to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::I8, WgslStorageType::I32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &b in bytes {
+                out.extend_from_slice(&i32::from(b as i8).to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::I16, WgslStorageType::I32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &chunk in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&i32::from(i16::from_le_bytes(chunk)).to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::U8, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &b in bytes {
+                out.extend_from_slice(&u32::from(b).to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::U16, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &chunk in bytes.as_chunks::<2>().0 {
+                out.extend_from_slice(&u32::from(u16::from_le_bytes(chunk)).to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::I64 | CastForgeDType::Index, WgslStorageType::I32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for (elem_idx, &chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                let v = i64::from_le_bytes(chunk);
+                let narrowed = i32::try_from(v).map_err(|_| {
+                    format!(
+                        "Wgpu input {input_idx} (`{input_name}`) with dtype `{}` element \
+                         {elem_idx} value {v} is outside 32-bit signed integer range \
+                         ({}..={})",
+                        dtype.as_str(),
+                        i32::MIN,
+                        i32::MAX
+                    )
+                })?;
+                out.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::U64, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for (elem_idx, &chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                let v = u64::from_le_bytes(chunk);
+                let narrowed = u32::try_from(v).map_err(|_| {
+                    format!(
+                        "Wgpu input {input_idx} (`{input_name}`) with dtype `{}` element \
+                         {elem_idx} value {v} exceeds 32-bit unsigned integer range \
+                         (0..={})",
+                        dtype.as_str(),
+                        u32::MAX
+                    )
+                })?;
+                out.extend_from_slice(&narrowed.to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::F16, WgslStorageType::F32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &chunk in bytes.as_chunks::<2>().0 {
+                let v = f16_bits_to_f32(u16::from_le_bytes(chunk));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::BF16, WgslStorageType::F32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &chunk in bytes.as_chunks::<2>().0 {
+                let bits = u32::from(u16::from_le_bytes(chunk)) << 16;
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        (CastForgeDType::F64, WgslStorageType::F32) => {
+            let mut out = Vec::with_capacity(wgsl_byte_len);
+            for &chunk in bytes.as_chunks::<8>().0 {
+                let v = f64::from_le_bytes(chunk) as f32;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(Cow::Owned(out))
+        }
+        _ => Err(format!(
+            "Unsupported Wgpu input marshaling for input {input_idx} (`{input_name}`): host \
+             dtype `{}` cannot be marshaled to WGSL `{}` storage",
+            dtype.as_str(),
+            wgsl_storage_type_label(storage_type)
+        )),
+    }
+}
+
+fn unmarshal_wgsl_bytes_to_host(
+    raw_bytes: Vec<u8>,
+    dtype: CastForgeDType,
+    storage_type: WgslStorageType,
+    output_idx: usize,
+    output_name: &str,
+) -> Result<Vec<u8>, String> {
+    let storage_elem_size = storage_type.byte_size();
+    if !raw_bytes.len().is_multiple_of(storage_elem_size) {
+        return Err(format!(
+            "Wgpu output {output_idx} (`{output_name}`) raw storage byte length {} is not \
+             divisible by {storage_elem_size}",
+            raw_bytes.len()
+        ));
+    }
+    let count = raw_bytes.len() / storage_elem_size;
+    let host_byte_len = count.checked_mul(dtype.byte_size()).ok_or_else(|| {
+        format!(
+            "Wgpu output {output_idx} (`{output_name}`) element count {count} overflows host \
+             byte size"
+        )
+    })?;
+
+    match (dtype, storage_type) {
+        (CastForgeDType::F32, WgslStorageType::F32)
+        | (CastForgeDType::I32, WgslStorageType::I32)
+        | (CastForgeDType::U32, WgslStorageType::U32) => Ok(raw_bytes),
+        (CastForgeDType::I1, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                out.push(u8::from(u32::from_le_bytes(chunk) != 0));
+            }
+            Ok(out)
+        }
+        (CastForgeDType::I8, WgslStorageType::I32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                out.push((i32::from_le_bytes(chunk) as i8) as u8);
+            }
+            Ok(out)
+        }
+        (CastForgeDType::I16, WgslStorageType::I32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = i32::from_le_bytes(chunk) as i16;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        (CastForgeDType::U8, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(chunk) as u8);
+            }
+            Ok(out)
+        }
+        (CastForgeDType::U16, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = u32::from_le_bytes(chunk) as u16;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        (CastForgeDType::I64 | CastForgeDType::Index, WgslStorageType::I32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = i64::from(i32::from_le_bytes(chunk));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        (CastForgeDType::U64, WgslStorageType::U32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = u64::from(u32::from_le_bytes(chunk));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        (CastForgeDType::F16, WgslStorageType::F32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let bits = f32_to_f16_bits(f32::from_le_bytes(chunk));
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            Ok(out)
+        }
+        (CastForgeDType::BF16, WgslStorageType::F32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let bits = crate::ir::f32_to_bf16_bits(f32::from_le_bytes(chunk));
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            Ok(out)
+        }
+        (CastForgeDType::F64, WgslStorageType::F32) => {
+            let mut out = Vec::with_capacity(host_byte_len);
+            for &chunk in raw_bytes.as_chunks::<4>().0 {
+                let v = f64::from(f32::from_le_bytes(chunk));
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(out)
+        }
+        _ => Err(format!(
+            "Unsupported Wgpu output unmarshaling for output {output_idx} (`{output_name}`): \
+             WGSL `{}` storage cannot be unmarshaled to host dtype `{}`",
+            wgsl_storage_type_label(storage_type),
+            dtype.as_str()
+        )),
     }
 }
 
@@ -3972,33 +4334,23 @@ mod tests {
     }
 
     #[test]
-    fn test_wgpu_session_rejects_non_f32_inputs_and_outputs() {
+    fn test_wgpu_session_rejects_unsupported_dtypes_and_accepts_typed_io() {
         let cfg = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("cfg");
-        let input_cases = [
+        // Verify unsupported session dtypes (e.g., i4, f8E4M3FN) are rejected before GPU compile.
+        let unsupported_input_cases = [
             (
-                "i32",
-                "module @m { func.func @f(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> \
-                 { %c = stablehlo.add %a, %b : tensor<4xi32> func.return %c : tensor<4xi32> } }",
+                "i4",
+                "module @m { func.func @f(%a: tensor<4xi4>, %b: tensor<4xi4>) -> tensor<4xi4> \
+                 { %c = stablehlo.add %a, %b : tensor<4xi4> func.return %c : tensor<4xi4> } }",
             ),
             (
-                "ui32",
-                "module @m { func.func @f(%a: tensor<4xui32>, %b: tensor<4xui32>) -> \
-                 tensor<4xui32> { %c = stablehlo.add %a, %b : tensor<4xui32> \
-                 func.return %c : tensor<4xui32> } }",
-            ),
-            (
-                "i64",
-                "module @m { func.func @f(%a: tensor<4xi64>, %b: tensor<4xi64>) -> tensor<4xi64> \
-                 { %c = stablehlo.add %a, %b : tensor<4xi64> func.return %c : tensor<4xi64> } }",
-            ),
-            (
-                "f64",
-                "module @m { func.func @f(%a: tensor<4xf64>, %b: tensor<4xf64>) -> tensor<4xf64> \
-                 { %c = stablehlo.add %a, %b : tensor<4xf64> func.return %c : tensor<4xf64> } }",
+                "f8E4M3FN",
+                "module @m { func.func @f(%a: tensor<4xf8E4M3FN>, %b: tensor<4xf8E4M3FN>) -> \
+                 tensor<4xf8E4M3FN> { %c = stablehlo.add %a, %b : tensor<4xf8E4M3FN> \
+                 func.return %c : tensor<4xf8E4M3FN> } }",
             ),
         ];
-
-        for (dtype_label, mlir) in input_cases {
+        for (dtype_label, mlir) in unsupported_input_cases {
             let mlir_c = CString::new(mlir).expect("mlir");
             let mut sess: *mut CastForgeSession = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
@@ -4019,41 +4371,23 @@ mod tests {
             assert!(msg.contains("input 0"), "missing input index: {msg}");
             assert!(msg.contains("a"), "missing tensor name: {msg}");
             assert!(msg.contains(dtype_label), "missing dtype: {msg}");
-            assert!(
-                msg.contains("execution_mode=\"interpreter\""),
-                "missing fallback recommendation: {msg}"
-            );
         }
 
-        // Verify output-only non-f32 dtype rejection (f32 input -> i32/u32/i64/f64 output).
-        let output_cases = [
+        let unsupported_output_cases = [
             (
-                "i32",
-                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi32> \
-                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi32> \
-                 func.return %y : tensor<4xi32> } }",
+                "i4",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi4> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi4> \
+                 func.return %y : tensor<4xi4> } }",
             ),
             (
-                "ui32",
-                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xui32> \
-                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xui32> \
-                 func.return %y : tensor<4xui32> } }",
-            ),
-            (
-                "i64",
-                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi64> \
-                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi64> \
-                 func.return %y : tensor<4xi64> } }",
-            ),
-            (
-                "f64",
-                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xf64> \
-                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xf64> \
-                 func.return %y : tensor<4xf64> } }",
+                "f8E4M3FN",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xf8E4M3FN> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xf8E4M3FN> \
+                 func.return %y : tensor<4xf8E4M3FN> } }",
             ),
         ];
-
-        for (dtype_label, mlir) in output_cases {
+        for (dtype_label, mlir) in unsupported_output_cases {
             let mlir_c = CString::new(mlir).expect("mlir");
             let mut sess: *mut CastForgeSession = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
@@ -4074,10 +4408,48 @@ mod tests {
             assert!(msg.contains("output 0"), "missing output index: {msg}");
             assert!(msg.contains("output_0"), "missing output name: {msg}");
             assert!(msg.contains(dtype_label), "missing dtype: {msg}");
-            assert!(
-                msg.contains("execution_mode=\"interpreter\""),
-                "missing fallback recommendation: {msg}"
-            );
+        }
+
+        // Verify supported non-f32 dtypes (i32, ui32, i64, f64) pass validation and create
+        // wgpu sessions when gpu-wgpu is enabled.
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let supported_cases = [
+                "module @m { func.func @f(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> \
+                 { %c = stablehlo.add %a, %b : tensor<4xi32> func.return %c : tensor<4xi32> } }",
+                "module @m { func.func @f(%a: tensor<4xui32>, %b: tensor<4xui32>) -> \
+                 tensor<4xui32> { %c = stablehlo.add %a, %b : tensor<4xui32> \
+                 func.return %c : tensor<4xui32> } }",
+                "module @m { func.func @f(%a: tensor<4xi64>, %b: tensor<4xi64>) -> tensor<4xi64> \
+                 { %c = stablehlo.add %a, %b : tensor<4xi64> func.return %c : tensor<4xi64> } }",
+                "module @m { func.func @f(%a: tensor<4xf64>, %b: tensor<4xf64>) -> tensor<4xf64> \
+                 { %c = stablehlo.add %a, %b : tensor<4xf64> func.return %c : tensor<4xf64> } }",
+                "module @m { func.func @f(%x: tensor<4xf32>) -> tensor<4xi32> \
+                 { %y = stablehlo.convert %x : (tensor<4xf32>) -> tensor<4xi32> \
+                 func.return %y : tensor<4xi32> } }",
+            ];
+            for mlir in supported_cases {
+                let mlir_c = CString::new(mlir).expect("mlir");
+                let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+                let mut err: *mut c_char = std::ptr::null_mut();
+                let rc = unsafe {
+                    castforge_session_create(
+                        mlir_c.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        cfg.as_ptr(),
+                        &raw mut sess,
+                        &raw mut err,
+                    )
+                };
+                assert_eq!(
+                    rc, 0,
+                    "expected wgpu session creation to succeed for: {mlir}"
+                );
+                assert!(!sess.is_null());
+                unsafe { castforge_session_destroy(sess) };
+            }
         }
     }
 
@@ -4942,5 +5314,319 @@ mod tests {
                 "session_create expected `{expected_field}` error, got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_wgpu_specs_accepts_all_session_supported_dtypes() {
+        let supported = [
+            CastForgeDType::I1,
+            CastForgeDType::I8,
+            CastForgeDType::U8,
+            CastForgeDType::I16,
+            CastForgeDType::U16,
+            CastForgeDType::I32,
+            CastForgeDType::U32,
+            CastForgeDType::I64,
+            CastForgeDType::U64,
+            CastForgeDType::Index,
+            CastForgeDType::F16,
+            CastForgeDType::BF16,
+            CastForgeDType::F32,
+            CastForgeDType::F64,
+        ];
+        for dtype in supported {
+            let spec = SessionTensorSpec {
+                name: format!("t_{}", dtype.as_str()),
+                shape: vec![4],
+                dims: vec![Dim::Static(4)],
+                dtype: dtype.as_str().to_string(),
+                dtype_code: dtype as i32,
+                num_elements: 4,
+                byte_len: 4 * dtype.byte_size(),
+            };
+            validate_wgpu_specs(std::slice::from_ref(&spec), std::slice::from_ref(&spec))
+                .expect("supported dtype should pass validate_wgpu_specs");
+        }
+
+        // Unsupported dtype (I4) is rejected.
+        let bad_spec = SessionTensorSpec {
+            name: "bad".to_string(),
+            shape: vec![4],
+            dims: vec![Dim::Static(4)],
+            dtype: CastForgeDType::I4.as_str().to_string(),
+            dtype_code: CastForgeDType::I4 as i32,
+            num_elements: 4,
+            byte_len: 4,
+        };
+        let err = validate_wgpu_specs(
+            std::slice::from_ref(&bad_spec),
+            std::slice::from_ref(&bad_spec),
+        )
+        .expect_err("I4 should be rejected");
+        assert!(err.contains("Unsupported dtype"), "got: {err}");
+
+        // Dynamic shapes and empty outputs remain rejected.
+        let dyn_spec = SessionTensorSpec {
+            name: "dyn".to_string(),
+            shape: vec![-1],
+            dims: vec![Dim::Dynamic],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 0,
+            byte_len: 0,
+        };
+        let dyn_err = validate_wgpu_specs(
+            std::slice::from_ref(&dyn_spec),
+            std::slice::from_ref(&dyn_spec),
+        )
+        .expect_err("dynamic shape should be rejected");
+        assert!(dyn_err.contains("static shapes"), "got: {dyn_err}");
+
+        let ok_spec = SessionTensorSpec {
+            name: "ok".to_string(),
+            shape: vec![4],
+            dims: vec![Dim::Static(4)],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 4,
+            byte_len: 16,
+        };
+        let empty_out_err =
+            validate_wgpu_specs(&[ok_spec], &[]).expect_err("empty outputs should be rejected");
+        assert!(empty_out_err.contains("at least 1"), "got: {empty_out_err}");
+    }
+
+    #[test]
+    fn test_wgpu_typed_byte_marshaling_roundtrips_and_range_checks() {
+        // Direct-copy types preserve exact 32-bit values above 2^24 and borrow on upload.
+        let i32_vals = [16_777_217_i32, i32::MAX - 1, i32::MIN + 1, -16_777_219];
+        let i32_bytes: Vec<u8> = i32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let i32_wgsl = marshal_host_bytes_to_wgsl(
+            &i32_bytes,
+            CastForgeDType::I32,
+            WgslStorageType::I32,
+            0,
+            "x",
+        )
+        .expect("marshal i32");
+        assert!(matches!(i32_wgsl, Cow::Borrowed(_)));
+        let i32_back = unmarshal_wgsl_bytes_to_host(
+            i32_wgsl.into_owned(),
+            CastForgeDType::I32,
+            WgslStorageType::I32,
+            0,
+            "y",
+        )
+        .expect("unmarshal i32");
+        assert_eq!(i32_back, i32_bytes);
+
+        let u32_vals = [16_777_217_u32, u32::MAX - 1, 0, 1 << 30 | 3];
+        let u32_bytes: Vec<u8> = u32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let u32_wgsl = marshal_host_bytes_to_wgsl(
+            &u32_bytes,
+            CastForgeDType::U32,
+            WgslStorageType::U32,
+            0,
+            "x",
+        )
+        .expect("marshal u32");
+        assert!(matches!(u32_wgsl, Cow::Borrowed(_)));
+        let u32_back = unmarshal_wgsl_bytes_to_host(
+            u32_wgsl.into_owned(),
+            CastForgeDType::U32,
+            WgslStorageType::U32,
+            0,
+            "y",
+        )
+        .expect("unmarshal u32");
+        assert_eq!(u32_back, u32_bytes);
+
+        // I1 canonicalizes non-zero bytes to 1u32 and decodes non-zero u32 words to 1u8.
+        let i1_wgsl = marshal_host_bytes_to_wgsl(
+            &[0u8, 1u8, 7u8, 255u8],
+            CastForgeDType::I1,
+            WgslStorageType::U32,
+            0,
+            "mask",
+        )
+        .expect("marshal i1");
+        let expected_i1_wgsl: Vec<u8> = [0u32, 1u32, 1u32, 1u32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(i1_wgsl.as_ref(), expected_i1_wgsl.as_slice());
+        let i1_back = unmarshal_wgsl_bytes_to_host(
+            [0u32, 1u32, 42u32, 0u32]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            CastForgeDType::I1,
+            WgslStorageType::U32,
+            0,
+            "out_mask",
+        )
+        .expect("unmarshal i1");
+        assert_eq!(i1_back, vec![0u8, 1u8, 1u8, 0u8]);
+
+        // Sign-extension for i8/i16 and zero-extension for u8/u16.
+        let i8_bytes = [(-128_i8) as u8, (-1_i8) as u8, 0, 127];
+        let i8_wgsl = marshal_host_bytes_to_wgsl(
+            &i8_bytes,
+            CastForgeDType::I8,
+            WgslStorageType::I32,
+            0,
+            "i8",
+        )
+        .expect("marshal i8");
+        let i8_words: Vec<i32> = i8_wgsl
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect();
+        assert_eq!(i8_words, vec![-128, -1, 0, 127]);
+        assert_eq!(
+            unmarshal_wgsl_bytes_to_host(
+                i8_wgsl.into_owned(),
+                CastForgeDType::I8,
+                WgslStorageType::I32,
+                0,
+                "i8",
+            )
+            .expect("unmarshal i8"),
+            i8_bytes
+        );
+
+        let u16_vals = [0_u16, 255, 65_535];
+        let u16_bytes: Vec<u8> = u16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let u16_wgsl = marshal_host_bytes_to_wgsl(
+            &u16_bytes,
+            CastForgeDType::U16,
+            WgslStorageType::U32,
+            0,
+            "u16",
+        )
+        .expect("marshal u16");
+        let u16_words: Vec<u32> = u16_wgsl
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        assert_eq!(u16_words, vec![0, 255, 65_535]);
+        assert_eq!(
+            unmarshal_wgsl_bytes_to_host(
+                u16_wgsl.into_owned(),
+                CastForgeDType::U16,
+                WgslStorageType::U32,
+                0,
+                "u16",
+            )
+            .expect("unmarshal u16"),
+            u16_bytes
+        );
+
+        // Checked narrowing for i64, index, and u64.
+        let i64_oob: Vec<u8> = [0_i64, i64::from(i32::MAX) + 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let i64_err = marshal_host_bytes_to_wgsl(
+            &i64_oob,
+            CastForgeDType::I64,
+            WgslStorageType::I32,
+            2,
+            "token_ids",
+        )
+        .expect_err("out-of-range i64 must fail");
+        assert!(i64_err.contains("input 2"), "got: {i64_err}");
+        assert!(i64_err.contains("i64"), "got: {i64_err}");
+
+        let idx_oob: Vec<u8> = [i64::from(i32::MIN) - 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let idx_err = marshal_host_bytes_to_wgsl(
+            &idx_oob,
+            CastForgeDType::Index,
+            WgslStorageType::I32,
+            1,
+            "idx",
+        )
+        .expect_err("out-of-range index must fail");
+        assert!(idx_err.contains("input 1"), "got: {idx_err}");
+        assert!(idx_err.contains("index"), "got: {idx_err}");
+
+        let u64_oob: Vec<u8> = [u64::from(u32::MAX) + 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u64_err = marshal_host_bytes_to_wgsl(
+            &u64_oob,
+            CastForgeDType::U64,
+            WgslStorageType::U32,
+            3,
+            "u64_in",
+        )
+        .expect_err("out-of-range u64 must fail");
+        assert!(u64_err.contains("input 3"), "got: {u64_err}");
+        assert!(u64_err.contains("ui64"), "got: {u64_err}");
+
+        // F16, BF16, and F64 round-trips through f32 storage.
+        let f16_in: Vec<u8> = [1.5_f32, -2.25_f32, 0.0_f32]
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let f16_wgsl =
+            marshal_host_bytes_to_wgsl(&f16_in, CastForgeDType::F16, WgslStorageType::F32, 0, "h")
+                .expect("marshal f16");
+        let f16_back = unmarshal_wgsl_bytes_to_host(
+            f16_wgsl.into_owned(),
+            CastForgeDType::F16,
+            WgslStorageType::F32,
+            0,
+            "h",
+        )
+        .expect("unmarshal f16");
+        assert_eq!(f16_back, f16_in);
+
+        let bf16_in: Vec<u8> = [1.5_f32, -3.0_f32, 0.25_f32]
+            .iter()
+            .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let bf16_wgsl = marshal_host_bytes_to_wgsl(
+            &bf16_in,
+            CastForgeDType::BF16,
+            WgslStorageType::F32,
+            0,
+            "bf",
+        )
+        .expect("marshal bf16");
+        let bf16_back = unmarshal_wgsl_bytes_to_host(
+            bf16_wgsl.into_owned(),
+            CastForgeDType::BF16,
+            WgslStorageType::F32,
+            0,
+            "bf",
+        )
+        .expect("unmarshal bf16");
+        assert_eq!(bf16_back, bf16_in);
+
+        let f64_in: Vec<u8> = [1.5_f64, -2.25_f64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let f64_wgsl =
+            marshal_host_bytes_to_wgsl(&f64_in, CastForgeDType::F64, WgslStorageType::F32, 0, "d")
+                .expect("marshal f64");
+        let f64_back = unmarshal_wgsl_bytes_to_host(
+            f64_wgsl.into_owned(),
+            CastForgeDType::F64,
+            WgslStorageType::F32,
+            0,
+            "d",
+        )
+        .expect("unmarshal f64");
+        assert_eq!(f64_back, f64_in);
     }
 }

@@ -1007,6 +1007,44 @@ mod imp {
             })
         }
 
+        /// Uploads pre-encoded little-endian storage byte slices matching each input binding's
+        /// [`WgslStorageType`], dispatches all ordered WGSL compute stages in one submission,
+        /// synchronizes completion, and reads back raw storage bytes for all output tensors in
+        /// order.
+        pub fn execute_raw_bytes_all(&self, inputs: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+            let state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_raw_bytes_locked(inputs)?;
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("castforge_wgsl_raw_encoder"),
+                });
+            self.encode_compute_stages(&mut encoder)?;
+            for ((_, _, _, byte_size, out_buf), staging) in
+                self.output_buffers.iter().zip(state.staging_buffers.iter())
+            {
+                encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            self.map_and_read_staging_raw_all(&state.staging_buffers)
+        }
+
+        /// Uploads pre-encoded little-endian storage byte slices matching each input binding's
+        /// [`WgslStorageType`], dispatches all ordered WGSL compute stages, synchronizes
+        /// completion, and reads back raw storage bytes for the first output tensor.
+        pub fn execute_raw_bytes(&self, inputs: &[&[u8]]) -> Result<Vec<u8>> {
+            let mut outputs = self.execute_raw_bytes_all(inputs)?;
+            outputs.drain(..1).next().ok_or_else(|| {
+                anyhow!(
+                    "WGSL kernel `{}` produced no output tensors",
+                    self.plan.kernel_name
+                )
+            })
+        }
+
         fn lock_cpu_adapter(&self) -> Option<std::sync::MutexGuard<'static, ()>> {
             self.is_cpu_adapter
                 .then(|| CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1054,6 +1092,61 @@ mod imp {
                 }
                 let bytes = encode_f32_to_storage_bytes(vals, *storage_type, upload_scratch);
                 self.queue.write_buffer(buf, 0, bytes);
+            }
+            Ok(())
+        }
+
+        fn upload_raw_bytes_locked(&self, inputs: &[&[u8]]) -> Result<()> {
+            if inputs.len() != self.input_buffers.len() {
+                bail!(
+                    "WGSL kernel `{}` expects {} input tensor(s), got {}",
+                    self.plan.kernel_name,
+                    self.input_buffers.len(),
+                    inputs.len()
+                );
+            }
+
+            for (param_index, storage_type, expected_elems, buf) in &self.input_buffers {
+                let raw = inputs.get(*param_index).ok_or_else(|| {
+                    anyhow!(
+                        "Missing input tensor at parameter index {param_index} for WGSL \
+                         kernel `{}`",
+                        self.plan.kernel_name
+                    )
+                })?;
+                let elem_size = storage_type.byte_size();
+                if !raw.len().is_multiple_of(elem_size) {
+                    bail!(
+                        "WGSL kernel `{}` input[{param_index}] byte length {} is not aligned to \
+                         {elem_size}-byte `{}` storage element size",
+                        self.plan.kernel_name,
+                        raw.len(),
+                        storage_type_label(*storage_type)
+                    );
+                }
+                let expected_bytes = expected_elems.checked_mul(elem_size).ok_or_else(|| {
+                    anyhow!(
+                        "WGSL kernel `{}` input[{param_index}] element count {expected_elems} \
+                         overflows byte size",
+                        self.plan.kernel_name
+                    )
+                })?;
+                if raw.len() != expected_bytes {
+                    bail!(
+                        "WGSL kernel `{}` input[{param_index}] byte length mismatch for `{}` \
+                         storage: expected {expected_bytes} byte(s) ({expected_elems} \
+                         element(s)), got {}",
+                        self.plan.kernel_name,
+                        storage_type_label(*storage_type),
+                        raw.len()
+                    );
+                }
+                let upload_bytes = if raw.is_empty() {
+                    &EMPTY_STORAGE_BYTES
+                } else {
+                    *raw
+                };
+                self.queue.write_buffer(buf, 0, upload_bytes);
             }
             Ok(())
         }
@@ -1413,10 +1506,14 @@ mod imp {
             Ok(stage_ns)
         }
 
-        fn map_and_decode_staging_all(
+        fn with_mapped_staging_all<T, F>(
             &self,
             staging_buffers: &[wgpu::Buffer],
-        ) -> Result<Vec<Vec<f32>>> {
+            mut decode: F,
+        ) -> Result<Vec<T>>
+        where
+            F: FnMut(&[u8], usize, WgslStorageType) -> Result<T>,
+        {
             let _unmap_guards: Vec<StagingUnmapGuard<'_>> = staging_buffers
                 .iter()
                 .map(|buffer| StagingUnmapGuard { buffer })
@@ -1449,13 +1546,40 @@ mod imp {
                     .slice(..)
                     .get_mapped_range()
                     .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
-                outputs.push(decode_storage_bytes_to_f32(
-                    &mapped,
-                    *elem_count,
-                    *storage_type,
-                )?);
+                outputs.push(decode(&mapped, *elem_count, *storage_type)?);
             }
             Ok(outputs)
+        }
+
+        fn map_and_decode_staging_all(
+            &self,
+            staging_buffers: &[wgpu::Buffer],
+        ) -> Result<Vec<Vec<f32>>> {
+            self.with_mapped_staging_all(staging_buffers, decode_storage_bytes_to_f32)
+        }
+
+        fn map_and_read_staging_raw_all(
+            &self,
+            staging_buffers: &[wgpu::Buffer],
+        ) -> Result<Vec<Vec<u8>>> {
+            self.with_mapped_staging_all(staging_buffers, |mapped, elem_count, storage_type| {
+                if elem_count == 0 {
+                    return Ok(Vec::new());
+                }
+                let needed = elem_count
+                    .checked_mul(storage_type.byte_size())
+                    .ok_or_else(|| {
+                        anyhow!("Output element count {elem_count} overflows byte size")
+                    })?;
+                if mapped.len() < needed {
+                    bail!(
+                        "wgpu readback buffer too small: expected at least {needed} bytes, \
+                             got {}",
+                        mapped.len()
+                    );
+                }
+                Ok(mapped[..needed].to_vec())
+            })
         }
 
         fn execute_with_host_stage_timings_locked(&self) -> Result<Vec<f64>> {
@@ -2117,6 +2241,16 @@ mod imp {
 
         /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
         pub fn execute(&self, _inputs: &[Vec<f32>]) -> Result<Vec<f32>> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_raw_bytes_all(&self, _inputs: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_raw_bytes(&self, _inputs: &[&[u8]]) -> Result<Vec<u8>> {
             Err(missing_feature_error())
         }
 

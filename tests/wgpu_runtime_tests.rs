@@ -1969,4 +1969,443 @@ module @wgpu_fast_hex_const {
         let _ = std::fs::remove_file(&run_trace);
         let _ = std::fs::remove_file(&bench_trace);
     }
+
+    fn create_wgpu_session(mlir: &str) -> *mut CastForgeSession {
+        let mlir_c = CString::new(mlir).expect("CString");
+        let cfg_c = CString::new(r#"{"execution_mode":"wgpu"}"#).expect("CString");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg_c.as_ptr(),
+                &raw mut sess,
+                &raw mut err_ptr,
+            )
+        };
+        if rc != 0 {
+            let msg = if err_ptr.is_null() {
+                "unknown error".to_string()
+            } else {
+                let s = unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { castforge_free_string(err_ptr) };
+                s
+            };
+            panic!("castforge_session_create(wgpu) failed: {msg}");
+        }
+        assert!(!sess.is_null());
+        sess
+    }
+
+    fn run_session_raw(
+        sess: *mut CastForgeSession,
+        mut inputs: Vec<(Vec<u8>, Vec<i64>, CastForgeDType)>,
+    ) -> Result<Vec<(Vec<u8>, CastForgeDType)>, String> {
+        let tensors: Vec<CastForgeTensor> = inputs
+            .iter_mut()
+            .map(|(bytes, shape, dtype)| CastForgeTensor {
+                data: bytes.as_mut_ptr(),
+                byte_len: bytes.len(),
+                shape: shape.as_mut_ptr(),
+                rank: shape.len(),
+                dtype: *dtype as i32,
+            })
+            .collect();
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_num: usize = 0;
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_run(
+                sess,
+                tensors.as_ptr(),
+                tensors.len(),
+                &raw mut out_ptr,
+                &raw mut out_num,
+                &raw mut err_ptr,
+            )
+        };
+        if rc != 0 {
+            let msg = if err_ptr.is_null() {
+                "unknown error".to_string()
+            } else {
+                let s = unsafe { CStr::from_ptr(err_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { castforge_free_string(err_ptr) };
+                s
+            };
+            return Err(msg);
+        }
+        let mut results = Vec::with_capacity(out_num);
+        let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_num) };
+        for t in slice {
+            let data = if t.byte_len == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(t.data, t.byte_len) }.to_vec()
+            };
+            let dtype = CastForgeDType::from_raw(t.dtype).expect("valid output dtype");
+            results.push((data, dtype));
+        }
+        unsafe { castforge_free_tensors(out_ptr, out_num) };
+        Ok(results)
+    }
+
+    #[test]
+    fn test_wgpu_raw_bytes_executor_exact_i32_u32_and_validation() {
+        let i32_mod = parse_mlir(I32_ADD_MLIR).expect("parse i32 MLIR");
+        let i32_exec = WgpuExecutor::compile(&i32_mod, &TargetConfig::default(), Some("forward"))
+            .expect("compile i32 add");
+
+        // Exact 32-bit signed integers above 2^24 (would lose precision via f32).
+        let a_i32 = [16_777_217_i32, i32::MAX - 2, -16_777_219, 1_000_000_001];
+        let b_i32 = [1_i32, 1, -2, 2_345_678];
+        let a_bytes: Vec<u8> = a_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let out_bytes = i32_exec
+            .execute_raw_bytes(&[a_bytes.as_slice(), b_bytes.as_slice()])
+            .expect("execute_raw_bytes i32");
+        let got_i32: Vec<i32> = out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect();
+        assert_eq!(
+            got_i32,
+            vec![16_777_218, i32::MAX - 1, -16_777_221, 1_002_345_679]
+        );
+
+        // Input validation errors before queue.write_buffer.
+        let count_err = i32_exec
+            .execute_raw_bytes_all(&[a_bytes.as_slice()])
+            .expect_err("wrong input count must fail");
+        assert!(count_err.to_string().contains("expects 2"), "{count_err}");
+
+        let align_err = i32_exec
+            .execute_raw_bytes_all(&[&a_bytes[..3], b_bytes.as_slice()])
+            .expect_err("misaligned byte slice must fail");
+        assert!(align_err.to_string().contains("not aligned"), "{align_err}");
+
+        let len_err = i32_exec
+            .execute_raw_bytes_all(&[&a_bytes[..8], b_bytes.as_slice()])
+            .expect_err("wrong byte length must fail");
+        assert!(
+            len_err.to_string().contains("byte length mismatch"),
+            "{len_err}"
+        );
+
+        // Exact 32-bit unsigned integers above 2^24 via session FFI.
+        let u32_mlir = r#"
+module @u32_add_mod {
+  func.func @forward(%a: tensor<4xui32>, %b: tensor<4xui32>) -> tensor<4xui32> {
+    %c = stablehlo.add %a, %b : tensor<4xui32>
+    func.return %c : tensor<4xui32>
+  }
+}
+"#;
+        let u32_sess = create_wgpu_session(u32_mlir);
+        let a_u32 = [16_777_217_u32, u32::MAX - 5, 3_000_000_001, 0];
+        let b_u32 = [2_u32, 4, 17, 16_777_219];
+        let u32_outs = run_session_raw(
+            u32_sess,
+            vec![
+                (
+                    a_u32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![4],
+                    CastForgeDType::U32,
+                ),
+                (
+                    b_u32.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                    vec![4],
+                    CastForgeDType::U32,
+                ),
+            ],
+        )
+        .expect("u32 wgpu session run");
+        unsafe { castforge_session_destroy(u32_sess) };
+        assert_eq!(u32_outs.len(), 1);
+        assert_eq!(u32_outs[0].1, CastForgeDType::U32);
+        let got_u32: Vec<u32> = u32_outs[0]
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        assert_eq!(
+            got_u32,
+            vec![16_777_219, u32::MAX - 1, 3_000_000_018, 16_777_219]
+        );
+
+        // Also verify i32 precision above 2^24 through CastForgeSession FFI.
+        let i32_sess = create_wgpu_session(I32_ADD_MLIR);
+        let i32_outs = run_session_raw(
+            i32_sess,
+            vec![
+                (a_bytes, vec![4], CastForgeDType::I32),
+                (b_bytes, vec![4], CastForgeDType::I32),
+            ],
+        )
+        .expect("i32 wgpu session run");
+        unsafe { castforge_session_destroy(i32_sess) };
+        assert_eq!(i32_outs[0].1, CastForgeDType::I32);
+        let sess_i32: Vec<i32> = i32_outs[0]
+            .0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect();
+        assert_eq!(
+            sess_i32,
+            vec![16_777_218, i32::MAX - 1, -16_777_221, 1_002_345_679]
+        );
+    }
+
+    #[test]
+    fn test_wgpu_session_i1_i64_f16_bf16_matches_interpreter() {
+        let mlir = r#"
+module @wgpu_mixed_dtype_mod {
+  func.func @forward(
+    %a: tensor<4xi64>,
+    %b: tensor<4xf16>,
+    %c: tensor<4xbf16>,
+    %d: tensor<4xi1>,
+    %e: tensor<4xf32>
+  ) -> (tensor<4xi64>, tensor<4xf16>, tensor<4xbf16>, tensor<4xi1>, tensor<4xf32>) {
+    %o0 = stablehlo.add %a, %a : tensor<4xi64>
+    %o1 = stablehlo.add %b, %b : tensor<4xf16>
+    %o2 = stablehlo.add %c, %c : tensor<4xbf16>
+    %sq = stablehlo.multiply %e, %e : tensor<4xf32>
+    %o4 = stablehlo.select %d, %sq, %e
+      : (tensor<4xi1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    func.return %o0, %o1, %o2, %d, %o4
+      : tensor<4xi64>, tensor<4xf16>, tensor<4xbf16>, tensor<4xi1>, tensor<4xf32>
+  }
+}
+"#;
+        let wgpu_sess = create_wgpu_session(mlir);
+        let mlir_c = CString::new(mlir).expect("CString");
+        let interp_cfg = CString::new(r#"{"execution_mode":"interpreter"}"#).expect("CString");
+        let mut interp_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                interp_cfg.as_ptr(),
+                &raw mut interp_sess,
+                &raw mut err_ptr,
+            )
+        };
+        assert_eq!(rc, 0, "interpreter session create failed");
+
+        let i64_bytes: Vec<u8> = [10_i64, -25, 1_000_000, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let f16_bytes: Vec<u8> = [1.0_f32, -2.5, 0.5, 4.0]
+            .iter()
+            .flat_map(|&v| castforge::ir::f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let bf16_bytes: Vec<u8> = [1.5_f32, -3.0, 0.25, 8.0]
+            .iter()
+            .flat_map(|&v| castforge::ir::f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        // Include non-canonical non-zero byte (2u8) to verify i1 canonicalization.
+        let i1_bytes: Vec<u8> = vec![0u8, 1u8, 2u8, 0u8];
+        let f32_bytes: Vec<u8> = [1.5_f32, -2.0, 3.25, 0.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let make_inputs = || {
+            vec![
+                (i64_bytes.clone(), vec![4], CastForgeDType::I64),
+                (f16_bytes.clone(), vec![4], CastForgeDType::F16),
+                (bf16_bytes.clone(), vec![4], CastForgeDType::BF16),
+                (i1_bytes.clone(), vec![4], CastForgeDType::I1),
+                (f32_bytes.clone(), vec![4], CastForgeDType::F32),
+            ]
+        };
+
+        let wgpu_outs = run_session_raw(wgpu_sess, make_inputs()).expect("wgpu run");
+        let interp_outs = run_session_raw(interp_sess, make_inputs()).expect("interpreter run");
+
+        unsafe {
+            castforge_session_destroy(wgpu_sess);
+            castforge_session_destroy(interp_sess);
+        }
+
+        assert_eq!(wgpu_outs.len(), 5);
+        assert_eq!(interp_outs.len(), 5);
+        for idx in 0..5 {
+            assert_eq!(
+                wgpu_outs[idx].1, interp_outs[idx].1,
+                "dtype mismatch at {idx}"
+            );
+            assert_eq!(
+                wgpu_outs[idx].0, interp_outs[idx].0,
+                "bytes mismatch at {idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wgpu_session_supports_narrow_ints_u64_f64_and_rejects_oob_64bit() {
+        let mlir = r#"
+module @wgpu_extra_dtypes {
+  func.func @forward(
+    %a: tensor<4xi8>,
+    %b: tensor<4xui8>,
+    %c: tensor<4xi16>,
+    %d: tensor<4xui16>,
+    %e: tensor<4xui64>,
+    %f: tensor<4xf64>
+  ) -> (
+    tensor<4xi8>,
+    tensor<4xui8>,
+    tensor<4xi16>,
+    tensor<4xui16>,
+    tensor<4xui64>,
+    tensor<4xf64>
+  ) {
+    %o0 = stablehlo.add %a, %a : tensor<4xi8>
+    %o1 = stablehlo.add %b, %b : tensor<4xui8>
+    %o2 = stablehlo.add %c, %c : tensor<4xi16>
+    %o3 = stablehlo.add %d, %d : tensor<4xui16>
+    %o4 = stablehlo.add %e, %e : tensor<4xui64>
+    %o5 = stablehlo.add %f, %f : tensor<4xf64>
+    func.return %o0, %o1, %o2, %o3, %o4, %o5
+      : tensor<4xi8>, tensor<4xui8>, tensor<4xi16>, tensor<4xui16>, tensor<4xui64>, tensor<4xf64>
+  }
+}
+"#;
+        let sess = create_wgpu_session(mlir);
+        let i8_in = [(-10_i8) as u8, 0, 15, 50].to_vec();
+        let u8_in = vec![0u8, 1, 20, 100];
+        let i16_in: Vec<u8> = [-1000_i16, 0, 500, 10_000]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u16_in: Vec<u8> = [0_u16, 100, 1000, 20_000]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u64_in: Vec<u8> = [0_u64, 5, 1_000_000, 10_000_000]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let f64_in: Vec<u8> = [1.5_f64, -2.25, 0.0, 4.5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let outs = run_session_raw(
+            sess,
+            vec![
+                (i8_in.clone(), vec![4], CastForgeDType::I8),
+                (u8_in.clone(), vec![4], CastForgeDType::U8),
+                (i16_in.clone(), vec![4], CastForgeDType::I16),
+                (u16_in.clone(), vec![4], CastForgeDType::U16),
+                (u64_in, vec![4], CastForgeDType::U64),
+                (f64_in.clone(), vec![4], CastForgeDType::F64),
+            ],
+        )
+        .expect("wgpu extra dtypes run");
+
+        assert_eq!(outs[0].0, [(-20_i8) as u8, 0, 30, 100]);
+        assert_eq!(outs[1].0, vec![0u8, 2, 40, 200]);
+        let got_i16: Vec<i16> = outs[2]
+            .0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        assert_eq!(got_i16, vec![-2000, 0, 1000, 20_000]);
+        let got_u16: Vec<u16> = outs[3]
+            .0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        assert_eq!(got_u16, vec![0, 200, 2000, 40_000]);
+        let got_u64: Vec<u64> = outs[4]
+            .0
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c))
+            .collect();
+        assert_eq!(got_u64, vec![0, 10, 2_000_000, 20_000_000]);
+        let got_f64: Vec<f64> = outs[5]
+            .0
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
+            .collect();
+        assert_eq!(got_f64, vec![3.0, -4.5, 0.0, 9.0]);
+
+        // Passing a u64 above u32::MAX returns a descriptive error naming input index and dtype.
+        let oob_u64: Vec<u8> = [0_u64, u64::from(u32::MAX) + 1, 2, 3]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u64_err = run_session_raw(
+            sess,
+            vec![
+                (i8_in, vec![4], CastForgeDType::I8),
+                (u8_in, vec![4], CastForgeDType::U8),
+                (i16_in, vec![4], CastForgeDType::I16),
+                (u16_in, vec![4], CastForgeDType::U16),
+                (oob_u64, vec![4], CastForgeDType::U64),
+                (f64_in, vec![4], CastForgeDType::F64),
+            ],
+        )
+        .expect_err("out-of-range u64 must fail");
+        assert!(u64_err.contains("input 4"), "got: {u64_err}");
+        assert!(u64_err.contains("ui64"), "got: {u64_err}");
+        unsafe { castforge_session_destroy(sess) };
+
+        // Passing an i64 outside i32::MIN..=i32::MAX returns a descriptive error.
+        let i64_mlir = r#"
+module @wgpu_i64_oob {
+  func.func @forward(%x: tensor<2xi64>) -> tensor<2xi64> {
+    %y = stablehlo.add %x, %x : tensor<2xi64>
+    func.return %y : tensor<2xi64>
+  }
+}
+"#;
+        let i64_sess = create_wgpu_session(i64_mlir);
+        let too_high: Vec<u8> = [0_i64, i64::from(i32::MAX) + 1]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let high_err = run_session_raw(i64_sess, vec![(too_high, vec![2], CastForgeDType::I64)])
+            .expect_err("i64 > i32::MAX must fail");
+        assert!(high_err.contains("input 0"), "got: {high_err}");
+        assert!(high_err.contains("i64"), "got: {high_err}");
+
+        let too_low: Vec<u8> = [i64::from(i32::MIN) - 1, 0_i64]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let low_err = run_session_raw(i64_sess, vec![(too_low, vec![2], CastForgeDType::I64)])
+            .expect_err("i64 < i32::MIN must fail");
+        assert!(low_err.contains("input 0"), "got: {low_err}");
+        assert!(low_err.contains("i64"), "got: {low_err}");
+        unsafe { castforge_session_destroy(i64_sess) };
+    }
 }
