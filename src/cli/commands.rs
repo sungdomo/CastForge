@@ -1566,10 +1566,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                     ));
                 }
                 if let Some(trace_path) = written_trace {
-                    s.push_str(&format!(
-                        "Chrome Trace written to: {}\n",
-                        trace_path.display()
-                    ));
+                    use std::fmt::Write as _;
+                    let _ = writeln!(s, "Chrome Trace written to: {}", trace_path.display());
                 }
                 if let Some(cmp) = comparison.as_ref() {
                     s.push('\n');
@@ -5625,10 +5623,8 @@ fn execute_run_module(
                 s.push_str(&format_op_profile_table(records, None));
             }
             if trace_written && let Some(trace_path) = cfg.trace_out {
-                s.push_str(&format!(
-                    "Chrome Trace written to: {}\n",
-                    trace_path.display()
-                ));
+                use std::fmt::Write as _;
+                let _ = writeln!(s, "Chrome Trace written to: {}", trace_path.display());
             }
             RunChunkOutput::Text(s)
         };
@@ -5685,10 +5681,8 @@ fn execute_run_module(
                 s.push_str(&format_op_profile_table(records, None));
             }
             if let Some(trace_path) = cfg.trace_out {
-                s.push_str(&format!(
-                    "Chrome Trace written to: {}\n",
-                    trace_path.display()
-                ));
+                use std::fmt::Write as _;
+                let _ = writeln!(s, "Chrome Trace written to: {}", trace_path.display());
             }
             RunChunkOutput::Text(s)
         };
@@ -5722,10 +5716,8 @@ fn execute_run_module(
                 s.push_str(&format_op_profile_table(records, None));
             }
             if let Some(trace_path) = cfg.trace_out {
-                s.push_str(&format!(
-                    "Chrome Trace written to: {}\n",
-                    trace_path.display()
-                ));
+                use std::fmt::Write as _;
+                let _ = writeln!(s, "Chrome Trace written to: {}", trace_path.display());
             }
             RunChunkOutput::Text(s)
         };

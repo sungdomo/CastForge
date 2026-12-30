@@ -468,14 +468,16 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
     use castforge::passes::loops::lower_to_loop_ir;
     use castforge::passes::weights::ExternalizeWeightsPass;
     use std::ffi::{CStr, CString};
+    use std::fmt::Write as _;
 
     let mut splat_mlir =
         String::from("module @splat10 {\n  func.func @main() -> tensor<16777216xf32> {\n");
     for i in 0..10 {
         let lit = if i % 2 == 0 { "0.0" } else { "[0.0]" };
-        splat_mlir.push_str(&format!(
-            "    %c{i} = stablehlo.constant dense<{lit}> : tensor<16777216xf32>\n"
-        ));
+        let _ = writeln!(
+            splat_mlir,
+            "    %c{i} = stablehlo.constant dense<{lit}> : tensor<16777216xf32>"
+        );
     }
     splat_mlir.push_str("    func.return %c0 : tensor<16777216xf32>\n  }\n}\n");
 

@@ -3,6 +3,7 @@
 
 use crate::{Attribute, Dim, Module, OpId, Operation, Type, ValueId};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 /// Dimension numbers for `stablehlo.dot_general`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,7 +765,7 @@ pub fn format_shape_verify_errors(errors: &[ShapeVerifyError]) -> String {
     }
     let mut out = format!("{} StableHLO shape verification errors:", errors.len());
     for (i, err) in errors.iter().enumerate() {
-        out.push_str(&format!("\n  {}. {err}", i + 1));
+        let _ = write!(out, "\n  {}. {err}", i + 1);
     }
     out
 }

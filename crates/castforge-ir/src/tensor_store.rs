@@ -1093,7 +1093,7 @@ impl TensorStore {
         }
         let entries = Arc::make_mut(&mut self.entries);
         if let Some(mut entry) = entries.shift_remove(old_name) {
-            entry.name = new_name.clone();
+            entry.name.clone_from(&new_name);
             let replaced = entries.insert(new_name, entry);
             if !self.bytes_dirty
                 && let Some(old_target) = replaced

@@ -2,6 +2,7 @@
 //! End-to-end CLI tests exercising `castforge` binary commands, Quick Start workflows,
 //! stdin/stdout pipelines, and error exit codes.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -770,11 +771,12 @@ fn test_cli_fuzzy_suggestions_and_function_listing() {
     // 7. Large module with >10 functions caps displayed list with remaining count
     let mut many_fns = String::from("module @many {\n");
     for i in 0..12 {
-        many_fns.push_str(&format!(
+        let _ = write!(
+            many_fns,
             "  func.func @fn_{i}(%x: tensor<2xf32>) -> tensor<2xf32> {{\n\
              \x20   func.return %x : tensor<2xf32>\n\
              \x20 }}\n"
-        ));
+        );
     }
     many_fns.push_str("}\n");
     let capped = run_cli(&["run", "-", "--func", "missing"], Some(&many_fns));
