@@ -5,8 +5,8 @@
 
 use super::formats::*;
 use crate::ir::{
-    Attribute, BlockId, ConstantWriteOptions, DType, Location, Module, OpId, OpName, TensorType,
-    Type, ValueId,
+    Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Location, Module, OpId, OpName,
+    TensorType, Type, ValueId,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
@@ -421,6 +421,7 @@ impl Pass for QuantizeWeightsPass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
@@ -501,8 +502,8 @@ impl Pass for QuantizeWeightsPass {
                     .ssa_name
                     .as_ref()
                     .map(|s| format!("{s}_deq"));
-                let deq_op_id = module.insert_operation_after(
-                    block_id,
+                let deq_op_id = rewriter.create_and_insert_after(
+                    module,
                     op_id,
                     OpName::new("stablehlo", "uniform_dequantize"),
                     SmallVec::from_slice(&[const_val_id]),
@@ -517,6 +518,7 @@ impl Pass for QuantizeWeightsPass {
                 module.replace_all_uses_if(const_val_id, deq_val_id, |id| id != deq_op_id);
                 created += 1;
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {

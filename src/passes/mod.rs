@@ -86,7 +86,7 @@ pub use registry::{
 #[cfg(feature = "serving")]
 pub use serving::*;
 mod helpers;
-pub(crate) use helpers::insert_op_before;
+pub(crate) use helpers::{insert_op_before, rewriter_insert_op_before};
 pub use shapes::{BucketShapesPass, PruneTokensPass, ResizeBatchPass, SpecializeShapesPass};
 pub use weights::{
     BakeDoraPass, BakeLoraPass, ExternalizeWeightsPass, FoldBatchNormPass, FoldNormWeightsPass,
