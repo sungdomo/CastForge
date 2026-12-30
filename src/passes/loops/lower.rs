@@ -32,6 +32,7 @@ pub fn lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> LoopModu
 /// returning an explicit error on any unsupported op, unresolved external weight resource, or
 /// oversized non-splat inline constant.
 pub fn try_lower_to_loop_ir(module: &Module, base_config: &TargetConfig) -> Result<LoopModule> {
+    crate::codegen::ensure_static_tensor_shapes(module, "Loop IR")?;
     lower_to_loop_ir_inner(module, base_config, true)
 }
 

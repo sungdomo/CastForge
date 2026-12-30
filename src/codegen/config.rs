@@ -1043,6 +1043,74 @@ pub(crate) fn value_ident(
     ident
 }
 
+fn check_value_static_shape(module: &Module, val_id: ValueId, backend: &str) -> Result<()> {
+    let Some(ty) = module.values[val_id].ty.as_tensor() else {
+        return Ok(());
+    };
+    let val_label = module.values[val_id]
+        .ssa_name
+        .as_deref()
+        .unwrap_or("<unnamed>");
+    if ty
+        .shape
+        .iter()
+        .any(|d| matches!(d, Dim::Dynamic | Dim::Symbolic(_)))
+    {
+        anyhow::bail!(
+            "{backend} codegen requires static tensor shapes, but value `{val_label}` has \
+             non-static shape `{ty}`; run `specialize-shapes` first to bind dynamic or symbolic \
+             dimensions"
+        );
+    }
+    if ty.num_elements().is_none() {
+        anyhow::bail!(
+            "{backend} codegen: value `{val_label}` has invalid or overflowing static shape `{ty}`"
+        );
+    }
+    Ok(())
+}
+
+fn check_region_static_shapes(
+    module: &Module,
+    reg_id: crate::ir::RegionId,
+    backend: &str,
+) -> Result<()> {
+    for &blk_id in &module.regions[reg_id].blocks {
+        let block = &module.blocks[blk_id];
+        for &arg_id in &block.arguments {
+            check_value_static_shape(module, arg_id, backend)?;
+        }
+        for &op_id in &block.ops {
+            let op = &module.ops[op_id];
+            for &operand_id in &op.operands {
+                check_value_static_shape(module, operand_id, backend)?;
+            }
+            for &result_id in &op.results {
+                check_value_static_shape(module, result_id, backend)?;
+            }
+            for &child_reg in &op.regions {
+                check_region_static_shapes(module, child_reg, backend)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that every tensor value in all functions of `module` has concrete static dimensions.
+///
+/// Static-buffer codegen backends (C99, Rust, WGSL, Loop IR / GPU, C header) allocate buffers
+/// using static element counts and must reject `Dim::Dynamic` / `Dim::Symbolic` unless the user
+/// specializes shapes first via `specialize-shapes`.
+pub(crate) fn ensure_static_tensor_shapes(module: &Module, backend: &str) -> Result<()> {
+    for fn_op_id in module.functions() {
+        let fn_op = &module.ops[fn_op_id];
+        for &reg_id in &fn_op.regions {
+            check_region_static_shapes(module, reg_id, backend)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn tensor_len(module: &Module, val_id: ValueId) -> usize {
     module.values[val_id]
         .ty

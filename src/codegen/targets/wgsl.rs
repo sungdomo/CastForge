@@ -177,6 +177,7 @@ pub fn emit_wgsl_module_with_metadata(
     module: &Module,
     config: &TargetConfig,
 ) -> Result<WgslCompiledModule> {
+    crate::codegen::ensure_static_tensor_shapes(module, "WGSL")?;
     let effective_cfg = config.with_module_attributes(module);
     let config = &effective_cfg;
     let funcs = module.functions();
