@@ -87,20 +87,29 @@ impl AsymK16V8Codec {
         let head_stride = head_dim;
         let tok_stride = num_kv_heads * head_stride;
         let page_stride = page_tokens * tok_stride;
+        let inv_scales: Vec<f32> = v_scales.iter().map(|&s| 1.0 / s).collect();
 
         for p in 0..num_pages {
             for t in 0..page_tokens {
                 for h in 0..num_kv_heads {
-                    let scale = match scope {
-                        KvScaleScope::PerTensor => v_scales[0],
-                        KvScaleScope::PerLayerHead => v_scales[h],
-                        KvScaleScope::PerPageHead => v_scales[p * num_kv_heads + h],
+                    let scale_idx = match scope {
+                        KvScaleScope::PerTensor => 0,
+                        KvScaleScope::PerLayerHead => h,
+                        KvScaleScope::PerPageHead => p * num_kv_heads + h,
                     };
+                    let inv_scale = inv_scales[scale_idx];
                     let base = p * page_stride + t * tok_stride + h * head_stride;
-                    for d in 0..head_dim {
-                        let val = v[base + d];
-                        let q = (val / scale).round().clamp(-Self::QMAX, Self::QMAX) as i8;
-                        v_int8_codes[base + d] = q;
+                    let v_slice = &v[base..base + head_dim];
+                    let dst_slice = &mut v_int8_codes[base..base + head_dim];
+                    if inv_scale.is_finite() {
+                        for (&val, dst) in v_slice.iter().zip(dst_slice) {
+                            *dst = (val * inv_scale).round().clamp(-Self::QMAX, Self::QMAX) as i8;
+                        }
+                    } else {
+                        let scale = v_scales[scale_idx];
+                        for (&val, dst) in v_slice.iter().zip(dst_slice) {
+                            *dst = (val / scale).round().clamp(-Self::QMAX, Self::QMAX) as i8;
+                        }
                     }
                 }
             }
@@ -143,38 +152,51 @@ impl AsymK16V8Codec {
                 vec![s]
             }
             KvScaleScope::PerLayerHead => {
-                let mut scales = vec![KV_ZERO_SCALE_SENTINEL; num_kv_heads];
-                for (h, slot) in scales.iter_mut().enumerate() {
-                    let mut amax = 0.0f32;
-                    for p in 0..num_pages {
-                        for t in 0..page_tokens {
-                            let base = p * page_stride + t * tok_stride + h * head_stride;
-                            for d in 0..head_dim {
-                                amax = amax.max(v[base + d].abs());
-                            }
-                        }
-                    }
-                    *slot = if amax > 0.0 {
-                        amax / Self::QMAX
-                    } else {
-                        KV_ZERO_SCALE_SENTINEL
-                    };
+                if head_dim == 0 || num_kv_heads == 0 || num_pages == 0 || page_tokens == 0 {
+                    return vec![KV_ZERO_SCALE_SENTINEL; num_kv_heads];
                 }
-                scales
+                let mut amaxes = vec![0.0f32; num_kv_heads];
+                let expected = num_pages * page_stride;
+                for tok_slice in v[..expected].chunks_exact(tok_stride) {
+                    for (amax, head_slice) in
+                        amaxes.iter_mut().zip(tok_slice.chunks_exact(head_dim))
+                    {
+                        let head_max = head_slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                        *amax = amax.max(head_max);
+                    }
+                }
+                amaxes
+                    .into_iter()
+                    .map(|amax| {
+                        if amax > 0.0 {
+                            amax / Self::QMAX
+                        } else {
+                            KV_ZERO_SCALE_SENTINEL
+                        }
+                    })
+                    .collect()
             }
             KvScaleScope::PerPageHead => {
-                let mut scales = vec![KV_ZERO_SCALE_SENTINEL; num_pages * num_kv_heads];
-                for p in 0..num_pages {
-                    for h in 0..num_kv_heads {
-                        let mut amax = 0.0f32;
-                        for t in 0..page_tokens {
-                            let base = p * page_stride + t * tok_stride + h * head_stride;
-                            for d in 0..head_dim {
-                                amax = amax.max(v[base + d].abs());
-                            }
+                if head_dim == 0 || num_kv_heads == 0 || num_pages == 0 || page_tokens == 0 {
+                    return vec![KV_ZERO_SCALE_SENTINEL; num_pages * num_kv_heads];
+                }
+                let mut scales = vec![0.0f32; num_pages * num_kv_heads];
+                let expected = num_pages * page_stride;
+                for (page_scales, page_slice) in scales
+                    .chunks_exact_mut(num_kv_heads)
+                    .zip(v[..expected].chunks_exact(page_stride))
+                {
+                    for tok_slice in page_slice.chunks_exact(tok_stride) {
+                        for (amax, head_slice) in
+                            page_scales.iter_mut().zip(tok_slice.chunks_exact(head_dim))
+                        {
+                            let head_max = head_slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                            *amax = amax.max(head_max);
                         }
-                        scales[p * num_kv_heads + h] = if amax > 0.0 {
-                            amax / Self::QMAX
+                    }
+                    for slot in page_scales {
+                        *slot = if *slot > 0.0 {
+                            *slot / Self::QMAX
                         } else {
                             KV_ZERO_SCALE_SENTINEL
                         };
@@ -1085,7 +1107,227 @@ impl BlendTokenRangeMatcher {
 
 #[cfg(test)]
 mod tests {
-    use super::IndexedLruList;
+    use super::{AsymK16V8Codec, IndexedLruList, KV_ZERO_SCALE_SENTINEL, KvScaleScope};
+
+    fn reference_v_scales(
+        v: &[f32],
+        num_pages: usize,
+        page_tokens: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        scope: KvScaleScope,
+    ) -> Vec<f32> {
+        let tok_stride = num_kv_heads * head_dim;
+        let page_stride = page_tokens * tok_stride;
+        match scope {
+            KvScaleScope::PerTensor => {
+                let amax = v.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                vec![if amax > 0.0 {
+                    amax / AsymK16V8Codec::QMAX
+                } else {
+                    KV_ZERO_SCALE_SENTINEL
+                }]
+            }
+            KvScaleScope::PerLayerHead => (0..num_kv_heads)
+                .map(|h| {
+                    let mut amax = 0.0f32;
+                    for p in 0..num_pages {
+                        for t in 0..page_tokens {
+                            let base = p * page_stride + t * tok_stride + h * head_dim;
+                            for d in 0..head_dim {
+                                amax = amax.max(v[base + d].abs());
+                            }
+                        }
+                    }
+                    if amax > 0.0 {
+                        amax / AsymK16V8Codec::QMAX
+                    } else {
+                        KV_ZERO_SCALE_SENTINEL
+                    }
+                })
+                .collect(),
+            KvScaleScope::PerPageHead => {
+                let mut scales = Vec::with_capacity(num_pages * num_kv_heads);
+                for p in 0..num_pages {
+                    for h in 0..num_kv_heads {
+                        let mut amax = 0.0f32;
+                        for t in 0..page_tokens {
+                            let base = p * page_stride + t * tok_stride + h * head_dim;
+                            for d in 0..head_dim {
+                                amax = amax.max(v[base + d].abs());
+                            }
+                        }
+                        scales.push(if amax > 0.0 {
+                            amax / AsymK16V8Codec::QMAX
+                        } else {
+                            KV_ZERO_SCALE_SENTINEL
+                        });
+                    }
+                }
+                scales
+            }
+        }
+    }
+
+    #[test]
+    fn compute_v_scales_matches_reference_across_all_scopes() {
+        let (pages, toks, heads, dim) = (3, 5, 4, 8);
+        let tok_stride = heads * dim;
+        let page_stride = toks * tok_stride;
+        let mut v = vec![0.0f32; pages * page_stride];
+
+        for p in 0..pages {
+            for t in 0..toks {
+                for h in 0..heads {
+                    // Leave head 2 identically zero across all pages, and head 1 zero on page 1.
+                    if h == 2 || (p == 1 && h == 1) {
+                        continue;
+                    }
+                    let base = p * page_stride + t * tok_stride + h * dim;
+                    for d in 0..dim {
+                        let sign = if (p + t + h + d).is_multiple_of(2) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        v[base + d] =
+                            sign * ((p + 1) as f32 * 0.7 + (h + 1) as f32 * 1.3 + d as f32 * 0.15);
+                    }
+                }
+            }
+        }
+
+        for scope in [
+            KvScaleScope::PerTensor,
+            KvScaleScope::PerLayerHead,
+            KvScaleScope::PerPageHead,
+        ] {
+            let actual = AsymK16V8Codec::compute_v_scales(&v, pages, toks, heads, dim, scope);
+            let expected = reference_v_scales(&v, pages, toks, heads, dim, scope);
+            assert_eq!(actual, expected, "scale mismatch for {scope:?}");
+        }
+
+        // Verify all-zero head and page-head slots use KV_ZERO_SCALE_SENTINEL.
+        let layer_scales = AsymK16V8Codec::compute_v_scales(
+            &v,
+            pages,
+            toks,
+            heads,
+            dim,
+            KvScaleScope::PerLayerHead,
+        );
+        assert_eq!(layer_scales[2], KV_ZERO_SCALE_SENTINEL);
+
+        let page_scales = AsymK16V8Codec::compute_v_scales(
+            &v,
+            pages,
+            toks,
+            heads,
+            dim,
+            KvScaleScope::PerPageHead,
+        );
+        assert_eq!(page_scales[heads + 1], KV_ZERO_SCALE_SENTINEL);
+        for p in 0..pages {
+            assert_eq!(page_scales[p * heads + 2], KV_ZERO_SCALE_SENTINEL);
+        }
+    }
+
+    #[test]
+    fn asym_k16v8_encode_decode_multi_head_and_zero_heads() {
+        let (pages, toks, heads, dim) = (2, 4, 4, 16);
+        let tok_stride = heads * dim;
+        let page_stride = toks * tok_stride;
+        let total = pages * page_stride;
+        let k: Vec<f32> = (0..total).map(|i| ((i as f32) * 0.05).cos()).collect();
+        let mut v = vec![0.0f32; total];
+
+        // Distinct per-head dynamic ranges plus an all-zero head (head 3).
+        let head_amps = [0.25f32, 4.0, 32.0, 0.0];
+        for p in 0..pages {
+            for t in 0..toks {
+                for (h, &amp) in head_amps.iter().enumerate() {
+                    let base = p * page_stride + t * tok_stride + h * dim;
+                    for d in 0..dim {
+                        let angle = (p * toks * dim + t * dim + d) as f32 * 0.37;
+                        v[base + d] = angle.sin() * amp;
+                    }
+                }
+            }
+        }
+
+        for scope in [
+            KvScaleScope::PerTensor,
+            KvScaleScope::PerLayerHead,
+            KvScaleScope::PerPageHead,
+        ] {
+            let encoded = AsymK16V8Codec::encode(&k, &v, pages, toks, heads, dim, scope)
+                .expect("encode multi-head tensor");
+            let (_, v_dec) = AsymK16V8Codec::decode(&encoded).expect("decode multi-head tensor");
+
+            for p in 0..pages {
+                for t in 0..toks {
+                    for h in 0..heads {
+                        let scale = match scope {
+                            KvScaleScope::PerTensor => encoded.v_scales[0],
+                            KvScaleScope::PerLayerHead => encoded.v_scales[h],
+                            KvScaleScope::PerPageHead => encoded.v_scales[p * heads + h],
+                        };
+                        let base = p * page_stride + t * tok_stride + h * dim;
+                        for d in 0..dim {
+                            let orig = v[base + d];
+                            let dec = v_dec[base + d];
+                            assert!(dec.is_finite());
+                            if h == 3 {
+                                assert_eq!(dec, 0.0);
+                            } else {
+                                // INT8 quantization error is bounded by <= 0.5 * scale (+1 ULP).
+                                assert!(
+                                    (orig - dec).abs() <= scale * 0.51 + 1e-6,
+                                    "scope={scope:?} h={h} orig={orig} dec={dec} scale={scale}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn asym_k16v8_encode_handles_subnormal_scales_without_inf_or_nan() {
+        let (pages, toks, heads, dim) = (1, 2, 2, 4);
+        let total = pages * toks * heads * dim;
+        let k = vec![0.0f32; total];
+        let mut v = vec![0.0f32; total];
+
+        // Subnormal values whose scale (amax / 127.0) produces an infinite reciprocal 1.0 / scale.
+        let subnormal = 1.0e-40_f32;
+        assert!(!(1.0 / (subnormal / AsymK16V8Codec::QMAX)).is_finite());
+        // Head 0 mixes subnormal values and exact zeros; head 1 uses normal values.
+        v[0] = subnormal;
+        v[1] = -subnormal;
+        v[2] = 0.0;
+        v[3] = subnormal * 0.5;
+        v[4] = 1.0;
+        v[5] = -0.5;
+        v[8] = -subnormal * 0.25;
+        v[12] = 0.25;
+
+        for scope in [KvScaleScope::PerLayerHead, KvScaleScope::PerPageHead] {
+            let encoded = AsymK16V8Codec::encode(&k, &v, pages, toks, heads, dim, scope)
+                .expect("encode subnormal scales");
+            assert_eq!(encoded.v_int8_codes[0], 127);
+            assert_eq!(encoded.v_int8_codes[1], -127);
+            assert_eq!(encoded.v_int8_codes[2], 0);
+            assert_eq!(encoded.v_int8_codes[4], 127);
+
+            let (_, v_dec) = AsymK16V8Codec::decode(&encoded).expect("decode subnormal scales");
+            assert!(v_dec.iter().all(|x| x.is_finite()));
+            assert_eq!(v_dec[2], 0.0);
+            assert!((v_dec[0] - subnormal).abs() <= subnormal * 0.02);
+            assert!((v_dec[1] + subnormal).abs() <= subnormal * 0.02);
+        }
+    }
 
     #[test]
     fn indexed_lru_list_handles_head_tail_middle_and_sole_removals() {
