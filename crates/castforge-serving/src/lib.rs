@@ -18,8 +18,9 @@ pub use http_server::{
 pub use kv_codecs::*;
 pub use protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
-    InferenceResponse, KSERVE_DATATYPE_FP32, KServeDataType, LegacyHealthResponse,
-    ModelMetadataResponse, RequestInput, RequestOutput, ResponseOutput, ServerMetadataResponse,
-    TensorMetadata, validate_and_extract_f32_inputs, validate_and_extract_inputs,
+    InferenceResponse, KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KServeDataType,
+    LegacyHealthResponse, ModelMetadataResponse, RequestInput, RequestOutput, ResponseOutput,
+    ServerMetadataResponse, TensorMetadata, parse_bool_parameter, validate_and_extract_f32_inputs,
+    validate_and_extract_inputs,
 };
 pub use security::*;

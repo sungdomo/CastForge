@@ -238,6 +238,9 @@ fn finite_f32_to_json(v: f32) -> ServingResult<Value> {
 /// Platform identifier advertised in KServe v2 model metadata responses.
 pub const CASTFORGE_PLATFORM: &str = "castforge";
 
+/// KServe v2 protocol extension name for raw binary tensor payloads.
+pub const KSERVE_EXT_BINARY_DATA: &str = "binary_data";
+
 /// KServe v2 server metadata response (`GET /v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerMetadataResponse {
@@ -348,8 +351,10 @@ pub struct RequestInput {
     /// Optional KServe v2 per-input parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Map<String, Value>>,
-    /// Tensor elements encoded as a flat or nested JSON array.
-    pub data: Value,
+    /// Tensor elements encoded as a flat or nested JSON array (omitted when
+    /// `parameters.binary_data_size` is provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// Requested output tensor filter inside a KServe v2 [`InferenceRequest`].
@@ -390,8 +395,10 @@ pub struct ResponseOutput {
     /// Optional output-level KServe v2 parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Map<String, Value>>,
-    /// Flat row-major JSON output values matching `datatype`.
-    pub data: Vec<Value>,
+    /// Flat row-major JSON output values matching `datatype` (omitted when
+    /// `parameters.binary_data_size` is provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<Value>>,
 }
 
 /// KServe v2 inference response body (`POST /v2/models/<model_name>/infer`).
@@ -412,11 +419,56 @@ pub struct InferenceResponse {
     pub outputs: Vec<ResponseOutput>,
 }
 
+fn parse_binary_data_size(req_input: &RequestInput) -> ServingResult<Option<usize>> {
+    let Some(params) = &req_input.parameters else {
+        return Ok(None);
+    };
+    let Some(raw) = params.get("binary_data_size") else {
+        return Ok(None);
+    };
+    let Some(size_u64) = raw.as_u64() else {
+        return Err(ServingError::invalid_arg(format!(
+            "invalid `parameters.binary_data_size` for input `{}`: expected non-negative integer",
+            req_input.name
+        )));
+    };
+    let size = usize::try_from(size_u64).map_err(|_| {
+        ServingError::invalid_arg(format!(
+            "`parameters.binary_data_size` ({size_u64}) overflows usize for input `{}`",
+            req_input.name
+        ))
+    })?;
+    Ok(Some(size))
+}
+
+/// Parses an optional boolean parameter from a KServe v2 `parameters` map.
+pub fn parse_bool_parameter(
+    parameters: Option<&Map<String, Value>>,
+    key: &str,
+    context: &str,
+) -> ServingResult<Option<bool>> {
+    let Some(params) = parameters else {
+        return Ok(None);
+    };
+    let Some(raw) = params.get(key) else {
+        return Ok(None);
+    };
+    raw.as_bool().map(Some).ok_or_else(|| {
+        ServingError::invalid_arg(format!(
+            "invalid `parameters.{key}` for {context}: expected boolean"
+        ))
+    })
+}
+
 /// Validates a KServe v2 [`InferenceRequest`] against `metadata` and extracts ordered
 /// little-endian raw byte buffers matching `metadata.inputs`.
+///
+/// When `binary_payload` is `Some(bytes)`, inputs declaring `parameters.binary_data_size` slice
+/// contiguous little-endian bytes from `bytes` in the order inputs appear in `request.inputs`.
 pub fn validate_and_extract_inputs(
     request: &InferenceRequest,
     metadata: &ModelMetadataResponse,
+    binary_payload: Option<&[u8]>,
 ) -> ServingResult<Vec<Vec<u8>>> {
     if let Some(requested_outputs) = &request.outputs {
         for out in requested_outputs {
@@ -440,6 +492,7 @@ pub fn validate_and_extract_inputs(
 
     let mut ordered: Vec<Option<Vec<u8>>> = vec![None; expected_count];
     let mut seen_names = HashSet::with_capacity(expected_count);
+    let mut binary_offset = 0usize;
 
     for req_input in &request.inputs {
         if !seen_names.insert(req_input.name.as_str()) {
@@ -475,8 +528,76 @@ pub fn validate_and_extract_inputs(
         }
 
         let expected_elems = spec.num_elements()?;
-        let bytes = dtype.encode_json_data(&req_input.data, &req_input.name, expected_elems)?;
+        let binary_size = parse_binary_data_size(req_input)?;
+        let bytes = match (&req_input.data, binary_size) {
+            (Some(_), Some(_)) => {
+                return Err(ServingError::invalid_arg(format!(
+                    "input `{}` cannot specify both JSON `data` and `parameters.binary_data_size`",
+                    req_input.name
+                )));
+            }
+            (None, None) => {
+                return Err(ServingError::invalid_arg(format!(
+                    "input `{}` must provide either JSON `data` or `parameters.binary_data_size`",
+                    req_input.name
+                )));
+            }
+            (Some(json_data), None) => {
+                dtype.encode_json_data(json_data, &req_input.name, expected_elems)?
+            }
+            (None, Some(declared_size)) => {
+                let Some(payload) = binary_payload else {
+                    return Err(ServingError::invalid_arg(format!(
+                        "input `{}` sets `parameters.binary_data_size` without \
+                         `Inference-Header-Content-Length` header",
+                        req_input.name
+                    )));
+                };
+                let expected_bytes =
+                    expected_elems
+                        .checked_mul(dtype.byte_size())
+                        .ok_or_else(|| {
+                            ServingError::invalid_arg(format!(
+                                "input `{}` byte length overflow for {expected_elems} element(s)",
+                                req_input.name
+                            ))
+                        })?;
+                if declared_size != expected_bytes {
+                    return Err(ServingError::invalid_arg(format!(
+                        "binary_data_size mismatch for input `{}`: expected {expected_bytes} \
+                         byte(s), got {declared_size}",
+                        req_input.name
+                    )));
+                }
+                let end = binary_offset.checked_add(declared_size).ok_or_else(|| {
+                    ServingError::invalid_arg(format!(
+                        "binary payload offset overflow for input `{}`",
+                        req_input.name
+                    ))
+                })?;
+                if end > payload.len() {
+                    return Err(ServingError::invalid_arg(format!(
+                        "truncated binary payload for input `{}`: expected {declared_size} \
+                         byte(s), only {} remaining",
+                        req_input.name,
+                        payload.len().saturating_sub(binary_offset)
+                    )));
+                }
+                let slice = payload[binary_offset..end].to_vec();
+                binary_offset = end;
+                slice
+            }
+        };
         ordered[pos] = Some(bytes);
+    }
+
+    if let Some(payload) = binary_payload
+        && binary_offset != payload.len()
+    {
+        return Err(ServingError::invalid_arg(format!(
+            "trailing binary payload has {} unconsumed byte(s)",
+            payload.len() - binary_offset
+        )));
     }
 
     let mut result = Vec::with_capacity(expected_count);
@@ -556,8 +677,21 @@ pub fn validate_and_extract_f32_inputs(
         }
 
         let expected_elems = spec.num_elements()?;
+        if parse_binary_data_size(req_input)?.is_some() {
+            return Err(ServingError::invalid_arg(format!(
+                "input `{}` specifies `parameters.binary_data_size`, which is not supported by \
+                 JSON-only f32 extraction",
+                req_input.name
+            )));
+        }
+        let Some(data) = &req_input.data else {
+            return Err(ServingError::invalid_arg(format!(
+                "input `{}` is missing JSON `data`",
+                req_input.name
+            )));
+        };
         let mut flat = Vec::with_capacity(expected_elems);
-        flatten_f32_data(&req_input.data, &req_input.name, expected_elems, &mut flat)?;
+        flatten_f32_data(data, &req_input.name, expected_elems, &mut flat)?;
         if flat.len() != expected_elems {
             return Err(ServingError::invalid_arg(format!(
                 "element count mismatch for input `{}`: expected {expected_elems}, got {}",
@@ -1194,5 +1328,234 @@ mod tests {
                 .expect("decode bf16"),
             vec![json!(1.5), json!(-2.0)]
         );
+    }
+
+    #[test]
+    fn test_validate_and_extract_binary_and_mixed_inputs() {
+        let meta = sample_metadata();
+
+        // All-binary inputs supplied in reversed JSON order [b, a]:
+        // trailing bytes must be sliced in request input order (b then a) and reordered to [a, b].
+        let a_vals = [1.0f32, 2.0, 3.0, 4.0];
+        let b_vals = [10.0f32, 20.0, 30.0, 40.0];
+        let a_bytes: Vec<u8> = a_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let b_bytes: Vec<u8> = b_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&b_bytes);
+        payload.extend_from_slice(&a_bytes);
+
+        let all_bin_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {
+                    "name": "b",
+                    "shape": [2, 2],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                },
+                {
+                    "name": "a",
+                    "shape": [2, 2],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                }
+            ]
+        }))
+        .expect("parse all-binary request");
+        let extracted = validate_and_extract_inputs(&all_bin_req, &meta, Some(&payload))
+            .expect("extract all-binary inputs");
+        assert_eq!(extracted, vec![a_bytes.clone(), b_bytes.clone()]);
+
+        // Mixed JSON (a) + binary (b)
+        let mixed_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {
+                    "name": "a",
+                    "shape": [2, 2],
+                    "datatype": "FP32",
+                    "data": [1.0, 2.0, 3.0, 4.0]
+                },
+                {
+                    "name": "b",
+                    "shape": [2, 2],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                }
+            ]
+        }))
+        .expect("parse mixed request");
+        let extracted_mixed = validate_and_extract_inputs(&mixed_req, &meta, Some(&b_bytes))
+            .expect("extract mixed inputs");
+        assert_eq!(extracted_mixed, vec![a_bytes, b_bytes]);
+
+        // Zero-element binary tensor
+        let zero_meta = ModelMetadataResponse {
+            name: "empty_in".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: KSERVE_DATATYPE_FP32.to_string(),
+                shape: vec![0],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: KSERVE_DATATYPE_FP32.to_string(),
+                shape: vec![0],
+            }],
+        };
+        let zero_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [{
+                "name": "x",
+                "shape": [0],
+                "datatype": "FP32",
+                "parameters": {"binary_data_size": 0}
+            }]
+        }))
+        .expect("parse zero-size binary request");
+        let extracted_zero =
+            validate_and_extract_inputs(&zero_req, &zero_meta, Some(&[])).expect("zero binary");
+        assert_eq!(extracted_zero, vec![Vec::<u8>::new()]);
+
+        // ResponseOutput omits `data` when None and keeps `parameters.binary_data_size`
+        let mut params = Map::new();
+        params.insert("binary_data_size".to_string(), Value::from(16usize));
+        let bin_out = ResponseOutput {
+            name: "out".to_string(),
+            shape: vec![2, 2],
+            datatype: KSERVE_DATATYPE_FP32.to_string(),
+            parameters: Some(params),
+            data: None,
+        };
+        let encoded = serde_json::to_value(&bin_out).expect("serialize binary response output");
+        assert!(encoded.get("data").is_none());
+        assert_eq!(encoded["parameters"]["binary_data_size"], 16);
+    }
+
+    #[test]
+    fn test_validate_binary_inputs_rejects_framing_and_size_errors() {
+        let meta = sample_metadata();
+        let zeros16 = vec![0u8; 16];
+        let zeros32 = vec![0u8; 32];
+
+        // Ambiguous: both `data` and `parameters.binary_data_size`
+        let both_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {
+                    "name": "a",
+                    "shape": [2, 2],
+                    "datatype": "FP32",
+                    "data": [1.0, 2.0, 3.0, 4.0],
+                    "parameters": {"binary_data_size": 16}
+                },
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+            ]
+        }))
+        .expect("parse");
+        let err = validate_and_extract_inputs(&both_req, &meta, Some(&zeros16))
+            .expect_err("both data and binary_data_size");
+        assert!(err.to_string().contains("cannot specify both"));
+
+        // Neither `data` nor `parameters.binary_data_size`
+        let neither_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {"name": "a", "shape": [2, 2], "datatype": "FP32"},
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+            ]
+        }))
+        .expect("parse");
+        let err = validate_and_extract_inputs(&neither_req, &meta, None)
+            .expect_err("neither data nor binary_data_size");
+        assert!(err.to_string().contains("must provide either"));
+
+        // `binary_data_size` without `Inference-Header-Content-Length` (`binary_payload: None`)
+        let no_hdr_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {
+                    "name": "a",
+                    "shape": [2, 2],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                },
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+            ]
+        }))
+        .expect("parse");
+        let err = validate_and_extract_inputs(&no_hdr_req, &meta, None)
+            .expect_err("missing Inference-Header-Content-Length");
+        assert!(
+            err.to_string()
+                .contains("without `Inference-Header-Content-Length`")
+        );
+
+        // Trailing binary bytes with no binary inputs declared
+        let json_only_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {"name": "a", "shape": [2, 2], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+            ]
+        }))
+        .expect("parse");
+        let err = validate_and_extract_inputs(&json_only_req, &meta, Some(&[1, 2, 3, 4]))
+            .expect_err("unexpected trailing bytes");
+        assert!(err.to_string().contains("unconsumed"));
+
+        // Leftover bytes after binary inputs
+        let err = validate_and_extract_inputs(&no_hdr_req, &meta, Some(&zeros32))
+            .expect_err("leftover binary bytes");
+        assert!(err.to_string().contains("unconsumed"));
+
+        // Truncated binary payload
+        let err = validate_and_extract_inputs(&no_hdr_req, &meta, Some(&[0u8; 12]))
+            .expect_err("truncated binary bytes");
+        assert!(err.to_string().contains("truncated binary payload"));
+
+        // Wrong binary_data_size vs shape * dtype byte width
+        let wrong_size_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {
+                    "name": "a",
+                    "shape": [2, 2],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 8}
+                },
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+            ]
+        }))
+        .expect("parse");
+        let err = validate_and_extract_inputs(&wrong_size_req, &meta, Some(&[0u8; 8]))
+            .expect_err("binary_data_size mismatch");
+        assert!(err.to_string().contains("binary_data_size mismatch"));
+
+        // Malformed binary_data_size type (negative or string)
+        for bad_val in [json!(-4), json!("16"), json!(true)] {
+            let bad_param_req: InferenceRequest = serde_json::from_value(json!({
+                "inputs": [
+                    {
+                        "name": "a",
+                        "shape": [2, 2],
+                        "datatype": "FP32",
+                        "parameters": {"binary_data_size": bad_val}
+                    },
+                    {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+                ]
+            }))
+            .expect("parse");
+            let err = validate_and_extract_inputs(&bad_param_req, &meta, Some(&zeros16))
+                .expect_err("malformed binary_data_size");
+            assert!(
+                err.to_string()
+                    .contains("invalid `parameters.binary_data_size`")
+            );
+        }
+
+        // Bool parameter helper
+        let mut params = Map::new();
+        params.insert("binary_data_output".to_string(), Value::Bool(true));
+        assert_eq!(
+            parse_bool_parameter(Some(&params), "binary_data_output", "req").expect("bool"),
+            Some(true)
+        );
+        params.insert("binary_data_output".to_string(), json!("yes"));
+        assert!(parse_bool_parameter(Some(&params), "binary_data_output", "req").is_err());
     }
 }

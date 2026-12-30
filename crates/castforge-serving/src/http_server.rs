@@ -3,11 +3,13 @@
 
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
-    InferenceResponse, KSERVE_DATATYPE_FP32, KServeDataType, LegacyHealthResponse,
-    ModelMetadataResponse, ResponseOutput, ServerMetadataResponse, validate_and_extract_inputs,
+    InferenceResponse, KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KServeDataType,
+    LegacyHealthResponse, ModelMetadataResponse, ResponseOutput, ServerMetadataResponse,
+    parse_bool_parameter, validate_and_extract_inputs,
 };
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -312,12 +314,15 @@ struct ParsedRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    inference_header_content_length: Option<usize>,
 }
 
 struct HttpResponse {
     status: u16,
     reason: &'static str,
+    content_type: &'static str,
     allow: Option<&'static str>,
+    inference_header_content_length: Option<usize>,
     body: Vec<u8>,
 }
 
@@ -328,7 +333,34 @@ impl HttpResponse {
         Self {
             status,
             reason,
+            content_type: "application/json",
             allow: None,
+            inference_header_content_length: None,
+            body,
+        }
+    }
+
+    fn binary_inference<T: Serialize>(
+        status: u16,
+        reason: &'static str,
+        payload: &T,
+        binary_body: &[u8],
+    ) -> Self {
+        let Ok(mut body) = serde_json::to_vec(payload) else {
+            return Self::error(
+                500,
+                "Internal Server Error",
+                "failed to serialize JSON response header",
+            );
+        };
+        let header_len = body.len();
+        body.extend_from_slice(binary_body);
+        Self {
+            status,
+            reason,
+            content_type: "application/octet-stream",
+            allow: None,
+            inference_header_content_length: Some(header_len),
             body,
         }
     }
@@ -508,7 +540,7 @@ fn dispatch_request(
             &ServerMetadataResponse {
                 name: CASTFORGE_PLATFORM.to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                extensions: Vec::new(),
+                extensions: vec![KSERVE_EXT_BINARY_DATA.to_string()],
             },
         );
     }
@@ -550,7 +582,12 @@ fn dispatch_request(
                 if let Err(resp) = validate_model_and_version(metadata, model, version) {
                     return resp;
                 }
-                handle_infer(&req.body, backend, version)
+                handle_infer(
+                    &req.body,
+                    req.inference_header_content_length,
+                    backend,
+                    version,
+                )
             }
             ModelRoute::Ready { model, version } => {
                 if method != "GET" {
@@ -592,10 +629,29 @@ fn dispatch_request(
 
 fn handle_infer(
     body: &[u8],
+    inference_header_content_length: Option<usize>,
     backend: &dyn InferenceBackend,
     requested_version: Option<&str>,
 ) -> HttpResponse {
-    let request: InferenceRequest = match serde_json::from_slice(body) {
+    let (json_body, binary_payload) = match inference_header_content_length {
+        Some(header_len) => {
+            if header_len > body.len() {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    format!(
+                        "Inference-Header-Content-Length ({header_len}) exceeds request body \
+                         length ({})",
+                        body.len()
+                    ),
+                );
+            }
+            (&body[..header_len], Some(&body[header_len..]))
+        }
+        None => (body, None),
+    };
+
+    let request: InferenceRequest = match serde_json::from_slice(json_body) {
         Ok(req) => req,
         Err(e) => {
             return HttpResponse::error(400, "Bad Request", format!("invalid JSON payload: {e}"));
@@ -603,11 +659,65 @@ fn handle_infer(
     };
 
     let metadata = backend.metadata();
-    let ordered_inputs = match validate_and_extract_inputs(&request, metadata) {
+    let ordered_inputs = match validate_and_extract_inputs(&request, metadata, binary_payload) {
         Ok(inputs) => inputs,
         Err(e) => {
             return HttpResponse::error(400, "Bad Request", e.message());
         }
+    };
+
+    let default_binary_output = match parse_bool_parameter(
+        request.parameters.as_ref(),
+        "binary_data_output",
+        "inference request",
+    ) {
+        Ok(flag) => flag.unwrap_or(false),
+        Err(e) => return HttpResponse::error(400, "Bad Request", e.message()),
+    };
+
+    let selected_specs: Vec<(usize, bool)> = if let Some(requested) = &request.outputs {
+        let mut seen_outputs = HashSet::with_capacity(requested.len());
+        let mut selected = Vec::with_capacity(requested.len());
+        for req_out in requested {
+            if !seen_outputs.insert(req_out.name.as_str()) {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    format!(
+                        "duplicate output tensor `{}` in inference request",
+                        req_out.name
+                    ),
+                );
+            }
+            let Some(pos) = metadata
+                .outputs
+                .iter()
+                .position(|spec| spec.name == req_out.name)
+            else {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    format!(
+                        "requested output `{}` not found on model `{}`",
+                        req_out.name, metadata.name
+                    ),
+                );
+            };
+            let per_out_binary = match parse_bool_parameter(
+                req_out.parameters.as_ref(),
+                "binary_data",
+                &format!("output `{}`", req_out.name),
+            ) {
+                Ok(flag) => flag.unwrap_or(default_binary_output),
+                Err(e) => return HttpResponse::error(400, "Bad Request", e.message()),
+            };
+            selected.push((pos, per_out_binary));
+        }
+        selected
+    } else {
+        (0..metadata.outputs.len())
+            .map(|idx| (idx, default_binary_output))
+            .collect()
     };
 
     if metadata.outputs.is_empty() {
@@ -641,8 +751,13 @@ fn handle_infer(
         );
     }
 
-    let mut all_outputs = Vec::with_capacity(metadata.outputs.len());
-    for (raw_bytes, out_spec) in raw_outputs.iter().zip(metadata.outputs.iter()) {
+    let mut outputs = Vec::with_capacity(selected_specs.len());
+    let mut response_binary = Vec::new();
+    let mut has_binary_output = false;
+
+    for (out_idx, want_binary) in selected_specs {
+        let out_spec = &metadata.outputs[out_idx];
+        let raw_bytes = &raw_outputs[out_idx];
         let dtype = match KServeDataType::parse(&out_spec.datatype) {
             Ok(d) => d,
             Err(e) => {
@@ -655,51 +770,56 @@ fn handle_infer(
                 return HttpResponse::error(500, "Internal Server Error", e.message());
             }
         };
-        let data = match dtype.decode_bytes_to_json(raw_bytes, &out_spec.name, expected_elems) {
-            Ok(vals) => vals,
-            Err(e) => {
-                return HttpResponse::error(500, "Internal Server Error", e.message());
-            }
-        };
-        all_outputs.push(ResponseOutput {
-            name: out_spec.name.clone(),
-            shape: out_spec.shape.clone(),
-            datatype: out_spec.datatype.clone(),
-            parameters: None,
-            data,
-        });
-    }
-
-    let outputs = if let Some(requested) = &request.outputs {
-        let mut seen_outputs = HashSet::with_capacity(requested.len());
-        let mut selected = Vec::with_capacity(requested.len());
-        for req_out in requested {
-            if !seen_outputs.insert(req_out.name.as_str()) {
+        if want_binary {
+            let Some(expected_bytes) = expected_elems.checked_mul(dtype.byte_size()) else {
                 return HttpResponse::error(
-                    400,
-                    "Bad Request",
+                    500,
+                    "Internal Server Error",
                     format!(
-                        "duplicate output tensor `{}` in inference request",
-                        req_out.name
-                    ),
-                );
-            }
-            let Some(matched) = all_outputs.iter().find(|o| o.name == req_out.name) else {
-                return HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    format!(
-                        "requested output `{}` not found on model `{}`",
-                        req_out.name, metadata.name
+                        "output `{}` byte length overflow for {expected_elems} element(s)",
+                        out_spec.name
                     ),
                 );
             };
-            selected.push(matched.clone());
+            if raw_bytes.len() != expected_bytes {
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!(
+                        "output `{}` byte length mismatch: expected {expected_bytes} byte(s), \
+                         got {}",
+                        out_spec.name,
+                        raw_bytes.len()
+                    ),
+                );
+            }
+            let mut params = Map::new();
+            params.insert("binary_data_size".to_string(), Value::from(raw_bytes.len()));
+            outputs.push(ResponseOutput {
+                name: out_spec.name.clone(),
+                shape: out_spec.shape.clone(),
+                datatype: out_spec.datatype.clone(),
+                parameters: Some(params),
+                data: None,
+            });
+            response_binary.extend_from_slice(raw_bytes);
+            has_binary_output = true;
+        } else {
+            let data = match dtype.decode_bytes_to_json(raw_bytes, &out_spec.name, expected_elems) {
+                Ok(vals) => vals,
+                Err(e) => {
+                    return HttpResponse::error(500, "Internal Server Error", e.message());
+                }
+            };
+            outputs.push(ResponseOutput {
+                name: out_spec.name.clone(),
+                shape: out_spec.shape.clone(),
+                datatype: out_spec.datatype.clone(),
+                parameters: None,
+                data: Some(data),
+            });
         }
-        selected
-    } else {
-        all_outputs
-    };
+    }
 
     let response = InferenceResponse {
         model_name: metadata.name.clone(),
@@ -710,7 +830,11 @@ fn handle_infer(
         parameters: None,
         outputs,
     };
-    HttpResponse::json(200, "OK", &response)
+    if has_binary_output {
+        HttpResponse::binary_inference(200, "OK", &response, &response_binary)
+    } else {
+        HttpResponse::json(200, "OK", &response)
+    }
 }
 
 fn read_http_request(
@@ -804,6 +928,7 @@ fn read_http_request(
     let path = target.split('?').next().unwrap_or(target).to_string();
 
     let mut content_length: Option<usize> = None;
+    let mut inference_header_content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut expect_continue = false;
 
@@ -834,6 +959,25 @@ fn read_http_request(
                 ));
             }
             content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("inference-header-content-length") {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadRequestError::BadRequest(format!(
+                    "invalid Inference-Header-Content-Length header `{val}`"
+                )));
+            }
+            let parsed: usize = val.parse().map_err(|_| {
+                ReadRequestError::BadRequest(format!(
+                    "invalid Inference-Header-Content-Length header `{val}`"
+                ))
+            })?;
+            if let Some(prev) = inference_header_content_length
+                && prev != parsed
+            {
+                return Err(ReadRequestError::BadRequest(
+                    "conflicting Inference-Header-Content-Length headers".to_string(),
+                ));
+            }
+            inference_header_content_length = Some(parsed);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             if val.eq_ignore_ascii_case("chunked") {
                 is_chunked = true;
@@ -861,6 +1005,23 @@ fn read_http_request(
         )));
     }
 
+    if let Some(hdr_len) = inference_header_content_length
+        && hdr_len > max_body_bytes
+    {
+        return Err(ReadRequestError::PayloadTooLarge(format!(
+            "Inference-Header-Content-Length ({hdr_len}) exceeds limit of {max_body_bytes} bytes"
+        )));
+    }
+
+    if let Some(hdr_len) = inference_header_content_length
+        && let Some(len) = content_length
+        && hdr_len > len
+    {
+        return Err(ReadRequestError::BadRequest(format!(
+            "Inference-Header-Content-Length ({hdr_len}) exceeds Content-Length ({len})"
+        )));
+    }
+
     if method == "POST" && !is_chunked && content_length.is_none() {
         return Err(ReadRequestError::LengthRequired(
             "POST requests require a Content-Length or Transfer-Encoding header".to_string(),
@@ -881,7 +1042,21 @@ fn read_http_request(
         Vec::new()
     };
 
-    Ok(ParsedRequest { method, path, body })
+    if let Some(hdr_len) = inference_header_content_length
+        && hdr_len > body.len()
+    {
+        return Err(ReadRequestError::BadRequest(format!(
+            "Inference-Header-Content-Length ({hdr_len}) exceeds request body length ({})",
+            body.len()
+        )));
+    }
+
+    Ok(ParsedRequest {
+        method,
+        path,
+        body,
+        inference_header_content_length,
+    })
 }
 
 fn read_fixed_body(
@@ -1064,11 +1239,16 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
         .allow
         .map(|methods| format!("Allow: {methods}\r\n"))
         .unwrap_or_default();
+    let infer_header = resp
+        .inference_header_content_length
+        .map(|len| format!("Inference-Header-Content-Length: {len}\r\n"))
+        .unwrap_or_default();
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{infer_header}Content-Length: {}\r\n\
          {allow_header}Connection: close\r\n\r\n",
         resp.status,
         resp.reason,
+        resp.content_type,
         resp.body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -1080,7 +1260,7 @@ fn write_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Resul
 mod tests {
     use super::*;
     use crate::protocol::TensorMetadata;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     struct AddBackend {
         metadata: ModelMetadataResponse,
@@ -1129,7 +1309,7 @@ mod tests {
         }
     }
 
-    fn send_raw_http_with_headers(addr: SocketAddr, raw: &[u8]) -> (u16, String, Value) {
+    fn send_raw_http_bytes(addr: SocketAddr, raw: &[u8]) -> (u16, String, Vec<u8>) {
         let mut stream = TcpStream::connect(addr).expect("connect to test server");
         stream.write_all(raw).expect("write request");
         stream.flush().expect("flush request");
@@ -1146,8 +1326,13 @@ mod tests {
             .expect("status code")
             .parse()
             .expect("numeric status");
-        let body: Value = serde_json::from_slice(&resp[pos + 4..]).expect("json response body");
-        (status, head.to_string(), body)
+        (status, head.to_string(), resp[pos + 4..].to_vec())
+    }
+
+    fn send_raw_http_with_headers(addr: SocketAddr, raw: &[u8]) -> (u16, String, Value) {
+        let (status, head, raw_body) = send_raw_http_bytes(addr, raw);
+        let body: Value = serde_json::from_slice(&raw_body).expect("json response body");
+        (status, head, body)
     }
 
     fn send_raw_http(addr: SocketAddr, raw: &[u8]) -> (u16, Value) {
@@ -1405,7 +1590,7 @@ mod tests {
             json!({
                 "name": "castforge",
                 "version": env!("CARGO_PKG_VERSION"),
-                "extensions": []
+                "extensions": ["binary_data"]
             })
         );
 
@@ -1730,6 +1915,368 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| s.contains("non-finite"))
         );
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join server thread")
+            .expect("clean server exit");
+    }
+
+    #[test]
+    fn test_http_server_binary_data_all_binary_mixed_chunked_and_limits() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_body_bytes: 512,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let a_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = [5.0f32, 6.0, 7.0, 8.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        // 1. All-binary FP32 request + binary_data_output: true
+        let json_hdr = serde_json::to_vec(&json!({
+            "id": "bin-1",
+            "parameters": {"binary_data_output": true},
+            "inputs": [
+                {
+                    "name": "a",
+                    "shape": [4],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                },
+                {
+                    "name": "b",
+                    "shape": [4],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                }
+            ]
+        }))
+        .expect("serialize header");
+        let total_len = json_hdr.len() + a_bytes.len() + b_bytes.len();
+        let mut raw_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Inference-Header-Content-Length: {}\r\n\
+             Content-Length: {total_len}\r\n\r\n",
+            json_hdr.len()
+        )
+        .into_bytes();
+        raw_req.extend_from_slice(&json_hdr);
+        raw_req.extend_from_slice(&a_bytes);
+        raw_req.extend_from_slice(&b_bytes);
+
+        let (st, head, raw_body) = send_raw_http_bytes(addr, &raw_req);
+        assert_eq!(st, 200);
+        assert_eq!(
+            header_value(&head, "Content-Type"),
+            Some("application/octet-stream")
+        );
+        let resp_hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
+            .expect("response Inference-Header-Content-Length")
+            .parse()
+            .expect("numeric header len");
+        let resp_content_len: usize = header_value(&head, "Content-Length")
+            .expect("response Content-Length")
+            .parse()
+            .expect("numeric content len");
+        assert_eq!(resp_content_len, raw_body.len());
+        assert_eq!(raw_body.len(), resp_hdr_len + 16);
+
+        let resp_meta: Value =
+            serde_json::from_slice(&raw_body[..resp_hdr_len]).expect("parse response json header");
+        assert_eq!(resp_meta["id"], "bin-1");
+        assert!(resp_meta["outputs"][0].get("data").is_none());
+        assert_eq!(
+            resp_meta["outputs"][0]["parameters"]["binary_data_size"],
+            16
+        );
+        let out_f32: Vec<f32> = raw_body[resp_hdr_len..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(out_f32, vec![6.0, 8.0, 10.0, 12.0]);
+
+        // 2. Mixed JSON + binary inputs with case-insensitive & identical duplicate header,
+        //    returning JSON output (no Inference-Header-Content-Length on response).
+        let mixed_hdr = serde_json::to_vec(&json!({
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {
+                    "name": "b",
+                    "shape": [4],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                }
+            ]
+        }))
+        .expect("serialize mixed header");
+        let mut mixed_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             inference-header-content-length: {}\r\n\
+             Inference-Header-Content-Length: {}\r\n\
+             Content-Length: {}\r\n\r\n",
+            mixed_hdr.len(),
+            mixed_hdr.len(),
+            mixed_hdr.len() + b_bytes.len()
+        )
+        .into_bytes();
+        mixed_req.extend_from_slice(&mixed_hdr);
+        mixed_req.extend_from_slice(&b_bytes);
+        let (st, head, body) = send_raw_http_with_headers(addr, &mixed_req);
+        assert_eq!(st, 200);
+        assert_eq!(
+            header_value(&head, "Content-Type"),
+            Some("application/json")
+        );
+        assert!(header_value(&head, "Inference-Header-Content-Length").is_none());
+        assert_eq!(body["outputs"][0]["data"], json!([6.0, 8.0, 10.0, 12.0]));
+
+        // 3. Chunked binary request (JSON header in chunk 1, binary inputs in chunks 2 & 3)
+        let mut chunked_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Inference-Header-Content-Length: {}\r\n\r\n",
+            json_hdr.len()
+        )
+        .into_bytes();
+        for part in [&json_hdr[..], &a_bytes[..], &b_bytes[..]] {
+            chunked_req.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            chunked_req.extend_from_slice(part);
+            chunked_req.extend_from_slice(b"\r\n");
+        }
+        chunked_req.extend_from_slice(b"0\r\n\r\n");
+        let (st, head, raw_body) = send_raw_http_bytes(addr, &chunked_req);
+        assert_eq!(st, 200);
+        let resp_hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
+            .expect("chunked binary response header len")
+            .parse()
+            .expect("parse");
+        let out_f32: Vec<f32> = raw_body[resp_hdr_len..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(out_f32, vec![6.0, 8.0, 10.0, 12.0]);
+
+        // 4. Combined JSON header + binary payload exceeding max_body_bytes (512) -> 413
+        let oversized_fixed = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Inference-Header-Content-Length: {}\r\n\
+             Content-Length: 600\r\n\r\n",
+            json_hdr.len()
+        );
+        let (st, _) = send_raw_http(addr, oversized_fixed.as_bytes());
+        assert_eq!(st, 413);
+
+        let big_pad = vec![0u8; 400];
+        let mut oversized_chunked = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Inference-Header-Content-Length: {}\r\n\r\n",
+            json_hdr.len()
+        )
+        .into_bytes();
+        oversized_chunked.extend_from_slice(format!("{:x}\r\n", json_hdr.len()).as_bytes());
+        oversized_chunked.extend_from_slice(&json_hdr);
+        oversized_chunked.extend_from_slice(b"\r\n");
+        oversized_chunked.extend_from_slice(format!("{:x}\r\n", big_pad.len()).as_bytes());
+        oversized_chunked.extend_from_slice(&big_pad);
+        oversized_chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let (st, _) = send_raw_http(addr, &oversized_chunked);
+        assert_eq!(st, 413);
+
+        // Chunked request with Inference-Header-Content-Length > max_body_bytes and
+        // Expect: 100-continue must return 413 immediately without sending 100 Continue.
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        s.write_all(
+            b"POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Transfer-Encoding: chunked\r\n\
+              Expect: 100-continue\r\n\
+              Inference-Header-Content-Length: 9999\r\n\r\n",
+        )
+        .expect("write");
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).expect("read");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            !resp_str.contains("100 Continue"),
+            "must not send 100 Continue when Inference-Header-Content-Length exceeds limit"
+        );
+        assert!(resp_str.starts_with("HTTP/1.1 413 "), "got: {resp_str}");
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join server thread")
+            .expect("clean server exit");
+    }
+
+    #[test]
+    fn test_http_server_binary_data_per_output_flags_and_invalid_framing() {
+        let backend = Arc::new(MultiTypedBackend::new());
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, backend).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Per-output `binary_data: true` on `scaled` only -> mixed JSON + binary outputs
+        let mixed_out_req = serde_json::to_string(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [3, -4]}],
+            "outputs": [
+                {"name": "doubled"},
+                {"name": "scaled", "parameters": {"binary_data": true}}
+            ]
+        }))
+        .expect("serialize");
+        let raw_req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{mixed_out_req}",
+            mixed_out_req.len()
+        );
+        let (st, head, raw_body) = send_raw_http_bytes(addr, raw_req.as_bytes());
+        assert_eq!(st, 200);
+        let hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
+            .expect("header len")
+            .parse()
+            .expect("parse");
+        let meta: Value = serde_json::from_slice(&raw_body[..hdr_len]).expect("json header");
+        assert_eq!(meta["outputs"][0]["name"], "doubled");
+        assert_eq!(meta["outputs"][0]["data"], json!([6, -8]));
+        assert!(meta["outputs"][0].get("parameters").is_none());
+        assert_eq!(meta["outputs"][1]["name"], "scaled");
+        assert!(meta["outputs"][1].get("data").is_none());
+        assert_eq!(meta["outputs"][1]["parameters"]["binary_data_size"], 16);
+        let scaled_vals: Vec<f64> = raw_body[hdr_len..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
+            .collect();
+        assert_eq!(scaled_vals, vec![1.5, -2.0]);
+
+        // 2. Request-level `binary_data_output: true` overridden by per-output `binary_data: false`
+        let override_req = serde_json::to_string(&json!({
+            "parameters": {"binary_data_output": true},
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [5, 6]}],
+            "outputs": [
+                {"name": "doubled", "parameters": {"binary_data": false}},
+                {"name": "scaled"}
+            ]
+        }))
+        .expect("serialize");
+        let raw_req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{override_req}",
+            override_req.len()
+        );
+        let (st, head, raw_body) = send_raw_http_bytes(addr, raw_req.as_bytes());
+        assert_eq!(st, 200);
+        let hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
+            .expect("header len")
+            .parse()
+            .expect("parse");
+        let meta: Value = serde_json::from_slice(&raw_body[..hdr_len]).expect("json header");
+        assert_eq!(meta["outputs"][0]["data"], json!([10, 12]));
+        assert!(meta["outputs"][1].get("data").is_none());
+        assert_eq!(raw_body.len() - hdr_len, 16);
+
+        // 3. Invalid framing edge cases -> 400 Bad Request
+        let bad_requests: &[&[u8]] = &[
+            // Malformed Inference-Header-Content-Length values
+            b"POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Inference-Header-Content-Length: -1\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Inference-Header-Content-Length: +2\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Inference-Header-Content-Length: abc\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Inference-Header-Content-Length: \r\nContent-Length: 2\r\n\r\n{}",
+            // Conflicting duplicate Inference-Header-Content-Length headers
+            b"POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Inference-Header-Content-Length: 2\r\n\
+              Inference-Header-Content-Length: 4\r\nContent-Length: 4\r\n\r\n{}xx",
+            // Out-of-bounds Inference-Header-Content-Length > Content-Length
+            b"POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Inference-Header-Content-Length: 10\r\nContent-Length: 2\r\n\r\n{}",
+            // Out-of-bounds Inference-Header-Content-Length > chunked body length
+            b"POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Transfer-Encoding: chunked\r\n\
+              Inference-Header-Content-Length: 10\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        ];
+        for raw in bad_requests {
+            let (st, body) = send_raw_http(addr, raw);
+            assert_eq!(st, 400, "expected 400 for malformed framing, got {body}");
+            assert!(body["error"].as_str().is_some());
+        }
+
+        // Non-boolean binary_data_output -> 400
+        let bad_flag = serde_json::to_string(&json!({
+            "parameters": {"binary_data_output": "true"},
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [1, 2]}]
+        }))
+        .expect("serialize");
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{bad_flag}",
+            bad_flag.len()
+        );
+        let (st, _) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 400);
+
+        // Non-boolean per-output binary_data -> 400
+        let bad_out_flag = serde_json::to_string(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [1, 2]}],
+            "outputs": [{"name": "scaled", "parameters": {"binary_data": 1}}]
+        }))
+        .expect("serialize");
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{bad_out_flag}",
+            bad_out_flag.len()
+        );
+        let (st, _) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 400);
+
+        // Inference-Header-Content-Length < body length with no binary inputs -> 400
+        let json_body = serde_json::to_string(&json!({
+            "inputs": [{"name": "x", "shape": [2], "datatype": "INT32", "data": [1, 2]}]
+        }))
+        .expect("serialize");
+        let req = format!(
+            "POST /v2/models/i32_and_f64/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Inference-Header-Content-Length: {}\r\n\
+             Content-Length: {}\r\n\r\n{json_body}XXXX",
+            json_body.len(),
+            json_body.len() + 4
+        );
+        let (st, _) = send_raw_http(addr, req.as_bytes());
+        assert_eq!(st, 400);
 
         shutdown.store(true, Ordering::Release);
         handle
