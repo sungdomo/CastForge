@@ -44,15 +44,15 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
-    GgmlType, GgufExportOptions, GgufExportPreset, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION,
-    Module, OmittedResourceReason, OnnxExportOptions, OpId, Payload, PrintOptions,
-    ResourceEmitPolicy, ResourcePrintReport, TensorType, collect_module_tensors,
-    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_options,
-    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
-    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
-    is_mlir_bytecode, load_npy_f32_file, load_safetensors_f32_file, parse_mlir_bytecode,
-    parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
-    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
+    GgmlType, GgufExportOptions, GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition,
+    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
+    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, TensorType,
+    collect_module_tensors, detect_export_format, detect_import_format, export_gguf_file,
+    export_gguf_file_with_report, export_onnx_binary_file_with_options, export_onnx_file,
+    format_shape_verify_errors, import_gguf_file, import_hf_model_dir_with_options,
+    import_onnx_file, import_safetensors_file, is_mlir_bytecode, load_npy_f32_file,
+    load_safetensors_f32_file, parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir,
+    print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -1996,6 +1996,27 @@ fn run_cli(cli: Cli) -> Result<()> {
                      (resolved format: `{normalized_fmt}`)"
                 );
             }
+            let gguf_opts = if normalized_fmt == "gguf" && has_gguf_opts {
+                let parsed_preset = gguf_type
+                    .as_deref()
+                    .map(GgufExportPreset::parse)
+                    .transpose()?;
+                let parsed_output_ty = gguf_output_tensor_type
+                    .as_deref()
+                    .map(GgmlType::parse_export_target)
+                    .transpose()?;
+                let opts = GgufExportOptions {
+                    target_type: None,
+                    preset: parsed_preset,
+                    pure: gguf_pure,
+                    leave_output_tensor: gguf_leave_output_tensor,
+                    output_tensor_type: parsed_output_ty,
+                };
+                opts.validate()?;
+                Some(opts)
+            } else {
+                None
+            };
             let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
@@ -2032,23 +2053,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                     atomic_write_bytes(&output, &bytes)?;
                 }
                 "gguf" => {
-                    if has_gguf_opts {
-                        let parsed_preset = gguf_type
-                            .as_deref()
-                            .map(GgufExportPreset::parse)
-                            .transpose()?;
-                        let parsed_output_ty = gguf_output_tensor_type
-                            .as_deref()
-                            .map(GgmlType::parse_export_target)
-                            .transpose()?;
-                        let opts = GgufExportOptions {
-                            target_type: None,
-                            preset: parsed_preset,
-                            pure: gguf_pure,
-                            leave_output_tensor: gguf_leave_output_tensor,
-                            output_tensor_type: parsed_output_ty,
-                        };
-                        export_gguf_file_with_options(&module, &output, &opts)?;
+                    if let Some(opts) = gguf_opts {
+                        let report = export_gguf_file_with_report(&module, &output, &opts)?;
+                        warn_gguf_export_fallbacks(&report);
                     } else {
                         export_gguf_file(&module, &output)?;
                     }
@@ -5482,6 +5489,64 @@ fn warn_omitted_resources(
     }
 }
 
+const MAX_REPORTED_GGUF_FALLBACKS: usize = 10;
+
+fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
+    if !report.has_fallbacks_or_skipped() {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    if !report.fallbacks.is_empty() {
+        let count = report.fallbacks.len();
+        let preview: Vec<String> = report
+            .fallbacks
+            .iter()
+            .take(MAX_REPORTED_GGUF_FALLBACKS)
+            .map(|fb| format!("{} -> {:?} ({})", fb.name, fb.actual_type, fb.reason))
+            .collect();
+        let suffix = if count > MAX_REPORTED_GGUF_FALLBACKS {
+            format!(", +{} more", count - MAX_REPORTED_GGUF_FALLBACKS)
+        } else {
+            String::new()
+        };
+        sections.push(format!(
+            "{count} fell back: [{}{suffix}]",
+            preview.join(", ")
+        ));
+    }
+
+    let left_unquantized: Vec<String> = report
+        .output_tensors
+        .iter()
+        .filter_map(|entry| match entry {
+            GgufOutputTensorDisposition::LeftUnquantized { name, actual_type } => {
+                Some(format!("{name} ({actual_type:?})"))
+            }
+            _ => None,
+        })
+        .collect();
+    if !left_unquantized.is_empty() {
+        sections.push(format!(
+            "left unquantized: [{}]",
+            left_unquantized.join(", ")
+        ));
+    }
+
+    Some(format!(
+        "[castforge:export] note: quantized {}/{} GGUF tensor(s); {}",
+        report.quantized_tensors,
+        report.total_tensors,
+        sections.join("; ")
+    ))
+}
+
+fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
+    if let Some(msg) = format_gguf_export_summary(report) {
+        eprintln!("{msg}");
+    }
+}
+
 struct RunExecConfig<'a> {
     passes: Option<&'a str>,
     weights: Option<&'a PathBuf>,
@@ -6747,5 +6812,67 @@ mod tests {
             }
             _ => panic!("expected Commands::Cache"),
         }
+    }
+
+    #[test]
+    fn format_gguf_export_summary_reports_fallbacks_output_and_caps_names() {
+        use super::format_gguf_export_summary;
+        use crate::ir::{
+            GgmlType, GgufExportReport, GgufFallbackReason, GgufFallbackTensor,
+            GgufOutputTensorDisposition,
+        };
+
+        let clean = GgufExportReport {
+            total_tensors: 4,
+            quantized_tensors: 4,
+            fallbacks: Vec::new(),
+            output_tensors: vec![GgufOutputTensorDisposition::PresetOrTarget {
+                name: "output.weight".to_string(),
+                actual_type: GgmlType::Q6_K,
+            }],
+        };
+        assert_eq!(format_gguf_export_summary(&clean), None);
+
+        let fallbacks: Vec<GgufFallbackTensor> = (0..13)
+            .map(|idx| GgufFallbackTensor {
+                name: format!("blk.{idx}.norm.weight"),
+                requested_type: GgmlType::Q4_K,
+                actual_type: if idx % 2 == 0 {
+                    GgmlType::F32
+                } else {
+                    GgmlType::F16
+                },
+                reason: if idx % 2 == 0 {
+                    GgufFallbackReason::LowRank
+                } else {
+                    GgufFallbackReason::UnalignedInnerDim {
+                        inner_dim: 100,
+                        block_elements: 256,
+                    }
+                },
+            })
+            .collect();
+        let capped = GgufExportReport {
+            total_tensors: 20,
+            quantized_tensors: 6,
+            fallbacks,
+            output_tensors: vec![GgufOutputTensorDisposition::LeftUnquantized {
+                name: "output.weight".to_string(),
+                actual_type: GgmlType::F32,
+            }],
+        };
+        let msg = format_gguf_export_summary(&capped).expect("expected fallback summary");
+        assert!(msg.contains("quantized 6/20 GGUF tensor(s)"));
+        assert!(msg.contains("13 fell back:"));
+        assert!(msg.contains("blk.0.norm.weight -> F32 (1D/0D tensor)"));
+        assert!(
+            msg.contains(
+                "blk.1.norm.weight -> F16 (inner dim 100 not divisible by block size 256)"
+            )
+        );
+        assert!(msg.contains("blk.9.norm.weight"));
+        assert!(!msg.contains("blk.10.norm.weight"));
+        assert!(msg.contains("+3 more"));
+        assert!(msg.contains("left unquantized: [output.weight (F32)]"));
     }
 }

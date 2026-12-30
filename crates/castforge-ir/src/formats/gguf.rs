@@ -12,6 +12,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -149,6 +150,145 @@ impl GgufExportOptions {
                 None => None,
             },
         }
+    }
+
+    /// Validates that the configured GGUF export options are internally consistent and use
+    /// supported GGML target types.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(target) = self.target_type {
+            validate_gguf_export_target(target)?;
+        }
+        let effective_preset = self.effective_preset();
+        if let Some(GgufExportPreset::Uniform(target)) = effective_preset {
+            validate_gguf_export_target(target)?;
+        }
+        if let Some(output_target) = self.output_tensor_type {
+            validate_gguf_export_target(output_target)?;
+        }
+        if self.leave_output_tensor && self.output_tensor_type.is_some() {
+            bail!(
+                "Cannot combine `--gguf-leave-output-tensor` (`leave_output_tensor = true`) with \
+                 `--gguf-output-tensor-type` (`output_tensor_type = Some(...)`): choose a single \
+                 output-tensor policy"
+            );
+        }
+        if self.pure && self.leave_output_tensor {
+            bail!(
+                "Cannot combine `--gguf-pure` (`pure = true`) with `--gguf-leave-output-tensor` \
+                 (`leave_output_tensor = true`): pure mode enforces uniform quantization across \
+                 all tensors"
+            );
+        }
+        if self.pure && self.output_tensor_type.is_some() {
+            bail!(
+                "Cannot combine `--gguf-pure` (`pure = true`) with `--gguf-output-tensor-type` \
+                 (`output_tensor_type = Some(...)`): pure mode enforces uniform quantization \
+                 across all tensors"
+            );
+        }
+        if self.pure && effective_preset.is_none() {
+            bail!(
+                "`--gguf-pure` (`pure = true`) requires `--gguf-type` (`target_type` or `preset`)"
+            );
+        }
+        if self.leave_output_tensor && effective_preset.is_none() {
+            bail!(
+                "`--gguf-leave-output-tensor` (`leave_output_tensor = true`) requires \
+                 `--gguf-type` (`target_type` or `preset`)"
+            );
+        }
+        if let Some(preset) = effective_preset
+            && self.pure
+            && preset.is_mixed()
+        {
+            bail!(
+                "Cannot combine `--gguf-pure` (`pure = true`) with mixed-precision preset \
+                 `{preset:?}`: pure mode enforces uniform quantization across all tensors"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Reason a tensor fell back from requested block quantization during non-pure GGUF export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GgufFallbackReason {
+    /// 1D or 0D tensor (e.g., norm weight or bias) kept in `F32` or `F16` in non-pure mode.
+    LowRank,
+    /// Multi-dimensional tensor whose inner-most dimension is not divisible by the target block
+    /// size, kept in `F16` in non-pure mode.
+    UnalignedInnerDim {
+        inner_dim: usize,
+        block_elements: usize,
+    },
+}
+
+impl fmt::Display for GgufFallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LowRank => f.write_str("1D/0D tensor"),
+            Self::UnalignedInnerDim {
+                inner_dim,
+                block_elements,
+            } => write!(
+                f,
+                "inner dim {inner_dim} not divisible by block size {block_elements}"
+            ),
+        }
+    }
+}
+
+/// Diagnostic record for a tensor that fell back from requested block quantization to float
+/// precision (`F16` or `F32`) during GGUF export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufFallbackTensor {
+    /// Name of the tensor in the exported GGUF file.
+    pub name: String,
+    /// Requested block-quantized target type prior to fallback.
+    pub requested_type: GgmlType,
+    /// Actual GGML fallback type written to GGUF (`F16` or `F32`).
+    pub actual_type: GgmlType,
+    /// Reason the tensor fell back instead of being quantized.
+    pub reason: GgufFallbackReason,
+}
+
+/// Disposition recorded for a model output/head tensor (`output.weight`, `lm_head.weight`, etc.)
+/// during GGUF export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GgufOutputTensorDisposition {
+    /// Kept unquantized in native precision because `leave_output_tensor` was enabled.
+    LeftUnquantized { name: String, actual_type: GgmlType },
+    /// Encoded with an explicit `output_tensor_type` override.
+    ExplicitOverride { name: String, actual_type: GgmlType },
+    /// Encoded according to the active preset/target type (or fell back in non-pure mode).
+    PresetOrTarget { name: String, actual_type: GgmlType },
+    /// Passed through at native precision because no quantization target or override applied.
+    NativePassthrough { name: String, actual_type: GgmlType },
+}
+
+/// Summary of tensor quantization, fallbacks, and output-tensor disposition returned by
+/// [`export_gguf_file_with_report`] and [`export_gguf_bytes_with_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufExportReport {
+    /// Total number of tensors written to the GGUF archive.
+    pub total_tensors: usize,
+    /// Number of tensors written with a block-quantized GGML encoding.
+    pub quantized_tensors: usize,
+    /// Tensors that fell back from requested block quantization to `F16` or `F32` in non-pure mode.
+    pub fallbacks: Vec<GgufFallbackTensor>,
+    /// Disposition recorded for each output/head tensor present in the exported model.
+    pub output_tensors: Vec<GgufOutputTensorDisposition>,
+}
+
+impl GgufExportReport {
+    /// Returns `true` if any tensor fell back from requested block quantization or an output
+    /// tensor was explicitly left unquantized.
+    pub fn has_fallbacks_or_skipped(&self) -> bool {
+        !self.fallbacks.is_empty()
+            || self
+                .output_tensors
+                .iter()
+                .any(|entry| matches!(entry, GgufOutputTensorDisposition::LeftUnquantized { .. }))
     }
 }
 
@@ -1281,7 +1421,7 @@ pub fn import_gguf_bytes(bytes: &[u8]) -> Result<Module> {
 /// Serializes all tensors in `module.tensor_store` (or inline constants) and preserved
 /// `module.gguf_metadata` KV entries into a valid binary GGUF v3 byte buffer.
 pub fn export_gguf_bytes(module: &Module) -> Result<Vec<u8>> {
-    export_gguf_bytes_impl(module, &GgufExportOptions::default())
+    export_gguf_bytes_with_options(module, &GgufExportOptions::default())
 }
 
 /// Serializes a CastForge [`Module`] into a binary GGUF v3 byte buffer, encoding tensors to
@@ -1293,7 +1433,7 @@ pub fn export_gguf_bytes_with_target(module: &Module, f32_target: GgmlType) -> R
         pure: true,
         ..GgufExportOptions::default()
     };
-    export_gguf_bytes_impl(module, &options)
+    export_gguf_bytes_with_options(module, &options)
 }
 
 /// Serializes a CastForge [`Module`] into a binary GGUF v3 byte buffer using explicit
@@ -1303,6 +1443,17 @@ pub fn export_gguf_bytes_with_options(
     module: &Module,
     options: &GgufExportOptions,
 ) -> Result<Vec<u8>> {
+    let (bytes, _) = export_gguf_bytes_impl(module, options)?;
+    Ok(bytes)
+}
+
+/// Serializes a CastForge [`Module`] into a binary GGUF v3 byte buffer using explicit
+/// [`GgufExportOptions`] and returns a [`GgufExportReport`] summarizing quantized counts,
+/// fallback tensors, and output-tensor disposition.
+pub fn export_gguf_bytes_with_report(
+    module: &Module,
+    options: &GgufExportOptions,
+) -> Result<(Vec<u8>, GgufExportReport)> {
     export_gguf_bytes_impl(module, options)
 }
 
@@ -1471,17 +1622,51 @@ fn resolve_preset_tensor_type(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GgufOutputDispositionKind {
+    LeftUnquantized,
+    ExplicitOverride,
+    PresetOrTarget,
+    NativePassthrough,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedGgufTarget {
+    target: Option<GgmlType>,
+    fallback: Option<(GgmlType, GgufFallbackReason)>,
+    output_disposition: Option<GgufOutputDispositionKind>,
+}
+
 fn resolve_tensor_gguf_target(
     name: &str,
     tensor: &TensorEntry,
     static_dims: &[u64],
     options: &GgufExportOptions,
     layout: GgufModelLayout,
-) -> Result<Option<GgmlType>> {
+) -> Result<ResolvedGgufTarget> {
     let effective_preset = options.effective_preset();
-    let Some(requested) = (if is_output_tensor_name(name) {
+    let is_output = is_output_tensor_name(name);
+    let output_disposition = if is_output {
         if options.leave_output_tensor {
-            return Ok(None);
+            Some(GgufOutputDispositionKind::LeftUnquantized)
+        } else if options.output_tensor_type.is_some() {
+            Some(GgufOutputDispositionKind::ExplicitOverride)
+        } else if effective_preset.is_some() {
+            Some(GgufOutputDispositionKind::PresetOrTarget)
+        } else {
+            Some(GgufOutputDispositionKind::NativePassthrough)
+        }
+    } else {
+        None
+    };
+
+    let Some(requested) = (if is_output {
+        if options.leave_output_tensor {
+            return Ok(ResolvedGgufTarget {
+                target: None,
+                fallback: None,
+                output_disposition,
+            });
         }
         options
             .output_tensor_type
@@ -1489,11 +1674,19 @@ fn resolve_tensor_gguf_target(
     } else {
         effective_preset.map(|p| resolve_preset_tensor_type(name, p, layout))
     }) else {
-        return Ok(None);
+        return Ok(ResolvedGgufTarget {
+            target: None,
+            fallback: None,
+            output_disposition,
+        });
     };
 
     if !requested.is_block_quantized() {
-        return Ok(Some(requested));
+        return Ok(ResolvedGgufTarget {
+            target: Some(requested),
+            fallback: None,
+            output_disposition,
+        });
     }
 
     let inner_dim = static_dims.last().copied().unwrap_or(1) as usize;
@@ -1507,7 +1700,11 @@ fn resolve_tensor_gguf_target(
                  by block size {block_elems}"
             );
         }
-        return Ok(Some(requested));
+        return Ok(ResolvedGgufTarget {
+            target: Some(requested),
+            fallback: None,
+            output_disposition,
+        });
     }
 
     // Safe default fallback rules when `pure` is false:
@@ -1517,15 +1714,33 @@ fn resolve_tensor_gguf_target(
             DType::F16 => GgmlType::F16,
             _ => GgmlType::F32,
         };
-        return Ok(Some(fallback));
+        return Ok(ResolvedGgufTarget {
+            target: Some(fallback),
+            fallback: Some((requested, GgufFallbackReason::LowRank)),
+            output_disposition,
+        });
     }
 
     // 2. Keep tensors whose inner-most dimension is not divisible by block_elements in F16.
     if !inner_dim.is_multiple_of(block_elems) {
-        return Ok(Some(GgmlType::F16));
+        return Ok(ResolvedGgufTarget {
+            target: Some(GgmlType::F16),
+            fallback: Some((
+                requested,
+                GgufFallbackReason::UnalignedInnerDim {
+                    inner_dim,
+                    block_elements: block_elems,
+                },
+            )),
+            output_disposition,
+        });
     }
 
-    Ok(Some(requested))
+    Ok(ResolvedGgufTarget {
+        target: Some(requested),
+        fallback: None,
+        output_disposition,
+    })
 }
 
 struct GgufCountingWriter<'a, W: Write + ?Sized> {
@@ -1593,6 +1808,7 @@ struct GgufExportPlan<'a> {
     header_bytes: Vec<u8>,
     total_bytes: usize,
     tensors: Vec<GgufTensorPlan<'a>>,
+    report: GgufExportReport,
 }
 
 fn encoded_ggml_byte_size(ggml_type: GgmlType, num_elems: usize) -> Result<usize> {
@@ -1767,24 +1983,8 @@ fn plan_gguf_export<'a>(
     store: &'a TensorStore,
     options: &GgufExportOptions,
 ) -> Result<GgufExportPlan<'a>> {
-    if let Some(target) = options.target_type {
-        validate_gguf_export_target(target)?;
-    }
+    options.validate()?;
     let effective_preset = options.effective_preset();
-    if let Some(preset) = effective_preset {
-        if let GgufExportPreset::Uniform(target) = preset {
-            validate_gguf_export_target(target)?;
-        }
-        if options.pure && preset.is_mixed() {
-            bail!(
-                "Cannot combine `--gguf-pure` (`pure = true`) with mixed-precision preset \
-                 `{preset:?}`: pure mode enforces uniform quantization across all tensors"
-            );
-        }
-    }
-    if let Some(output_target) = options.output_tensor_type {
-        validate_gguf_export_target(output_target)?;
-    }
 
     let layout = GgufModelLayout::from_store(store);
     let mut header_bytes = Vec::new();
@@ -1853,6 +2053,10 @@ fn plan_gguf_export<'a>(
 
     let mut tensors: Vec<GgufTensorPlan<'a>> = Vec::with_capacity(store.len());
     let mut current_offset = 0usize;
+    let mut report = GgufExportReport {
+        total_tensors: store.len(),
+        ..GgufExportReport::default()
+    };
 
     for (name, tensor) in store.iter() {
         write_gguf_string(&mut header_bytes, name);
@@ -1881,8 +2085,8 @@ fn plan_gguf_export<'a>(
             .unwrap_or(1)
             .max(1);
 
-        let resolved_target =
-            resolve_tensor_gguf_target(name, tensor, &static_dims, options, layout)?;
+        let resolved = resolve_tensor_gguf_target(name, tensor, &static_dims, options, layout)?;
+        let resolved_target = resolved.target;
         let native_float = dtype_to_ggml_float(&tensor.ty.dtype);
         let passthrough_float = resolved_target.is_none() || resolved_target == Some(native_float);
         let raw_float_bytes = expected_len.checked_mul(dtype_raw_elem_bytes(&tensor.ty.dtype));
@@ -2064,6 +2268,47 @@ fn plan_gguf_export<'a>(
             }
         };
 
+        if ggml_ty.is_block_quantized() {
+            report.quantized_tensors += 1;
+        }
+        if let Some((requested_type, reason)) = resolved.fallback {
+            report.fallbacks.push(GgufFallbackTensor {
+                name: name.clone(),
+                requested_type,
+                actual_type: ggml_ty,
+                reason,
+            });
+        }
+        if let Some(kind) = resolved.output_disposition {
+            let disposition = match kind {
+                GgufOutputDispositionKind::LeftUnquantized => {
+                    GgufOutputTensorDisposition::LeftUnquantized {
+                        name: name.clone(),
+                        actual_type: ggml_ty,
+                    }
+                }
+                GgufOutputDispositionKind::ExplicitOverride => {
+                    GgufOutputTensorDisposition::ExplicitOverride {
+                        name: name.clone(),
+                        actual_type: ggml_ty,
+                    }
+                }
+                GgufOutputDispositionKind::PresetOrTarget => {
+                    GgufOutputTensorDisposition::PresetOrTarget {
+                        name: name.clone(),
+                        actual_type: ggml_ty,
+                    }
+                }
+                GgufOutputDispositionKind::NativePassthrough => {
+                    GgufOutputTensorDisposition::NativePassthrough {
+                        name: name.clone(),
+                        actual_type: ggml_ty,
+                    }
+                }
+            };
+            report.output_tensors.push(disposition);
+        }
+
         header_bytes.extend_from_slice(&(ggml_ty as u32).to_le_bytes());
         header_bytes.extend_from_slice(&(current_offset as u64).to_le_bytes());
 
@@ -2102,6 +2347,7 @@ fn plan_gguf_export<'a>(
         header_bytes,
         total_bytes,
         tensors,
+        report,
     })
 }
 
@@ -2240,12 +2486,15 @@ pub fn export_gguf_writer<W: Write>(
     write_gguf_plan(&store, &plan, writer)
 }
 
-fn export_gguf_bytes_impl(module: &Module, options: &GgufExportOptions) -> Result<Vec<u8>> {
+fn export_gguf_bytes_impl(
+    module: &Module,
+    options: &GgufExportOptions,
+) -> Result<(Vec<u8>, GgufExportReport)> {
     let store = collect_module_tensors(module);
     let plan = plan_gguf_export(module, &store, options)?;
     let mut out = Vec::with_capacity(plan.total_bytes);
     write_gguf_plan(&store, &plan, &mut out)?;
-    Ok(out)
+    Ok((out, plan.report))
 }
 
 fn dtype_raw_elem_bytes(dtype: &DType) -> usize {
@@ -2293,6 +2542,18 @@ pub fn export_gguf_file_with_options(
     path: impl AsRef<Path>,
     options: &GgufExportOptions,
 ) -> Result<()> {
+    let _ = export_gguf_file_with_report(module, path, options)?;
+    Ok(())
+}
+
+/// Exports a CastForge [`Module`] to a binary GGUF v3 file on disk using explicit
+/// [`GgufExportOptions`] and returns a [`GgufExportReport`] summarizing quantized counts,
+/// fallback tensors, and output-tensor disposition.
+pub fn export_gguf_file_with_report(
+    module: &Module,
+    path: impl AsRef<Path>,
+    options: &GgufExportOptions,
+) -> Result<GgufExportReport> {
     let store = collect_module_tensors(module);
     let plan = plan_gguf_export(module, &store, options)?;
     let path_ref = path.as_ref();
@@ -2309,7 +2570,8 @@ pub fn export_gguf_file_with_options(
     drop(inner_file);
     guard
         .commit(path_ref)
-        .with_context(|| format!("Failed to commit GGUF file {}", path_ref.display()))
+        .with_context(|| format!("Failed to commit GGUF file {}", path_ref.display()))?;
+    Ok(plan.report)
 }
 
 /// A-to-B Model Import Translator (`Bytes(GGUF) -> Ir(Module)`).
@@ -4525,5 +4787,254 @@ mod tests {
         assert_eq!(leftover.len(), 1);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn gguf_export_options_validate_rejects_contradictory_and_missing_target_combinations() {
+        let invalid_cases = [
+            (
+                "leave_output_tensor + output_tensor_type",
+                GgufExportOptions {
+                    preset: Some(GgufExportPreset::Q4_K_M),
+                    leave_output_tensor: true,
+                    output_tensor_type: Some(GgmlType::F16),
+                    ..GgufExportOptions::default()
+                },
+                "leave-output-tensor",
+            ),
+            (
+                "pure + leave_output_tensor",
+                GgufExportOptions {
+                    target_type: Some(GgmlType::Q4_K),
+                    pure: true,
+                    leave_output_tensor: true,
+                    ..GgufExportOptions::default()
+                },
+                "pure",
+            ),
+            (
+                "pure + output_tensor_type",
+                GgufExportOptions {
+                    target_type: Some(GgmlType::Q4_K),
+                    pure: true,
+                    output_tensor_type: Some(GgmlType::F16),
+                    ..GgufExportOptions::default()
+                },
+                "pure",
+            ),
+            (
+                "pure without target/preset",
+                GgufExportOptions {
+                    pure: true,
+                    ..GgufExportOptions::default()
+                },
+                "requires",
+            ),
+            (
+                "leave_output_tensor without target/preset",
+                GgufExportOptions {
+                    leave_output_tensor: true,
+                    ..GgufExportOptions::default()
+                },
+                "requires",
+            ),
+            (
+                "pure + mixed preset",
+                GgufExportOptions {
+                    preset: Some(GgufExportPreset::Q5_K_M),
+                    pure: true,
+                    ..GgufExportOptions::default()
+                },
+                "mixed-precision",
+            ),
+            (
+                "unsupported output_tensor_type",
+                GgufExportOptions {
+                    output_tensor_type: Some(GgmlType::Q2_K),
+                    ..GgufExportOptions::default()
+                },
+                "Unsupported GGUF target type",
+            ),
+        ];
+
+        let mut module = Module::new(Some("validate_test".to_string()));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_q.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            vec![0.5; 2 * QK_K],
+        ));
+
+        for (label, opts, expected_substr) in invalid_cases {
+            let err = opts
+                .validate()
+                .expect_err(&format!("validate() should reject {label}"));
+            assert!(
+                err.to_string().contains(expected_substr),
+                "expected `{expected_substr}` for {label}, got: {err}"
+            );
+            let export_err = export_gguf_bytes_with_options(&module, &opts)
+                .expect_err(&format!("export should reject {label}"));
+            assert!(
+                export_err.to_string().contains(expected_substr),
+                "expected `{expected_substr}` on export for {label}, got: {export_err}"
+            );
+        }
+
+        let valid_cases = [
+            GgufExportOptions::default(),
+            GgufExportOptions {
+                preset: Some(GgufExportPreset::Q4_K_M),
+                ..GgufExportOptions::default()
+            },
+            GgufExportOptions {
+                preset: Some(GgufExportPreset::Q4_K_M),
+                leave_output_tensor: true,
+                ..GgufExportOptions::default()
+            },
+            GgufExportOptions {
+                preset: Some(GgufExportPreset::Q4_K_M),
+                output_tensor_type: Some(GgmlType::F16),
+                ..GgufExportOptions::default()
+            },
+            GgufExportOptions {
+                output_tensor_type: Some(GgmlType::F16),
+                ..GgufExportOptions::default()
+            },
+            GgufExportOptions {
+                target_type: Some(GgmlType::Q4_K),
+                pure: true,
+                ..GgufExportOptions::default()
+            },
+            GgufExportOptions {
+                preset: Some(GgufExportPreset::Uniform(GgmlType::Q8_0)),
+                pure: true,
+                ..GgufExportOptions::default()
+            },
+        ];
+        for opts in valid_cases {
+            opts.validate().expect("valid GgufExportOptions");
+        }
+    }
+
+    #[test]
+    fn export_gguf_with_report_records_quantized_counts_fallbacks_and_output_disposition() {
+        let mut module = Module::new(Some("report_test".to_string()));
+        let aligned_vals: Vec<f32> = (0..(2 * QK_K)).map(|i| (i as f32) * 0.001).collect();
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_q.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            aligned_vals.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_norm.weight",
+            TensorType::new(vec![Dim::Static(QK_K as i64)], DType::F32),
+            vec![1.0; QK_K],
+        ));
+        let f16_bias_bytes: Vec<u8> = (0..QK_K)
+            .flat_map(|_| f32_to_f16_bits(0.5).to_le_bytes())
+            .collect();
+        module.tensor_store.insert(TensorEntry {
+            name: "blk.0.bias".to_string(),
+            ty: TensorType::new(vec![Dim::Static(QK_K as i64)], DType::F16),
+            backing: TensorBacking::InMemory(f16_bias_bytes),
+        });
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.unaligned.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(100)], DType::F32),
+            vec![0.25; 200],
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "output.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32),
+            aligned_vals,
+        ));
+
+        // 1. Non-pure Q4_K_M: 2 quantized, 3 fallbacks (1D F32, 1D F16, unaligned 2D -> F16).
+        let opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            ..GgufExportOptions::default()
+        };
+        let (_bytes, report) =
+            export_gguf_bytes_with_report(&module, &opts).expect("export Q4_K_M report");
+        assert_eq!(report.total_tensors, 5);
+        assert_eq!(report.quantized_tensors, 2);
+        assert!(report.has_fallbacks_or_skipped());
+        assert_eq!(
+            report.fallbacks,
+            vec![
+                GgufFallbackTensor {
+                    name: "blk.0.attn_norm.weight".to_string(),
+                    requested_type: GgmlType::Q4_K,
+                    actual_type: GgmlType::F32,
+                    reason: GgufFallbackReason::LowRank,
+                },
+                GgufFallbackTensor {
+                    name: "blk.0.bias".to_string(),
+                    requested_type: GgmlType::Q4_K,
+                    actual_type: GgmlType::F16,
+                    reason: GgufFallbackReason::LowRank,
+                },
+                GgufFallbackTensor {
+                    name: "blk.0.unaligned.weight".to_string(),
+                    requested_type: GgmlType::Q4_K,
+                    actual_type: GgmlType::F16,
+                    reason: GgufFallbackReason::UnalignedInnerDim {
+                        inner_dim: 100,
+                        block_elements: QK_K,
+                    },
+                },
+            ]
+        );
+        assert_eq!(
+            report.output_tensors,
+            vec![GgufOutputTensorDisposition::PresetOrTarget {
+                name: "output.weight".to_string(),
+                actual_type: GgmlType::Q6_K,
+            }]
+        );
+
+        // 2. export_gguf_file_with_report produces the identical report on disk.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_gguf_report_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let file_path = tmp_dir.join("reported.gguf");
+        let file_report = export_gguf_file_with_report(&module, &file_path, &opts)
+            .expect("export file with report");
+        assert_eq!(file_report, report);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // 3. leave_output_tensor records LeftUnquantized disposition.
+        let leave_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            leave_output_tensor: true,
+            ..GgufExportOptions::default()
+        };
+        let (_, leave_report) =
+            export_gguf_bytes_with_report(&module, &leave_opts).expect("leave output report");
+        assert_eq!(leave_report.quantized_tensors, 1);
+        assert_eq!(
+            leave_report.output_tensors,
+            vec![GgufOutputTensorDisposition::LeftUnquantized {
+                name: "output.weight".to_string(),
+                actual_type: GgmlType::F32,
+            }]
+        );
+
+        // 4. Explicit output_tensor_type records ExplicitOverride disposition.
+        let override_opts = GgufExportOptions {
+            output_tensor_type: Some(GgmlType::F16),
+            ..GgufExportOptions::default()
+        };
+        let (_, override_report) =
+            export_gguf_bytes_with_report(&module, &override_opts).expect("override report");
+        assert!(!override_report.has_fallbacks_or_skipped());
+        assert_eq!(
+            override_report.output_tensors,
+            vec![GgufOutputTensorDisposition::ExplicitOverride {
+                name: "output.weight".to_string(),
+                actual_type: GgmlType::F16,
+            }]
+        );
     }
 }

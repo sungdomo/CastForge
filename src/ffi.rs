@@ -69,13 +69,15 @@ impl ExportOptionsJson {
             .map(GgmlType::parse_export_target)
             .transpose()
             .map_err(|e| e.to_string())?;
-        Ok(GgufExportOptions {
+        let opts = GgufExportOptions {
             target_type: None,
             preset,
             pure: self.pure.unwrap_or(false),
             leave_output_tensor: self.leave_output_tensor.unwrap_or(false),
             output_tensor_type,
-        })
+        };
+        opts.validate().map_err(|e| e.to_string())?;
+        Ok(opts)
     }
 }
 
@@ -2171,6 +2173,44 @@ mod tests {
             pure_msg.contains("pure"),
             "expected pure-mode error, got: {pure_msg}"
         );
+
+        // Contradictory and missing-type GGUF option combinations are rejected via FFI.
+        for (json_str, expected) in [
+            (
+                r#"{"gguf_type":"q4_k","leave_output_tensor":true,"output_tensor_type":"f16"}"#,
+                "leave-output-tensor",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"leave_output_tensor":true}"#,
+                "pure",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"output_tensor_type":"f16"}"#,
+                "pure",
+            ),
+            (r#"{"pure":true}"#, "requires"),
+            (r#"{"leave_output_tensor":true}"#, "requires"),
+        ] {
+            let opts_c = CString::new(json_str).expect("opts json");
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let rc_invalid = unsafe {
+                castforge_export_model_with_options(
+                    mlir.as_ptr(),
+                    out_q4km_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    opts_c.as_ptr(),
+                    &raw mut err_ptr,
+                )
+            };
+            assert_ne!(rc_invalid, 0, "expected FFI error for {json_str}");
+            let err_msg = take_c_string(err_ptr);
+            assert!(
+                err_msg.contains(expected),
+                "expected `{expected}` for {json_str}, got: {err_msg}"
+            );
+        }
 
         // Non-GGUF format rejects GGUF quantization options.
         let out_onnx = tmp_dir.join("mismatch.onnx");
