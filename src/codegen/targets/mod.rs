@@ -18,8 +18,8 @@ pub use c::{
 #[cfg(feature = "cli")]
 pub(crate) use c_composites::plan_native_compile;
 pub(crate) use c_composites::{
-    emit_c_from_loop_ir_with_threshold, format_openmp_explicit_error,
-    format_openmp_fallback_warning, recompile_shared_lib_cached,
+    compile_shared_lib_cached_for_session, emit_c_from_loop_ir_with_threshold,
+    format_openmp_explicit_error, format_openmp_fallback_warning, recompile_shared_lib_cached,
 };
 pub(super) use const_resolve::{resolve_const_f32_values, resolve_const_i8_values};
 pub use gpu_c::{

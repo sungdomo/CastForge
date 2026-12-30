@@ -55,6 +55,16 @@ fn fresh_temp_dir(prefix: &str) -> PathBuf {
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .expect("create test temp dir");
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(&dir).expect("create test temp dir");
     dir
 }
@@ -741,7 +751,9 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
     assert!(cache.put_atomic("../escape", "so", b"x", true).is_err());
     assert!(cache.put_atomic("/tmp/evil", "so", b"x", true).is_err());
     assert!(cache.put_atomic("valid_key", "so/bad", b"x", true).is_err());
-    assert!(cache.get_path("../escape", "so").is_none());
+    #[allow(deprecated)]
+    let bad_path = cache.get_path("../escape", "so");
+    assert!(bad_path.is_none());
     assert!(cache.get_bytes("../escape", "so").is_err());
     let stored = cache
         .put_atomic("good_key", "so", b"binary", true)
@@ -756,7 +768,9 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
         fs::write(&outside, b"evil").expect("write outside");
         let link = cache.artifact_path("sym_key", "so");
         std::os::unix::fs::symlink(&outside, &link).expect("symlink");
-        assert!(cache.get_path("sym_key", "so").is_none());
+        #[allow(deprecated)]
+        let sym_path = cache.get_path("sym_key", "so");
+        assert!(sym_path.is_none());
         assert!(cache.get_bytes("sym_key", "so").is_err());
     }
 
@@ -2099,8 +2113,10 @@ fn test_corrupt_and_truncated_so_and_bench_evicted_and_recovered() {
         .and_then(|s| s.to_str())
         .expect("so stem")
         .to_string();
+    #[allow(deprecated)]
+    let truncated_hit = cache.get_path(&key, "so");
     assert!(
-        cache.get_path(&key, "so").is_none(),
+        truncated_hit.is_none(),
         "truncated .so must be rejected as cache miss"
     );
     assert!(
@@ -2121,7 +2137,9 @@ fn test_corrupt_and_truncated_so_and_bench_evicted_and_recovered() {
     let recovered_so =
         compile_native_artifact(&mod_add, &cfg, &opts).expect("recover from tampered so");
     assert_eq!(recovered_so.len(), good_so.len());
-    assert!(cache.get_path(&key, "so").is_some());
+    #[allow(deprecated)]
+    let recovered_hit = cache.get_path(&key, "so");
+    assert!(recovered_hit.is_some());
 
     // 2. Test `DiskArtifactCache::evict` is idempotent when files are already absent.
     cache.evict(&key, "so").expect("evict present");
@@ -2167,8 +2185,10 @@ fn test_corrupt_and_truncated_so_and_bench_evicted_and_recovered() {
         cache
             .put_atomic(&bench_key, "bench", &fake_elf, true)
             .expect("poison bench with valid sidecar");
+        #[allow(deprecated)]
+        let poisoned_bench_hit = cache.get_path(&bench_key, "bench");
         assert!(
-            cache.get_path(&bench_key, "bench").is_some(),
+            poisoned_bench_hit.is_some(),
             "poisoned bench with ELF magic + valid sidecar must pass integrity pre-check"
         );
         let res3 =
@@ -2228,8 +2248,10 @@ fn test_session_dlopen_failure_on_cached_path_evicts_and_recovers_once() {
     cache
         .put_atomic(&key, "so", &poisoned_elf, true)
         .expect("write poisoned so with valid sidecar");
+    #[allow(deprecated)]
+    let poisoned_so_hit = cache.get_path(&key, "so");
     assert!(
-        cache.get_path(&key, "so").is_some(),
+        poisoned_so_hit.is_some(),
         "poisoned .so must pass sidecar pre-check so dlopen failure path is exercised"
     );
 
@@ -2466,6 +2488,16 @@ fn test_cli_bench_no_cache_and_cache_subcommands_and_doctor() {
     let _cleanup = DirCleanup(dir.clone());
     let mlir_path = dir.join("add.mlir");
     let cache_dir = dir.join("cache");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&cache_dir)
+            .expect("create cache dir");
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(&cache_dir).expect("create cache dir");
     fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
 
