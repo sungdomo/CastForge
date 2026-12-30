@@ -958,13 +958,182 @@ pub(crate) fn resolve_requested_outputs_with_binary(
 
 /// Validates optional `request.outputs` names and rejects unknown or duplicate entries, returning
 /// the ordered indices into `metadata.outputs` that should be serialized.
-#[cfg(test)]
 pub(crate) fn resolve_requested_outputs(
     requested: Option<&[RequestOutput]>,
     metadata: &ModelMetadataResponse,
 ) -> ServingResult<Vec<usize>> {
     resolve_requested_outputs_with_binary(requested, metadata, false)
         .map(|specs| specs.into_iter().map(|spec| spec.index).collect())
+}
+
+struct BinaryPayloadCursor<'a> {
+    payload: Option<&'a [u8]>,
+    offset: usize,
+}
+
+impl<'a> BinaryPayloadCursor<'a> {
+    fn new(payload: Option<&'a [u8]>) -> Self {
+        Self { payload, offset: 0 }
+    }
+
+    fn take_tensor(
+        &mut self,
+        input_name: &str,
+        dtype: KServeDataType,
+        expected_elems: usize,
+        declared_size: usize,
+    ) -> ServingResult<Vec<u8>> {
+        let Some(payload) = self.payload else {
+            return Err(ServingError::invalid_arg(format!(
+                "input `{input_name}` sets `parameters.binary_data_size` without \
+                 `Inference-Header-Content-Length` header"
+            )));
+        };
+        let expected_bytes = expected_elems
+            .checked_mul(dtype.byte_size())
+            .ok_or_else(|| {
+                ServingError::invalid_arg(format!(
+                    "input `{input_name}` byte length overflow for {expected_elems} element(s)"
+                ))
+            })?;
+        if declared_size != expected_bytes {
+            return Err(ServingError::invalid_arg(format!(
+                "binary_data_size mismatch for input `{input_name}`: expected {expected_bytes} \
+                 byte(s), got {declared_size}"
+            )));
+        }
+        let end = self.offset.checked_add(declared_size).ok_or_else(|| {
+            ServingError::invalid_arg(format!(
+                "binary payload offset overflow for input `{input_name}`"
+            ))
+        })?;
+        if end > payload.len() {
+            return Err(ServingError::invalid_arg(format!(
+                "truncated binary payload for input `{input_name}`: expected {declared_size} \
+                 byte(s), only {} remaining",
+                payload.len().saturating_sub(self.offset)
+            )));
+        }
+        let slice = payload[self.offset..end].to_vec();
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn resolve_input<J>(
+        &mut self,
+        input_name: &str,
+        dtype: KServeDataType,
+        expected_elems: usize,
+        json_data: Option<J>,
+        binary_size: Option<usize>,
+        encode_json: impl FnOnce(J) -> ServingResult<Vec<u8>>,
+    ) -> ServingResult<Vec<u8>> {
+        match (json_data, binary_size) {
+            (Some(_), Some(_)) => Err(ServingError::invalid_arg(format!(
+                "input `{input_name}` cannot specify both JSON `data` and \
+                 `parameters.binary_data_size`"
+            ))),
+            (None, None) => Err(ServingError::invalid_arg(format!(
+                "input `{input_name}` must provide either JSON `data` or \
+                 `parameters.binary_data_size`"
+            ))),
+            (Some(data), None) => encode_json(data),
+            (None, Some(declared_size)) => {
+                self.take_tensor(input_name, dtype, expected_elems, declared_size)
+            }
+        }
+    }
+
+    fn finish(self) -> ServingResult<()> {
+        if let Some(payload) = self.payload
+            && self.offset != payload.len()
+        {
+            return Err(ServingError::invalid_arg(format!(
+                "trailing binary payload has {} unconsumed byte(s)",
+                payload.len() - self.offset
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_metadata_datatype(
+    input_name: &str,
+    actual_datatype: &str,
+    spec: &TensorMetadata,
+) -> ServingResult<KServeDataType> {
+    if actual_datatype != spec.datatype {
+        return Err(ServingError::invalid_arg(format!(
+            "unsupported datatype `{actual_datatype}` for input `{input_name}`: expected `{}`",
+            spec.datatype
+        )));
+    }
+    KServeDataType::parse(&spec.datatype)
+}
+
+fn validate_and_extract_ordered_inputs<I, D, T>(
+    inputs: impl ExactSizeIterator<Item = I>,
+    metadata: &ModelMetadataResponse,
+    input_header: impl Fn(&I) -> (&str, &[i64]),
+    mut validate_dtype: impl FnMut(&I, &TensorMetadata) -> ServingResult<D>,
+    mut extract: impl FnMut(I, D, usize) -> ServingResult<T>,
+) -> ServingResult<Vec<T>> {
+    let expected_count = metadata.inputs.len();
+    if inputs.len() != expected_count {
+        return Err(ServingError::invalid_arg(format!(
+            "expected {expected_count} input tensor(s) for model `{}`, got {}",
+            metadata.name,
+            inputs.len()
+        )));
+    }
+
+    let mut ordered: Vec<Option<T>> = std::iter::repeat_with(|| None)
+        .take(expected_count)
+        .collect();
+    let mut seen_names = HashSet::with_capacity(expected_count);
+
+    for req_input in inputs {
+        let (pos, dtype_ctx, expected_elems) = {
+            let (name, shape) = input_header(&req_input);
+            let Some(pos) = metadata.inputs.iter().position(|spec| spec.name == name) else {
+                return Err(ServingError::invalid_arg(format!(
+                    "unknown input tensor `{name}` for model `{}`",
+                    metadata.name
+                )));
+            };
+            let spec = &metadata.inputs[pos];
+            if !seen_names.insert(spec.name.as_str()) {
+                return Err(ServingError::invalid_arg(format!(
+                    "duplicate input tensor `{name}` in request"
+                )));
+            }
+            let dtype_ctx = validate_dtype(&req_input, spec)?;
+            if shape != spec.shape {
+                return Err(ServingError::invalid_arg(format!(
+                    "shape mismatch for input `{name}`: expected {:?}, got {shape:?}",
+                    spec.shape
+                )));
+            }
+            let expected_elems = spec.num_elements()?;
+            (pos, dtype_ctx, expected_elems)
+        };
+        let extracted = extract(req_input, dtype_ctx, expected_elems)?;
+        ordered[pos] = Some(extracted);
+    }
+
+    let mut result = Vec::with_capacity(expected_count);
+    for (idx, maybe_buf) in ordered.into_iter().enumerate() {
+        match maybe_buf {
+            Some(buf) => result.push(buf),
+            None => {
+                return Err(ServingError::invalid_arg(format!(
+                    "missing required input tensor `{}` for model `{}`",
+                    metadata.inputs[idx].name, metadata.name
+                )));
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Validates a borrowed [`StreamingInferenceRequest`] against `metadata`, resolving requested
@@ -989,139 +1158,31 @@ pub(crate) fn validate_and_extract_streaming_inputs(
         default_binary_output,
     )?;
 
-    let expected_count = metadata.inputs.len();
-    if request.inputs.len() != expected_count {
-        return Err(ServingError::invalid_arg(format!(
-            "expected {expected_count} input tensor(s) for model `{}`, got {}",
-            metadata.name,
-            request.inputs.len()
-        )));
-    }
-
-    let mut ordered: Vec<Option<Vec<u8>>> = vec![None; expected_count];
-    let mut seen_names = HashSet::with_capacity(expected_count);
-    let mut binary_offset = 0usize;
-
-    for req_input in request.inputs {
-        if !seen_names.insert(req_input.name.clone()) {
-            return Err(ServingError::invalid_arg(format!(
-                "duplicate input tensor `{}` in request",
-                req_input.name
-            )));
-        }
-        let Some(pos) = metadata
-            .inputs
-            .iter()
-            .position(|spec| spec.name == req_input.name)
-        else {
-            return Err(ServingError::invalid_arg(format!(
-                "unknown input tensor `{}` for model `{}`",
-                req_input.name, metadata.name
-            )));
-        };
-
-        let spec = &metadata.inputs[pos];
-        if req_input.datatype != spec.datatype {
-            return Err(ServingError::invalid_arg(format!(
-                "unsupported datatype `{}` for input `{}`: expected `{}`",
-                req_input.datatype, req_input.name, spec.datatype
-            )));
-        }
-        let dtype = KServeDataType::parse(&spec.datatype)?;
-        if req_input.shape != spec.shape {
-            return Err(ServingError::invalid_arg(format!(
-                "shape mismatch for input `{}`: expected {:?}, got {:?}",
-                req_input.name, spec.shape, req_input.shape
-            )));
-        }
-
-        let expected_elems = spec.num_elements()?;
-        let binary_size =
-            parse_binary_data_size_from_params(req_input.parameters.as_ref(), &req_input.name)?;
-        let bytes = match (req_input.data, binary_size) {
-            (Some(_), Some(_)) => {
-                return Err(ServingError::invalid_arg(format!(
-                    "input `{}` cannot specify both JSON `data` and `parameters.binary_data_size`",
-                    req_input.name
-                )));
-            }
-            (None, None) => {
-                return Err(ServingError::invalid_arg(format!(
-                    "input `{}` must provide either JSON `data` or `parameters.binary_data_size`",
-                    req_input.name
-                )));
-            }
-            (Some(StreamingInputData::Encoded(buf)), None) => buf,
-            (Some(StreamingInputData::Deferred(raw)), None) => {
-                dtype.encode_json_raw_data(raw, &req_input.name, expected_elems)?
-            }
-            (None, Some(declared_size)) => {
-                let Some(payload) = binary_payload else {
-                    return Err(ServingError::invalid_arg(format!(
-                        "input `{}` sets `parameters.binary_data_size` without \
-                         `Inference-Header-Content-Length` header",
-                        req_input.name
-                    )));
-                };
-                let expected_bytes =
-                    expected_elems
-                        .checked_mul(dtype.byte_size())
-                        .ok_or_else(|| {
-                            ServingError::invalid_arg(format!(
-                                "input `{}` byte length overflow for {expected_elems} element(s)",
-                                req_input.name
-                            ))
-                        })?;
-                if declared_size != expected_bytes {
-                    return Err(ServingError::invalid_arg(format!(
-                        "binary_data_size mismatch for input `{}`: expected {expected_bytes} \
-                         byte(s), got {declared_size}",
-                        req_input.name
-                    )));
-                }
-                let end = binary_offset.checked_add(declared_size).ok_or_else(|| {
-                    ServingError::invalid_arg(format!(
-                        "binary payload offset overflow for input `{}`",
-                        req_input.name
-                    ))
-                })?;
-                if end > payload.len() {
-                    return Err(ServingError::invalid_arg(format!(
-                        "truncated binary payload for input `{}`: expected {declared_size} \
-                         byte(s), only {} remaining",
-                        req_input.name,
-                        payload.len().saturating_sub(binary_offset)
-                    )));
-                }
-                let slice = payload[binary_offset..end].to_vec();
-                binary_offset = end;
-                slice
-            }
-        };
-        ordered[pos] = Some(bytes);
-    }
-
-    if let Some(payload) = binary_payload
-        && binary_offset != payload.len()
-    {
-        return Err(ServingError::invalid_arg(format!(
-            "trailing binary payload has {} unconsumed byte(s)",
-            payload.len() - binary_offset
-        )));
-    }
-
-    let mut result = Vec::with_capacity(expected_count);
-    for (idx, maybe_buf) in ordered.into_iter().enumerate() {
-        match maybe_buf {
-            Some(buf) => result.push(buf),
-            None => {
-                return Err(ServingError::invalid_arg(format!(
-                    "missing required input tensor `{}` for model `{}`",
-                    metadata.inputs[idx].name, metadata.name
-                )));
-            }
-        }
-    }
+    let mut binary_cursor = BinaryPayloadCursor::new(binary_payload);
+    let result = validate_and_extract_ordered_inputs(
+        request.inputs.into_iter(),
+        metadata,
+        |req_input| (req_input.name.as_str(), req_input.shape.as_slice()),
+        |req_input, spec| validate_metadata_datatype(&req_input.name, &req_input.datatype, spec),
+        |req_input, dtype, expected_elems| {
+            let binary_size =
+                parse_binary_data_size_from_params(req_input.parameters.as_ref(), &req_input.name)?;
+            binary_cursor.resolve_input(
+                &req_input.name,
+                dtype,
+                expected_elems,
+                req_input.data,
+                binary_size,
+                |data| match data {
+                    StreamingInputData::Encoded(buf) => Ok(buf),
+                    StreamingInputData::Deferred(raw) => {
+                        dtype.encode_json_raw_data(raw, &req_input.name, expected_elems)
+                    }
+                },
+            )
+        },
+    )?;
+    binary_cursor.finish()?;
     Ok((result, selected_outputs))
 }
 
@@ -1135,148 +1196,27 @@ pub fn validate_and_extract_inputs(
     metadata: &ModelMetadataResponse,
     binary_payload: Option<&[u8]>,
 ) -> ServingResult<Vec<Vec<u8>>> {
-    if let Some(requested_outputs) = &request.outputs {
-        for out in requested_outputs {
-            if !metadata.outputs.iter().any(|spec| spec.name == out.name) {
-                return Err(ServingError::invalid_arg(format!(
-                    "unknown output tensor `{}` for model `{}`",
-                    out.name, metadata.name
-                )));
-            }
-        }
-    }
+    resolve_requested_outputs(request.outputs.as_deref(), metadata)?;
 
-    let expected_count = metadata.inputs.len();
-    if request.inputs.len() != expected_count {
-        return Err(ServingError::invalid_arg(format!(
-            "expected {expected_count} input tensor(s) for model `{}`, got {}",
-            metadata.name,
-            request.inputs.len()
-        )));
-    }
-
-    let mut ordered: Vec<Option<Vec<u8>>> = vec![None; expected_count];
-    let mut seen_names = HashSet::with_capacity(expected_count);
-    let mut binary_offset = 0usize;
-
-    for req_input in &request.inputs {
-        if !seen_names.insert(req_input.name.as_str()) {
-            return Err(ServingError::invalid_arg(format!(
-                "duplicate input tensor `{}` in request",
-                req_input.name
-            )));
-        }
-        let Some(pos) = metadata
-            .inputs
-            .iter()
-            .position(|spec| spec.name == req_input.name)
-        else {
-            return Err(ServingError::invalid_arg(format!(
-                "unknown input tensor `{}` for model `{}`",
-                req_input.name, metadata.name
-            )));
-        };
-
-        let spec = &metadata.inputs[pos];
-        if req_input.datatype != spec.datatype {
-            return Err(ServingError::invalid_arg(format!(
-                "unsupported datatype `{}` for input `{}`: expected `{}`",
-                req_input.datatype, req_input.name, spec.datatype
-            )));
-        }
-        let dtype = KServeDataType::parse(&spec.datatype)?;
-        if req_input.shape != spec.shape {
-            return Err(ServingError::invalid_arg(format!(
-                "shape mismatch for input `{}`: expected {:?}, got {:?}",
-                req_input.name, spec.shape, req_input.shape
-            )));
-        }
-
-        let expected_elems = spec.num_elements()?;
-        let binary_size = parse_binary_data_size(req_input)?;
-        let bytes = match (&req_input.data, binary_size) {
-            (Some(_), Some(_)) => {
-                return Err(ServingError::invalid_arg(format!(
-                    "input `{}` cannot specify both JSON `data` and `parameters.binary_data_size`",
-                    req_input.name
-                )));
-            }
-            (None, None) => {
-                return Err(ServingError::invalid_arg(format!(
-                    "input `{}` must provide either JSON `data` or `parameters.binary_data_size`",
-                    req_input.name
-                )));
-            }
-            (Some(json_data), None) => {
-                dtype.encode_json_data(json_data, &req_input.name, expected_elems)?
-            }
-            (None, Some(declared_size)) => {
-                let Some(payload) = binary_payload else {
-                    return Err(ServingError::invalid_arg(format!(
-                        "input `{}` sets `parameters.binary_data_size` without \
-                         `Inference-Header-Content-Length` header",
-                        req_input.name
-                    )));
-                };
-                let expected_bytes =
-                    expected_elems
-                        .checked_mul(dtype.byte_size())
-                        .ok_or_else(|| {
-                            ServingError::invalid_arg(format!(
-                                "input `{}` byte length overflow for {expected_elems} element(s)",
-                                req_input.name
-                            ))
-                        })?;
-                if declared_size != expected_bytes {
-                    return Err(ServingError::invalid_arg(format!(
-                        "binary_data_size mismatch for input `{}`: expected {expected_bytes} \
-                         byte(s), got {declared_size}",
-                        req_input.name
-                    )));
-                }
-                let end = binary_offset.checked_add(declared_size).ok_or_else(|| {
-                    ServingError::invalid_arg(format!(
-                        "binary payload offset overflow for input `{}`",
-                        req_input.name
-                    ))
-                })?;
-                if end > payload.len() {
-                    return Err(ServingError::invalid_arg(format!(
-                        "truncated binary payload for input `{}`: expected {declared_size} \
-                         byte(s), only {} remaining",
-                        req_input.name,
-                        payload.len().saturating_sub(binary_offset)
-                    )));
-                }
-                let slice = payload[binary_offset..end].to_vec();
-                binary_offset = end;
-                slice
-            }
-        };
-        ordered[pos] = Some(bytes);
-    }
-
-    if let Some(payload) = binary_payload
-        && binary_offset != payload.len()
-    {
-        return Err(ServingError::invalid_arg(format!(
-            "trailing binary payload has {} unconsumed byte(s)",
-            payload.len() - binary_offset
-        )));
-    }
-
-    let mut result = Vec::with_capacity(expected_count);
-    for (idx, maybe_buf) in ordered.into_iter().enumerate() {
-        match maybe_buf {
-            Some(buf) => result.push(buf),
-            None => {
-                return Err(ServingError::invalid_arg(format!(
-                    "missing required input tensor `{}` for model `{}`",
-                    metadata.inputs[idx].name, metadata.name
-                )));
-            }
-        }
-    }
+    let mut binary_cursor = BinaryPayloadCursor::new(binary_payload);
+    let result = validate_and_extract_ordered_inputs(
+        request.inputs.iter(),
+        metadata,
+        |req_input| (req_input.name.as_str(), req_input.shape.as_slice()),
+        |req_input, spec| validate_metadata_datatype(&req_input.name, &req_input.datatype, spec),
+        |req_input, dtype, expected_elems| {
+            let binary_size = parse_binary_data_size(req_input)?;
+            binary_cursor.resolve_input(
+                &req_input.name,
+                dtype,
+                expected_elems,
+                req_input.data.as_ref(),
+                binary_size,
+                |json_data| dtype.encode_json_data(json_data, &req_input.name, expected_elems),
+            )
+        },
+    )?;
+    binary_cursor.finish()?;
     Ok(result)
 }
 
@@ -1286,100 +1226,47 @@ pub fn validate_and_extract_f32_inputs(
     request: &InferenceRequest,
     metadata: &ModelMetadataResponse,
 ) -> ServingResult<Vec<Vec<f32>>> {
-    if let Some(requested_outputs) = &request.outputs {
-        for out in requested_outputs {
-            if !metadata.outputs.iter().any(|spec| spec.name == out.name) {
+    resolve_requested_outputs(request.outputs.as_deref(), metadata)?;
+
+    validate_and_extract_ordered_inputs(
+        request.inputs.iter(),
+        metadata,
+        |req_input| (req_input.name.as_str(), req_input.shape.as_slice()),
+        |req_input, _spec| {
+            if req_input.datatype != KSERVE_DATATYPE_FP32 {
                 return Err(ServingError::invalid_arg(format!(
-                    "unknown output tensor `{}` for model `{}`",
-                    out.name, metadata.name
+                    "unsupported datatype `{}` for input `{}`: expected `{KSERVE_DATATYPE_FP32}`",
+                    req_input.datatype, req_input.name
                 )));
             }
-        }
-    }
-
-    let expected_count = metadata.inputs.len();
-    if request.inputs.len() != expected_count {
-        return Err(ServingError::invalid_arg(format!(
-            "expected {expected_count} input tensor(s) for model `{}`, got {}",
-            metadata.name,
-            request.inputs.len()
-        )));
-    }
-
-    let mut ordered: Vec<Option<Vec<f32>>> = vec![None; expected_count];
-    let mut seen_names = HashSet::with_capacity(expected_count);
-
-    for req_input in &request.inputs {
-        if !seen_names.insert(req_input.name.as_str()) {
-            return Err(ServingError::invalid_arg(format!(
-                "duplicate input tensor `{}` in request",
-                req_input.name
-            )));
-        }
-        let Some(pos) = metadata
-            .inputs
-            .iter()
-            .position(|spec| spec.name == req_input.name)
-        else {
-            return Err(ServingError::invalid_arg(format!(
-                "unknown input tensor `{}` for model `{}`",
-                req_input.name, metadata.name
-            )));
-        };
-
-        let spec = &metadata.inputs[pos];
-        if req_input.datatype != KSERVE_DATATYPE_FP32 {
-            return Err(ServingError::invalid_arg(format!(
-                "unsupported datatype `{}` for input `{}`: expected `{KSERVE_DATATYPE_FP32}`",
-                req_input.datatype, req_input.name
-            )));
-        }
-        if req_input.shape != spec.shape {
-            return Err(ServingError::invalid_arg(format!(
-                "shape mismatch for input `{}`: expected {:?}, got {:?}",
-                req_input.name, spec.shape, req_input.shape
-            )));
-        }
-
-        let expected_elems = spec.num_elements()?;
-        if parse_binary_data_size(req_input)?.is_some() {
-            return Err(ServingError::invalid_arg(format!(
-                "input `{}` specifies `parameters.binary_data_size`, which is not supported by \
-                 JSON-only f32 extraction",
-                req_input.name
-            )));
-        }
-        let Some(data) = &req_input.data else {
-            return Err(ServingError::invalid_arg(format!(
-                "input `{}` is missing JSON `data`",
-                req_input.name
-            )));
-        };
-        let mut flat = Vec::with_capacity(expected_elems);
-        flatten_f32_data(data, &req_input.name, expected_elems, &mut flat)?;
-        if flat.len() != expected_elems {
-            return Err(ServingError::invalid_arg(format!(
-                "element count mismatch for input `{}`: expected {expected_elems}, got {}",
-                req_input.name,
-                flat.len()
-            )));
-        }
-        ordered[pos] = Some(flat);
-    }
-
-    let mut result = Vec::with_capacity(expected_count);
-    for (idx, maybe_buf) in ordered.into_iter().enumerate() {
-        match maybe_buf {
-            Some(buf) => result.push(buf),
-            None => {
+            Ok(())
+        },
+        |req_input, (), expected_elems| {
+            if parse_binary_data_size(req_input)?.is_some() {
                 return Err(ServingError::invalid_arg(format!(
-                    "missing required input tensor `{}` for model `{}`",
-                    metadata.inputs[idx].name, metadata.name
+                    "input `{}` specifies `parameters.binary_data_size`, which is not supported \
+                     by JSON-only f32 extraction",
+                    req_input.name
                 )));
             }
-        }
-    }
-    Ok(result)
+            let Some(data) = &req_input.data else {
+                return Err(ServingError::invalid_arg(format!(
+                    "input `{}` is missing JSON `data`",
+                    req_input.name
+                )));
+            };
+            let mut flat = Vec::with_capacity(expected_elems);
+            flatten_f32_data(data, &req_input.name, expected_elems, &mut flat)?;
+            if flat.len() != expected_elems {
+                return Err(ServingError::invalid_arg(format!(
+                    "element count mismatch for input `{}`: expected {expected_elems}, got {}",
+                    req_input.name,
+                    flat.len()
+                )));
+            }
+            Ok(flat)
+        },
+    )
 }
 
 const MAX_DATA_NESTING_DEPTH: usize = 64;
@@ -3040,5 +2927,38 @@ mod tests {
                 "unexpected streaming error for {overflow_val}: {stream_err}"
             );
         }
+    }
+
+    #[test]
+    fn test_public_validators_reject_duplicate_output_names() {
+        let meta = sample_metadata();
+        let dup_out_req: InferenceRequest = serde_json::from_value(json!({
+            "inputs": [
+                {"name": "a", "shape": [2, 2], "datatype": "FP32", "data": [1, 2, 3, 4]},
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1, 2, 3, 4]}
+            ],
+            "outputs": [{"name": "out"}, {"name": "out"}]
+        }))
+        .expect("parse duplicate-output request");
+
+        let err_raw = validate_and_extract_inputs(&dup_out_req, &meta, None)
+            .expect_err("validate_and_extract_inputs must reject duplicate outputs");
+        assert!(
+            matches!(
+                &err_raw,
+                ServingError::InvalidArgument(msg) if msg.contains("duplicate output tensor")
+            ),
+            "unexpected error from validate_and_extract_inputs: {err_raw:?}"
+        );
+
+        let err_f32 = validate_and_extract_f32_inputs(&dup_out_req, &meta)
+            .expect_err("validate_and_extract_f32_inputs must reject duplicate outputs");
+        assert!(
+            matches!(
+                &err_f32,
+                ServingError::InvalidArgument(msg) if msg.contains("duplicate output tensor")
+            ),
+            "unexpected error from validate_and_extract_f32_inputs: {err_f32:?}"
+        );
     }
 }
