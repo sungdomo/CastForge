@@ -378,7 +378,14 @@ fn value_info_to_type(vi: &OnnxValueInfoProto, ctx_label: &str) -> Result<Option
                     dims.push(Dim::Static(*v));
                 }
             }
-            OnnxDim::Param(s) if !s.is_empty() => dims.push(Dim::Dynamic),
+            OnnxDim::Param(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    dims.push(Dim::Dynamic);
+                } else {
+                    dims.push(Dim::Symbolic(trimmed.to_string()));
+                }
+            }
             _ => dims.push(Dim::Dynamic),
         }
     }

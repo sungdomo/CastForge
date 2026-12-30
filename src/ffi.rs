@@ -23,8 +23,9 @@ mod session;
 
 pub use session::{
     CastForgeDType, CastForgeSession, CastForgeTensor, CompiledExecutionWorkspace,
-    SessionTensorData, SessionTensorInfo, build_artifact_metadata, castforge_free_tensors,
-    castforge_list_devices, castforge_session_create, castforge_session_create_from_bytes,
+    SessionTensorData, SessionTensorInfo, ShapeCacheStats, build_artifact_metadata,
+    build_artifact_metadata_with_overrides, castforge_free_tensors, castforge_list_devices,
+    castforge_session_create, castforge_session_create_from_bytes,
     castforge_session_create_from_file, castforge_session_create_from_lib,
     castforge_session_destroy, castforge_session_metadata, castforge_session_run,
 };

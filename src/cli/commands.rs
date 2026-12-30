@@ -960,6 +960,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 ar,
                 emit_format,
                 no_sidecar,
+                free_dim_override,
                 strict_rewrites,
             } = *args;
             let target_lower = target.trim().to_ascii_lowercase();
@@ -1004,6 +1005,16 @@ fn run_cli(cli: Cli) -> Result<()> {
 
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
+
+            let free_dim_overrides = parse_cli_free_dim_overrides(&free_dim_override)?;
+            if !free_dim_overrides.is_empty() {
+                let mut spec_pass = crate::passes::SpecializeShapesPass {
+                    bindings: free_dim_overrides,
+                    preserve_unbound: true,
+                    ..Default::default()
+                };
+                spec_pass.run(&mut module)?;
+            }
 
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -4422,6 +4433,45 @@ fn validate_eval_inputs(
         }
     }
     Ok(())
+}
+
+fn parse_cli_free_dim_overrides(raw_specs: &[String]) -> Result<indexmap::IndexMap<String, i64>> {
+    let mut overrides = indexmap::IndexMap::new();
+    for spec in raw_specs {
+        for entry in spec.split([',', ';']) {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((raw_name, raw_val)) = trimmed.split_once('=') else {
+                anyhow::bail!(
+                    "Invalid `--free-dim-override` entry `{trimmed}`: expected `NAME=VALUE`"
+                );
+            };
+            let name = raw_name.trim();
+            if name.is_empty() {
+                anyhow::bail!(
+                    "Invalid `--free-dim-override` entry `{trimmed}`: \
+                     dimension name must not be empty"
+                );
+            }
+            let val = raw_val.trim().parse::<i64>().with_context(|| {
+                format!(
+                    "Invalid `--free-dim-override` for dimension `{name}`: \
+                     expected positive integer (> 0), got `{}`",
+                    raw_val.trim()
+                )
+            })?;
+            if val <= 0 {
+                anyhow::bail!(
+                    "Invalid `--free-dim-override` for dimension `{name}`: \
+                     expected positive integer (> 0), got {val}"
+                );
+            }
+            overrides.insert(name.to_string(), val);
+        }
+    }
+    Ok(overrides)
 }
 
 fn load_optional_weights(

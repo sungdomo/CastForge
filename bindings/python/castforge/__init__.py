@@ -1320,6 +1320,8 @@ class CastForge:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        free_dim_overrides: Mapping[str, int] | None = None,
+        shape_cache_size: int | None = None,
     ) -> InferenceSession:
         """Create a reusable `InferenceSession` backed by this `CastForge` native library.
 
@@ -1339,6 +1341,8 @@ class CastForge:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            free_dim_overrides=free_dim_overrides,
+            shape_cache_size=shape_cache_size,
             client=self,
         )
 
@@ -1382,6 +1386,8 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        free_dim_overrides: Mapping[str, int] | None = None,
+        shape_cache_size: int | None = None,
     ) -> dict[str, Any]:
         cfg_dict: dict[str, Any] = {}
         if isinstance(config, TargetConfig):
@@ -1404,6 +1410,34 @@ class InferenceSession:
             if not isinstance(allow_cpu_fallback, bool):
                 raise CastForgeError("Invalid allow_cpu_fallback: expected a boolean")
             cfg_dict["allow_cpu_fallback"] = allow_cpu_fallback
+        if free_dim_overrides is not None:
+            if not isinstance(free_dim_overrides, Mapping):
+                raise CastForgeError(
+                    "Invalid free_dim_overrides: expected mapping of dimension names to "
+                    "positive integers"
+                )
+            overrides_dict: dict[str, int] = {}
+            for dim_name, dim_val in free_dim_overrides.items():
+                if not isinstance(dim_name, str) or not dim_name.strip():
+                    raise CastForgeError(
+                        "Invalid free_dim_overrides: dimension names must be non-empty strings"
+                    )
+                if isinstance(dim_val, bool) or not isinstance(dim_val, int) or dim_val <= 0:
+                    raise CastForgeError(
+                        f"Invalid free_dim_overrides for dimension `{dim_name}`: "
+                        f"expected positive integer (> 0), got {dim_val!r}"
+                    )
+                overrides_dict[dim_name.strip()] = dim_val
+            cfg_dict["free_dim_overrides"] = overrides_dict
+        if shape_cache_size is not None:
+            if (
+                isinstance(shape_cache_size, bool)
+                or not isinstance(shape_cache_size, int)
+                or shape_cache_size < 1
+                or shape_cache_size > 256
+            ):
+                raise CastForgeError("Invalid shape_cache_size: expected an integer in 1..=256")
+            cfg_dict["shape_cache_size"] = shape_cache_size
         cfg_dict["execution_mode"] = execution_mode
         return cfg_dict
 
@@ -1551,6 +1585,8 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        free_dim_overrides: Mapping[str, int] | None = None,
+        shape_cache_size: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> None:
@@ -1564,6 +1600,8 @@ class InferenceSession:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            free_dim_overrides=free_dim_overrides,
+            shape_cache_size=shape_cache_size,
         )
 
         if isinstance(model, os.PathLike):
@@ -1651,6 +1689,8 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        free_dim_overrides: Mapping[str, int] | None = None,
+        shape_cache_size: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -1666,6 +1706,8 @@ class InferenceSession:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            free_dim_overrides=free_dim_overrides,
+            shape_cache_size=shape_cache_size,
         )
         self._init_from_file(
             path,
@@ -1694,6 +1736,8 @@ class InferenceSession:
         cache_dir: str | os.PathLike[str] | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
+        free_dim_overrides: Mapping[str, int] | None = None,
+        shape_cache_size: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -1711,6 +1755,8 @@ class InferenceSession:
             cache_dir=cache_dir,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
+            free_dim_overrides=free_dim_overrides,
+            shape_cache_size=shape_cache_size,
         )
         self._init_from_bytes(
             bytes(data),

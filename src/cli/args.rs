@@ -628,6 +628,11 @@ pub struct CodegenArgs {
     #[arg(long = "no-sidecar")]
     pub no_sidecar: bool,
 
+    /// Bind symbolic dimension names to positive integer extents before codegen
+    /// (e.g. `--free-dim-override batch=4 --free-dim-override seq=128` or `batch=4,seq=128`)
+    #[arg(long = "free-dim-override", alias = "dim", value_name = "NAME=VALUE")]
+    pub free_dim_override: Vec<String>,
+
     /// Fail before execution if any configured pass has tier `hint` or `simulation`
     #[arg(long = "strict-rewrites")]
     pub strict_rewrites: bool,

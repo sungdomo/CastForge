@@ -19,6 +19,9 @@ pub struct SpecializeShapesPass {
     pub batch: Option<i64>,
     pub buckets: Option<String>,
     pub token_prune_ratio: Option<f32>,
+    /// When `true`, leaves anonymous `Dim::Dynamic` and unbound `Dim::Symbolic` dimensions
+    /// untouched instead of substituting `default_dim`.
+    pub preserve_unbound: bool,
 }
 
 impl Default for SpecializeShapesPass {
@@ -29,6 +32,7 @@ impl Default for SpecializeShapesPass {
             batch: None,
             buckets: None,
             token_prune_ratio: None,
+            preserve_unbound: false,
         }
     }
 }
@@ -287,13 +291,48 @@ pub(crate) fn specialize_and_resize_single_traversal(
 }
 
 impl SpecializeShapesPass {
+    /// Binds concrete runtime input tensor shapes onto the target function's entry block
+    /// arguments so subsequent [`Pass::run`] propagation specializes both symbolic and anonymous
+    /// dynamic dimensions.
+    pub fn bind_function_input_shapes(
+        module: &mut Module,
+        fn_id: crate::ir::OpId,
+        input_shapes: &[&[i64]],
+    ) {
+        let Some(&reg_id) = module.ops[fn_id].regions.first() else {
+            return;
+        };
+        let Some(&entry_blk) = module.regions[reg_id].blocks.first() else {
+            return;
+        };
+        let args = module.blocks[entry_blk].arguments.clone();
+        for (&arg_val, &concrete_shape) in args.iter().zip(input_shapes.iter()) {
+            if let Type::Tensor(ref mut t) = module.values[arg_val].ty
+                && t.shape.len() == concrete_shape.len()
+            {
+                t.shape = concrete_shape.iter().copied().map(Dim::Static).collect();
+            }
+        }
+    }
+
     fn resolve_dim(&self, dim: &Dim) -> (Dim, bool) {
         match dim {
             Dim::Static(n) => (Dim::Static(*n), false),
-            Dim::Dynamic => (Dim::Static(self.default_dim), true),
+            Dim::Dynamic => {
+                if self.preserve_unbound {
+                    (Dim::Dynamic, false)
+                } else {
+                    (Dim::Static(self.default_dim), true)
+                }
+            }
             Dim::Symbolic(sym) => {
-                let val = self.bindings.get(sym).copied().unwrap_or(self.default_dim);
-                (Dim::Static(val), true)
+                if let Some(&val) = self.bindings.get(sym) {
+                    (Dim::Static(val), true)
+                } else if self.preserve_unbound {
+                    (Dim::Symbolic(sym.clone()), false)
+                } else {
+                    (Dim::Static(self.default_dim), true)
+                }
             }
         }
     }

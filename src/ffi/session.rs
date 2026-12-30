@@ -2,9 +2,9 @@
 //! (`CastForgeTensor`, `CastForgeDType`).
 
 use super::{
-    WeightLoadMode, init_out_ptr, prepare_mlir_module, prepare_module_from_bytes,
-    prepare_module_from_file, read_optional_c_str, read_required_c_str, resolve_target_config,
-    resolve_target_func, run_ffi_checked, write_c_string,
+    WeightLoadMode, build_pass_manager, init_out_ptr, prepare_mlir_module,
+    prepare_module_from_bytes, prepare_module_from_file, read_optional_c_str, read_required_c_str,
+    resolve_target_config, resolve_target_func, run_ffi_checked, write_c_string,
 };
 use crate::codegen::{
     ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, TargetConfig,
@@ -12,11 +12,20 @@ use crate::codegen::{
     evaluate_function, read_regular_file_bounded, sanitize_ident, sidecar_path_for_lib,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type};
+use crate::passes::{Pass, SpecializeShapesPass};
+use indexmap::IndexMap;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const DEFAULT_SHAPE_CACHE_SIZE: usize = 16;
+const MAX_SHAPE_CACHE_SIZE: usize = 256;
+
+type ShapeKey = Vec<Vec<i64>>;
 
 /// Element data type tag matching `CastForgeDType` in `include/castforge.h` and [`DType`].
 #[repr(i32)]
@@ -294,6 +303,158 @@ struct ParsedSessionConfig {
     target_cfg: TargetConfig,
     cache_dir: Option<PathBuf>,
     wgpu_device: crate::codegen::WgpuDeviceOptions,
+    free_dim_overrides: IndexMap<String, i64>,
+    shape_cache_size: usize,
+}
+
+/// Snapshot of per-session shape-specialized JIT cache statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeCacheStats {
+    /// Current number of specialized entries resident in the cache.
+    pub len: usize,
+    /// Maximum number of specialized entries allowed before LRU eviction.
+    pub capacity: usize,
+    /// Total number of cache hits that reused an existing compiled handle.
+    pub hits: u64,
+    /// Total number of cache misses that triggered specialization and compilation.
+    pub misses: u64,
+    /// Total number of least-recently-used entries evicted.
+    pub evictions: u64,
+}
+
+struct ShapeLruCache<V> {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<ShapeKey, (u64, Arc<V>)>,
+}
+
+impl<V> ShapeLruCache<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, key: &[Vec<i64>]) -> Option<Arc<V>> {
+        let now = self.next_tick();
+        if let Some((last_used, val)) = self.entries.get_mut(key) {
+            *last_used = now;
+            Some(Arc::clone(val))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: ShapeKey, value: Arc<V>) -> Option<Arc<V>> {
+        let now = self.next_tick();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.0 = now;
+            let old = std::mem::replace(&mut existing.1, value);
+            return Some(old);
+        }
+        let mut evicted = None;
+        if self.entries.len() >= self.capacity
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            evicted = self.entries.remove(&lru_key).map(|(_, v)| v);
+        }
+        self.entries.insert(key, (now, value));
+        evicted
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+struct CompiledShapeEntry {
+    lib: CompiledNativeLib,
+    outputs: Vec<SessionTensorSpec>,
+}
+
+struct WgpuShapeEntry {
+    executor: crate::codegen::WgpuExecutor,
+    outputs: Vec<SessionTensorSpec>,
+}
+
+struct ShapeJitState {
+    module: Module,
+    fn_id: OpId,
+    target_cfg: TargetConfig,
+    cache_dir: Option<PathBuf>,
+    wgpu_device: crate::codegen::WgpuDeviceOptions,
+    free_dim_overrides: IndexMap<String, i64>,
+    capacity: usize,
+    compile_lock: Mutex<()>,
+    compiled_cache: Mutex<ShapeLruCache<CompiledShapeEntry>>,
+    wgpu_cache: Mutex<ShapeLruCache<WgpuShapeEntry>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+}
+
+impl ShapeJitState {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        module: Module,
+        fn_id: OpId,
+        target_cfg: TargetConfig,
+        cache_dir: Option<PathBuf>,
+        wgpu_device: crate::codegen::WgpuDeviceOptions,
+        free_dim_overrides: IndexMap<String, i64>,
+        capacity: usize,
+    ) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            module,
+            fn_id,
+            target_cfg,
+            cache_dir,
+            wgpu_device,
+            free_dim_overrides,
+            capacity: cap,
+            compile_lock: Mutex::new(()),
+            compiled_cache: Mutex::new(ShapeLruCache::new(cap)),
+            wgpu_cache: Mutex::new(ShapeLruCache::new(cap)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+        }
+    }
+
+    fn stats(&self, mode: ExecutionMode) -> ShapeCacheStats {
+        let len = match mode {
+            ExecutionMode::Compiled => self
+                .compiled_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            ExecutionMode::Wgpu => self
+                .wgpu_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            ExecutionMode::Interpreter => 0,
+        };
+        ShapeCacheStats {
+            len,
+            capacity: self.capacity,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -584,6 +745,7 @@ pub struct CastForgeSession {
     outputs: Vec<SessionTensorSpec>,
     compiled_lib: Option<CompiledNativeLib>,
     wgpu_executor: Option<crate::codegen::WgpuExecutor>,
+    shape_jit: Option<ShapeJitState>,
 }
 
 impl CastForgeSession {
@@ -671,7 +833,16 @@ impl CastForgeSession {
             outputs,
             compiled_lib: Some(lib),
             wgpu_executor: None,
+            shape_jit: None,
         })
+    }
+
+    /// Returns shape-specialized JIT cache statistics when this session uses lazy per-shape
+    /// compilation, or `None` for static-shape and interpreter sessions.
+    pub fn shape_cache_stats(&self) -> Option<ShapeCacheStats> {
+        self.shape_jit
+            .as_ref()
+            .map(|jit| jit.stats(self.execution_mode))
     }
 
     /// Returns the target function name bound to this session.
@@ -1010,49 +1181,111 @@ impl CastForgeSession {
             .compiled_lib
             .as_ref()
             .ok_or_else(|| "Compiled native library is not loaded".to_string())?;
-        if self.outputs.is_empty() {
-            return Err("Compiled session has no output specification".to_string());
-        }
-        let prepared_inputs = prepare_compiled_inputs(validated_inputs)?;
-        let dummy_ins = vec![0u64; prepared_inputs.len()];
-        let input_ptrs: Vec<*const c_void> = prepared_inputs
-            .iter()
-            .enumerate()
-            .map(|(idx, input)| input.as_kernel_ptr(&dummy_ins[idx]))
-            .collect();
+        invoke_compiled_raw_with_lib(lib, &self.outputs, validated_inputs)
+    }
 
-        let mut out_dtypes = Vec::with_capacity(self.outputs.len());
-        let mut prepared_outputs = Vec::with_capacity(self.outputs.len());
-        for out_spec in &self.outputs {
-            let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
-            if !out_dtype.is_supported_in_session() {
-                return Err(format!(
-                    "Unsupported dtype `{}` for compiled session output `{}`",
-                    out_spec.dtype, out_spec.name
-                ));
+    fn get_or_compile_native_entry(
+        &self,
+        jit: &ShapeJitState,
+        shape_key: &[Vec<i64>],
+        validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+        sym_bindings: &HashMap<&str, i64>,
+    ) -> Result<Arc<CompiledShapeEntry>, String> {
+        {
+            let mut cache = jit.compiled_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(shape_key) {
+                jit.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry);
             }
-            out_dtypes.push(out_dtype);
-            prepared_outputs.push(prepare_compiled_output(out_spec.byte_len, out_dtype));
-        }
-        let mut dummy_outs = vec![0u64; prepared_outputs.len()];
-        let output_ptrs: Vec<*mut c_void> = prepared_outputs
-            .iter_mut()
-            .zip(dummy_outs.iter_mut())
-            .map(|(out, dummy)| out.as_kernel_ptr(dummy))
-            .collect();
-
-        // SAFETY: `input_ptrs` and `output_ptrs` point to aligned, non-overlapping buffers whose
-        // byte lengths match the compiled kernel signature validated against `self.inputs` and
-        // `self.outputs`.
-        unsafe {
-            lib.invoke(&input_ptrs, &output_ptrs);
         }
 
-        Ok(prepared_outputs
-            .into_iter()
-            .zip(out_dtypes)
-            .map(|(out, out_dtype)| (out_dtype, out.into_bytes(out_dtype)))
-            .collect())
+        let _compile_guard = jit.compile_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut cache = jit.compiled_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(shape_key) {
+                jit.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry);
+            }
+        }
+
+        let input_shapes: Vec<&[i64]> = validated_inputs.iter().map(|(_, s, _)| *s).collect();
+        let (specialized, spec_inputs, spec_outputs) =
+            specialize_module_for_runtime(jit, &input_shapes, sym_bindings)?;
+        validate_compiled_specs(&spec_inputs, &spec_outputs)?;
+        verify_specialized_outputs(&self.outputs, &spec_outputs, sym_bindings)?;
+        let (lib, _) = compile_and_load_native_lib(
+            &specialized,
+            &self.function_name,
+            &jit.target_cfg,
+            jit.cache_dir.as_deref(),
+        )?;
+        let entry = Arc::new(CompiledShapeEntry {
+            lib,
+            outputs: spec_outputs,
+        });
+        jit.misses.fetch_add(1, Ordering::Relaxed);
+        let evicted = {
+            let mut cache = jit.compiled_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(shape_key.to_vec(), Arc::clone(&entry))
+        };
+        if evicted.is_some() {
+            jit.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(evicted);
+        Ok(entry)
+    }
+
+    fn get_or_compile_wgpu_entry(
+        &self,
+        jit: &ShapeJitState,
+        shape_key: &[Vec<i64>],
+        validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+        sym_bindings: &HashMap<&str, i64>,
+    ) -> Result<Arc<WgpuShapeEntry>, String> {
+        {
+            let mut cache = jit.wgpu_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(shape_key) {
+                jit.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry);
+            }
+        }
+
+        let _compile_guard = jit.compile_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut cache = jit.wgpu_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(shape_key) {
+                jit.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry);
+            }
+        }
+
+        let input_shapes: Vec<&[i64]> = validated_inputs.iter().map(|(_, s, _)| *s).collect();
+        let (specialized, spec_inputs, spec_outputs) =
+            specialize_module_for_runtime(jit, &input_shapes, sym_bindings)?;
+        validate_wgpu_specs(&spec_inputs, &spec_outputs)?;
+        verify_specialized_outputs(&self.outputs, &spec_outputs, sym_bindings)?;
+        let executor = crate::codegen::WgpuExecutor::compile_with_device(
+            &specialized,
+            &jit.target_cfg,
+            Some(&self.function_name),
+            &jit.wgpu_device,
+        )
+        .map_err(|e| e.to_string())?;
+        validate_wgpu_storage_compatibility(&spec_inputs, &spec_outputs, executor.plan())?;
+        let entry = Arc::new(WgpuShapeEntry {
+            executor,
+            outputs: spec_outputs,
+        });
+        jit.misses.fetch_add(1, Ordering::Relaxed);
+        let evicted = {
+            let mut cache = jit.wgpu_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(shape_key.to_vec(), Arc::clone(&entry))
+        };
+        if evicted.is_some() {
+            jit.evictions.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(evicted);
+        Ok(entry)
     }
 
     /// Executes a compiled session on little-endian raw byte buffers ordered to match
@@ -1171,6 +1404,364 @@ pub fn build_artifact_metadata(
     })
 }
 
+/// Builds companion [`ArtifactMetadata`] after applying optional symbolic `free_dim_overrides`
+/// via [`SpecializeShapesPass`].
+pub fn build_artifact_metadata_with_overrides(
+    module: &Module,
+    fn_opt: Option<&str>,
+    target_triple: Option<&str>,
+    free_dim_overrides: &IndexMap<String, i64>,
+) -> Result<ArtifactMetadata, String> {
+    validate_free_dim_overrides(free_dim_overrides)?;
+    if free_dim_overrides.is_empty() {
+        return build_artifact_metadata(module, fn_opt, target_triple);
+    }
+    let mut specialized = module.clone();
+    apply_shape_overrides(&mut specialized, free_dim_overrides)?;
+    build_artifact_metadata(&specialized, fn_opt, target_triple)
+}
+
+fn invoke_compiled_raw_with_lib(
+    lib: &CompiledNativeLib,
+    outputs: &[SessionTensorSpec],
+    validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+) -> Result<Vec<(CastForgeDType, Vec<u8>)>, String> {
+    if outputs.is_empty() {
+        return Err("Compiled session has no output specification".to_string());
+    }
+    let prepared_inputs = prepare_compiled_inputs(validated_inputs)?;
+    let dummy_ins = vec![0u64; prepared_inputs.len()];
+    let input_ptrs: Vec<*const c_void> = prepared_inputs
+        .iter()
+        .enumerate()
+        .map(|(idx, input)| input.as_kernel_ptr(&dummy_ins[idx]))
+        .collect();
+
+    let mut out_dtypes = Vec::with_capacity(outputs.len());
+    let mut prepared_outputs = Vec::with_capacity(outputs.len());
+    for out_spec in outputs {
+        let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+        if !out_dtype.is_supported_in_session() {
+            return Err(format!(
+                "Unsupported dtype `{}` for compiled session output `{}`",
+                out_spec.dtype, out_spec.name
+            ));
+        }
+        out_dtypes.push(out_dtype);
+        prepared_outputs.push(prepare_compiled_output(out_spec.byte_len, out_dtype));
+    }
+    let mut dummy_outs = vec![0u64; prepared_outputs.len()];
+    let output_ptrs: Vec<*mut c_void> = prepared_outputs
+        .iter_mut()
+        .zip(dummy_outs.iter_mut())
+        .map(|(out, dummy)| out.as_kernel_ptr(dummy))
+        .collect();
+
+    // SAFETY: `input_ptrs` and `output_ptrs` point to aligned, non-overlapping buffers whose
+    // byte lengths match the compiled kernel signature validated against `validated_inputs` and
+    // `outputs`.
+    unsafe {
+        lib.invoke(&input_ptrs, &output_ptrs);
+    }
+
+    Ok(prepared_outputs
+        .into_iter()
+        .zip(out_dtypes)
+        .map(|(out, out_dtype)| (out_dtype, out.into_bytes(out_dtype)))
+        .collect())
+}
+
+fn invoke_compiled_with_lib(
+    lib: &CompiledNativeLib,
+    outputs: &[SessionTensorSpec],
+    validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+) -> Result<Vec<SessionTensorData>, String> {
+    invoke_compiled_raw_with_lib(lib, outputs, validated_inputs).map(|raws| {
+        raws.into_iter()
+            .zip(outputs.iter())
+            .map(|((dtype, bytes), out_spec)| SessionTensorData {
+                name: out_spec.name.clone(),
+                shape: out_spec.shape.clone(),
+                dtype,
+                bytes,
+            })
+            .collect()
+    })
+}
+
+fn invoke_wgpu_with_executor(
+    executor: &crate::codegen::WgpuExecutor,
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+    validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+) -> Result<Vec<CastForgeTensor>, String> {
+    if outputs.is_empty() {
+        return Err("Wgpu session has no output specification".to_string());
+    }
+    let plan = executor.plan();
+    let mut input_storage_types: Vec<Option<WgslStorageType>> = vec![None; validated_inputs.len()];
+    for binding in &plan.bindings {
+        if let WgslBindingKind::Input { param_index } = binding.kind
+            && let Some(slot) = input_storage_types.get_mut(param_index)
+        {
+            *slot = Some(binding.storage_type);
+        }
+    }
+    let mut marshaled_inputs: Vec<Cow<'_, [u8]>> = Vec::with_capacity(validated_inputs.len());
+    for (idx, ((bytes, _, dtype), spec)) in validated_inputs.iter().zip(inputs.iter()).enumerate() {
+        let storage_type = input_storage_types
+            .get(idx)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                format!(
+                    "Wgpu dispatch plan missing input binding at parameter index {idx} (`{}`)",
+                    spec.name
+                )
+            })?;
+        marshaled_inputs.push(marshal_host_bytes_to_wgsl(
+            bytes,
+            *dtype,
+            storage_type,
+            idx,
+            &spec.name,
+        )?);
+    }
+    let raw_input_slices: Vec<&[u8]> = marshaled_inputs.iter().map(Cow::as_ref).collect();
+    let out_raws = executor
+        .execute_raw_bytes_all(&raw_input_slices)
+        .map_err(|e| e.to_string())?;
+    if out_raws.len() != outputs.len() {
+        return Err(format!(
+            "Wgpu executor returned {} output(s), expected {}",
+            out_raws.len(),
+            outputs.len()
+        ));
+    }
+    if plan.outputs.len() != outputs.len() {
+        return Err(format!(
+            "Wgpu dispatch plan has {} output descriptor(s), expected {}",
+            plan.outputs.len(),
+            outputs.len()
+        ));
+    }
+    let mut tensors = Vec::with_capacity(out_raws.len());
+    for (idx, ((raw_bytes, out_spec), out_desc)) in out_raws
+        .into_iter()
+        .zip(outputs.iter())
+        .zip(plan.outputs.iter())
+        .enumerate()
+    {
+        let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
+        let out_bytes = unmarshal_wgsl_bytes_to_host(
+            raw_bytes,
+            out_dtype,
+            out_desc.storage_type,
+            idx,
+            &out_spec.name,
+        )?;
+        tensors.push(build_owned_tensor(out_bytes, &out_spec.shape, out_dtype));
+    }
+    Ok(tensors)
+}
+
+fn validate_free_dim_overrides(overrides: &IndexMap<String, i64>) -> Result<(), String> {
+    for (dim_name, &val) in overrides {
+        if dim_name.trim().is_empty() {
+            return Err(
+                "Invalid `free_dim_overrides`: dimension name must not be empty".to_string(),
+            );
+        }
+        if val <= 0 {
+            return Err(format!(
+                "Invalid `free_dim_overrides` for dimension `{dim_name}`: \
+                 expected positive integer (> 0), got {val}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn apply_shape_overrides(
+    module: &mut Module,
+    overrides: &IndexMap<String, i64>,
+) -> Result<(), String> {
+    let mut pass = SpecializeShapesPass {
+        bindings: overrides.clone(),
+        preserve_unbound: true,
+        ..Default::default()
+    };
+    pass.run(module).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn specialize_module_for_runtime(
+    jit: &ShapeJitState,
+    input_shapes: &[&[i64]],
+    sym_bindings: &HashMap<&str, i64>,
+) -> Result<(Module, Vec<SessionTensorSpec>, Vec<SessionTensorSpec>), String> {
+    let mut specialized = jit.module.clone();
+    SpecializeShapesPass::bind_function_input_shapes(&mut specialized, jit.fn_id, input_shapes);
+    let mut bindings = jit.free_dim_overrides.clone();
+    for (&sym, &val) in sym_bindings {
+        bindings.insert(sym.to_string(), val);
+    }
+    let mut pass = SpecializeShapesPass {
+        bindings,
+        preserve_unbound: true,
+        ..Default::default()
+    };
+    pass.run(&mut specialized).map_err(|e| e.to_string())?;
+    crate::codegen::ensure_static_tensor_shapes(&specialized, "runtime JIT specialization")
+        .map_err(|e| e.to_string())?;
+    let (spec_inputs, spec_outputs) = extract_function_specs(&specialized, jit.fn_id)?;
+    Ok((specialized, spec_inputs, spec_outputs))
+}
+
+fn verify_specialized_outputs(
+    orig_outputs: &[SessionTensorSpec],
+    spec_outputs: &[SessionTensorSpec],
+    sym_bindings: &HashMap<&str, i64>,
+) -> Result<(), String> {
+    if spec_outputs.len() != orig_outputs.len() {
+        return Err(format!(
+            "Specialized function output count mismatch: expected {}, got {}",
+            orig_outputs.len(),
+            spec_outputs.len()
+        ));
+    }
+    for (orig, spec) in orig_outputs.iter().zip(spec_outputs.iter()) {
+        if spec.shape.len() != orig.dims.len() {
+            return Err(format!(
+                "Specialized output `{}` rank mismatch: expected {}, got {}",
+                orig.name,
+                orig.dims.len(),
+                spec.shape.len()
+            ));
+        }
+        let mut unresolved_count = 0usize;
+        for (axis, (dim, &actual)) in orig.dims.iter().zip(spec.shape.iter()).enumerate() {
+            match dim {
+                Dim::Static(expected) if *expected != actual => {
+                    return Err(format!(
+                        "Specialized output `{}` dimension mismatch at axis {axis}: \
+                         expected {expected}, got {actual}",
+                        orig.name
+                    ));
+                }
+                Dim::Symbolic(sym) => {
+                    if let Some(&bound) = sym_bindings.get(sym.as_str()) {
+                        if bound != actual {
+                            return Err(format!(
+                                "Specialized output `{}` symbolic dimension `{sym}` at axis \
+                                 {axis} mismatch: bound to {bound}, got {actual}",
+                                orig.name
+                            ));
+                        }
+                    } else {
+                        unresolved_count += 1;
+                    }
+                }
+                Dim::Dynamic => {
+                    unresolved_count += 1;
+                }
+                Dim::Static(_) => {}
+            }
+        }
+        if unresolved_count <= 1 {
+            let resolved = resolve_output_shape(orig, spec.num_elements, sym_bindings)?;
+            if resolved != spec.shape {
+                return Err(format!(
+                    "Specialized output `{}` shape mismatch: expected {:?}, got {:?}",
+                    orig.name, resolved, spec.shape
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_dynamic_dims(inputs: &[SessionTensorSpec], outputs: &[SessionTensorSpec]) -> bool {
+    inputs
+        .iter()
+        .chain(outputs.iter())
+        .any(|spec| spec.shape.iter().any(|&d| d < 0))
+}
+
+fn compile_and_load_native_lib(
+    module: &Module,
+    function_name: &str,
+    target_cfg: &TargetConfig,
+    cache_dir: Option<&Path>,
+) -> Result<(CompiledNativeLib, bool), String> {
+    let (artifact, cache_origin) = crate::codegen::targets::compile_shared_lib_cached_for_session(
+        module, target_cfg, cache_dir,
+    )
+    .map_err(|e| e.to_string())?;
+    let sym = session_entry_symbol(&sanitize_ident(function_name));
+    let (bytes, openmp_enabled) = match artifact {
+        CompiledArtifact::InMemory {
+            bytes,
+            openmp_enabled,
+        } => (bytes, openmp_enabled),
+        CompiledArtifact::CachedPath {
+            path,
+            openmp_enabled,
+        } => {
+            let bytes = read_regular_file_bounded(&path, None).map_err(|e| {
+                format!(
+                    "Failed to read cached shared library `{}`: {e}",
+                    path.display()
+                )
+            })?;
+            (bytes, openmp_enabled)
+        }
+    };
+    match CompiledNativeLib::load(&bytes, &sym, openmp_enabled) {
+        Ok(lib) => Ok((lib, openmp_enabled)),
+        Err(first_err) => {
+            if let Some(origin) = cache_origin {
+                let cache = DiskArtifactCache::new(&origin.cache_root);
+                let cached_path = cache.artifact_path(&origin.key, "so");
+                let _ = cache.evict(&origin.key, "so");
+                eprintln!(
+                    "warning: failed to load cached shared library `{}` ({first_err}); \
+                     evicting entry and recompiling once from source",
+                    cached_path.display()
+                );
+                let fresh = crate::codegen::targets::recompile_shared_lib_cached(
+                    module, target_cfg, cache_dir,
+                )
+                .map_err(|e| e.to_string())?;
+                let (fresh_bytes, fresh_omp) = match fresh {
+                    CompiledArtifact::InMemory {
+                        bytes,
+                        openmp_enabled,
+                    } => (bytes, openmp_enabled),
+                    CompiledArtifact::CachedPath {
+                        path,
+                        openmp_enabled,
+                    } => {
+                        let bytes = read_regular_file_bounded(&path, None).map_err(|e| {
+                            format!(
+                                "Failed to read recompiled shared library `{}`: {e}",
+                                path.display()
+                            )
+                        })?;
+                        (bytes, openmp_enabled)
+                    }
+                };
+                Ok((
+                    CompiledNativeLib::load(&fresh_bytes, &sym, fresh_omp)?,
+                    fresh_omp,
+                ))
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
 fn artifact_spec_from_session(spec: SessionTensorSpec) -> ArtifactTensorSpec {
     ArtifactTensorSpec {
         name: spec.name,
@@ -1195,18 +1786,11 @@ fn session_spec_from_artifact(spec: ArtifactTensorSpec) -> SessionTensorSpec {
     }
 }
 
-fn validate_compiled_specs(
+fn validate_compiled_specs_dtypes(
     inputs: &[SessionTensorSpec],
     outputs: &[SessionTensorSpec],
 ) -> Result<(), String> {
     for (idx, spec) in inputs.iter().enumerate() {
-        if spec.shape.iter().any(|&d| d < 0) {
-            return Err(format!(
-                "Compiled execution mode requires static shapes; input {idx} (`{}`) \
-                 has dynamic shape {:?}",
-                spec.name, spec.shape
-            ));
-        }
         let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
         if !dtype.is_supported_in_session() {
             return Err(format!(
@@ -1216,13 +1800,6 @@ fn validate_compiled_specs(
         }
     }
     for (idx, spec) in outputs.iter().enumerate() {
-        if spec.shape.iter().any(|&d| d < 0) {
-            return Err(format!(
-                "Compiled execution mode requires static shapes; output {idx} (`{}`) \
-                 has dynamic shape {:?}",
-                spec.name, spec.shape
-            ));
-        }
         let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
         if !dtype.is_supported_in_session() {
             return Err(format!(
@@ -1239,18 +1816,36 @@ fn validate_compiled_specs(
     Ok(())
 }
 
-fn validate_wgpu_specs(
+fn validate_compiled_specs(
     inputs: &[SessionTensorSpec],
     outputs: &[SessionTensorSpec],
 ) -> Result<(), String> {
     for (idx, spec) in inputs.iter().enumerate() {
         if spec.shape.iter().any(|&d| d < 0) {
             return Err(format!(
-                "Wgpu execution mode requires static shapes; input {idx} (`{}`) \
+                "Compiled execution mode requires static shapes; input {idx} (`{}`) \
                  has dynamic shape {:?}",
                 spec.name, spec.shape
             ));
         }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Compiled execution mode requires static shapes; output {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+    }
+    validate_compiled_specs_dtypes(inputs, outputs)
+}
+
+fn validate_wgpu_specs_dtypes(
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    for (idx, spec) in inputs.iter().enumerate() {
         let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
         if !dtype.is_supported_in_session() {
             return Err(format!(
@@ -1260,13 +1855,6 @@ fn validate_wgpu_specs(
         }
     }
     for (idx, spec) in outputs.iter().enumerate() {
-        if spec.shape.iter().any(|&d| d < 0) {
-            return Err(format!(
-                "Wgpu execution mode requires static shapes; output {idx} (`{}`) \
-                 has dynamic shape {:?}",
-                spec.name, spec.shape
-            ));
-        }
         let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
         if !dtype.is_supported_in_session() {
             return Err(format!(
@@ -1279,6 +1867,31 @@ fn validate_wgpu_specs(
         return Err("Wgpu execution mode requires at least 1 function output, got 0".to_string());
     }
     Ok(())
+}
+
+fn validate_wgpu_specs(
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    for (idx, spec) in inputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Wgpu execution mode requires static shapes; input {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+    }
+    for (idx, spec) in outputs.iter().enumerate() {
+        if spec.shape.iter().any(|&d| d < 0) {
+            return Err(format!(
+                "Wgpu execution mode requires static shapes; output {idx} (`{}`) \
+                 has dynamic shape {:?}",
+                spec.name, spec.shape
+            ));
+        }
+    }
+    validate_wgpu_specs_dtypes(inputs, outputs)
 }
 
 /// Creates a reusable inference session by parsing `input_mlir`, optionally loading `.safetensors`
@@ -1594,14 +2207,24 @@ pub unsafe extern "C" fn castforge_free_tensors(tensors: *mut CastForgeTensor, n
 }
 
 unsafe fn build_session_from_module(
-    module: Module,
+    mut module: Module,
     fn_opt: Option<&str>,
-    execution_mode: ExecutionMode,
-    target_cfg: TargetConfig,
-    cache_dir: Option<&Path>,
-    wgpu_device: &crate::codegen::WgpuDeviceOptions,
+    parsed_cfg: ParsedSessionConfig,
     out_session: *mut *mut CastForgeSession,
 ) -> Result<(), String> {
+    let ParsedSessionConfig {
+        mode: execution_mode,
+        target_cfg,
+        cache_dir,
+        wgpu_device,
+        free_dim_overrides,
+        shape_cache_size,
+    } = parsed_cfg;
+
+    if !free_dim_overrides.is_empty() {
+        apply_shape_overrides(&mut module, &free_dim_overrides)?;
+    }
+
     let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
     let (inputs, outputs) = extract_function_specs(&module, fn_id)?;
 
@@ -1626,116 +2249,99 @@ unsafe fn build_session_from_module(
         }
     }
 
-    let (compiled_lib, openmp_enabled, intra_op_num_threads) = if execution_mode
-        == ExecutionMode::Compiled
-    {
-        validate_compiled_specs(&inputs, &outputs)?;
-        let (artifact, cache_origin) =
-            crate::codegen::targets::compile_shared_lib_cached_for_session(
-                &module,
-                &target_cfg,
-                cache_dir,
-            )
-            .map_err(|e| e.to_string())?;
-        let sym = session_entry_symbol(&sanitize_ident(&function_name));
-        let (bytes, openmp_enabled) = match artifact {
-            CompiledArtifact::InMemory {
-                bytes,
-                openmp_enabled,
-            } => (bytes, openmp_enabled),
-            CompiledArtifact::CachedPath {
-                path,
-                openmp_enabled,
-            } => {
-                let bytes = read_regular_file_bounded(&path, None).map_err(|e| {
-                    format!(
-                        "Failed to read cached shared library `{}`: {e}",
-                        path.display()
-                    )
-                })?;
-                (bytes, openmp_enabled)
-            }
-        };
-        let (loaded, effective_openmp) = match CompiledNativeLib::load(&bytes, &sym, openmp_enabled)
-        {
-            Ok(lib) => (lib, openmp_enabled),
-            Err(first_err) => {
-                if let Some(origin) = cache_origin {
-                    let cache = DiskArtifactCache::new(&origin.cache_root);
-                    let cached_path = cache.artifact_path(&origin.key, "so");
-                    let _ = cache.evict(&origin.key, "so");
-                    eprintln!(
-                        "warning: failed to load cached shared library `{}` ({first_err}); \
-                                 evicting entry and recompiling once from source",
-                        cached_path.display()
-                    );
-                    let fresh = crate::codegen::targets::recompile_shared_lib_cached(
-                        &module,
-                        &target_cfg,
-                        cache_dir,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let (fresh_bytes, fresh_omp) = match fresh {
-                        CompiledArtifact::InMemory {
-                            bytes,
-                            openmp_enabled,
-                        } => (bytes, openmp_enabled),
-                        CompiledArtifact::CachedPath {
-                            path,
-                            openmp_enabled,
-                        } => {
-                            let bytes = read_regular_file_bounded(&path, None).map_err(|e| {
-                                format!(
-                                    "Failed to read recompiled shared library `{}`: \
-                                                 {e}",
-                                    path.display()
-                                )
-                            })?;
-                            (bytes, openmp_enabled)
-                        }
-                    };
-                    (
-                        CompiledNativeLib::load(&fresh_bytes, &sym, fresh_omp)?,
-                        fresh_omp,
-                    )
+    let is_dynamic = has_dynamic_dims(&inputs, &outputs);
+    let mut module = Some(module);
+    let mut shape_jit = None;
+
+    let (compiled_lib, openmp_enabled, intra_op_num_threads) =
+        if execution_mode == ExecutionMode::Compiled {
+            if is_dynamic {
+                validate_compiled_specs_dtypes(&inputs, &outputs)?;
+                let omp = target_cfg.uses_openmp_parallel();
+                let threads = if omp {
+                    target_cfg.intra_op_num_threads
                 } else {
-                    return Err(first_err);
+                    Some(1)
+                };
+                if let Some(owned_module) = module.take() {
+                    shape_jit = Some(ShapeJitState::new(
+                        owned_module,
+                        fn_id,
+                        target_cfg,
+                        cache_dir.clone(),
+                        wgpu_device.clone(),
+                        free_dim_overrides.clone(),
+                        shape_cache_size,
+                    ));
                 }
+                (None, omp, threads)
+            } else {
+                validate_compiled_specs(&inputs, &outputs)?;
+                let mod_ref = module
+                    .as_ref()
+                    .ok_or_else(|| "IR module was unexpectedly moved".to_string())?;
+                let (loaded, effective_openmp) = compile_and_load_native_lib(
+                    mod_ref,
+                    &function_name,
+                    &target_cfg,
+                    cache_dir.as_deref(),
+                )?;
+                let effective_threads = if effective_openmp {
+                    target_cfg.intra_op_num_threads
+                } else {
+                    Some(1)
+                };
+                (Some(loaded), effective_openmp, effective_threads)
             }
-        };
-        let effective_threads = if effective_openmp {
-            target_cfg.intra_op_num_threads
+        } else if execution_mode == ExecutionMode::Interpreter {
+            (None, false, Some(1))
         } else {
-            Some(1)
+            (None, false, None)
         };
-        (Some(loaded), effective_openmp, effective_threads)
-    } else if execution_mode == ExecutionMode::Interpreter {
-        (None, false, Some(1))
-    } else {
-        (None, false, None)
-    };
 
     let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
-        validate_wgpu_specs(&inputs, &outputs)?;
-        let exec = crate::codegen::WgpuExecutor::compile_with_device(
-            &module,
-            &target_cfg,
-            Some(&function_name),
-            wgpu_device,
-        )
-        .map_err(|e| e.to_string())?;
-        validate_wgpu_storage_compatibility(&inputs, &outputs, exec.plan())?;
-        Some(exec)
+        if is_dynamic {
+            validate_wgpu_specs_dtypes(&inputs, &outputs)?;
+            #[cfg(not(feature = "gpu-wgpu"))]
+            {
+                let _ = crate::codegen::list_wgpu_devices().map_err(|e| e.to_string())?;
+            }
+            if let Some(owned_module) = module.take() {
+                shape_jit = Some(ShapeJitState::new(
+                    owned_module,
+                    fn_id,
+                    target_cfg,
+                    cache_dir,
+                    wgpu_device,
+                    free_dim_overrides,
+                    shape_cache_size,
+                ));
+            }
+            None
+        } else {
+            validate_wgpu_specs(&inputs, &outputs)?;
+            let mod_ref = module
+                .as_ref()
+                .ok_or_else(|| "IR module was unexpectedly moved".to_string())?;
+            let exec = crate::codegen::WgpuExecutor::compile_with_device(
+                mod_ref,
+                &target_cfg,
+                Some(&function_name),
+                &wgpu_device,
+            )
+            .map_err(|e| e.to_string())?;
+            validate_wgpu_storage_compatibility(&inputs, &outputs, exec.plan())?;
+            Some(exec)
+        }
     } else {
         None
     };
 
-    let interpreter_state = match execution_mode {
-        ExecutionMode::Interpreter => Some((module, fn_id)),
-        ExecutionMode::Compiled | ExecutionMode::Wgpu => {
-            drop(module);
-            None
-        }
+    let interpreter_state = if execution_mode == ExecutionMode::Interpreter && shape_jit.is_none() {
+        module.map(|m| (m, fn_id))
+    } else {
+        drop(module);
+        None
     };
 
     let session = Box::new(CastForgeSession {
@@ -1748,6 +2354,7 @@ unsafe fn build_session_from_module(
         outputs,
         compiled_lib,
         wgpu_executor,
+        shape_jit,
     });
     unsafe {
         *out_session = Box::into_raw(session);
@@ -1796,24 +2403,16 @@ where
         .unwrap_or("")
         .trim();
 
-    let ParsedSessionConfig {
-        mode: execution_mode,
-        target_cfg,
-        cache_dir,
-        wgpu_device,
-    } = parse_session_config(cfg_str)?;
-    let module = load_module(fmt_opt, weights, spec, WeightLoadMode::EagerSingleFile)?;
-    unsafe {
-        build_session_from_module(
-            module,
-            fn_opt,
-            execution_mode,
-            target_cfg,
-            cache_dir.as_deref(),
-            &wgpu_device,
-            out_session,
-        )
+    let parsed_cfg = parse_session_config(cfg_str)?;
+    let mut module = load_module(fmt_opt, weights, "", WeightLoadMode::EagerSingleFile)?;
+    if !parsed_cfg.free_dim_overrides.is_empty() {
+        apply_shape_overrides(&mut module, &parsed_cfg.free_dim_overrides)?;
     }
+    if !spec.is_empty() {
+        let mut pm = build_pass_manager(spec)?;
+        pm.run(&mut module).map_err(|e| e.to_string())?;
+    }
+    unsafe { build_session_from_module(module, fn_opt, parsed_cfg, out_session) }
 }
 
 unsafe fn session_create_inner(
@@ -2017,122 +2616,94 @@ unsafe fn session_run_inner(
         }
     }
 
-    let owned_outputs: Vec<CastForgeTensor> =
-        match sess.execution_mode {
-            ExecutionMode::Interpreter => {
-                let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
-                    "Interpreter IR module is not loaded for this session".to_string()
-                })?;
-                let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-                for (bytes, _, dtype) in &validated_inputs {
-                    f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
-                }
-                let f32_outputs =
-                    evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?;
-                if f32_outputs.len() != sess.outputs.len() {
-                    return Err(format!(
-                        "Interpreter returned {} output(s), expected {}",
-                        f32_outputs.len(),
-                        sess.outputs.len()
-                    ));
-                }
-                let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
-                for (vals, spec) in f32_outputs.iter().zip(sess.outputs.iter()) {
-                    let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
-                    let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
-                    let raw_bytes = f32_slice_to_bytes(vals, dtype)?;
-                    staged_outputs.push((raw_bytes, resolved_shape, dtype));
-                }
-                staged_outputs
-                    .into_iter()
-                    .map(|(raw_bytes, resolved_shape, dtype)| {
-                        build_owned_tensor(raw_bytes, &resolved_shape, dtype)
-                    })
-                    .collect()
+    let owned_outputs: Vec<CastForgeTensor> = match sess.execution_mode {
+        ExecutionMode::Interpreter => {
+            let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
+                "Interpreter IR module is not loaded for this session".to_string()
+            })?;
+            let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
+            for (bytes, _, dtype) in &validated_inputs {
+                f32_inputs.push(bytes_to_f32_vec(bytes, *dtype)?);
             }
-            ExecutionMode::Compiled => sess
-                .invoke_compiled_raw(&validated_inputs)?
+            let f32_outputs =
+                evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?;
+            if f32_outputs.len() != sess.outputs.len() {
+                return Err(format!(
+                    "Interpreter returned {} output(s), expected {}",
+                    f32_outputs.len(),
+                    sess.outputs.len()
+                ));
+            }
+            let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
+            for (vals, spec) in f32_outputs.iter().zip(sess.outputs.iter()) {
+                let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
+                let raw_bytes = f32_slice_to_bytes(vals, dtype)?;
+                staged_outputs.push((raw_bytes, resolved_shape, dtype));
+            }
+            staged_outputs
                 .into_iter()
-                .zip(sess.outputs.iter())
-                .map(|((dtype, bytes), spec)| build_owned_tensor(bytes, &spec.shape, dtype))
-                .collect(),
-            ExecutionMode::Wgpu => {
-                let executor = sess
-                    .wgpu_executor
-                    .as_ref()
-                    .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
-                if sess.outputs.is_empty() {
-                    return Err("Wgpu session has no output specification".to_string());
-                }
-                let plan = executor.plan();
-                let mut input_storage_types: Vec<Option<WgslStorageType>> = vec![None; num_inputs];
-                for binding in &plan.bindings {
-                    if let WgslBindingKind::Input { param_index } = binding.kind
-                        && let Some(slot) = input_storage_types.get_mut(param_index)
-                    {
-                        *slot = Some(binding.storage_type);
-                    }
-                }
-                let mut marshaled_inputs: Vec<Cow<'_, [u8]>> = Vec::with_capacity(num_inputs);
-                for (idx, ((bytes, _, dtype), spec)) in
-                    validated_inputs.iter().zip(sess.inputs.iter()).enumerate()
-                {
-                    let storage_type = input_storage_types.get(idx).copied().flatten().ok_or_else(
-                        || {
-                            format!(
-                                "Wgpu dispatch plan missing input binding at parameter index {idx} \
-                             (`{}`)",
-                                spec.name
-                            )
-                        },
-                    )?;
-                    marshaled_inputs.push(marshal_host_bytes_to_wgsl(
-                        bytes,
-                        *dtype,
-                        storage_type,
-                        idx,
-                        &spec.name,
-                    )?);
-                }
-                let raw_input_slices: Vec<&[u8]> =
-                    marshaled_inputs.iter().map(Cow::as_ref).collect();
-                let out_raws = executor
-                    .execute_raw_bytes_all(&raw_input_slices)
-                    .map_err(|e| e.to_string())?;
-                if out_raws.len() != sess.outputs.len() {
-                    return Err(format!(
-                        "Wgpu executor returned {} output(s), expected {}",
-                        out_raws.len(),
-                        sess.outputs.len()
-                    ));
-                }
-                if plan.outputs.len() != sess.outputs.len() {
-                    return Err(format!(
-                        "Wgpu dispatch plan has {} output descriptor(s), expected {}",
-                        plan.outputs.len(),
-                        sess.outputs.len()
-                    ));
-                }
-                let mut tensors = Vec::with_capacity(out_raws.len());
-                for (idx, ((raw_bytes, out_spec), out_desc)) in out_raws
+                .map(|(raw_bytes, resolved_shape, dtype)| {
+                    build_owned_tensor(raw_bytes, &resolved_shape, dtype)
+                })
+                .collect()
+        }
+        ExecutionMode::Compiled => {
+            if sess.compiled_lib.is_some() {
+                sess.invoke_compiled_raw(&validated_inputs)?
                     .into_iter()
                     .zip(sess.outputs.iter())
-                    .zip(plan.outputs.iter())
-                    .enumerate()
-                {
-                    let out_dtype = CastForgeDType::from_raw(out_spec.dtype_code)?;
-                    let out_bytes = unmarshal_wgsl_bytes_to_host(
-                        raw_bytes,
-                        out_dtype,
-                        out_desc.storage_type,
-                        idx,
-                        &out_spec.name,
-                    )?;
-                    tensors.push(build_owned_tensor(out_bytes, &out_spec.shape, out_dtype));
-                }
-                tensors
+                    .map(|((dtype, bytes), spec)| build_owned_tensor(bytes, &spec.shape, dtype))
+                    .collect()
+            } else {
+                let jit = sess.shape_jit.as_ref().ok_or_else(|| {
+                    "Compiled native library is not loaded for this session".to_string()
+                })?;
+                let shape_key: ShapeKey = validated_inputs
+                    .iter()
+                    .map(|(_, s, _)| s.to_vec())
+                    .collect();
+                let entry = sess.get_or_compile_native_entry(
+                    jit,
+                    &shape_key,
+                    &validated_inputs,
+                    &sym_bindings,
+                )?;
+                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)?;
+                invoke_compiled_with_lib(&entry.lib, &entry.outputs, &validated_inputs)?
+                    .into_iter()
+                    .map(|out| build_owned_tensor(out.bytes, &out.shape, out.dtype))
+                    .collect()
             }
-        };
+        }
+        ExecutionMode::Wgpu => {
+            if let Some(executor) = sess.wgpu_executor.as_ref() {
+                invoke_wgpu_with_executor(executor, &sess.inputs, &sess.outputs, &validated_inputs)?
+            } else {
+                let jit = sess
+                    .shape_jit
+                    .as_ref()
+                    .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
+                let shape_key: ShapeKey = validated_inputs
+                    .iter()
+                    .map(|(_, s, _)| s.to_vec())
+                    .collect();
+                let entry = sess.get_or_compile_wgpu_entry(
+                    jit,
+                    &shape_key,
+                    &validated_inputs,
+                    &sym_bindings,
+                )?;
+                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)?;
+                invoke_wgpu_with_executor(
+                    &entry.executor,
+                    &sess.inputs,
+                    &entry.outputs,
+                    &validated_inputs,
+                )?
+            }
+        }
+    };
 
     let out_count = owned_outputs.len();
     let out_arr_ptr = if out_count == 0 {
@@ -2154,6 +2725,8 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
             target_cfg: TargetConfig::default(),
             cache_dir: None,
             wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
+            free_dim_overrides: IndexMap::new(),
+            shape_cache_size: DEFAULT_SHAPE_CACHE_SIZE,
         });
     }
     let mut val: serde_json::Value =
@@ -2220,6 +2793,61 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
         }
     };
 
+    let free_dim_overrides = match obj.remove("free_dim_overrides") {
+        None | Some(serde_json::Value::Null) => IndexMap::new(),
+        Some(serde_json::Value::Object(map)) => {
+            let mut overrides = IndexMap::with_capacity(map.len());
+            for (dim_name, dim_val) in map {
+                let trimmed = dim_name.trim();
+                if trimmed.is_empty() {
+                    return Err("Invalid `free_dim_overrides` in config_json: \
+                         dimension name must not be empty"
+                        .to_string());
+                }
+                let Some(n) = dim_val.as_i64() else {
+                    return Err(format!(
+                        "Invalid `free_dim_overrides` for dimension `{trimmed}`: \
+                         expected positive integer (> 0)"
+                    ));
+                };
+                if n <= 0 {
+                    return Err(format!(
+                        "Invalid `free_dim_overrides` for dimension `{trimmed}`: \
+                         expected positive integer (> 0), got {n}"
+                    ));
+                }
+                overrides.insert(trimmed.to_string(), n);
+            }
+            overrides
+        }
+        Some(_) => {
+            return Err(
+                "Invalid `free_dim_overrides` in config_json: expected JSON object \
+                 mapping dimension names to positive integers"
+                    .to_string(),
+            );
+        }
+    };
+
+    let shape_cache_size = match obj.remove("shape_cache_size") {
+        None | Some(serde_json::Value::Null) => DEFAULT_SHAPE_CACHE_SIZE,
+        Some(v) => {
+            let Some(n) = v.as_u64().and_then(|u| usize::try_from(u).ok()) else {
+                return Err(format!(
+                    "Invalid `shape_cache_size` in config_json: expected integer in \
+                     1..={MAX_SHAPE_CACHE_SIZE}"
+                ));
+            };
+            if n == 0 || n > MAX_SHAPE_CACHE_SIZE {
+                return Err(format!(
+                    "Invalid `shape_cache_size` in config_json: expected integer in \
+                     1..={MAX_SHAPE_CACHE_SIZE}, got {n}"
+                ));
+            }
+            n
+        }
+    };
+
     let target_cfg = if obj.is_empty() {
         TargetConfig::default()
     } else {
@@ -2234,6 +2862,8 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
             device,
             allow_cpu_fallback,
         },
+        free_dim_overrides,
+        shape_cache_size,
     })
 }
 
@@ -3442,7 +4072,7 @@ mod tests {
     use super::*;
     use crate::ffi::castforge_free_string;
     use crate::ir::{TensorEntry, TensorStore, TensorType};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     static SESSION_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -3754,7 +4384,7 @@ mod tests {
 
     #[test]
     fn test_session_compiled_unaligned_aliased_non_f32_and_dynamic_rejection() {
-        // 1. Dynamic shape must be rejected cleanly in compiled mode
+        // 1. Dynamic shape succeeds in compiled mode via shape-specialized JIT cache
         let dyn_mlir = CString::new(
             "module @dyn {\n\
                func.func @f(%x: tensor<?x4xf32>) -> tensor<?x4xf32> {\n\
@@ -3777,9 +4407,14 @@ mod tests {
                 &raw mut dyn_err,
             )
         };
-        assert_ne!(rc_dyn, 0, "compiled mode must reject dynamic shapes");
-        assert!(dyn_sess.is_null());
-        assert!(take_c_string(dyn_err).contains("static shapes"));
+        assert_eq!(
+            rc_dyn,
+            0,
+            "compiled mode should accept dynamic shapes via JIT cache: {}",
+            take_c_string(dyn_err)
+        );
+        assert!(!dyn_sess.is_null());
+        unsafe { castforge_session_destroy(dyn_sess) };
 
         // 2. Unaligned + aliased input pointers in compiled mode
         let add_mlir = CString::new(
@@ -6589,22 +7224,21 @@ mod tests {
                 return %r : tensor<2xf32>\n\
             }\n\
         }\n";
-        let wgpu_opts = crate::codegen::WgpuDeviceOptions::default();
+        let make_cfg = || ParsedSessionConfig {
+            mode: ExecutionMode::Compiled,
+            target_cfg: TargetConfig::default(),
+            cache_dir: Some(cache_dir.clone()),
+            wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
+            free_dim_overrides: IndexMap::new(),
+            shape_cache_size: DEFAULT_SHAPE_CACHE_SIZE,
+        };
 
         // Cold session populates the cache and stages into a private 0o700 temp dir.
         let module1 = crate::ir::parse_mlir(mlir).expect("parse mlir");
         let mut raw1: *mut CastForgeSession = std::ptr::null_mut();
         unsafe {
-            build_session_from_module(
-                module1,
-                None,
-                ExecutionMode::Compiled,
-                TargetConfig::default(),
-                Some(&cache_dir),
-                &wgpu_opts,
-                &raw mut raw1,
-            )
-            .expect("cold cached session");
+            build_session_from_module(module1, None, make_cfg(), &raw mut raw1)
+                .expect("cold cached session");
         }
         let sess1 = unsafe { Box::from_raw(raw1) };
         let cold_dir = sess1
@@ -6631,16 +7265,8 @@ mod tests {
         let module2 = crate::ir::parse_mlir(mlir).expect("parse mlir");
         let mut raw2: *mut CastForgeSession = std::ptr::null_mut();
         unsafe {
-            build_session_from_module(
-                module2,
-                None,
-                ExecutionMode::Compiled,
-                TargetConfig::default(),
-                Some(&cache_dir),
-                &wgpu_opts,
-                &raw mut raw2,
-            )
-            .expect("warm cached session");
+            build_session_from_module(module2, None, make_cfg(), &raw mut raw2)
+                .expect("warm cached session");
         }
         let sess2 = unsafe { Box::from_raw(raw2) };
         let warm_dir = sess2
@@ -6675,30 +7301,447 @@ mod tests {
 
         let module3 = crate::ir::parse_mlir(mlir).expect("parse mlir");
         let mut raw3: *mut CastForgeSession = std::ptr::null_mut();
-        let sym_err = match unsafe {
-            build_session_from_module(
-                module3,
-                None,
-                ExecutionMode::Compiled,
-                TargetConfig::default(),
-                Some(&cache_dir),
-                &wgpu_opts,
-                &raw mut raw3,
-            )
-        } {
-            Ok(()) => {
-                unsafe {
-                    drop(Box::from_raw(raw3));
+        let sym_err =
+            match unsafe { build_session_from_module(module3, None, make_cfg(), &raw mut raw3) } {
+                Ok(()) => {
+                    unsafe {
+                        drop(Box::from_raw(raw3));
+                    }
+                    panic!("symlinked cached .so must be rejected");
                 }
-                panic!("symlinked cached .so must be rejected");
-            }
-            Err(e) => e,
-        };
+                Err(e) => e,
+            };
         assert!(
             sym_err.contains("non-regular or symlinked"),
             "expected symlink rejection, got: {sym_err}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_session_config_free_dim_overrides_and_cache_size() {
+        let cfg = parse_session_config(
+            r#"{
+                "execution_mode": "compiled",
+                "free_dim_overrides": {"batch": 4, "seq": 128},
+                "shape_cache_size": 8
+            }"#,
+        )
+        .expect("valid session config with overrides");
+        assert_eq!(cfg.mode, ExecutionMode::Compiled);
+        assert_eq!(cfg.free_dim_overrides.get("batch"), Some(&4));
+        assert_eq!(cfg.free_dim_overrides.get("seq"), Some(&128));
+        assert_eq!(cfg.shape_cache_size, 8);
+
+        let cfg_default = parse_session_config(r#"{}"#).expect("default config");
+        assert_eq!(cfg_default.shape_cache_size, DEFAULT_SHAPE_CACHE_SIZE);
+
+        // Zero and negative override values must fail naming the offending dimension
+        let zero_err = parse_session_config(r#"{"free_dim_overrides": {"batch": 0}}"#)
+            .expect_err("zero override must fail");
+        assert!(
+            zero_err.contains("batch") && zero_err.contains("positive"),
+            "unexpected zero override error: {zero_err}"
+        );
+        let neg_err = parse_session_config(r#"{"free_dim_overrides": {"seq": -4}}"#)
+            .expect_err("negative override must fail");
+        assert!(
+            neg_err.contains("seq") && neg_err.contains("-4"),
+            "unexpected negative override error: {neg_err}"
+        );
+        let bad_type_err = parse_session_config(r#"{"free_dim_overrides": {"batch": "4"}}"#)
+            .expect_err("string override must fail");
+        assert!(bad_type_err.contains("batch"));
+
+        let zero_cache = parse_session_config(r#"{"shape_cache_size": 0}"#)
+            .expect_err("zero shape_cache_size must fail");
+        assert!(zero_cache.contains("shape_cache_size"));
+
+        let over_max_cache = parse_session_config(r#"{"shape_cache_size": 257}"#)
+            .expect_err("over-max shape_cache_size must fail");
+        assert!(over_max_cache.contains("shape_cache_size"));
+        assert!(over_max_cache.contains("256"));
+    }
+
+    fn run_session_f32_2in(
+        sess: *const CastForgeSession,
+        shape: &[i64],
+        a: &[f32],
+        b: &[f32],
+    ) -> Result<(Vec<i64>, Vec<f32>), String> {
+        let mut a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut shape_a = shape.to_vec();
+        let mut shape_b = shape.to_vec();
+        let inputs = [
+            CastForgeTensor {
+                data: a_bytes.as_mut_ptr(),
+                byte_len: a_bytes.len(),
+                shape: shape_a.as_mut_ptr(),
+                rank: shape_a.len(),
+                dtype: CastForgeDType::F32 as i32,
+            },
+            CastForgeTensor {
+                data: b_bytes.as_mut_ptr(),
+                byte_len: b_bytes.len(),
+                shape: shape_b.as_mut_ptr(),
+                rank: shape_b.len(),
+                dtype: CastForgeDType::F32 as i32,
+            },
+        ];
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_count: usize = 0;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_run(
+                sess,
+                inputs.as_ptr(),
+                inputs.len(),
+                &raw mut out_ptr,
+                &raw mut out_count,
+                &raw mut err,
+            )
+        };
+        if rc != 0 {
+            return Err(take_c_string(err));
+        }
+        assert_eq!(out_count, 1);
+        let out_slice = unsafe { std::slice::from_raw_parts(out_ptr, out_count) };
+        let out_shape =
+            unsafe { std::slice::from_raw_parts(out_slice[0].shape, out_slice[0].rank).to_vec() };
+        let out_bytes = unsafe {
+            std::slice::from_raw_parts(out_slice[0].data, out_slice[0].byte_len).to_vec()
+        };
+        unsafe { castforge_free_tensors(out_ptr, out_count) };
+        let out_vals = bytes_to_f32_vec(&out_bytes, CastForgeDType::F32)?;
+        Ok((out_shape, out_vals))
+    }
+
+    #[test]
+    fn test_compiled_session_free_dim_overrides_eager_and_shape_mismatch() {
+        let mlir = CString::new(
+            "module @sym_add {\n\
+               func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) \
+                   -> tensor<batchxseqx4xf32> {\n\
+                 %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n\
+                 func.return %c : tensor<batchxseqx4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir");
+        let pipeline = CString::new("O3").expect("pipeline");
+        let cfg = CString::new(
+            r#"{"execution_mode":"compiled","free_dim_overrides":{"batch":2,"seq":3}}"#,
+        )
+        .expect("cfg");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                pipeline.as_ptr(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {}", take_c_string(err));
+        assert!(!sess.is_null());
+
+        // Eagerly compiled static session has no shape_jit cache and drops IR.
+        let sess_ref = unsafe { &*sess };
+        assert!(sess_ref.shape_cache_stats().is_none());
+        assert!(sess_ref.interpreter_state.is_none());
+        assert_eq!(sess_ref.input_specs_summary()[0].1, vec![2, 3, 4]);
+        assert_eq!(sess_ref.output_specs_summary()[0].1, vec![2, 3, 4]);
+
+        let a: Vec<f32> = (0..24).map(|i| i as f32 * 0.5).collect();
+        let b: Vec<f32> = (0..24).map(|i| (i as f32) + 1.0).collect();
+        let (out_shape, out_vals) =
+            run_session_f32_2in(sess, &[2, 3, 4], &a, &b).expect("run matching shape");
+        assert_eq!(out_shape, vec![2, 3, 4]);
+        for i in 0..24 {
+            assert!((out_vals[i] - (a[i] + b[i])).abs() < 1e-5);
+        }
+
+        // Mismatched runtime shape is rejected cleanly.
+        let bad_a = vec![1.0_f32; 4 * 3 * 4];
+        let bad_b = vec![2.0_f32; 4 * 3 * 4];
+        let mismatch = run_session_f32_2in(sess, &[4, 3, 4], &bad_a, &bad_b)
+            .expect_err("mismatched shape must fail");
+        assert!(
+            mismatch.contains("shape mismatch"),
+            "expected shape mismatch error, got: {mismatch}"
+        );
+
+        unsafe { castforge_session_destroy(sess) };
+    }
+
+    #[test]
+    fn test_compiled_session_dynamic_jit_cache_multi_shape_hit_lru_eviction_and_onnx() {
+        let mlir_str = "module @sym_add {\n\
+               func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) \
+                   -> tensor<batchxseqx4xf32> {\n\
+                 %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n\
+                 func.return %c : tensor<batchxseqx4xf32>\n\
+               }\n\
+             }\n";
+        let mlir = CString::new(mlir_str).expect("mlir");
+        let jit_cfg =
+            CString::new(r#"{"execution_mode":"compiled","shape_cache_size":2}"#).expect("cfg");
+
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    jit_cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            },
+            0,
+            "jit create failed: {}",
+            take_c_string(err)
+        );
+        assert!(unsafe { &*sess }.interpreter_state.is_none());
+
+        let run_interp_ref = |shape: &[i64], a: &[f32], b: &[f32]| -> Vec<f32> {
+            let cfg_s = format!(
+                "{{\"execution_mode\":\"interpreter\",\
+                 \"free_dim_overrides\":{{\"batch\":{},\"seq\":{}}}}}",
+                shape[0], shape[1]
+            );
+            let cfg_c = CString::new(cfg_s).expect("interp cfg");
+            let mut isess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut ierr: *mut c_char = std::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    castforge_session_create(
+                        mlir.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        cfg_c.as_ptr(),
+                        &raw mut isess,
+                        &raw mut ierr,
+                    )
+                },
+                0,
+                "interp create failed: {}",
+                take_c_string(ierr)
+            );
+            let (_, vals) = run_session_f32_2in(isess, shape, a, b).expect("interp run");
+            unsafe { castforge_session_destroy(isess) };
+            vals
+        };
+
+        let sess_ref = unsafe { &*sess };
+        assert_eq!(
+            sess_ref.shape_cache_stats(),
+            Some(ShapeCacheStats {
+                len: 0,
+                capacity: 2,
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+            })
+        );
+
+        let shapes = [[2_i64, 3, 4], [3, 2, 4], [4, 1, 4]];
+        let make_inputs = |s: &[i64]| {
+            let n = (s[0] * s[1] * s[2]) as usize;
+            let a: Vec<f32> = (0..n).map(|i| (i as f32) * 0.25 + 1.0).collect();
+            let b: Vec<f32> = (0..n).map(|i| (i as f32) * 0.5 - 2.0).collect();
+            (a, b)
+        };
+
+        // 1. First shape -> miss
+        let (a0, b0) = make_inputs(&shapes[0]);
+        let (sh0, out0) = run_session_f32_2in(sess, &shapes[0], &a0, &b0).expect("run 0");
+        let ref0 = run_interp_ref(&shapes[0], &a0, &b0);
+        assert_eq!(sh0, shapes[0]);
+        assert_eq!(out0, ref0);
+        let st1 = sess_ref.shape_cache_stats().expect("stats");
+        assert_eq!((st1.len, st1.hits, st1.misses, st1.evictions), (1, 0, 1, 0));
+
+        // 2. Repeat first shape -> cache hit (zero recompilation)
+        let (sh0_hit, out0_hit) =
+            run_session_f32_2in(sess, &shapes[0], &a0, &b0).expect("run 0 hit");
+        assert_eq!(sh0_hit, shapes[0]);
+        assert_eq!(out0_hit, ref0);
+        let st2 = sess_ref.shape_cache_stats().expect("stats");
+        assert_eq!((st2.len, st2.hits, st2.misses, st2.evictions), (1, 1, 1, 0));
+
+        // 3. Second distinct shape -> miss, fills cache to capacity 2
+        let (a1, b1) = make_inputs(&shapes[1]);
+        let (sh1, out1) = run_session_f32_2in(sess, &shapes[1], &a1, &b1).expect("run 1");
+        let ref1 = run_interp_ref(&shapes[1], &a1, &b1);
+        assert_eq!(sh1, shapes[1]);
+        assert_eq!(out1, ref1);
+        let st3 = sess_ref.shape_cache_stats().expect("stats");
+        assert_eq!((st3.len, st3.hits, st3.misses, st3.evictions), (2, 1, 2, 0));
+
+        // 4. Third distinct shape -> miss + LRU eviction of shapes[0]
+        let (a2, b2) = make_inputs(&shapes[2]);
+        let (sh2, out2) = run_session_f32_2in(sess, &shapes[2], &a2, &b2).expect("run 2");
+        let ref2 = run_interp_ref(&shapes[2], &a2, &b2);
+        assert_eq!(sh2, shapes[2]);
+        assert_eq!(out2, ref2);
+        let st4 = sess_ref.shape_cache_stats().expect("stats");
+        assert_eq!((st4.len, st4.hits, st4.misses, st4.evictions), (2, 1, 3, 1));
+
+        // 5. shapes[1] is still resident (hit), shapes[0] was evicted (miss + eviction)
+        let (_, out1_hit) = run_session_f32_2in(sess, &shapes[1], &a1, &b1).expect("run 1 hit");
+        assert_eq!(out1_hit, ref1);
+        let st5 = sess_ref.shape_cache_stats().expect("stats");
+        assert_eq!((st5.len, st5.hits, st5.misses, st5.evictions), (2, 2, 3, 1));
+
+        let (_, out0_reload) =
+            run_session_f32_2in(sess, &shapes[0], &a0, &b0).expect("run 0 reload");
+        assert_eq!(out0_reload, ref0);
+        let st6 = sess_ref.shape_cache_stats().expect("stats");
+        assert_eq!((st6.len, st6.hits, st6.misses, st6.evictions), (2, 2, 4, 2));
+
+        unsafe {
+            castforge_session_destroy(sess);
+        }
+
+        // 6. Unmodified binary ONNX model with symbolic batch/seq dims via overrides and JIT cache
+        let parsed = crate::ir::parse_mlir(mlir_str).expect("parse mlir");
+        let onnx_bytes = crate::ir::export_onnx_bytes(&parsed).expect("export onnx");
+        let onnx_fmt = CString::new("onnx").expect("onnx");
+        let onnx_override_cfg = CString::new(
+            r#"{"execution_mode":"compiled","free_dim_overrides":{"batch":2,"seq":3}}"#,
+        )
+        .expect("onnx override cfg");
+        let mut onnx_sess: *mut CastForgeSession = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                castforge_session_create_from_bytes(
+                    onnx_bytes.as_ptr(),
+                    onnx_bytes.len(),
+                    onnx_fmt.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    onnx_override_cfg.as_ptr(),
+                    &raw mut onnx_sess,
+                    &raw mut err,
+                )
+            },
+            0,
+            "onnx create with overrides failed: {}",
+            take_c_string(err)
+        );
+        let (onnx_sh, onnx_out) =
+            run_session_f32_2in(onnx_sess, &shapes[0], &a0, &b0).expect("onnx run");
+        assert_eq!(onnx_sh, shapes[0]);
+        assert_eq!(onnx_out, ref0);
+        unsafe { castforge_session_destroy(onnx_sess) };
+    }
+
+    #[test]
+    fn test_compiled_session_dynamic_jit_concurrent_runs() {
+        #[derive(Clone, Copy)]
+        struct SendSess(*const CastForgeSession);
+        // SAFETY: CastForgeSession uses interior synchronization for shape JIT caching.
+        unsafe impl Send for SendSess {}
+        unsafe impl Sync for SendSess {}
+
+        let mlir = CString::new(
+            "module @sym_conc {\n\
+               func.func @add(%a: tensor<batchx4xf32>, %b: tensor<batchx4xf32>) \
+                   -> tensor<batchx4xf32> {\n\
+                 %c = stablehlo.add %a, %b : tensor<batchx4xf32>\n\
+                 func.return %c : tensor<batchx4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir");
+        let cfg = CString::new(r#"{"execution_mode":"compiled","shape_cache_size":4}"#).expect("c");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                castforge_session_create(
+                    mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            },
+            0,
+            "create failed: {}",
+            take_c_string(err)
+        );
+
+        let shared = SendSess(sess);
+        let handles: Vec<_> = (0..4)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let sess_handle = shared;
+                    for iter in 0..4 {
+                        let batch = ((tid + iter) % 3 + 1) as i64;
+                        let n = (batch * 4) as usize;
+                        let a = vec![(tid + 1) as f32; n];
+                        let b = vec![(iter + 2) as f32; n];
+                        let (sh, out) = run_session_f32_2in(sess_handle.0, &[batch, 4], &a, &b)
+                            .expect("concurrent run");
+                        assert_eq!(sh, vec![batch, 4]);
+                        let expected = (tid + 1 + iter + 2) as f32;
+                        for &v in &out {
+                            assert!((v - expected).abs() < 1e-5);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("thread join");
+        }
+        let stats = unsafe { &*sess }.shape_cache_stats().expect("stats");
+        assert_eq!(stats.len, 3);
+        assert_eq!(stats.misses, 3);
+        assert_eq!(stats.hits, 13);
+        assert_eq!(stats.evictions, 0);
+        unsafe { castforge_session_destroy(sess) };
+    }
+
+    #[test]
+    fn test_build_artifact_metadata_with_overrides() {
+        let mlir = "module @dyn_meta {\n\
+               func.func @f(%x: tensor<batchxseqx4xf32>) -> tensor<batchxseqx4xf32> {\n\
+                 %y = stablehlo.add %x, %x : tensor<batchxseqx4xf32>\n\
+                 func.return %y : tensor<batchxseqx4xf32>\n\
+               }\n\
+             }\n";
+        let module = crate::ir::parse_mlir(mlir).expect("parse");
+        let err = build_artifact_metadata(&module, None, None).expect_err("dynamic must fail");
+        assert!(err.contains("requires static shapes"));
+
+        let mut overrides = IndexMap::new();
+        overrides.insert("batch".to_string(), 2);
+        overrides.insert("seq".to_string(), 5);
+        let meta = build_artifact_metadata_with_overrides(&module, None, None, &overrides)
+            .expect("overrides metadata");
+        assert_eq!(meta.inputs[0].shape, vec![2, 5, 4]);
+        assert_eq!(meta.outputs[0].shape, vec![2, 5, 4]);
+
+        let mut bad = IndexMap::new();
+        bad.insert("seq".to_string(), 0);
+        let bad_err = build_artifact_metadata_with_overrides(&module, None, None, &bad)
+            .expect_err("zero override must fail");
+        assert!(bad_err.contains("seq"));
     }
 }

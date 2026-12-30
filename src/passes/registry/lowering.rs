@@ -23,6 +23,7 @@ pub(super) fn register_lowering_passes(reg: &mut PassRegistry) {
                 batch,
                 buckets,
                 token_prune_ratio,
+                preserve_unbound: false,
             }))
         },
     );

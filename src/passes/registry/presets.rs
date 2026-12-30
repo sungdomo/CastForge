@@ -230,6 +230,7 @@ impl Pass for OptO3Pass {
             batch: None,
             buckets: None,
             token_prune_ratio: None,
+            preserve_unbound: false,
         };
         let steps = vec![
             spec_pass.run(module)?,
@@ -273,6 +274,7 @@ impl Pass for OptO3Pass {
             batch: None,
             buckets: None,
             token_prune_ratio: None,
+            preserve_unbound: false,
         })];
         children.extend(OptO2Pass::expand_for_trace_with_options(true));
         children.extend::<[Box<dyn Pass>; 6]>([

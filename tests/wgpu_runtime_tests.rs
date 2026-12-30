@@ -2408,4 +2408,189 @@ module @wgpu_i64_oob {
         assert!(low_err.contains("i64"), "got: {low_err}");
         unsafe { castforge_session_destroy(i64_sess) };
     }
+
+    #[test]
+    fn test_wgpu_session_free_dim_overrides_and_shape_jit_lru_cache() {
+        use castforge::ffi::{
+            CastForgeDType, CastForgeSession, CastForgeTensor, ShapeCacheStats,
+            castforge_free_string, castforge_free_tensors, castforge_session_create,
+            castforge_session_destroy, castforge_session_run,
+        };
+        use std::ffi::{CStr, CString, c_char};
+
+        fn take_err(ptr: *mut c_char) -> String {
+            if ptr.is_null() {
+                return String::new();
+            }
+            let s = unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { castforge_free_string(ptr) };
+            s
+        }
+
+        fn run_2in(
+            sess: *const CastForgeSession,
+            shape: &[i64],
+            a: &[f32],
+            b: &[f32],
+        ) -> Result<(Vec<i64>, Vec<f32>), String> {
+            let mut a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut sh_a = shape.to_vec();
+            let mut sh_b = shape.to_vec();
+            let inputs = [
+                CastForgeTensor {
+                    data: a_bytes.as_mut_ptr(),
+                    byte_len: a_bytes.len(),
+                    shape: sh_a.as_mut_ptr(),
+                    rank: sh_a.len(),
+                    dtype: CastForgeDType::F32 as i32,
+                },
+                CastForgeTensor {
+                    data: b_bytes.as_mut_ptr(),
+                    byte_len: b_bytes.len(),
+                    shape: sh_b.as_mut_ptr(),
+                    rank: sh_b.len(),
+                    dtype: CastForgeDType::F32 as i32,
+                },
+            ];
+            let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+            let mut out_count: usize = 0;
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_run(
+                    sess,
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    &raw mut out_ptr,
+                    &raw mut out_count,
+                    &raw mut err,
+                )
+            };
+            if rc != 0 {
+                return Err(take_err(err));
+            }
+            assert_eq!(out_count, 1);
+            let out_slice = unsafe { std::slice::from_raw_parts(out_ptr, out_count) };
+            let out_shape = unsafe {
+                std::slice::from_raw_parts(out_slice[0].shape, out_slice[0].rank).to_vec()
+            };
+            let out_bytes = unsafe {
+                std::slice::from_raw_parts(out_slice[0].data, out_slice[0].byte_len).to_vec()
+            };
+            unsafe { castforge_free_tensors(out_ptr, out_count) };
+            let out_vals = CastForgeDType::F32.decode_to_f32_vec(&out_bytes)?;
+            Ok((out_shape, out_vals))
+        }
+
+        let mlir = CString::new(
+            "module @wgpu_sym {\n\
+               func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) \
+                   -> tensor<batchxseqx4xf32> {\n\
+                 %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n\
+                 func.return %c : tensor<batchxseqx4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir");
+
+        // 1. Eager wgpu session with free_dim_overrides
+        let fixed_cfg =
+            CString::new(r#"{"execution_mode":"wgpu","free_dim_overrides":{"batch":2,"seq":3}}"#)
+                .expect("fixed cfg");
+        let mut fixed_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                fixed_cfg.as_ptr(),
+                &raw mut fixed_sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "wgpu fixed create failed: {}", take_err(err));
+        assert!(unsafe { &*fixed_sess }.shape_cache_stats().is_none());
+
+        let a0: Vec<f32> = (0..24).map(|i| (i as f32) * 0.5).collect();
+        let b0: Vec<f32> = (0..24).map(|i| (i as f32) + 1.0).collect();
+        let (sh_fixed, vals_fixed) =
+            run_2in(fixed_sess, &[2, 3, 4], &a0, &b0).expect("wgpu fixed run");
+        assert_eq!(sh_fixed, vec![2, 3, 4]);
+        for i in 0..24 {
+            assert!((vals_fixed[i] - (a0[i] + b0[i])).abs() < 1e-4);
+        }
+        let bad = run_2in(fixed_sess, &[3, 3, 4], &[1.0; 36], &[2.0; 36])
+            .expect_err("mismatched shape must fail");
+        assert!(bad.contains("shape mismatch"));
+        unsafe { castforge_session_destroy(fixed_sess) };
+
+        // 2. Dynamic wgpu session without overrides: multi-shape, cache hit, LRU eviction
+        let jit_cfg =
+            CString::new(r#"{"execution_mode":"wgpu","shape_cache_size":2}"#).expect("jit cfg");
+        let mut jit_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let rc_jit = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                jit_cfg.as_ptr(),
+                &raw mut jit_sess,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_jit, 0, "wgpu jit create failed: {}", take_err(err));
+        let jit_ref = unsafe { &*jit_sess };
+        assert_eq!(
+            jit_ref.shape_cache_stats(),
+            Some(ShapeCacheStats {
+                len: 0,
+                capacity: 2,
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+            })
+        );
+
+        let (sh0, v0) = run_2in(jit_sess, &[2, 3, 4], &a0, &b0).expect("wgpu run 0");
+        assert_eq!(sh0, vec![2, 3, 4]);
+        for i in 0..24 {
+            assert!((v0[i] - (a0[i] + b0[i])).abs() < 1e-4);
+        }
+        let (_, v0_hit) = run_2in(jit_sess, &[2, 3, 4], &a0, &b0).expect("wgpu run 0 hit");
+        assert_eq!(v0, v0_hit);
+        let st_hit = jit_ref.shape_cache_stats().expect("stats");
+        assert_eq!(
+            (st_hit.len, st_hit.hits, st_hit.misses, st_hit.evictions),
+            (1, 1, 1, 0)
+        );
+
+        let a1 = vec![1.5_f32; 3 * 2 * 4];
+        let b1 = vec![2.5_f32; 3 * 2 * 4];
+        let (sh1, v1) = run_2in(jit_sess, &[3, 2, 4], &a1, &b1).expect("wgpu run 1");
+        assert_eq!(sh1, vec![3, 2, 4]);
+        assert!(v1.iter().all(|&v| (v - 4.0).abs() < 1e-4));
+
+        let a2 = vec![3.0_f32; 16];
+        let b2 = vec![-1.0_f32; 16];
+        let (sh2, v2) = run_2in(jit_sess, &[4, 1, 4], &a2, &b2).expect("wgpu run 2");
+        assert_eq!(sh2, vec![4, 1, 4]);
+        assert!(v2.iter().all(|&v| (v - 2.0).abs() < 1e-4));
+
+        let st_evict = jit_ref.shape_cache_stats().expect("stats");
+        assert_eq!(
+            (
+                st_evict.len,
+                st_evict.hits,
+                st_evict.misses,
+                st_evict.evictions
+            ),
+            (2, 1, 3, 1)
+        );
+        unsafe { castforge_session_destroy(jit_sess) };
+    }
 }
