@@ -2,9 +2,10 @@
 //! (`CastForgeTensor`, `CastForgeDType`).
 
 use super::{
-    WeightLoadMode, build_pass_manager, init_out_ptr, prepare_mlir_module,
-    prepare_module_from_bytes, prepare_module_from_file, read_optional_c_str, read_required_c_str,
-    resolve_target_config, resolve_target_func, run_ffi_checked, write_c_string,
+    WeightLoadMode, build_pass_manager, finalize_loaded_module, init_out_ptr,
+    load_module_from_bytes, load_module_from_file, parse_mlir, read_optional_c_str,
+    read_required_c_str, resolve_target_config, resolve_target_func, run_ffi_checked,
+    write_c_string,
 };
 use crate::codegen::{
     ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, TargetConfig,
@@ -2370,8 +2371,9 @@ struct RawSessionOptions {
     config_json: *const c_char,
 }
 
-/// Parses optional FFI C-string session arguments, decodes `config_json`, invokes `load_module`
-/// with [`WeightLoadMode::EagerSingleFile`], and builds the resulting [`CastForgeSession`].
+/// Parses optional FFI C-string session arguments, decodes `config_json`, invokes `load_module`,
+/// finalizes weights with [`WeightLoadMode::EagerSingleFile`], and builds the resulting
+/// [`CastForgeSession`].
 ///
 /// # Safety
 ///
@@ -2380,12 +2382,12 @@ struct RawSessionOptions {
 ///   duration of this call.
 /// - `out_session` must be a valid non-null writable pointer to `*mut CastForgeSession`.
 unsafe fn create_session_with_loader<F>(
-    opts: RawSessionOptions,
+    opts: &RawSessionOptions,
     out_session: *mut *mut CastForgeSession,
     load_module: F,
 ) -> Result<(), String>
 where
-    F: FnOnce(Option<&str>, Option<&str>, &str, WeightLoadMode) -> Result<Module, String>,
+    F: FnOnce(Option<&str>) -> Result<Module, String>,
 {
     let fmt_opt = unsafe { read_optional_c_str(opts.format, "format") }?
         .map(str::trim)
@@ -2404,7 +2406,8 @@ where
         .trim();
 
     let parsed_cfg = parse_session_config(cfg_str)?;
-    let mut module = load_module(fmt_opt, weights, "", WeightLoadMode::EagerSingleFile)?;
+    let module = load_module(fmt_opt)?;
+    let mut module = finalize_loaded_module(module, weights, "", WeightLoadMode::EagerSingleFile)?;
     if !parsed_cfg.free_dim_overrides.is_empty() {
         apply_shape_overrides(&mut module, &parsed_cfg.free_dim_overrides)?;
     }
@@ -2435,8 +2438,8 @@ unsafe fn session_create_inner(
         config_json,
     };
     unsafe {
-        create_session_with_loader(opts, out_session, |_fmt, weights, spec, load_mode| {
-            prepare_mlir_module(src, weights, spec, load_mode)
+        create_session_with_loader(&opts, out_session, |_fmt| {
+            parse_mlir(src).map_err(|e| e.to_string())
         })
     }
 }
@@ -2465,8 +2468,8 @@ unsafe fn session_create_from_file_inner(
         config_json,
     };
     unsafe {
-        create_session_with_loader(opts, out_session, |fmt_opt, weights, spec, load_mode| {
-            prepare_module_from_file(Path::new(path_str), fmt_opt, weights, spec, load_mode)
+        create_session_with_loader(&opts, out_session, |fmt_opt| {
+            load_module_from_file(Path::new(path_str), fmt_opt)
         })
     }
 }
@@ -2502,8 +2505,8 @@ unsafe fn session_create_from_bytes_inner(
         config_json,
     };
     unsafe {
-        create_session_with_loader(opts, out_session, |fmt_opt, weights, spec, load_mode| {
-            prepare_module_from_bytes(bytes, fmt_opt, weights, spec, load_mode)
+        create_session_with_loader(&opts, out_session, |fmt_opt| {
+            load_module_from_bytes(bytes, fmt_opt)
         })
     }
 }
@@ -5618,7 +5621,7 @@ mod tests {
             "  }\n",
             "}\n",
         );
-        let add_mod = crate::ir::parse_mlir(add_src).expect("parse add");
+        let add_mod = parse_mlir(add_src).expect("parse add");
 
         let mlir_path = dir.join("add.mlir");
         std::fs::write(&mlir_path, add_src).expect("write mlir");
@@ -5709,7 +5712,7 @@ mod tests {
             "  }\n",
             "}\n",
         );
-        let w_mod = crate::ir::parse_mlir(w_src).expect("parse w_mod");
+        let w_mod = parse_mlir(w_src).expect("parse w_mod");
         let gguf_path = dir.join("model.gguf");
         crate::ir::export_gguf_file(&w_mod, &gguf_path).expect("export gguf");
         let gguf_c = CString::new(gguf_path.to_string_lossy().as_ref()).expect("gguf cstr");
@@ -5749,7 +5752,7 @@ mod tests {
             "  }\n",
             "}\n",
         );
-        let add_mod = crate::ir::parse_mlir(add_src).expect("parse add");
+        let add_mod = parse_mlir(add_src).expect("parse add");
         let mlirbc_bytes = crate::ir::write_mlir_bytecode(&add_mod).expect("write mlirbc");
         let onnx_bytes = crate::ir::export_onnx_bytes(&add_mod).expect("export onnx bytes");
 
@@ -5762,7 +5765,7 @@ mod tests {
             "  }\n",
             "}\n",
         );
-        let w_mod = crate::ir::parse_mlir(w_src).expect("parse w_mod");
+        let w_mod = parse_mlir(w_src).expect("parse w_mod");
         let gguf_bytes = crate::ir::export_gguf_bytes(&w_mod).expect("export gguf bytes");
 
         // Auto-detect MLIR text, MLIRBC, and ONNX binary bytes + run inference
@@ -7107,7 +7110,7 @@ mod tests {
                 return %r : tensor<2xf32>\n\
             }\n\
         }\n";
-        let module = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let module = parse_mlir(mlir).expect("parse mlir");
         let cfg = TargetConfig::default();
         let so_bytes =
             crate::codegen::compile_shared_lib(&module, &cfg).expect("compile shared lib");
@@ -7234,7 +7237,7 @@ mod tests {
         };
 
         // Cold session populates the cache and stages into a private 0o700 temp dir.
-        let module1 = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let module1 = parse_mlir(mlir).expect("parse mlir");
         let mut raw1: *mut CastForgeSession = std::ptr::null_mut();
         unsafe {
             build_session_from_module(module1, None, make_cfg(), &raw mut raw1)
@@ -7262,7 +7265,7 @@ mod tests {
         drop(sess1);
 
         // Warm cache hit also stages into a private 0o700 temp dir (never dlopen cache path).
-        let module2 = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let module2 = parse_mlir(mlir).expect("parse mlir");
         let mut raw2: *mut CastForgeSession = std::ptr::null_mut();
         unsafe {
             build_session_from_module(module2, None, make_cfg(), &raw mut raw2)
@@ -7299,7 +7302,7 @@ mod tests {
         std::fs::rename(&cached_so, &external).expect("move cached .so out");
         std::os::unix::fs::symlink(&external, &cached_so).expect("symlink cached .so");
 
-        let module3 = crate::ir::parse_mlir(mlir).expect("parse mlir");
+        let module3 = parse_mlir(mlir).expect("parse mlir");
         let mut raw3: *mut CastForgeSession = std::ptr::null_mut();
         let sym_err =
             match unsafe { build_session_from_module(module3, None, make_cfg(), &raw mut raw3) } {
@@ -7615,7 +7618,7 @@ mod tests {
         }
 
         // 6. Unmodified binary ONNX model with symbolic batch/seq dims via overrides and JIT cache
-        let parsed = crate::ir::parse_mlir(mlir_str).expect("parse mlir");
+        let parsed = parse_mlir(mlir_str).expect("parse mlir");
         let onnx_bytes = crate::ir::export_onnx_bytes(&parsed).expect("export onnx");
         let onnx_fmt = CString::new("onnx").expect("onnx");
         let onnx_override_cfg = CString::new(
@@ -7726,7 +7729,7 @@ mod tests {
                  func.return %y : tensor<batchxseqx4xf32>\n\
                }\n\
              }\n";
-        let module = crate::ir::parse_mlir(mlir).expect("parse");
+        let module = parse_mlir(mlir).expect("parse");
         let err = build_artifact_metadata(&module, None, None).expect_err("dynamic must fail");
         assert!(err.contains("requires static shapes"));
 

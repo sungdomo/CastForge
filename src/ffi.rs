@@ -732,28 +732,6 @@ fn load_module_from_bytes(bytes: &[u8], fmt_opt: Option<&str>) -> Result<Module,
     )
 }
 
-fn prepare_module_from_file(
-    path: &Path,
-    format: Option<&str>,
-    weights: Option<&str>,
-    pipeline_spec: &str,
-    weight_mode: WeightLoadMode,
-) -> Result<Module, String> {
-    let module = load_module_from_file(path, format)?;
-    finalize_loaded_module(module, weights, pipeline_spec, weight_mode)
-}
-
-fn prepare_module_from_bytes(
-    bytes: &[u8],
-    format: Option<&str>,
-    weights: Option<&str>,
-    pipeline_spec: &str,
-    weight_mode: WeightLoadMode,
-) -> Result<Module, String> {
-    let module = load_module_from_bytes(bytes, format)?;
-    finalize_loaded_module(module, weights, pipeline_spec, weight_mode)
-}
-
 unsafe fn compile_mlir_core(
     src: &str,
     pipeline_spec: &str,
