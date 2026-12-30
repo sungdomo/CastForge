@@ -7343,3 +7343,213 @@ fn test_cli_verify_diagnostics_rejects_bytecode_flags_and_inputs() {
 
     let _ = fs::remove_file(&bc_path);
 }
+
+#[test]
+fn test_cli_viz_loads_onnx_gguf_safetensors_hf_dir_and_stdin() {
+    // 1. Help text documents multi-format model inputs.
+    let help_out = run_cli(&["viz", "--help"], None);
+    assert!(help_out.status.success());
+    let help_txt = String::from_utf8_lossy(&help_out.stdout);
+    for needle in [".onnx", ".gguf", ".safetensors", "HuggingFace"] {
+        assert!(
+            help_txt.contains(needle),
+            "viz --help missing `{needle}`:\n{help_txt}"
+        );
+    }
+
+    let base_mlir = concat!(
+        "module @viz_multi_fmt {\n",
+        "  func.func @main(%x: tensor<1x4xf32>) -> tensor<1x4xf32> {\n",
+        "    %w = stablehlo.constant dense<[[1.0, 2.0, 3.0, 4.0]]> : tensor<1x4xf32>\n",
+        "    %y = stablehlo.add %x, %w : tensor<1x4xf32>\n",
+        "    func.return %y : tensor<1x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let module = castforge::ir::parse_mlir(base_mlir).expect("parse base_mlir");
+
+    // 2. Direct .onnx binary input.
+    let onnx_path = unique_tmp_path("viz_direct_model", "onnx");
+    let onnx_html = unique_tmp_path("viz_direct_onnx", "html");
+    castforge::ir::export_onnx_binary_file_with_options(
+        &module,
+        &onnx_path,
+        &castforge::ir::OnnxExportOptions::default(),
+    )
+    .expect("export binary onnx");
+    let onnx_out = run_cli(
+        &[
+            "viz",
+            onnx_path.to_str().expect("onnx utf8"),
+            "-f",
+            "html",
+            "-o",
+            onnx_html.to_str().expect("onnx html utf8"),
+        ],
+        None,
+    );
+    assert!(
+        onnx_out.status.success(),
+        "viz .onnx failed: {}",
+        String::from_utf8_lossy(&onnx_out.stderr)
+    );
+    let onnx_rendered = fs::read_to_string(&onnx_html).expect("read onnx html");
+    assert!(onnx_rendered.contains(r#"id="graphViewport""#));
+    assert!(onnx_rendered.contains(r#"id="exportSvgBtn""#));
+    assert!(onnx_rendered.contains(r#"id="exportPngBtn""#));
+    assert!(onnx_rendered.contains("stablehlo.add"));
+
+    // 3. Direct .gguf input.
+    let gguf_path = unique_tmp_path("viz_direct_model", "gguf");
+    let gguf_html = unique_tmp_path("viz_direct_gguf", "html");
+    castforge::ir::export_gguf_file(&module, &gguf_path).expect("export gguf");
+    let gguf_out = run_cli(
+        &[
+            "viz",
+            gguf_path.to_str().expect("gguf utf8"),
+            "-f",
+            "html",
+            "-o",
+            gguf_html.to_str().expect("gguf html utf8"),
+        ],
+        None,
+    );
+    assert!(
+        gguf_out.status.success(),
+        "viz .gguf failed: {}",
+        String::from_utf8_lossy(&gguf_out.stderr)
+    );
+    let gguf_rendered = fs::read_to_string(&gguf_html).expect("read gguf html");
+    assert!(gguf_rendered.contains("renderEdgeOverlays"));
+
+    // 4. Direct .safetensors input.
+    let st_path = unique_tmp_path("viz_direct_weights", "safetensors");
+    let st_html = unique_tmp_path("viz_direct_st", "html");
+    let mut store = castforge::ir::TensorStore::new();
+    store.insert(castforge::ir::TensorEntry::from_f32(
+        "layer.weight",
+        castforge::ir::TensorType::new(
+            vec![castforge::ir::Dim::Static(2), castforge::ir::Dim::Static(2)],
+            castforge::ir::DType::F32,
+        ),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    store
+        .save_safetensors_file(&st_path)
+        .expect("save safetensors");
+    let st_out = run_cli(
+        &[
+            "viz",
+            st_path.to_str().expect("st utf8"),
+            "-f",
+            "html",
+            "-o",
+            st_html.to_str().expect("st html utf8"),
+        ],
+        None,
+    );
+    assert!(
+        st_out.status.success(),
+        "viz .safetensors failed: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let st_rendered = fs::read_to_string(&st_html).expect("read safetensors html");
+    assert!(st_rendered.contains("serializeGraphToSvg"));
+
+    // 5. Direct HuggingFace model directory input.
+    let hf_dir = unique_tmp_path("viz_direct_hf_dir", "dir");
+    fs::create_dir_all(&hf_dir).expect("create hf dir");
+    let hf_cfg = concat!(
+        "{\n",
+        "  \"model_type\": \"llama\",\n",
+        "  \"hidden_size\": 4,\n",
+        "  \"intermediate_size\": 8,\n",
+        "  \"num_hidden_layers\": 1,\n",
+        "  \"num_attention_heads\": 2,\n",
+        "  \"seq_len\": 2\n",
+        "}\n",
+    );
+    fs::write(hf_dir.join("config.json"), hf_cfg).expect("write config.json");
+    let mut hf_store = castforge::ir::TensorStore::new();
+    for suffix in [
+        "self_attn.q_proj.weight",
+        "self_attn.k_proj.weight",
+        "self_attn.v_proj.weight",
+        "self_attn.o_proj.weight",
+    ] {
+        hf_store.insert(castforge::ir::TensorEntry::from_f32(
+            format!("model.layers.0.{suffix}"),
+            castforge::ir::TensorType::new(
+                vec![castforge::ir::Dim::Static(4), castforge::ir::Dim::Static(4)],
+                castforge::ir::DType::F32,
+            ),
+            vec![0.1; 16],
+        ));
+    }
+    hf_store.insert(castforge::ir::TensorEntry::from_f32(
+        "model.layers.0.mlp.gate_proj.weight",
+        castforge::ir::TensorType::new(
+            vec![castforge::ir::Dim::Static(4), castforge::ir::Dim::Static(8)],
+            castforge::ir::DType::F32,
+        ),
+        vec![0.2; 32],
+    ));
+    hf_store.insert(castforge::ir::TensorEntry::from_f32(
+        "model.layers.0.mlp.up_proj.weight",
+        castforge::ir::TensorType::new(
+            vec![castforge::ir::Dim::Static(4), castforge::ir::Dim::Static(8)],
+            castforge::ir::DType::F32,
+        ),
+        vec![0.3; 32],
+    ));
+    hf_store.insert(castforge::ir::TensorEntry::from_f32(
+        "model.layers.0.mlp.down_proj.weight",
+        castforge::ir::TensorType::new(
+            vec![castforge::ir::Dim::Static(8), castforge::ir::Dim::Static(4)],
+            castforge::ir::DType::F32,
+        ),
+        vec![0.4; 32],
+    ));
+    let hf_st_path = hf_dir.join("model.safetensors");
+    hf_store
+        .save_safetensors_file(&hf_st_path)
+        .expect("save hf safetensors");
+    let hf_html = unique_tmp_path("viz_direct_hf", "html");
+    let hf_out = run_cli(
+        &[
+            "viz",
+            hf_dir.to_str().expect("hf dir utf8"),
+            "-f",
+            "html",
+            "-o",
+            hf_html.to_str().expect("hf html utf8"),
+        ],
+        None,
+    );
+    assert!(
+        hf_out.status.success(),
+        "viz HF dir failed: {}",
+        String::from_utf8_lossy(&hf_out.stderr)
+    );
+    let hf_rendered = fs::read_to_string(&hf_html).expect("read hf html");
+    assert!(hf_rendered.contains(r#"id="zoomFitBtn""#));
+
+    // 6. Stdin MLIR input still works.
+    let stdin_out = run_cli(&["viz", "-", "-f", "html"], Some(base_mlir));
+    assert!(
+        stdin_out.status.success(),
+        "viz stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let stdin_rendered = String::from_utf8_lossy(&stdin_out.stdout);
+    assert!(stdin_rendered.contains("stablehlo.add"));
+
+    let _ = fs::remove_file(&onnx_path);
+    let _ = fs::remove_file(&onnx_html);
+    let _ = fs::remove_file(&gguf_path);
+    let _ = fs::remove_file(&gguf_html);
+    let _ = fs::remove_file(&st_path);
+    let _ = fs::remove_file(&st_html);
+    let _ = fs::remove_dir_all(&hf_dir);
+    let _ = fs::remove_file(&hf_html);
+}

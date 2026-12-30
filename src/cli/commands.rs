@@ -857,7 +857,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             output,
         } => {
             let fmt = parse_viz_format_strict(&format)?;
-            let mut module = load_mlir_module(input.as_ref())?;
+            let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             let rendered = if fmt == VizFormat::Html {

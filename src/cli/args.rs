@@ -1108,7 +1108,8 @@ pub enum Commands {
 
     /// Export the IR computation graph or interactive Pass Timeline Debugger
     Viz {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
+        /// Input model or MLIR file (`.mlir`, `.onnx`, `.onnx.json`, `.gguf`,
+        /// `.safetensors`, HuggingFace model directory, or `-` / stdin if omitted)
         input: Option<PathBuf>,
 
         /// Visualization format: mermaid, dot, json, or html
