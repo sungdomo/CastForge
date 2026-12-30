@@ -571,9 +571,11 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 14px 12px;
+    padding-top: 6px;
   }
   .arg-chip {
+    position: relative;
     display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
@@ -1235,6 +1237,16 @@
     background: #064e3b;
     color: #6ee7b7;
     border: 1px solid rgba(16, 185, 129, 0.7);
+  }
+  .arg-chip > .rel-tag {
+    position: absolute;
+    top: -9px;
+    right: -4px;
+    z-index: 2;
+    pointer-events: none;
+    line-height: 1.1;
+    white-space: nowrap;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
   }
   .cat-arg { border-color: #38bdf8; background: #0c2a40; }
   .cat-constant { border-color: #f59e0b; background: #382509; }
@@ -2632,6 +2644,7 @@ function clearNodeHighlights() {
     el.querySelectorAll('.rel-tag').forEach(tag => tag.remove());
   });
   updateEdgeSelectionStyles();
+  scheduleEdgeOverlayUpdate();
 }
 
 function findRenderedCardById(nodeId) {
@@ -2861,6 +2874,7 @@ function selectNode(node, cardEl, shouldScroll) {
   updateMlirActionBar();
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
   updateEdgeSelectionStyles();
+  scheduleEdgeOverlayUpdate();
 }
 
 function renderLegend(counts) {
@@ -3615,16 +3629,31 @@ function buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) 
   }
   if (blocked) {
     const goLeft = (x1 + x2) / 2 <= bodyW / 2;
-    const arcX = goLeft
+    const obstGutterX = goLeft
       ? Math.max(12, minObstLeft - 44)
       : Math.min(bodyW - 12, maxObstRight + 44);
-    const sx = goLeft ? srcBox.left : srcBox.left + srcBox.width;
-    const sy = srcBox.top + srcBox.height * 0.5;
+    const crossesSrc = goLeft
+      ? obstGutterX >= srcBox.left - 8
+      : obstGutterX <= srcBox.left + srcBox.width + 8;
     const ex = goLeft ? dstBox.left - 2 : dstBox.left + dstBox.width + 2;
     const ey = dstBox.top + dstBox.height * 0.5;
+    if (srcBox.isArg || crossesSrc) {
+      const sx = x1;
+      const sy = y1;
+      const arcX = goLeft
+        ? Math.max(12, Math.min(sx - 24, minObstLeft - 36))
+        : Math.min(bodyW - 12, Math.max(sx + 24, maxObstRight + 36));
+      const ctrlY = Math.min(44, Math.max(16, (ey - sy) * 0.25));
+      return `M ${sx.toFixed(1)} ${sy.toFixed(1)} `
+        + `C ${arcX.toFixed(1)} ${(sy + ctrlY).toFixed(1)}, `
+        + `${arcX.toFixed(1)} ${(ey - ctrlY).toFixed(1)}, `
+        + `${ex.toFixed(1)} ${ey.toFixed(1)}`;
+    }
+    const sx = goLeft ? srcBox.left : srcBox.left + srcBox.width;
+    const sy = srcBox.top + srcBox.height * 0.5;
     return `M ${sx.toFixed(1)} ${sy.toFixed(1)} `
-      + `C ${arcX.toFixed(1)} ${(sy + 18).toFixed(1)}, `
-      + `${arcX.toFixed(1)} ${(ey - 18).toFixed(1)}, `
+      + `C ${obstGutterX.toFixed(1)} ${(sy + 18).toFixed(1)}, `
+      + `${obstGutterX.toFixed(1)} ${(ey - 18).toFixed(1)}, `
       + `${ex.toFixed(1)} ${ey.toFixed(1)}`;
   }
   const ctrl = Math.max(22, Math.min(84, dy * 0.48));
@@ -3658,6 +3687,7 @@ function renderEdgeOverlays() {
       const r = el.getBoundingClientRect();
       const box = {
         id: nid,
+        isArg: el.classList.contains('arg-chip'),
         left: (r.left - bodyRect.left) / scaleX,
         top: (r.top - bodyRect.top) / scaleY,
         width: r.width / scaleX,
