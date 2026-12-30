@@ -1296,10 +1296,12 @@ pub enum Commands {
     /// pass pipeline
     Diff(Box<DiffArgs>),
 
-    /// Inspect a model, MLIR module, or `.safetensors` weight file (functions, ops, weights, arena)
+    /// Inspect a model, MLIR module, `.safetensors` weights, or precompiled `.so` /
+    /// `.castforge.json` artifact
     #[command(visible_alias = "info")]
     Inspect {
-        /// Input path (.mlir, .mlirbc, .gguf, .onnx, .onnx.json, config.json, or .safetensors)
+        /// Input path (.mlir, .mlirbc, .gguf, .onnx, .onnx.json, config.json, .safetensors, .so,
+        /// or .castforge.json)
         input: Option<PathBuf>,
 
         /// Optional `.safetensors` weights file to include in inspection

@@ -34,8 +34,9 @@ pub use doctor::{
 };
 pub(crate) use inspect::load_any_module;
 pub use inspect::{
-    ArchProfileInfo, ArchProfileSpec, FunctionSummary, ModuleInspectionReport, TargetBackendInfo,
-    TargetCatalog, TranslatorStageInfo, WeightTensorSummary, inspect_module, run_inspect,
-    run_list_devices, run_list_targets, target_catalog,
+    ArchProfileInfo, ArchProfileSpec, ArtifactInspectionReport, ArtifactSha256Status,
+    FunctionSummary, ModuleInspectionReport, TargetBackendInfo, TargetCatalog, TranslatorStageInfo,
+    WeightTensorSummary, inspect_artifact_path, inspect_module, run_inspect, run_list_devices,
+    run_list_targets, target_catalog,
 };
 pub(crate) use io::read_input_bytes;
