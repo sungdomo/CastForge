@@ -6,6 +6,7 @@ use crate::ir::{
     MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy,
 };
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 fn parse_bytecode_version_arg(raw: &str) -> Result<u64, String> {
@@ -606,6 +607,42 @@ pub struct CodegenArgs {
     pub strict_rewrites: bool,
 }
 
+/// Latency metric used for `--max-regression` gating in `castforge bench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BenchCompareMetric {
+    /// Median (50th percentile) latency (`p50_latency_ns`).
+    P50,
+    /// Arithmetic mean latency (`avg_latency_ns`).
+    Mean,
+    /// 95th percentile latency (`p95_latency_ns`).
+    P95,
+    /// 99th percentile latency (`p99_latency_ns`).
+    P99,
+}
+
+impl BenchCompareMetric {
+    /// Canonical lowercase CLI name (`p50`, `mean`, `p95`, or `p99`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::P50 => "p50",
+            Self::Mean => "mean",
+            Self::P95 => "p95",
+            Self::P99 => "p99",
+        }
+    }
+
+    /// Corresponding `JitBenchmarkResult` field name.
+    pub const fn result_field(self) -> &'static str {
+        match self {
+            Self::P50 => "p50_latency_ns",
+            Self::Mean => "avg_latency_ns",
+            Self::P95 => "p95_latency_ns",
+            Self::P99 => "p99_latency_ns",
+        }
+    }
+}
+
 /// Command-line arguments for `castforge bench`.
 #[derive(Args, Debug)]
 pub struct BenchArgs {
@@ -737,6 +774,32 @@ pub struct BenchArgs {
     /// Reject software CPU adapters (e.g., Mesa Lavapipe) when benchmarking `-t wgsl`
     #[arg(long = "no-cpu-fallback")]
     pub no_cpu_fallback: bool,
+
+    /// Saved `JitBenchmarkResult` JSON file to compare the current benchmark run against
+    #[arg(long = "baseline", value_name = "PATH")]
+    pub baseline: Option<PathBuf>,
+
+    /// Benchmark both the unoptimized module and the `-p/--passes` optimized module and report
+    /// before-versus-after latency deltas
+    #[arg(long = "compare-passes")]
+    pub compare_passes: bool,
+
+    /// Latency metric used for regression gating: p50, mean, p95, or p99 (default: p50)
+    #[arg(
+        long = "compare-metric",
+        value_enum,
+        default_value_t = BenchCompareMetric::P50
+    )]
+    pub compare_metric: BenchCompareMetric,
+
+    /// Maximum allowed latency regression percentage before exiting non-zero (requires
+    /// `--baseline` or `--compare-passes`)
+    #[arg(
+        long = "max-regression",
+        value_name = "PCT",
+        allow_hyphen_values = true
+    )]
+    pub max_regression: Option<f64>,
 }
 
 /// Command-line arguments for `castforge autotune`.

@@ -2,6 +2,7 @@
 //! Optimization, Visualization, and Code Generation Suite.
 
 pub mod args;
+mod bench_compare;
 pub mod chain;
 pub mod commands;
 mod diagnostics;
@@ -12,9 +13,9 @@ mod io;
 pub mod serve;
 
 pub use args::{
-    AutotuneArgs, BenchArgs, BytecodeEmitArgs, CacheArgs, CacheCommand, Cli, CodegenArgs, Commands,
-    DiffArgs, ExportArgs, MlirPrintArgs, OptArgs, ReduceArgs, ResourceEmitArgs, RunArgs,
-    SplitInputArgs, VerifyDiagnosticsArg,
+    AutotuneArgs, BenchArgs, BenchCompareMetric, BytecodeEmitArgs, CacheArgs, CacheCommand, Cli,
+    CodegenArgs, Commands, DiffArgs, ExportArgs, MlirPrintArgs, OptArgs, ReduceArgs,
+    ResourceEmitArgs, RunArgs, SplitInputArgs, VerifyDiagnosticsArg,
 };
 pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,

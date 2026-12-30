@@ -2630,3 +2630,141 @@ fn test_cli_bench_no_cache_and_cache_subcommands_and_doctor() {
     assert_eq!(clear_json["removed_entries"], 1);
     assert!(unrelated.is_file(), "clear must leave unrelated files");
 }
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn test_aot_bench_artifact_baseline_comparison_and_regression_gate() {
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let dir = fresh_temp_dir("aot_bench_baseline");
+    let _cleanup = DirCleanup(dir.clone());
+    let mlir_path = dir.join("model.mlir");
+    let so_path = dir.join("model.so");
+    let base_path = dir.join("base.json");
+    let fast_base_path = dir.join("fast_base.json");
+    let slow_base_path = dir.join("slow_base.json");
+
+    let mlir = r#"
+module @aot_cmp {
+  func.func @main(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {
+    %a = stablehlo.add %x, %y : tensor<4x4xf32>
+    func.return %a : tensor<4x4xf32>
+  }
+}
+"#;
+    fs::write(&mlir_path, mlir).expect("write model.mlir");
+
+    let compile = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("codegen -t lib");
+    assert!(
+        compile.status.success(),
+        "codegen -t lib failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    // 1. Capture baseline JSON from precompiled artifact (no MLIR input).
+    let capture = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "3", "--json", "-o"])
+        .arg(&base_path)
+        .arg("--artifact")
+        .arg(&so_path)
+        .output()
+        .expect("bench --artifact capture");
+    assert!(
+        capture.status.success(),
+        "bench --artifact capture failed: {}",
+        String::from_utf8_lossy(&capture.stderr)
+    );
+    let base_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&base_path).expect("read base.json"))
+            .expect("parse base.json");
+
+    // 2. Compare artifact against baseline in JSON mode (no MLIR input).
+    let cmp_json = Command::new(bin)
+        .args([
+            "bench",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--json",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .arg("--baseline")
+        .arg(&base_path)
+        .output()
+        .expect("bench --artifact --baseline --json");
+    assert!(
+        cmp_json.status.success(),
+        "bench --artifact --baseline --json failed: {}",
+        String::from_utf8_lossy(&cmp_json.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&cmp_json.stdout).expect("parse artifact comparison json");
+    assert!(parsed.get("baseline").is_some());
+    assert!(parsed.get("candidate").is_some());
+    assert_eq!(parsed["comparison"]["mode"], "baseline");
+
+    // 3. Deterministic regression gate PASS on artifact.
+    let mut slow_base = base_val.clone();
+    slow_base["p50_latency_ns"] = serde_json::json!(1.0e12);
+    fs::write(
+        &slow_base_path,
+        serde_json::to_string_pretty(&slow_base).expect("serialize slow base"),
+    )
+    .expect("write slow base");
+    let pass_out = Command::new(bin)
+        .args([
+            "bench",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--max-regression",
+            "5.0",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .arg("--baseline")
+        .arg(&slow_base_path)
+        .output()
+        .expect("bench --artifact gate pass");
+    assert!(pass_out.status.success());
+    assert!(String::from_utf8_lossy(&pass_out.stdout).contains("Regression Gate: PASSED"));
+
+    // 4. Deterministic regression gate FAIL on artifact.
+    let mut fast_base = base_val;
+    fast_base["p50_latency_ns"] = serde_json::json!(0.001);
+    fs::write(
+        &fast_base_path,
+        serde_json::to_string_pretty(&fast_base).expect("serialize fast base"),
+    )
+    .expect("write fast base");
+    let fail_out = Command::new(bin)
+        .args([
+            "bench",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--max-regression",
+            "5.0",
+            "--artifact",
+        ])
+        .arg(&so_path)
+        .arg("--baseline")
+        .arg(&fast_base_path)
+        .output()
+        .expect("bench --artifact gate fail");
+    assert!(!fail_out.status.success());
+    assert!(String::from_utf8_lossy(&fail_out.stdout).contains("Regression Gate: FAILED"));
+    let fail_err = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        fail_err.contains("p50") && fail_err.contains("+5.00%"),
+        "unexpected artifact gate failure stderr: {fail_err}"
+    );
+}
