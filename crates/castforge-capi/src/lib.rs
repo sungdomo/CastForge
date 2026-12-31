@@ -491,6 +491,37 @@ pub unsafe extern "C" fn castforge_session_run(
     }
 }
 
+/// Executes a prepared session on contiguous binary `CastForgeTensor` inputs, writing outputs
+/// directly into caller-owned `CastForgeTensor` output buffers.
+///
+/// # Safety
+///
+/// - `session` must be a valid non-null pointer to a live `CastForgeSession`.
+/// - If `num_inputs > 0`, `inputs` must point to `num_inputs` valid `CastForgeTensor` structs.
+/// - If `num_outputs > 0`, `outputs` must point to `num_outputs` valid `CastForgeTensor` structs
+///   with writable, non-overlapping `data` buffers for non-empty tensors.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_run_into(
+    session: *const CastForgeSession,
+    inputs: *const CastForgeTensor,
+    num_inputs: usize,
+    outputs: *mut CastForgeTensor,
+    num_outputs: usize,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_session_run_into(
+            session,
+            inputs,
+            num_inputs,
+            outputs,
+            num_outputs,
+            out_error,
+        )
+    }
+}
+
 /// Frees an owned `CastForgeTensor` array returned by `castforge_session_run`.
 ///
 /// # Safety
