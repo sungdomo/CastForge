@@ -2961,6 +2961,12 @@ pub struct JitAutotuneOptions<'a> {
     pub jobs: usize,
     /// Optional custom schedule search space (defaults to [`AutotuneSearchSpace::default`]).
     pub search_space: Option<&'a AutotuneSearchSpace>,
+    /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR` or platform
+    /// default cache directory).
+    pub cache_dir: Option<PathBuf>,
+    /// Disable persistent disk caching for this run (ignores `cache_dir`, `CASTFORGE_CACHE_DIR`,
+    /// and platform defaults).
+    pub no_cache: bool,
     /// Device selection and CPU-fallback policy when auto-tuning the `wgsl` target.
     pub wgpu_device: crate::codegen::WgpuDeviceOptions,
 }
@@ -2975,6 +2981,8 @@ impl Default for JitAutotuneOptions<'_> {
             cache_compile_failures: false,
             jobs: 1,
             search_space: None,
+            cache_dir: None,
+            no_cache: false,
             wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
         }
     }
@@ -3012,6 +3020,8 @@ pub fn autotune_module_jit_with_options(
     let bench_opts = JitBenchmarkOptions {
         warmup: 3,
         iterations: 15,
+        cache_dir: options.cache_dir.clone(),
+        no_cache: options.no_cache,
         wgpu_device: options.wgpu_device.clone(),
         ..JitBenchmarkOptions::default()
     };
@@ -3035,17 +3045,29 @@ fn autotune_module_jit_with_context(
         }
     }
     let default_dev = crate::codegen::WgpuDeviceOptions::default();
+    let merge_dev = bench_opts.wgpu_device == default_dev && options.wgpu_device != default_dev;
+    let merge_cache_dir = bench_opts.cache_dir.is_none() && options.cache_dir.is_some();
+    let merge_no_cache = !bench_opts.no_cache && options.no_cache;
     let merged_bench_opts;
-    let effective_bench_opts =
-        if bench_opts.wgpu_device == default_dev && options.wgpu_device != default_dev {
-            merged_bench_opts = JitBenchmarkOptions {
-                wgpu_device: options.wgpu_device.clone(),
-                ..bench_opts.clone()
-            };
-            &merged_bench_opts
-        } else {
-            bench_opts
+    let effective_bench_opts = if merge_dev || merge_cache_dir || merge_no_cache {
+        merged_bench_opts = JitBenchmarkOptions {
+            wgpu_device: if merge_dev {
+                options.wgpu_device.clone()
+            } else {
+                bench_opts.wgpu_device.clone()
+            },
+            cache_dir: if merge_cache_dir {
+                options.cache_dir.clone()
+            } else {
+                bench_opts.cache_dir.clone()
+            },
+            no_cache: bench_opts.no_cache || options.no_cache,
+            ..bench_opts.clone()
         };
+        &merged_bench_opts
+    } else {
+        bench_opts
+    };
     if options.target == CodegenTarget::Wgsl {
         let mut wgsl_opts = options.clone();
         wgsl_opts.jobs = 1;

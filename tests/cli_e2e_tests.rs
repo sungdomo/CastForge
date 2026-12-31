@@ -6127,10 +6127,14 @@ fn test_cli_crash_reproducer_weights_replay_and_post_pass_capture() {
 
 #[test]
 fn test_cli_doctor_text_json_output_and_strict_exit_codes() {
+    let isolated_xdg = unique_tmp_path("doctor_xdg_cache", "dir");
+    fs::create_dir_all(&isolated_xdg).expect("create isolated xdg dir");
     // 1. Human-readable output with CASTFORGE_CACHE_DIR unset succeeds and prints summary table.
     let text_out = Command::new(bin_path())
         .args(["doctor"])
         .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &isolated_xdg)
         .output()
         .expect("run castforge doctor");
     assert!(
@@ -6167,6 +6171,8 @@ fn test_cli_doctor_text_json_output_and_strict_exit_codes() {
     let json_out = Command::new(bin_path())
         .args(["doctor", "--json", "-o", json_path_s])
         .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &isolated_xdg)
         .output()
         .expect("run castforge doctor --json -o");
     assert!(
@@ -6211,8 +6217,8 @@ fn test_cli_doctor_text_json_output_and_strict_exit_codes() {
         .iter()
         .find(|c| c["name"] == "cache-dir")
         .expect("cache-dir check");
-    assert_eq!(cache_check["status"], "warn");
-    assert!(cache_check["hint"].as_str().is_some());
+    assert_eq!(cache_check["status"], "ok");
+    assert!(cache_check["hint"].is_null());
 
     // 3. Missing custom --cc/--ar binaries: exit 0 without --strict, non-zero with --strict.
     let missing_non_strict = Command::new(bin_path())
@@ -6225,6 +6231,8 @@ fn test_cli_doctor_text_json_output_and_strict_exit_codes() {
             "/nonexistent/castforge-ar-missing",
         ])
         .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &isolated_xdg)
         .output()
         .expect("run doctor with missing --cc/--ar");
     assert!(
@@ -6287,7 +6295,8 @@ fn test_cli_doctor_cache_dir_is_strictly_readonly() {
         .iter()
         .find(|c| c["name"] == "cache-dir")
         .expect("cache-dir check");
-    assert_eq!(cache_entry["status"], "warn");
+    assert_eq!(cache_entry["status"], "ok");
+    assert!(cache_entry["hint"].is_null());
 
     // 2. Read-only CASTFORGE_CACHE_DIR reports missing and fails --strict.
     #[cfg(unix)]
@@ -9646,6 +9655,8 @@ fn assert_closed_pipe_clean_exit(args: &[&str]) {
     // 1. Drop stdout immediately to guarantee BrokenPipe when the child writes.
     let mut immediate = Command::new(bin_path())
         .args(args)
+        .env("CASTFORGE_NO_CACHE", "1")
+        .env_remove("CASTFORGE_CACHE_DIR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -9666,6 +9677,8 @@ fn assert_closed_pipe_clean_exit(args: &[&str]) {
     // 2. Read a short prefix from stdout and close the pipe early (simulating `| head`).
     let mut prefix_child = Command::new(bin_path())
         .args(args)
+        .env("CASTFORGE_NO_CACHE", "1")
+        .env_remove("CASTFORGE_CACHE_DIR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -9706,6 +9719,41 @@ fn test_cli_inspect_list_cache_and_direct_pass_help_broken_pipe_clean_exit() {
     assert_closed_pipe_clean_exit(&["cache", "status"]);
     assert_closed_pipe_clean_exit(&["cache", "status", "--json"]);
     assert_closed_pipe_clean_exit(&["fuse-norm", "--help"]);
+}
+
+#[test]
+fn test_cli_rejects_cache_flags_on_non_native_codegen_and_non_jit_autotune() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    let cg_dir = run_cli(
+        &["codegen", llama_s, "-t", "c", "--cache-dir", "/tmp/unused"],
+        None,
+    );
+    assert!(!cg_dir.status.success());
+    let err = String::from_utf8_lossy(&cg_dir.stderr);
+    assert!(err.contains("--cache-dir"), "unexpected error:\n{err}");
+
+    let cg_no = run_cli(&["codegen", llama_s, "-t", "c", "--no-cache"], None);
+    assert!(!cg_no.status.success());
+    let err = String::from_utf8_lossy(&cg_no.stderr);
+    assert!(err.contains("--no-cache"), "unexpected error:\n{err}");
+
+    let at_dir = run_cli(&["autotune", llama_s, "--cache-dir", "/tmp/unused"], None);
+    assert!(!at_dir.status.success());
+    let err = String::from_utf8_lossy(&at_dir.stderr);
+    assert!(
+        err.contains("--bench-jit"),
+        "expected --bench-jit requirement:\n{err}"
+    );
+
+    let at_no = run_cli(&["autotune", llama_s, "--no-cache"], None);
+    assert!(!at_no.status.success());
+    let err = String::from_utf8_lossy(&at_no.stderr);
+    assert!(
+        err.contains("--bench-jit"),
+        "expected --bench-jit requirement:\n{err}"
+    );
 }
 
 #[test]

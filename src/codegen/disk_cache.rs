@@ -83,6 +83,13 @@ fn is_valid_c_ident(sym: &str) -> bool {
 
 /// Environment variable configuring the default persistent disk cache directory.
 pub const CACHE_DIR_ENV: &str = "CASTFORGE_CACHE_DIR";
+/// Environment variable disabling persistent disk caching globally (`1`, `true`, `yes`).
+pub const NO_CACHE_ENV: &str = "CASTFORGE_NO_CACHE";
+/// Environment variable configuring the maximum persistent disk cache size in bytes
+/// (e.g. `512M`, `2G`, or `0` for unlimited; default: `2G`).
+pub const CACHE_MAX_BYTES_ENV: &str = "CASTFORGE_CACHE_MAX_BYTES";
+/// Default maximum persistent disk cache size in bytes (`2 GiB`).
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static COMPILER_VERSION_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
@@ -153,19 +160,163 @@ fn probe_compiler_version(compiler: &str) -> Option<String> {
     Some(lines.join(" | "))
 }
 
-/// Resolves the effective disk cache directory from an explicit override or [`CACHE_DIR_ENV`].
+/// Parses a human-readable byte size string (`0`, `1048576`, `512M`, `2G`, `4KiB`, etc.).
 ///
-/// Disk caching is strictly opt-in: returns `None` when neither an explicit non-empty directory
-/// nor a non-empty `CASTFORGE_CACHE_DIR` environment variable is configured.
-pub fn resolve_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+/// Recognized units (case-insensitive): `B` (or omitted), `K`/`KB`/`KiB` (1024),
+/// `M`/`MB`/`MiB` (1024²), and `G`/`GB`/`GiB` (1024³).
+pub fn parse_byte_size(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Invalid byte size ``: expected a byte size (e.g. 1048576, 512M, 2G)");
+    }
+    let split_idx = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (num_part, unit_part) = trimmed.split_at(split_idx);
+    if num_part.is_empty() {
+        bail!("Invalid byte size `{raw}`: expected leading non-negative integer");
+    }
+    let val: u64 = num_part
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid byte size `{raw}`: integer overflow"))?;
+    let mult: u64 = match unit_part.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        other => {
+            bail!("Invalid byte size `{raw}`: unrecognized unit `{other}` (expected B, K, M, or G)")
+        }
+    };
+    val.checked_mul(mult)
+        .ok_or_else(|| anyhow::anyhow!("Invalid byte size `{raw}`: byte size overflows u64"))
+}
+
+/// Formats a byte count into a concise human-readable string (e.g. `2.0 GiB`, `512.0 MiB`).
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn is_truthy_env_value(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// Returns `true` when [`NO_CACHE_ENV`] (`CASTFORGE_NO_CACHE`) is set to `1`, `true`, or `yes`
+/// (case-insensitive).
+pub fn is_cache_disabled_by_env() -> bool {
+    std::env::var(NO_CACHE_ENV)
+        .ok()
+        .is_some_and(|v| is_truthy_env_value(&v))
+}
+
+fn resolve_cache_max_bytes_from_str(raw: Option<&str>) -> Option<u64> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(DEFAULT_CACHE_MAX_BYTES);
+    };
+    match parse_byte_size(val) {
+        Ok(0) => None,
+        Ok(limit) => Some(limit),
+        Err(_) => Some(DEFAULT_CACHE_MAX_BYTES),
+    }
+}
+
+/// Resolves the configured maximum persistent disk cache size in bytes from
+/// [`CACHE_MAX_BYTES_ENV`] (`CASTFORGE_CACHE_MAX_BYTES`).
+///
+/// Defaults to [`DEFAULT_CACHE_MAX_BYTES`] (`2 GiB`). Returns `None` when explicitly set to `0`
+/// (unlimited).
+pub fn resolve_cache_max_bytes() -> Option<u64> {
+    let raw = std::env::var(CACHE_MAX_BYTES_ENV).ok();
+    resolve_cache_max_bytes_from_str(raw.as_deref())
+}
+
+fn resolve_cache_dir_from_env(
+    explicit: Option<&Path>,
+    no_cache_env: Option<&str>,
+    cache_dir_env: Option<std::ffi::OsString>,
+    xdg_cache_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
     if let Some(path) = explicit
         && !path.as_os_str().is_empty()
     {
         return Some(path.to_path_buf());
     }
-    std::env::var_os(CACHE_DIR_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    if no_cache_env.is_some_and(is_truthy_env_value) {
+        return None;
+    }
+    if let Some(dir) = cache_dir_env.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = xdg_cache_home.filter(|v| !v.is_empty() && Path::new(v).is_absolute()) {
+        return Some(PathBuf::from(xdg).join("castforge"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = local_app_data;
+        home.filter(|v| !v.is_empty()).map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("castforge")
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = home;
+        local_app_data
+            .filter(|v| !v.is_empty())
+            .map(|d| PathBuf::from(d).join("castforge").join("cache"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = local_app_data;
+        home.filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache").join("castforge"))
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = (home, local_app_data);
+        None
+    }
+}
+
+/// Resolves the effective disk cache directory in priority order:
+///
+/// 1. Explicit `explicit` override (`--cache-dir` or API config).
+/// 2. Returns `None` when [`NO_CACHE_ENV`] (`CASTFORGE_NO_CACHE`) is `1`, `true`, or `yes`.
+/// 3. [`CACHE_DIR_ENV`] (`CASTFORGE_CACHE_DIR`).
+/// 4. `$XDG_CACHE_HOME/castforge` (when `XDG_CACHE_HOME` is absolute per XDG spec).
+/// 5. Platform default (`~/.cache/castforge` on Unix, `~/Library/Caches/castforge` on macOS,
+///    `%LOCALAPPDATA%\castforge\cache` on Windows).
+///
+/// Returns `None` cleanly when no cache or home environment variables are available.
+pub fn resolve_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    let no_cache_env = std::env::var(NO_CACHE_ENV).ok();
+    resolve_cache_dir_from_env(
+        explicit,
+        no_cache_env.as_deref(),
+        std::env::var_os(CACHE_DIR_ENV),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+    )
 }
 
 /// Returns the canonical host target triple (e.g. `x86_64-unknown-linux-gnu` or
@@ -1924,17 +2075,50 @@ impl Drop for CacheKeyLock {
     }
 }
 
+fn touch_file_mtime_best_effort(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok((file, _)) = open_regular_file(path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+            && let Ok(file) = OpenOptions::new().write(true).open(path)
+        {
+            let _ = file.set_modified(SystemTime::now());
+        }
+    }
+}
+
 /// Content-addressed persistent disk cache storing compiled native binaries with atomic writes
 /// and companion SHA-256 integrity sidecars.
 #[derive(Debug, Clone)]
 pub struct DiskArtifactCache {
     root: PathBuf,
+    max_bytes: Option<u64>,
 }
 
 impl DiskArtifactCache {
-    /// Creates a [`DiskArtifactCache`] rooted at `root`.
+    /// Creates a [`DiskArtifactCache`] rooted at `root`, using [`resolve_cache_max_bytes`] for
+    /// automatic LRU eviction on writes.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            max_bytes: resolve_cache_max_bytes(),
+        }
+    }
+
+    /// Overrides the automatic LRU eviction byte cap (`None` disables automatic eviction).
+    pub fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the configured maximum byte cap for automatic LRU eviction (`None` = unlimited).
+    pub fn max_bytes(&self) -> Option<u64> {
+        self.max_bytes
     }
 
     /// Returns the cache root directory.
@@ -2203,17 +2387,20 @@ impl DiskArtifactCache {
 
     /// Reads cached artifact bytes if present as a regular non-symlink file on disk and valid
     /// against its companion integrity sidecar. Corrupt regular entries are evicted and reported
-    /// as a cache miss (`Ok(None)`).
+    /// as a cache miss (`Ok(None)`). Refreshes the artifact file's `mtime` on hits so automatic
+    /// eviction follows LRU order.
     pub fn get_bytes(&self, key: &str, ext: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .verify_and_read_entry(key, ext)?
-            .map(|(_, bytes)| bytes))
+        let Some((path, bytes)) = self.verify_and_read_entry(key, ext)? else {
+            return Ok(None);
+        };
+        touch_file_mtime_best_effort(&path);
+        Ok(Some(bytes))
     }
 
     /// Validates an existing cache root directory on Unix, rejecting symlinks, non-directories,
     /// directories owned by another UID, and group/world-writable directories.
     /// Returns `Ok(true)` if the directory exists and is safe, or `Ok(false)` if absent.
-    fn validate_existing_root_dir_if_present(&self) -> Result<bool> {
+    pub fn validate_existing_root_dir_if_present(&self) -> Result<bool> {
         #[cfg(unix)]
         {
             match fs::symlink_metadata(&self.root) {
@@ -2335,6 +2522,9 @@ impl DiskArtifactCache {
     /// Atomically writes `bytes` to `<root>/<key>.<ext>` together with its companion integrity
     /// sidecar `<root>/<key>.<ext>.sha256` via same-directory temporary files and `rename(2)`,
     /// ensuring concurrent readers never observe a partially written binary or missing sidecar.
+    ///
+    /// After committing, runs a best-effort metadata-only LRU eviction pass when the configured
+    /// byte cap is exceeded while protecting the newly written entry from eviction.
     pub fn put_atomic(
         &self,
         key: &str,
@@ -2346,10 +2536,11 @@ impl DiskArtifactCache {
         let sidecar_path = self.validated_sidecar_path(key, ext)?;
         self.ensure_root_dir()?;
 
-        let _lock = CacheKeyLock::acquire(&self.root, key, ext)?;
+        let lock = CacheKeyLock::acquire(&self.root, key, ext)?;
         // First-writer-wins: if another writer already published a verified entry for this key,
         // keep that matched (binary, sidecar) pair intact instead of interleaving a replacement.
         if let Ok(Some(existing_path)) = self.verify_entry_streaming_no_evict(key, ext) {
+            touch_file_mtime_best_effort(&existing_path);
             return Ok(existing_path);
         }
 
@@ -2374,7 +2565,132 @@ impl DiskArtifactCache {
             let _ = remove_regular_file_if_present(&sidecar_path);
             return Err(err);
         }
+        drop(lock);
+        self.evict_lru_to_cap_best_effort(key, ext);
         Ok(final_path)
+    }
+
+    fn evict_lru_to_cap_best_effort(&self, protected_key: &str, protected_ext: &str) {
+        let Some(limit_bytes) = self.max_bytes else {
+            return;
+        };
+        let Ok(read_dir) = fs::read_dir(&self.root) else {
+            return;
+        };
+
+        let mut artifacts: HashMap<(String, String), (PathBuf, u64, SystemTime)> = HashMap::new();
+        let mut sidecars: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
+
+        for entry_res in read_dir {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with(".tmp.")
+                || name.starts_with(".lock.")
+                || name.starts_with(".toolchain.")
+            {
+                continue;
+            }
+            if let Some(pair) = parse_sidecar_filename(&name) {
+                sidecars.insert(pair, (path, meta.len()));
+            } else if let Some((key, ext)) = parse_artifact_filename(&name)
+                && is_known_cache_artifact_ext(&ext)
+            {
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                artifacts.insert((key, ext), (path, meta.len(), mtime));
+            }
+        }
+
+        struct EvictCandidate {
+            key: String,
+            ext: String,
+            art_path: PathBuf,
+            sc_path: Option<PathBuf>,
+            entry_bytes: u64,
+            mtime: SystemTime,
+        }
+
+        let mut total_bytes: u64 = 0;
+        let mut candidates: Vec<EvictCandidate> = Vec::with_capacity(artifacts.len());
+
+        for ((key, ext), (art_path, art_len, mtime)) in &artifacts {
+            let sc_entry = sidecars.get(&(key.clone(), ext.clone()));
+            let sc_len = sc_entry.map_or(0, |(_, len)| *len);
+            let entry_bytes = art_len.saturating_add(sc_len);
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+            if key == protected_key && ext == protected_ext {
+                continue;
+            }
+            candidates.push(EvictCandidate {
+                key: key.clone(),
+                ext: ext.clone(),
+                art_path: art_path.clone(),
+                sc_path: sc_entry.map(|(p, _)| p.clone()),
+                entry_bytes,
+                mtime: *mtime,
+            });
+        }
+
+        let mut orphan_sidecars: Vec<(String, String, PathBuf, u64)> = Vec::new();
+        for (pair, (sc_path, sc_len)) in &sidecars {
+            if !artifacts.contains_key(pair) {
+                total_bytes = total_bytes.saturating_add(*sc_len);
+                orphan_sidecars.push((pair.0.clone(), pair.1.clone(), sc_path.clone(), *sc_len));
+            }
+        }
+
+        if total_bytes <= limit_bytes {
+            return;
+        }
+
+        // Remove unlocked orphan sidecars first so stale metadata never evicts valid artifacts.
+        for (key, ext, sc_path, sc_len) in orphan_sidecars {
+            if total_bytes <= limit_bytes {
+                break;
+            }
+            let Some(_evict_lock) = CacheKeyLock::try_acquire(&self.root, &key, &ext) else {
+                continue;
+            };
+            if remove_regular_file_if_present(&sc_path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(sc_len);
+            }
+        }
+
+        if total_bytes <= limit_bytes {
+            return;
+        }
+
+        candidates.sort_by(|a, b| {
+            a.mtime
+                .cmp(&b.mtime)
+                .then_with(|| a.key.cmp(&b.key))
+                .then_with(|| a.ext.cmp(&b.ext))
+        });
+
+        for cand in candidates {
+            if total_bytes <= limit_bytes {
+                break;
+            }
+            let Some(_evict_lock) = CacheKeyLock::try_acquire(&self.root, &cand.key, &cand.ext)
+            else {
+                continue;
+            };
+            let _ = remove_regular_file_if_present(&cand.art_path);
+            if let Some(sc_path) = &cand.sc_path {
+                let _ = remove_regular_file_if_present(sc_path);
+            }
+            total_bytes = total_bytes.saturating_sub(cand.entry_bytes);
+        }
     }
 
     /// Inspects the cache directory in strictly read-only mode using fast metadata, sidecar,
@@ -3288,5 +3604,268 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_priority_no_cache_and_stripped_env() {
+        use std::ffi::OsString;
+
+        let explicit = PathBuf::from("/explicit/cache");
+        let env_dir = Some(OsString::from("/env/cache"));
+        let xdg = Some(OsString::from("/xdg/cache"));
+        let home = Some(OsString::from("/home/tester"));
+        let local_app_data = Some(OsString::from("C:\\Users\\tester\\AppData\\Local"));
+
+        // 1. Explicit --cache-dir takes precedence over CASTFORGE_NO_CACHE; otherwise
+        //    CASTFORGE_NO_CACHE disables env/default resolution.
+        for truthy in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert_eq!(
+                resolve_cache_dir_from_env(
+                    Some(&explicit),
+                    Some(truthy),
+                    env_dir.clone(),
+                    xdg.clone(),
+                    home.clone(),
+                    local_app_data.clone(),
+                ),
+                Some(explicit.clone()),
+                "explicit --cache-dir must override CASTFORGE_NO_CACHE={truthy:?}"
+            );
+            assert_eq!(
+                resolve_cache_dir_from_env(
+                    None,
+                    Some(truthy),
+                    env_dir.clone(),
+                    xdg.clone(),
+                    home.clone(),
+                    local_app_data.clone(),
+                ),
+                None,
+                "expected None for CASTFORGE_NO_CACHE={truthy:?}"
+            );
+        }
+
+        // Relative XDG_CACHE_HOME must be ignored per XDG Base Directory Specification.
+        let rel_xdg = Some(OsString::from("relative/cache"));
+        let rel_xdg_resolved = resolve_cache_dir_from_env(
+            None,
+            None,
+            None,
+            rel_xdg,
+            home.clone(),
+            local_app_data.clone(),
+        );
+        assert_ne!(
+            rel_xdg_resolved,
+            Some(PathBuf::from("relative/cache").join("castforge"))
+        );
+
+        // Falsy CASTFORGE_NO_CACHE values do not disable caching.
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                Some(&explicit),
+                Some("0"),
+                env_dir.clone(),
+                xdg.clone(),
+                home.clone(),
+                local_app_data.clone(),
+            ),
+            Some(explicit.clone())
+        );
+
+        // 2. Priority: explicit > CASTFORGE_CACHE_DIR > XDG_CACHE_HOME > platform default.
+        assert_eq!(
+            resolve_cache_dir_from_env(
+                None,
+                None,
+                env_dir,
+                xdg.clone(),
+                home.clone(),
+                local_app_data.clone(),
+            ),
+            Some(PathBuf::from("/env/cache"))
+        );
+        let xdg_resolved =
+            resolve_cache_dir_from_env(None, None, None, xdg, home.clone(), local_app_data.clone());
+        assert_eq!(
+            xdg_resolved,
+            Some(PathBuf::from("/xdg/cache").join("castforge"))
+        );
+
+        let platform_default =
+            resolve_cache_dir_from_env(None, None, None, None, home, local_app_data);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            platform_default,
+            Some(
+                PathBuf::from("/home/tester")
+                    .join("Library")
+                    .join("Caches")
+                    .join("castforge")
+            )
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            platform_default,
+            Some(
+                PathBuf::from("C:\\Users\\tester\\AppData\\Local")
+                    .join("castforge")
+                    .join("cache")
+            )
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(
+            platform_default,
+            Some(
+                PathBuf::from("/home/tester")
+                    .join(".cache")
+                    .join("castforge")
+            )
+        );
+
+        // 3. Stripped container (all env vars missing) cleanly returns None.
+        assert_eq!(
+            resolve_cache_dir_from_env(None, None, None, None, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn test_resolve_cache_max_bytes_from_str() {
+        assert_eq!(
+            resolve_cache_max_bytes_from_str(None),
+            Some(DEFAULT_CACHE_MAX_BYTES)
+        );
+        assert_eq!(
+            resolve_cache_max_bytes_from_str(Some("")),
+            Some(DEFAULT_CACHE_MAX_BYTES)
+        );
+        assert_eq!(resolve_cache_max_bytes_from_str(Some("0")), None);
+        assert_eq!(resolve_cache_max_bytes_from_str(Some("0G")), None);
+        assert_eq!(
+            resolve_cache_max_bytes_from_str(Some("512M")),
+            Some(512 * 1024 * 1024)
+        );
+        assert_eq!(resolve_cache_max_bytes_from_str(Some("4K")), Some(4 * 1024));
+        assert_eq!(
+            resolve_cache_max_bytes_from_str(Some("not-a-size")),
+            Some(DEFAULT_CACHE_MAX_BYTES)
+        );
+    }
+
+    #[test]
+    fn test_get_bytes_refreshes_mtime_and_put_atomic_evicts_lru() {
+        let dir = temp_cache_dir("lru_eviction");
+        let mut payload_a = b"\x7fELF".to_vec();
+        payload_a.extend_from_slice(&[0x11u8; 200]);
+        let mut payload_b = b"\x7fELF".to_vec();
+        payload_b.extend_from_slice(&[0x22u8; 200]);
+        let mut payload_c = b"\x7fELF".to_vec();
+        payload_c.extend_from_slice(&[0x33u8; 200]);
+
+        // Uncapped cache first to measure exact entry size (artifact + sidecar).
+        let uncapped = DiskArtifactCache::new(&dir).with_max_bytes(None);
+        let path_a = uncapped
+            .put_atomic("entry_a", "so", &payload_a, true)
+            .expect("put A");
+        let path_b = uncapped
+            .put_atomic("entry_b", "so", &payload_b, true)
+            .expect("put B");
+
+        // Backdate A older than B so A would normally be evicted first.
+        let now = SystemTime::now();
+        let old_a = now
+            .checked_sub(Duration::from_secs(120))
+            .unwrap_or(UNIX_EPOCH);
+        let old_b = now
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or(UNIX_EPOCH);
+        OpenOptions::new()
+            .write(true)
+            .open(&path_a)
+            .expect("open A")
+            .set_modified(old_a)
+            .expect("set mtime A");
+        OpenOptions::new()
+            .write(true)
+            .open(&path_b)
+            .expect("open B")
+            .set_modified(old_b)
+            .expect("set mtime B");
+
+        // Reading A via get_bytes must refresh A's mtime above B's.
+        let hit_a = uncapped
+            .get_bytes("entry_a", "so")
+            .expect("get A")
+            .expect("A hit");
+        assert_eq!(hit_a, payload_a);
+        let mtime_a = fs::metadata(&path_a)
+            .expect("meta A")
+            .modified()
+            .expect("mtime A");
+        let mtime_b = fs::metadata(&path_b)
+            .expect("meta B")
+            .modified()
+            .expect("mtime B");
+        assert!(
+            mtime_a > mtime_b,
+            "get_bytes must refresh mtime on hit (A={mtime_a:?}, B={mtime_b:?})"
+        );
+
+        // Cap enough for 2 entries (A + C), but not 3 (A + B + C).
+        let report_two = uncapped.inspect().expect("inspect two");
+        let cap_for_two = report_two.total_bytes;
+        let capped = DiskArtifactCache::new(&dir).with_max_bytes(Some(cap_for_two));
+        let path_c = capped
+            .put_atomic("entry_c", "so", &payload_c, true)
+            .expect("put C");
+
+        // B (least recently used) must be evicted; A (recently hit) and C (newly written) remain.
+        assert!(!path_b.exists(), "LRU entry B must be evicted");
+        assert!(
+            !capped.sidecar_path("entry_b", "so").exists(),
+            "LRU entry B sidecar must be evicted"
+        );
+        assert!(path_a.exists(), "recently hit entry A must remain");
+        assert!(path_c.exists(), "newly written entry C must remain");
+        assert!(
+            capped.sidecar_path("entry_c", "so").exists(),
+            "newly written entry C sidecar must remain"
+        );
+        let report_after = capped.inspect().expect("inspect after C");
+        assert!(
+            report_after.total_bytes <= cap_for_two,
+            "total bytes {} must stay <= cap {}",
+            report_after.total_bytes,
+            cap_for_two
+        );
+
+        // Even when a single new entry exceeds max_bytes, the newly written entry + sidecar
+        // are protected while older entries are evicted.
+        let tiny_cap = DiskArtifactCache::new(&dir).with_max_bytes(Some(10));
+        let mut payload_d = b"\x7fELF".to_vec();
+        payload_d.extend_from_slice(&[0x44u8; 256]);
+        let path_d = tiny_cap
+            .put_atomic("entry_d", "so", &payload_d, true)
+            .expect("put D");
+        assert!(
+            !path_a.exists(),
+            "older entry A must be evicted under tiny cap"
+        );
+        assert!(
+            !path_c.exists(),
+            "older entry C must be evicted under tiny cap"
+        );
+        assert!(path_d.exists(), "newly written entry D must be protected");
+        assert!(
+            tiny_cap.sidecar_path("entry_d", "so").exists(),
+            "newly written entry D sidecar must be protected"
+        );
+        assert_eq!(
+            tiny_cap.get_bytes("entry_d", "so").expect("get D"),
+            Some(payload_d)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

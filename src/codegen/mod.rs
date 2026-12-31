@@ -64,10 +64,12 @@ pub use cost_model::{
 pub(crate) use disk_cache::read_regular_file_bounded;
 pub use disk_cache::{
     ARTIFACT_SESSION_ABI_VERSION, ArtifactMetadata, ArtifactTensorSpec, CACHE_DIR_ENV,
-    CompiledArtifact, DiskArtifactCache, DiskCacheCleanReport, DiskCacheReport,
-    ModuleArtifactDigest, compiler_version_fingerprint, compute_artifact_cache_key,
-    compute_artifact_cache_key_with_openmp, current_host_triple, has_valid_binary_magic,
-    resolve_cache_dir, sha256_file_hex, sha256_hex, sidecar_path_for_lib,
+    CACHE_MAX_BYTES_ENV, CompiledArtifact, DEFAULT_CACHE_MAX_BYTES, DiskArtifactCache,
+    DiskCacheCleanReport, DiskCacheReport, ModuleArtifactDigest, NO_CACHE_ENV,
+    compiler_version_fingerprint, compute_artifact_cache_key,
+    compute_artifact_cache_key_with_openmp, current_host_triple, format_byte_size,
+    has_valid_binary_magic, is_cache_disabled_by_env, parse_byte_size, resolve_cache_dir,
+    resolve_cache_max_bytes, sha256_file_hex, sha256_hex, sidecar_path_for_lib,
 };
 pub use eval::{
     BisectReport, BisectStep, FunctionTraceResult, IntermediateDiffSummary, IntermediateTensorDiff,

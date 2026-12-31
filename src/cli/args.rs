@@ -644,6 +644,16 @@ pub struct CodegenArgs {
     #[arg(long = "no-sidecar")]
     pub no_sidecar: bool,
 
+    /// Persistent disk cache directory for `-t lib` artifacts (overrides `CASTFORGE_CACHE_DIR`
+    /// and platform default)
+    #[arg(long = "cache-dir")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable persistent disk caching for `-t lib` (overrides `CASTFORGE_CACHE_DIR` and
+    /// platform default)
+    #[arg(long = "no-cache", conflicts_with = "cache_dir")]
+    pub no_cache: bool,
+
     /// Bind symbolic dimension names to positive integer extents before codegen
     /// (e.g. `--free-dim-override batch=4 --free-dim-override seq=128` or `batch=4,seq=128`)
     #[arg(long = "free-dim-override", alias = "dim", value_name = "NAME=VALUE")]
@@ -800,11 +810,12 @@ pub struct BenchArgs {
     pub output: Option<PathBuf>,
 
     /// Persistent disk cache directory for compiled benchmark binaries (overrides
-    /// `CASTFORGE_CACHE_DIR`)
+    /// `CASTFORGE_CACHE_DIR` and platform default)
     #[arg(long = "cache-dir")]
     pub cache_dir: Option<PathBuf>,
 
-    /// Disable persistent disk caching for this run (overrides `CASTFORGE_CACHE_DIR`)
+    /// Disable persistent disk caching for this run (overrides `CASTFORGE_CACHE_DIR` and
+    /// platform default)
     #[arg(long = "no-cache", conflicts_with = "cache_dir")]
     pub no_cache: bool,
 
@@ -948,6 +959,20 @@ pub struct AutotuneArgs {
     /// Optional output file path for the ASCII table or JSON report (defaults to stdout)
     #[arg(long = "report-out")]
     pub report_out: Option<PathBuf>,
+
+    /// Persistent disk cache directory for `--bench-jit` binaries (overrides `CASTFORGE_CACHE_DIR`
+    /// and platform default)
+    #[arg(long = "cache-dir", requires = "bench_jit")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Disable persistent disk caching for `--bench-jit` (overrides `CASTFORGE_CACHE_DIR` and
+    /// platform default)
+    #[arg(
+        long = "no-cache",
+        conflicts_with = "cache_dir",
+        requires = "bench_jit"
+    )]
+    pub no_cache: bool,
 }
 
 /// Command-line arguments for `castforge export`.
@@ -1188,7 +1213,7 @@ pub struct ReduceArgs {
 /// Command-line arguments for `castforge cache`.
 #[derive(Args, Debug)]
 pub struct CacheArgs {
-    /// Persistent disk cache directory (overrides `CASTFORGE_CACHE_DIR`)
+    /// Persistent disk cache directory (overrides `CASTFORGE_CACHE_DIR` and platform default)
     #[arg(long = "cache-dir", global = true)]
     pub cache_dir: Option<PathBuf>,
 
@@ -1196,7 +1221,7 @@ pub struct CacheArgs {
     #[arg(long = "json", global = true)]
     pub json: bool,
 
-    /// Cache management action (`status`, `prune`, or `clear`)
+    /// Cache management action (`dir`, `status`, `prune`, or `clear`)
     #[command(subcommand)]
     pub command: CacheCommand,
 }
@@ -1204,6 +1229,8 @@ pub struct CacheArgs {
 /// Subcommands for `castforge cache`.
 #[derive(Subcommand, Debug)]
 pub enum CacheCommand {
+    /// Print the resolved persistent disk cache directory path
+    Dir,
     /// Show disk cache entry count, total bytes, and corrupt or orphan files
     Status {
         /// Verify full SHA-256 integrity digests for every cached artifact

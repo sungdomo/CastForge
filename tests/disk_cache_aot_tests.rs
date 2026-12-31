@@ -300,21 +300,39 @@ fn test_compile_native_artifact_disk_cache_skips_cc_on_warm_hit() {
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
         .collect();
     assert_eq!(so_files.len(), 1, "expected exactly 1 cached .so");
-    let mtime_before = fs::metadata(&so_files[0])
-        .expect("stat cached so")
+    let meta_before = fs::metadata(&so_files[0]).expect("stat cached so");
+    let mtime_before = meta_before.modified().expect("mtime");
+    let sidecar_path = so_files[0].with_extension("so.sha256");
+    let sidecar_mtime_before = fs::metadata(&sidecar_path)
+        .expect("stat cached sidecar")
         .modified()
-        .expect("mtime");
+        .expect("sidecar mtime");
 
     let bytes2 = compile_native_artifact(&mod_add, &cfg, &opts_cold).expect("warm compile");
     assert_eq!(bytes1, bytes2);
-    let mtime_after = fs::metadata(&so_files[0])
-        .expect("stat cached so after")
+    let meta_after = fs::metadata(&so_files[0]).expect("stat cached so after");
+    let mtime_after = meta_after.modified().expect("mtime");
+    let sidecar_mtime_after = fs::metadata(&sidecar_path)
+        .expect("stat cached sidecar after")
         .modified()
-        .expect("mtime");
+        .expect("sidecar mtime after");
     assert_eq!(
-        mtime_before, mtime_after,
-        "warm cache hit must not rewrite cached .so"
+        sidecar_mtime_before, sidecar_mtime_after,
+        "warm cache hit must not rewrite cached sidecar"
     );
+    assert!(
+        mtime_after >= mtime_before,
+        "warm cache hit must refresh or preserve mtime for LRU"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            meta_before.ino(),
+            meta_after.ino(),
+            "warm cache hit must not replace cached .so inode"
+        );
+    }
 }
 
 #[test]
@@ -365,11 +383,14 @@ fn test_session_create_compiled_cache_hit_and_preserves_so_on_drop() {
         "dropping cached session must leave .so intact on disk"
     );
 
-    // Warm session creation reuses cached `.so` without rewriting it.
-    let mtime_before = fs::metadata(&cached_so)
-        .expect("stat")
+    // Warm session creation reuses cached `.so` without rewriting it (refreshing mtime for LRU).
+    let meta_before = fs::metadata(&cached_so).expect("stat");
+    let mtime_before = meta_before.modified().expect("mtime");
+    let sidecar_path = cached_so.with_extension("so.sha256");
+    let sidecar_mtime_before = fs::metadata(&sidecar_path)
+        .expect("stat sidecar")
         .modified()
-        .expect("mtime");
+        .expect("sidecar mtime");
     let mut sess2: *mut CastForgeSession = std::ptr::null_mut();
     let mut err2: *mut std::ffi::c_char = std::ptr::null_mut();
     let rc2 = unsafe {
@@ -387,11 +408,19 @@ fn test_session_create_compiled_cache_hit_and_preserves_so_on_drop() {
     assert_eq!(rc2, 0, "warm session create failed: {e2}");
     let out2 = run_session_f32_pair(sess2, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0, 30.0, 40.0]);
     assert_eq!(out2, vec![11.0, 22.0, 33.0, 44.0]);
-    let mtime_after = fs::metadata(&cached_so)
-        .expect("stat")
+    let meta_after = fs::metadata(&cached_so).expect("stat");
+    let mtime_after = meta_after.modified().expect("mtime");
+    let sidecar_mtime_after = fs::metadata(&sidecar_path)
+        .expect("stat sidecar after")
         .modified()
-        .expect("mtime");
-    assert_eq!(mtime_before, mtime_after);
+        .expect("sidecar mtime after");
+    assert_eq!(sidecar_mtime_before, sidecar_mtime_after);
+    assert!(mtime_after >= mtime_before);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(meta_before.ino(), meta_after.ino());
+    }
 
     unsafe { castforge_session_destroy(sess2) };
     assert!(
@@ -3482,4 +3511,316 @@ module {
         .expect("inspect --weights .castforge.json");
     assert!(!bad_weights.status.success());
     assert!(String::from_utf8_lossy(&bad_weights.stderr).contains("--weights"));
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_xdg_default_cache_dir_doctor_clear_prune_and_no_cache_e2e() {
+    let dir = fresh_temp_dir("xdg_default_cache_e2e");
+    let _cleanup = DirCleanup(dir.clone());
+    let xdg_root = dir.join("xdg_cache");
+    fs::create_dir_all(&xdg_root).expect("create xdg parent");
+    let expected_cache = xdg_root.join("castforge");
+    let mlir_path = dir.join("add.mlir");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. `castforge cache dir` resolves $XDG_CACHE_HOME/castforge without CASTFORGE_CACHE_DIR.
+    let dir_out = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args(["cache", "dir"])
+        .output()
+        .expect("run cache dir");
+    assert!(
+        dir_out.status.success(),
+        "cache dir failed: {}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dir_out.stdout).trim(),
+        expected_cache.display().to_string()
+    );
+    assert!(
+        !expected_cache.exists(),
+        "cache dir must not create directory"
+    );
+
+    // 2. `castforge cache dir --json` reports configured=true, cache_dir, and default 2G max_bytes.
+    let dir_json_out = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env_remove("CASTFORGE_CACHE_MAX_BYTES")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args(["cache", "dir", "--json"])
+        .output()
+        .expect("run cache dir --json");
+    assert!(dir_json_out.status.success());
+    let dir_json: serde_json::Value =
+        serde_json::from_slice(&dir_json_out.stdout).expect("parse cache dir json");
+    assert_eq!(dir_json["configured"], true);
+    assert_eq!(
+        dir_json["cache_dir"].as_str(),
+        Some(expected_cache.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        dir_json["max_bytes"],
+        serde_json::json!(2u64 * 1024 * 1024 * 1024)
+    );
+
+    // 3. `castforge doctor --json` reports OK for default cache-dir without creating it.
+    let doc_out = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run doctor");
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&doc_out.stdout).expect("parse doctor json");
+    let cache_check = doc_json["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|c| c["name"] == "cache-dir")
+        .expect("cache-dir check");
+    assert_eq!(cache_check["status"], "ok");
+    assert!(
+        !expected_cache.exists(),
+        "doctor must not create default cache dir"
+    );
+
+    // 4. `CASTFORGE_NO_CACHE=1` and `--no-cache` bypass reads and writes on codegen -t lib,
+    // bench, and autotune --bench-jit.
+    let lib_out_path = dir.join("out_nocache.so");
+    let codegen_no_cache = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args(["codegen", "-t", "lib", "--no-cache", "-o"])
+        .arg(&lib_out_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("run codegen -t lib --no-cache");
+    assert!(
+        codegen_no_cache.status.success(),
+        "codegen --no-cache failed: {}",
+        String::from_utf8_lossy(&codegen_no_cache.stderr)
+    );
+    assert!(
+        !expected_cache.exists(),
+        "codegen -t lib --no-cache must not populate default cache"
+    );
+
+    let bench_env_no_cache = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env("CASTFORGE_NO_CACHE", "1")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args([
+            "bench", "-t", "c", "--warmup", "1", "--iters", "1", "--json",
+        ])
+        .arg(&mlir_path)
+        .output()
+        .expect("run bench with CASTFORGE_NO_CACHE=1");
+    assert!(
+        bench_env_no_cache.status.success(),
+        "bench CASTFORGE_NO_CACHE=1 failed: {}",
+        String::from_utf8_lossy(&bench_env_no_cache.stderr)
+    );
+    assert!(
+        !expected_cache.exists(),
+        "CASTFORGE_NO_CACHE=1 must not populate default cache"
+    );
+
+    let autotune_no_cache = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args([
+            "autotune",
+            "--bench-jit",
+            "-t",
+            "c",
+            "--top-k",
+            "1",
+            "--tile-sizes",
+            "0",
+            "--l2-tile-sizes",
+            "0",
+            "--unrolls",
+            "1",
+            "--split-k-values",
+            "1",
+            "--no-cache",
+            "--json",
+        ])
+        .arg(&mlir_path)
+        .output()
+        .expect("run autotune --bench-jit --no-cache");
+    assert!(
+        autotune_no_cache.status.success(),
+        "autotune --no-cache failed: {}",
+        String::from_utf8_lossy(&autotune_no_cache.stderr)
+    );
+    assert!(
+        !expected_cache.exists(),
+        "autotune --bench-jit --no-cache must not populate default cache"
+    );
+
+    // 5. Repeat runs of codegen -t lib, bench, and autotune --bench-jit populate and hit the
+    // default XDG cache without setting CASTFORGE_CACHE_DIR.
+    let lib_cached_1 = dir.join("out_cached_1.so");
+    let lib_cached_2 = dir.join("out_cached_2.so");
+    for out_p in [&lib_cached_1, &lib_cached_2] {
+        let out = Command::new(bin)
+            .env_remove("CASTFORGE_CACHE_DIR")
+            .env_remove("CASTFORGE_NO_CACHE")
+            .env("XDG_CACHE_HOME", &xdg_root)
+            .args(["codegen", "-t", "lib", "-o"])
+            .arg(out_p)
+            .arg(&mlir_path)
+            .output()
+            .expect("run codegen -t lib default cache");
+        assert!(
+            out.status.success(),
+            "codegen -t lib failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(expected_cache.is_dir(), "default cache dir must be created");
+    assert_eq!(
+        fs::read(&lib_cached_1).expect("read lib 1"),
+        fs::read(&lib_cached_2).expect("read lib 2"),
+        "second codegen -t lib run should reuse identical cached artifact"
+    );
+
+    for _ in 0..2 {
+        let out = Command::new(bin)
+            .env_remove("CASTFORGE_CACHE_DIR")
+            .env_remove("CASTFORGE_NO_CACHE")
+            .env("XDG_CACHE_HOME", &xdg_root)
+            .args([
+                "autotune",
+                "--bench-jit",
+                "-t",
+                "c",
+                "--top-k",
+                "1",
+                "--tile-sizes",
+                "0",
+                "--l2-tile-sizes",
+                "0",
+                "--unrolls",
+                "1",
+                "--split-k-values",
+                "1",
+                "--json",
+            ])
+            .arg(&mlir_path)
+            .output()
+            .expect("run autotune --bench-jit default cache");
+        assert!(
+            out.status.success(),
+            "autotune --bench-jit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 6. `castforge cache status`, `prune`, and `clear` operate on the default cache without
+    // passing `--cache-dir` or `CASTFORGE_CACHE_DIR`.
+    let status_out = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args(["cache", "status", "--json"])
+        .output()
+        .expect("run cache status default");
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_out.stdout).expect("parse status json");
+    assert_eq!(status_json["configured"], true);
+    assert!(
+        status_json["entry_count"].as_u64().unwrap_or(0) >= 2,
+        "expected >= 2 cached entries (lib + autotune bench), got: {status_json}"
+    );
+
+    let prune_out = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args(["cache", "prune", "--json"])
+        .output()
+        .expect("run cache prune default");
+    assert!(prune_out.status.success());
+
+    let clear_out = Command::new(bin)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("XDG_CACHE_HOME", &xdg_root)
+        .args(["cache", "clear", "--json"])
+        .output()
+        .expect("run cache clear default");
+    assert!(clear_out.status.success());
+    let clear_json: serde_json::Value =
+        serde_json::from_slice(&clear_out.stdout).expect("parse clear json");
+    assert!(
+        clear_json["removed_entries"].as_u64().unwrap_or(0) >= 2,
+        "expected clear to remove cached entries, got: {clear_json}"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn test_env_cache_max_bytes_auto_evicts_on_cli_writes() {
+    let dir = fresh_temp_dir("env_cache_max_bytes_e2e");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let mlir_a = dir.join("a.mlir");
+    let mlir_b = dir.join("b.mlir");
+    fs::write(&mlir_a, ADD_MLIR).expect("write mlir a");
+    let mlir_b_src = ADD_MLIR.replace("add_f32", "add_f32_second");
+    fs::write(&mlir_b, mlir_b_src).expect("write mlir b");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let lib_a = dir.join("a.so");
+    let lib_b = dir.join("b.so");
+
+    // Compile A first with tiny cap (1 byte): A is protected on write.
+    let out_a = Command::new(bin)
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("CASTFORGE_CACHE_DIR", &cache_dir)
+        .env("CASTFORGE_CACHE_MAX_BYTES", "1")
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&lib_a)
+        .arg(&mlir_a)
+        .output()
+        .expect("codegen A");
+    assert!(out_a.status.success());
+
+    // Compile B with tiny cap: A must be evicted while B and its .sha256 sidecar remain intact.
+    let out_b = Command::new(bin)
+        .env_remove("CASTFORGE_NO_CACHE")
+        .env("CASTFORGE_CACHE_DIR", &cache_dir)
+        .env("CASTFORGE_CACHE_MAX_BYTES", "1")
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&lib_b)
+        .arg(&mlir_b)
+        .output()
+        .expect("codegen B");
+    assert!(out_b.status.success());
+
+    let report = DiskArtifactCache::new(&cache_dir)
+        .with_max_bytes(None)
+        .inspect_with_verify(true)
+        .expect("inspect cache");
+    assert_eq!(
+        report.entry_count, 1,
+        "expected exactly 1 surviving valid entry (B) under tiny CASTFORGE_CACHE_MAX_BYTES, \
+         got {report:?}"
+    );
+    assert_eq!(report.corrupt_entries, 0);
+    assert_eq!(report.orphan_sidecars, 0);
 }

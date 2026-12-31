@@ -5,7 +5,8 @@
 //! permissions without creating directories or temporary files on disk.
 
 use crate::codegen::disk_cache::{
-    CACHE_DIR_ENV, DiskArtifactCache, current_host_triple, resolve_cache_dir,
+    CACHE_DIR_ENV, DiskArtifactCache, NO_CACHE_ENV, current_host_triple, format_byte_size,
+    is_cache_disabled_by_env, resolve_cache_dir, resolve_cache_max_bytes,
 };
 use crate::codegen::run_command_with_timeout;
 use crate::codegen::wgpu_runtime::{WgpuAdapterProbe, probe_adapter_info};
@@ -451,18 +452,48 @@ fn probe_serving_feature() -> DoctorCheck {
 
 fn probe_cache_dir(cache_dir: Option<&Path>) -> DoctorCheck {
     let Some(path) = cache_dir else {
+        if is_cache_disabled_by_env() {
+            return DoctorCheck {
+                name: "cache-dir".to_string(),
+                status: DoctorStatus::Warn,
+                detail: format!("persistent disk cache disabled via {NO_CACHE_ENV}"),
+                hint: Some(format!(
+                    "Unset `{NO_CACHE_ENV}` to re-enable persistent artifact caching"
+                )),
+            };
+        }
         return DoctorCheck {
             name: "cache-dir".to_string(),
             status: DoctorStatus::Warn,
-            detail: format!("{CACHE_DIR_ENV} is not set (persistent disk cache disabled)"),
+            detail: format!(
+                "no default cache directory available ({CACHE_DIR_ENV} unset and home/cache env \
+                 unavailable)"
+            ),
             hint: Some(format!(
                 "Set `{CACHE_DIR_ENV}=/path/to/cache` to enable persistent artifact caching"
             )),
         };
     };
 
-    match fs::metadata(path) {
+    let cap_label = match resolve_cache_max_bytes() {
+        Some(limit) => format_byte_size(limit),
+        None => "unlimited".to_string(),
+    };
+
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
+            if let Err(err) = DiskArtifactCache::new(path).validate_existing_root_dir_if_present() {
+                return DoctorCheck {
+                    name: "cache-dir".to_string(),
+                    status: DoctorStatus::Missing,
+                    detail: format!("{} is unsafe for disk caching: {err}", path.display()),
+                    hint: Some(format!(
+                        "Ensure `{}` is a real directory owned by you with mode 0700 \
+                         (`chmod 700`)",
+                        path.display()
+                    )),
+                };
+            }
             if !meta.is_dir() {
                 return DoctorCheck {
                     name: "cache-dir".to_string(),
@@ -479,13 +510,13 @@ fn probe_cache_dir(cache_dir: Option<&Path>) -> DoctorCheck {
                     let problems = report.problem_count();
                     if problems == 0 {
                         format!(
-                            "; {} entries, {} bytes",
+                            "; {} entries, {} bytes, max {cap_label}",
                             report.entry_count, report.total_bytes
                         )
                     } else {
                         format!(
-                            "; {} entries, {} bytes, {} corrupt, {} orphan sidecars, \
-                             {} orphan temp files",
+                            "; {} entries, {} bytes, max {cap_label}, {} corrupt, {} orphan \
+                             sidecars, {} orphan temp files",
                             report.entry_count,
                             report.total_bytes,
                             report.corrupt_entries,
@@ -536,17 +567,13 @@ fn probe_cache_dir(cache_dir: Option<&Path>) -> DoctorCheck {
                 {
                     DoctorCheck {
                         name: "cache-dir".to_string(),
-                        status: DoctorStatus::Warn,
+                        status: DoctorStatus::Ok,
                         detail: format!(
-                            "{} does not exist yet (parent {} is writable)",
+                            "{} (not created yet; parent {} is writable; max {cap_label})",
                             path.display(),
                             ancestor.display()
                         ),
-                        hint: Some(format!(
-                            "Create it with `mkdir -p {}` or allow CastForge to create it on \
-                             first cache write",
-                            path.display()
-                        )),
+                        hint: None,
                     }
                 }
                 Some((ancestor, _)) => DoctorCheck {
@@ -741,7 +768,8 @@ mod tests {
         fs::create_dir_all(&parent).expect("create temp parent");
         let missing_child = parent.join("does_not_exist_yet");
         let check = probe_cache_dir(Some(&missing_child));
-        assert_eq!(check.status, DoctorStatus::Warn);
+        assert_eq!(check.status, DoctorStatus::Ok);
+        assert!(check.hint.is_none());
         assert!(
             !missing_child.exists(),
             "doctor must not create CASTFORGE_CACHE_DIR on disk"

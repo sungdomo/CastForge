@@ -664,8 +664,12 @@ pub struct NativeCompileOptions {
     pub ldflags: Vec<String>,
     /// Output binary format (`shared`, `object`, or `static`).
     pub emit_format: NativeEmitFormat,
-    /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR`).
+    /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR` or platform
+    /// default cache directory).
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Disable persistent disk caching for this compilation (ignores `cache_dir`,
+    /// `CASTFORGE_CACHE_DIR`, and platform defaults).
+    pub no_cache: bool,
 }
 
 /// Resolved compiler and archiver invocation plan produced by [`plan_native_compile`].
@@ -1415,7 +1419,12 @@ pub fn compile_native_artifact_detailed(
     options: &NativeCompileOptions,
 ) -> Result<CompiledNativeOutput> {
     let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
-    if let Some(cache_root) = crate::codegen::resolve_cache_dir(options.cache_dir.as_deref()) {
+    let cache_root = if options.no_cache {
+        None
+    } else {
+        crate::codegen::resolve_cache_dir(options.cache_dir.as_deref())
+    };
+    if let Some(cache_root) = cache_root {
         let cache = crate::codegen::DiskArtifactCache::new(cache_root);
         let cc_version = cache.resolve_compiler_version(&plan.cc);
         let requested_omp = config.uses_openmp_parallel();
@@ -1883,6 +1892,7 @@ mod tests {
             ar: None,
             emit_format: NativeEmitFormat::Object,
             cache_dir: None,
+            no_cache: false,
             ..NativeCompileOptions::default()
         };
         let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("clang aarch64 plan");
