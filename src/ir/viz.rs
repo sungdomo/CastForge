@@ -1928,6 +1928,22 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-size: 11.5px;
     font-weight: 600;
   }}
+  .edge-labels-btn {{
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }}
+  .edge-labels-btn[aria-pressed="true"] {{
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #082f49;
+  }}
+  .edge-labels-btn[aria-pressed="true"]:hover {{
+    background: #7dd3fc;
+    border-color: #7dd3fc;
+    color: #082f49;
+  }}
   .graph-viewport {{
     flex: 1;
     min-height: 0;
@@ -2101,13 +2117,24 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     z-index: 0;
     overflow: visible;
   }}
+  .edge-label-overlay {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 2;
+    overflow: visible;
+  }}
   .edge-path {{
     fill: none;
     stroke: var(--border-interactive);
     stroke-width: 1.75;
     stroke-linecap: round;
+    pointer-events: none;
     transition: stroke 0.15s, opacity 0.15s, stroke-width 0.15s;
   }}
+  .edge-path.is-hovered,
   .edge-path.is-active {{
     stroke: #38bdf8;
     stroke-width: 2.35;
@@ -2123,9 +2150,64 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     stroke: #334155;
     opacity: 0.18;
   }}
+  .edge-hit {{
+    fill: none;
+    stroke: transparent;
+    stroke-width: 14;
+    stroke-linecap: round;
+    pointer-events: stroke;
+    cursor: pointer;
+  }}
+  .edge-label {{
+    pointer-events: all;
+    cursor: pointer;
+    transition: opacity 0.15s;
+  }}
+  .edge-label.is-hidden {{
+    display: none;
+  }}
+  .edge-label.is-dimmed {{
+    opacity: 0.28;
+  }}
+  .edge-label-bg {{
+    fill: #0b1326;
+    stroke: var(--border-interactive);
+    stroke-width: 1;
+    transition: stroke 0.15s, fill 0.15s, filter 0.15s;
+  }}
+  .edge-label-text {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 500;
+    fill: #cbd5e1;
+    user-select: none;
+  }}
+  .edge-label:hover .edge-label-bg,
+  .edge-label.is-hovered .edge-label-bg,
+  .edge-label.is-active .edge-label-bg {{
+    fill: #082032;
+    stroke: #38bdf8;
+    stroke-width: 1.5;
+    filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.5));
+  }}
+  .edge-label:hover .edge-label-text,
+  .edge-label.is-hovered .edge-label-text,
+  .edge-label.is-active .edge-label-text {{
+    fill: #7dd3fc;
+    font-weight: 600;
+  }}
+  .edge-label:focus-visible {{
+    outline: none;
+  }}
+  .edge-label:focus-visible .edge-label-bg {{
+    stroke: #7dd3fc;
+    stroke-width: 2;
+    filter: drop-shadow(0 0 6px rgba(125, 211, 252, 0.65));
+  }}
   .inputs-strip {{
     position: relative;
     z-index: 1;
+    pointer-events: none;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -2150,6 +2232,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .arg-chip {{
     position: relative;
+    pointer-events: auto;
     display: inline-flex;
     align-items: center;
     flex-wrap: wrap;
@@ -2208,6 +2291,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     flex-direction: column;
     gap: 28px;
     width: 100%;
+    pointer-events: none;
   }}
   .rank-row {{
     display: flex;
@@ -2216,6 +2300,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     align-items: stretch;
     gap: 14px;
     width: 100%;
+    pointer-events: none;
   }}
   .empty-state {{
     margin: 24px auto;
@@ -2718,6 +2803,58 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     margin-top: 2px;
     font-size: 11.5px;
   }}
+  .inspector-edge-header {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }}
+  .inspector-edge-badge {{
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.15);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+    font-size: 10.5px;
+    font-weight: 600;
+  }}
+  .inspector-edge-ssa {{
+    color: #7dd3fc;
+    font-weight: 700;
+  }}
+  .inspector-type-box {{
+    padding: 7px 9px;
+    margin-bottom: 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: #0b1120;
+  }}
+  .inspector-type-label {{
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }}
+  .inspector-type-val {{
+    display: block;
+    color: var(--text);
+    word-break: break-all;
+  }}
+  .inspector-edge-endpoint {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    margin-bottom: 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.72);
+  }}
   .inspector-notice {{
     padding: 8px 10px;
     border-radius: 6px;
@@ -2751,6 +2888,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .node-card {{
     position: relative;
+    pointer-events: auto;
     display: flex;
     flex-direction: column;
     flex: 1 1 190px;
@@ -3335,6 +3473,13 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 title="Reset zoom and pan (100%)"
               >Reset</button>
             </div>
+            <button
+              id="edgeLabelsToggleBtn"
+              type="button"
+              class="mini-btn edge-labels-btn"
+              aria-pressed="true"
+              title="Toggle tensor shape labels on graph edges"
+            >Edge Labels</button>
             <div class="export-controls" role="group" aria-label="Graph export">
               <button
                 id="exportSvgBtn"
@@ -3488,7 +3633,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
           </button>
         </div>
         <div class="inspector" id="inspector" aria-live="polite">
-          Click any node in the graph to inspect its tensor types and attributes.
+          Click any node or edge in the graph to inspect its tensor types and attributes.
         </div>
       </div>
     </section>
@@ -3507,7 +3652,7 @@ const FRAMES = (TIMELINE_DATA.frames || []).map(f => {{
   }};
 }});
 const INSPECTOR_PLACEHOLDER =
-  'Click any node in the graph to inspect its tensor types and attributes.';
+  'Click any node or edge in the graph to inspect its tensor types and attributes.';
 const CATEGORIES = [
   ['arg', 'Arg'],
   ['constant', 'Constant'],
@@ -3532,6 +3677,8 @@ const ZOOM_BUTTON_FACTOR = 1.2;
 const PAN_STEP_PX = 80;
 const PAN_SHIFT_STEP_PX = 240;
 const PAN_DRAG_THRESHOLD_PX = 5;
+const EDGE_LABEL_MIN_ZOOM = 0.65;
+const EDGE_LABEL_MAX_CHARS = 24;
 const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
 const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
@@ -3545,6 +3692,11 @@ let activeMatchIdx = -1;
 const activeCategories = new Set();
 let selectedNodeKey = null;
 let selectedNodeId = null;
+let selectedEdgeKey = null;
+let selectedEdgeInfo = null;
+let hoveredEdgeKey = null;
+const edgeOverlayObstacleBoxes = new Map();
+let showEdgeLabels = true;
 let hoveredMlirNodeId = null;
 let focusedMlirNodeId = null;
 let diffChangeEls = [];
@@ -4430,6 +4582,9 @@ function clearSelection() {{
   const prevId = selectedNodeId;
   selectedNodeId = null;
   selectedNodeKey = null;
+  selectedEdgeKey = null;
+  selectedEdgeInfo = null;
+  hoveredEdgeKey = null;
   hoveredMlirNodeId = null;
   focusedMlirNodeId = null;
   clearNodeHighlights();
@@ -4444,13 +4599,16 @@ function clearSelection() {{
   const inspector = document.getElementById('inspector');
   const prevCard = findRenderedCardById(prevId);
   const active = document.activeElement;
+  const prevEdgeLabel = (active && typeof active.closest === 'function')
+    ? active.closest('.edge-label')
+    : null;
   const focusTarget = (active && clearBtn && active === clearBtn)
     ? clearBtn
     : (active && jumpBtn && active === jumpBtn)
       ? jumpBtn
       : (active && inspector && inspector.contains(active))
         ? active
-        : null;
+        : prevEdgeLabel;
   if (focusTarget) {{
     withFocusHandoff(
       focusTarget,
@@ -4477,6 +4635,8 @@ function jumpToNodeById(targetId) {{
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
   const target = nodes.find(n => n.id === targetId);
   if (!target) return;
+  selectedEdgeKey = null;
+  selectedEdgeInfo = null;
   let card = findRenderedCardById(targetId);
   if (!card) {{
     const q = searchQuery.trim().toLowerCase();
@@ -4522,6 +4682,8 @@ function selectNode(node, cardEl, shouldScroll) {{
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  selectedEdgeKey = null;
+  selectedEdgeInfo = null;
   selectedNodeId = node.id;
   selectedNodeKey = makeNodeKey(node, nodes, edges);
 
@@ -4646,6 +4808,130 @@ function selectNode(node, cardEl, shouldScroll) {{
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
   updateEdgeSelectionStyles();
   scheduleEdgeOverlayUpdate();
+}}
+
+function makeEdgeKey(edge) {{
+  return `${{edge.from}}->${{edge.to}}`;
+}}
+
+function formatEdgeSsa(edge) {{
+  const raw = String((edge && edge.ssa_name) || '').trim();
+  if (!raw) return '';
+  return raw.startsWith('%') ? raw : '%' + raw;
+}}
+
+function formatEdgePillType(ty) {{
+  const raw = String(ty || '').trim();
+  if (!raw) return '';
+  let formatted = raw;
+  if (raw.startsWith('tensor<') && raw.endsWith('>')) {{
+    const inner = raw.slice(7, -1).trim();
+    let depth = 0;
+    let topComma = -1;
+    for (let i = 0; i < inner.length; i++) {{
+      const ch = inner[i];
+      if (ch === '<') depth++;
+      else if (ch === '>' && depth > 0) depth--;
+      else if (ch === ',' && depth === 0) {{
+        topComma = i;
+        break;
+      }}
+    }}
+    const core = topComma >= 0 ? inner.slice(0, topComma).trim() : inner;
+    const dims = [];
+    let rest = core;
+    while (true) {{
+      const m = rest.match(/^(\d+|\?|\*)x/);
+      if (!m) break;
+      dims.push(m[1]);
+      rest = rest.slice(m[0].length);
+    }}
+    if (dims.length > 0 && rest) {{
+      let dtype = rest;
+      const qm = dtype.match(/^!quant\.uniform<([^,>]+)/);
+      if (qm) dtype = `quant<${{qm[1]}}>`;
+      formatted = `${{dtype}}[${{dims.join(',')}}]`;
+    }} else if (core) {{
+      formatted = core;
+    }}
+  }}
+  return truncateSvgText(formatted, EDGE_LABEL_MAX_CHARS);
+}}
+
+function selectEdge(edge, shouldScroll) {{
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  selectedNodeId = null;
+  selectedNodeKey = null;
+  selectedEdgeKey = makeEdgeKey(edge);
+  selectedEdgeInfo = {{
+    from: edge.from,
+    to: edge.to,
+    ssa_name: edge.ssa_name || '',
+    tensor_type: edge.tensor_type || ''
+  }};
+
+  clearNodeHighlights();
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
+    const nid = el.dataset.nodeId;
+    if (!nid) return;
+    const tagHost = el.querySelector('.node-head') || el;
+    if (nid === edge.from) {{
+      el.classList.add('is-producer');
+      const tag = document.createElement('span');
+      tag.className = 'rel-tag producer';
+      tag.textContent = 'Producer';
+      tagHost.appendChild(tag);
+    }} else if (nid === edge.to) {{
+      el.classList.add('is-consumer');
+      const tag = document.createElement('span');
+      tag.className = 'rel-tag consumer';
+      tag.textContent = 'Consumer';
+      tagHost.appendChild(tag);
+    }}
+  }});
+
+  const nodeById = new Map();
+  nodes.forEach(n => nodeById.set(n.id, n));
+  const prodNode = nodeById.get(edge.from) || null;
+  const consNode = nodeById.get(edge.to) || null;
+  const ssa = formatEdgeSsa(edge);
+  const fullType = edge.tensor_type || '()';
+  const prodHtml = prodNode
+    ? renderJumpPillsHtml([prodNode], 'producer', 'Unknown', edges)
+    : `<span class="inspector-rel-empty">${{esc(edge.from)}}</span>`;
+  const consHtml = consNode
+    ? renderJumpPillsHtml([consNode], 'consumer', 'Unknown', edges)
+    : `<span class="inspector-rel-empty">${{esc(edge.to)}}</span>`;
+
+  const inspector = document.getElementById('inspector');
+  inspector.innerHTML = `
+    <div class="inspector-edge-header">
+      <span class="inspector-edge-badge">Tensor Edge</span>
+      <code class="inspector-edge-ssa">${{esc(ssa ? 'SSA ' + ssa : 'Edge')}}</code>
+    </div>
+    <div class="inspector-type-box">
+      <div class="inspector-type-label">Full Type</div>
+      <code class="inspector-type-val">${{esc(fullType)}}</code>
+    </div>
+    <div class="inspector-edge-endpoint">
+      <span class="inspector-rel-label">Producer</span>
+      ${{prodHtml}}
+    </div>
+    <div class="inspector-edge-endpoint">
+      <span class="inspector-rel-label">Consumer</span>
+      ${{consHtml}}
+    </div>
+  `;
+  inspector.querySelectorAll('.jump-pill[data-target-id]').forEach(btn => {{
+    btn.onclick = () => jumpToNodeById(btn.dataset.targetId);
+  }});
+  setClearBtnVisible(true);
+  highlightMlirForNode(prodNode, edges, shouldScroll !== false);
+  updateMlirActionBar();
+  updateInspectorTabBadge(ssa || 'Edge');
+  updateEdgeSelectionStyles();
 }}
 
 function renderLegend(counts) {{
@@ -4834,6 +5120,7 @@ function selectStep(idx) {{
   }}
   currentIdx = Math.max(0, Math.min(FRAMES.length - 1, idx));
   activeMatchIdx = -1;
+  hoveredEdgeKey = null;
   renderSidebar();
   renderMain();
 }}
@@ -4947,6 +5234,7 @@ function renderGraph(debounceCount = false) {{
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  hoveredEdgeKey = null;
 
   const q = searchQuery.trim().toLowerCase();
   const hasQuery = q.length > 0;
@@ -5308,6 +5596,7 @@ function applyViewportTransform() {{
   if (lbl) {{
     lbl.textContent = `${{Math.round(zoomScale * 100)}}%`;
   }}
+  updateEdgeLabelVisibility();
 }}
 
 function zoomAroundPoint(nextScale, viewX, viewY) {{
@@ -5486,6 +5775,8 @@ function setupViewportPanZoom() {{
       if (btn) {{
         if (!btn.matches('.node-card, .arg-chip')) return;
         onNodeTrigger = true;
+      }} else if (e.target.closest('.edge-label, .edge-hit')) {{
+        onNodeTrigger = true;
       }}
     }}
     if (!onNodeTrigger) {{
@@ -5557,7 +5848,7 @@ function setupViewportPanZoom() {{
 
   vp.addEventListener('focusin', e => {{
     const target = e.target && typeof e.target.closest === 'function'
-      ? e.target.closest('.node-card, .arg-chip')
+      ? e.target.closest('.node-card, .arg-chip, .edge-label')
       : null;
     if (target && vp.contains(target)) {{
       try {{
@@ -5624,79 +5915,120 @@ function createSvgArrowMarker(id, color) {{
   return marker;
 }}
 
-function buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) {{
+function cubicBezierMidpoint(x0, y0, cx1, cy1, cx2, cy2, x3, y3) {{
+  return {{
+    midX: 0.125 * x0 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x3,
+    midY: 0.125 * y0 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y3
+  }};
+}}
+
+function buildEdgeBezierGeometry(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) {{
   const x1 = srcBox.left + srcBox.width * srcFrac;
   const y1 = srcBox.top + srcBox.height;
   const x2 = dstBox.left + dstBox.width * dstFrac;
   const y2 = dstBox.top - 2;
   const dy = y2 - y1;
+  let sx = x1;
+  let sy = y1;
+  let cx1 = x1;
+  let cy1 = y1;
+  let cx2 = x2;
+  let cy2 = y2;
+  let ex = x2;
+  let ey = y2;
   if (dy <= 6) {{
     const sideX = Math.max(srcBox.left + srcBox.width, dstBox.left + dstBox.width) + 36;
     const clampedX = Math.min(bodyW - 8, sideX);
-    return `M ${{x1.toFixed(1)}} ${{y1.toFixed(1)}} `
-      + `C ${{clampedX.toFixed(1)}} ${{(y1 + 24).toFixed(1)}}, `
-      + `${{clampedX.toFixed(1)}} ${{(y2 - 24).toFixed(1)}}, `
-      + `${{x2.toFixed(1)}} ${{y2.toFixed(1)}}`;
-  }}
-  let blocked = false;
-  let minObstLeft = bodyW;
-  let maxObstRight = 0;
-  const midMinX = Math.min(x1, x2) - 12;
-  const midMaxX = Math.max(x1, x2) + 12;
-  for (const b of allBoxes) {{
-    if (b === srcBox || b === dstBox) continue;
-    const bBot = b.top + b.height;
-    const bRight = b.left + b.width;
-    if (bBot > y1 + 8 && b.top < y2 - 8 && bRight > midMinX && b.left < midMaxX) {{
-      blocked = true;
-      if (b.left < minObstLeft) minObstLeft = b.left;
-      if (bRight > maxObstRight) maxObstRight = bRight;
+    cx1 = clampedX;
+    cy1 = y1 + 24;
+    cx2 = clampedX;
+    cy2 = y2 - 24;
+  }} else {{
+    let blocked = false;
+    let minObstLeft = bodyW;
+    let maxObstRight = 0;
+    const midMinX = Math.min(x1, x2) - 12;
+    const midMaxX = Math.max(x1, x2) + 12;
+    for (const b of allBoxes) {{
+      if (b === srcBox || b === dstBox) continue;
+      const bBot = b.top + b.height;
+      const bRight = b.left + b.width;
+      if (bBot > y1 + 8 && b.top < y2 - 8 && bRight > midMinX && b.left < midMaxX) {{
+        blocked = true;
+        if (b.left < minObstLeft) minObstLeft = b.left;
+        if (bRight > maxObstRight) maxObstRight = bRight;
+      }}
+    }}
+    if (blocked) {{
+      const goLeft = (x1 + x2) / 2 <= bodyW / 2;
+      const obstGutterX = goLeft
+        ? Math.max(12, minObstLeft - 44)
+        : Math.min(bodyW - 12, maxObstRight + 44);
+      const crossesSrc = goLeft
+        ? obstGutterX >= srcBox.left - 8
+        : obstGutterX <= srcBox.left + srcBox.width + 8;
+      ex = goLeft ? dstBox.left - 2 : dstBox.left + dstBox.width + 2;
+      ey = dstBox.top + dstBox.height * 0.5;
+      if (srcBox.isArg || crossesSrc) {{
+        sx = x1;
+        sy = y1;
+        const arcX = goLeft
+          ? Math.max(12, Math.min(sx - 24, minObstLeft - 36))
+          : Math.min(bodyW - 12, Math.max(sx + 24, maxObstRight + 36));
+        const ctrlY = Math.min(44, Math.max(16, (ey - sy) * 0.25));
+        cx1 = arcX;
+        cy1 = sy + ctrlY;
+        cx2 = arcX;
+        cy2 = ey - ctrlY;
+      }} else {{
+        sx = goLeft ? srcBox.left : srcBox.left + srcBox.width;
+        sy = srcBox.top + srcBox.height * 0.5;
+        cx1 = obstGutterX;
+        cy1 = sy + 18;
+        cx2 = obstGutterX;
+        cy2 = ey - 18;
+      }}
+    }} else {{
+      const ctrl = Math.max(22, Math.min(84, dy * 0.48));
+      cx1 = x1;
+      cy1 = y1 + ctrl;
+      cx2 = x2;
+      cy2 = y2 - ctrl;
     }}
   }}
-  if (blocked) {{
-    const goLeft = (x1 + x2) / 2 <= bodyW / 2;
-    const obstGutterX = goLeft
-      ? Math.max(12, minObstLeft - 44)
-      : Math.min(bodyW - 12, maxObstRight + 44);
-    const crossesSrc = goLeft
-      ? obstGutterX >= srcBox.left - 8
-      : obstGutterX <= srcBox.left + srcBox.width + 8;
-    const ex = goLeft ? dstBox.left - 2 : dstBox.left + dstBox.width + 2;
-    const ey = dstBox.top + dstBox.height * 0.5;
-    if (srcBox.isArg || crossesSrc) {{
-      const sx = x1;
-      const sy = y1;
-      const arcX = goLeft
-        ? Math.max(12, Math.min(sx - 24, minObstLeft - 36))
-        : Math.min(bodyW - 12, Math.max(sx + 24, maxObstRight + 36));
-      const ctrlY = Math.min(44, Math.max(16, (ey - sy) * 0.25));
-      return `M ${{sx.toFixed(1)}} ${{sy.toFixed(1)}} `
-        + `C ${{arcX.toFixed(1)}} ${{(sy + ctrlY).toFixed(1)}}, `
-        + `${{arcX.toFixed(1)}} ${{(ey - ctrlY).toFixed(1)}}, `
-        + `${{ex.toFixed(1)}} ${{ey.toFixed(1)}}`;
-    }}
-    const sx = goLeft ? srcBox.left : srcBox.left + srcBox.width;
-    const sy = srcBox.top + srcBox.height * 0.5;
-    return `M ${{sx.toFixed(1)}} ${{sy.toFixed(1)}} `
-      + `C ${{obstGutterX.toFixed(1)}} ${{(sy + 18).toFixed(1)}}, `
-      + `${{obstGutterX.toFixed(1)}} ${{(ey - 18).toFixed(1)}}, `
-      + `${{ex.toFixed(1)}} ${{ey.toFixed(1)}}`;
-  }}
-  const ctrl = Math.max(22, Math.min(84, dy * 0.48));
-  return `M ${{x1.toFixed(1)}} ${{y1.toFixed(1)}} `
-    + `C ${{x1.toFixed(1)}} ${{(y1 + ctrl).toFixed(1)}}, `
-    + `${{x2.toFixed(1)}} ${{(y2 - ctrl).toFixed(1)}}, `
-    + `${{x2.toFixed(1)}} ${{y2.toFixed(1)}}`;
+  const d = `M ${{sx.toFixed(1)}} ${{sy.toFixed(1)}} `
+    + `C ${{cx1.toFixed(1)}} ${{cy1.toFixed(1)}}, `
+    + `${{cx2.toFixed(1)}} ${{cy2.toFixed(1)}}, `
+    + `${{ex.toFixed(1)}} ${{ey.toFixed(1)}}`;
+  const mid = cubicBezierMidpoint(sx, sy, cx1, cy1, cx2, cy2, ex, ey);
+  return {{ d, midX: mid.midX, midY: mid.midY }};
+}}
+
+function buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) {{
+  return buildEdgeBezierGeometry(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW).d;
 }}
 
 function renderEdgeOverlays() {{
   const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  const nodeById = new Map();
+  nodes.forEach(n => nodeById.set(n.id, n));
+  const activeEl = document.activeElement;
+  const prevFocusedEdge = activeEl && typeof activeEl.closest === 'function'
+    ? activeEl.closest('.edge-label')
+    : null;
+  const prevFocusedEdgeKey = prevFocusedEdge
+    ? (prevFocusedEdge.dataset.edgeKey || '')
+    : '';
+  edgeOverlayObstacleBoxes.clear();
   const defaultEdgeColor = resolveDefaultEdgeColor();
   const bodies = document.querySelectorAll('#canvasContent .fn-body');
   bodies.forEach((body, idx) => {{
     const oldSvg = body.querySelector(':scope > svg.edge-overlay');
     if (oldSvg) oldSvg.remove();
+    const oldLabelSvg = body.querySelector(':scope > svg.edge-label-overlay');
+    if (oldLabelSvg) oldLabelSvg.remove();
     const bodyW = body.offsetWidth;
     const bodyH = body.offsetHeight;
     if (bodyW <= 0 || bodyH <= 0) return;
@@ -5722,12 +6054,16 @@ function renderEdgeOverlays() {{
       boxById.set(nid, box);
       allBoxes.push(box);
     }});
+    edgeOverlayObstacleBoxes.set(
+      String(idx),
+      allBoxes.map(b => ({{ x: b.left, y: b.top, w: b.width, h: b.height }}))
+    );
 
     const seenPairs = new Set();
     const visibleEdges = [];
     edges.forEach(e => {{
       if (!boxById.has(e.from) || !boxById.has(e.to)) return;
-      const key = `${{e.from}}->${{e.to}}`;
+      const key = makeEdgeKey(e);
       if (seenPairs.has(key)) return;
       seenPairs.add(key);
       visibleEdges.push(e);
@@ -5735,11 +6071,21 @@ function renderEdgeOverlays() {{
 
     const svg = document.createElementNS(SVG_NS, 'svg');
     svg.setAttribute('class', 'edge-overlay');
-    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('role', 'group');
+    svg.setAttribute('aria-label', 'Graph edges');
     svg.setAttribute('width', String(Math.ceil(bodyW)));
     svg.setAttribute('height', String(Math.ceil(bodyH)));
     svg.setAttribute('viewBox', `0 0 ${{Math.ceil(bodyW)}} ${{Math.ceil(bodyH)}}`);
     svg.dataset.fnIndex = String(idx);
+
+    const labelSvg = document.createElementNS(SVG_NS, 'svg');
+    labelSvg.setAttribute('class', 'edge-label-overlay');
+    labelSvg.setAttribute('role', 'group');
+    labelSvg.setAttribute('aria-label', 'Edge tensor labels');
+    labelSvg.setAttribute('width', String(Math.ceil(bodyW)));
+    labelSvg.setAttribute('height', String(Math.ceil(bodyH)));
+    labelSvg.setAttribute('viewBox', `0 0 ${{Math.ceil(bodyW)}} ${{Math.ceil(bodyH)}}`);
+    labelSvg.dataset.fnIndex = String(idx);
 
     const defs = document.createElementNS(SVG_NS, 'defs');
     const defId = `edge-arrow-default-${{idx}}`;
@@ -5765,6 +6111,30 @@ function renderEdgeOverlays() {{
       list.sort((a, b) => boxById.get(a.from).left - boxById.get(b.from).left);
     }});
 
+    const labelLayer = document.createElementNS(SVG_NS, 'g');
+    labelLayer.setAttribute('class', 'edge-label-layer');
+
+    const wireEdgeHandlers = (el, edge, edgeKey) => {{
+      el.addEventListener('mouseenter', () => {{
+        hoveredEdgeKey = edgeKey;
+        updateEdgeSelectionStyles();
+      }});
+      el.addEventListener('mouseleave', () => {{
+        if (hoveredEdgeKey === edgeKey) {{
+          hoveredEdgeKey = null;
+          updateEdgeSelectionStyles();
+        }}
+      }});
+      el.addEventListener('click', ev => {{
+        ev.stopPropagation();
+        if (selectedEdgeKey === edgeKey) {{
+          clearSelection();
+        }} else {{
+          selectEdge(edge, true);
+        }}
+      }});
+    }};
+
     visibleEdges.forEach(e => {{
       const srcBox = boxById.get(e.from);
       const dstBox = boxById.get(e.to);
@@ -5774,20 +6144,194 @@ function renderEdgeOverlays() {{
       const iIdx = iList.indexOf(e);
       const srcFrac = oList.length <= 1 ? 0.5 : 0.25 + (0.5 * oIdx) / (oList.length - 1);
       const dstFrac = iList.length <= 1 ? 0.5 : 0.25 + (0.5 * iIdx) / (iList.length - 1);
-      const d = buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW);
+      const geom = buildEdgeBezierGeometry(
+        srcBox,
+        dstBox,
+        srcFrac,
+        dstFrac,
+        allBoxes,
+        bodyW
+      );
+      const edgeKey = makeEdgeKey(e);
+      const ssa = formatEdgeSsa(e);
+      const fullType = e.tensor_type || '';
+      const tipText = ssa && fullType
+        ? `${{ssa}} : ${{fullType}}`
+        : (fullType || ssa || edgeKey);
+
       const path = document.createElementNS(SVG_NS, 'path');
       path.setAttribute('class', 'edge-path');
-      path.setAttribute('d', d);
+      path.setAttribute('d', geom.d);
       path.setAttribute('marker-end', `url(#${{defId}})`);
       path.dataset.from = e.from;
       path.dataset.to = e.to;
+      path.dataset.edgeKey = edgeKey;
       path.dataset.fnIndex = String(idx);
       svg.appendChild(path);
+
+      const hit = document.createElementNS(SVG_NS, 'path');
+      hit.setAttribute('class', 'edge-hit');
+      hit.setAttribute('d', geom.d);
+      hit.dataset.from = e.from;
+      hit.dataset.to = e.to;
+      hit.dataset.edgeKey = edgeKey;
+      const hitTitle = document.createElementNS(SVG_NS, 'title');
+      hitTitle.textContent = tipText;
+      hit.appendChild(hitTitle);
+      wireEdgeHandlers(hit, e, edgeKey);
+      svg.appendChild(hit);
+
+      const pillText = formatEdgePillType(fullType) || ssa;
+      if (pillText) {{
+        const pillH = 18;
+        const pillW = Math.max(40, Math.round(pillText.length * 6.5 + 16));
+        const clampedCx = Math.max(
+          pillW / 2 + 4,
+          Math.min(bodyW - pillW / 2 - 4, geom.midX)
+        );
+        const clampedCy = Math.max(
+          pillH / 2 + 4,
+          Math.min(bodyH - pillH / 2 - 4, geom.midY)
+        );
+        const rx = clampedCx - pillW / 2;
+        const ry = clampedCy - pillH / 2;
+        const prod = nodeById.get(e.from);
+        const cons = nodeById.get(e.to);
+        const prodName = prod ? prod.op_name : e.from;
+        const consName = cons ? cons.op_name : e.to;
+
+        const grp = document.createElementNS(SVG_NS, 'g');
+        grp.setAttribute('class', 'edge-label');
+        grp.setAttribute('tabindex', '0');
+        grp.setAttribute('role', 'button');
+        grp.setAttribute('aria-pressed', selectedEdgeKey === edgeKey ? 'true' : 'false');
+        grp.setAttribute(
+          'aria-label',
+          `Edge ${{tipText}} from ${{prodName}} to ${{consName}}`
+        );
+        grp.dataset.from = e.from;
+        grp.dataset.to = e.to;
+        grp.dataset.edgeKey = edgeKey;
+        grp.dataset.x = rx.toFixed(1);
+        grp.dataset.y = ry.toFixed(1);
+        grp.dataset.w = String(pillW);
+        grp.dataset.h = String(pillH);
+
+        const lblTitle = document.createElementNS(SVG_NS, 'title');
+        lblTitle.textContent = tipText;
+        grp.appendChild(lblTitle);
+
+        const bg = document.createElementNS(SVG_NS, 'rect');
+        bg.setAttribute('class', 'edge-label-bg');
+        bg.setAttribute('x', rx.toFixed(1));
+        bg.setAttribute('y', ry.toFixed(1));
+        bg.setAttribute('width', String(pillW));
+        bg.setAttribute('height', String(pillH));
+        bg.setAttribute('rx', '9');
+        grp.appendChild(bg);
+
+        const txt = document.createElementNS(SVG_NS, 'text');
+        txt.setAttribute('class', 'edge-label-text');
+        txt.setAttribute('x', clampedCx.toFixed(1));
+        txt.setAttribute('y', clampedCy.toFixed(1));
+        txt.setAttribute('text-anchor', 'middle');
+        txt.setAttribute('dominant-baseline', 'central');
+        txt.textContent = pillText;
+        grp.appendChild(txt);
+
+        wireEdgeHandlers(grp, e, edgeKey);
+        grp.addEventListener('keydown', ev => {{
+          if (ev.key !== 'Enter' && ev.key !== ' ') return;
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (selectedEdgeKey === edgeKey) {{
+            clearSelection();
+          }} else {{
+            selectEdge(e, true);
+          }}
+        }});
+        labelLayer.appendChild(grp);
+      }}
     }});
 
+    labelSvg.appendChild(labelLayer);
     body.insertBefore(svg, body.firstChild);
+    body.appendChild(labelSvg);
   }});
   updateEdgeSelectionStyles();
+  if (prevFocusedEdgeKey) {{
+    const match = Array.from(document.querySelectorAll('#canvasContent g.edge-label'))
+      .find(el => (el.dataset.edgeKey || '') === prevFocusedEdgeKey);
+    if (match && !match.classList.contains('is-hidden')) {{
+      try {{ match.focus({{ preventScroll: true }}); }} catch (_) {{}}
+    }} else {{
+      const fallback = ['#clearSelectionBtn', '#tabInspector']
+        .map(resolveFallbackTarget)
+        .find(isFocusableElement);
+      if (fallback) fallback.focus({{ preventScroll: true }});
+    }}
+  }}
+}}
+
+function isEdgeLabelPriority(el) {{
+  const key = el.dataset.edgeKey || '';
+  if (key && (key === selectedEdgeKey || key === hoveredEdgeKey)) {{
+    return true;
+  }}
+  if (selectedNodeId) {{
+    return el.dataset.from === selectedNodeId || el.dataset.to === selectedNodeId;
+  }}
+  return false;
+}}
+
+function rectsOverlap(a, b, pad) {{
+  return a.x - pad < b.x + b.w
+    && a.x + a.w + pad > b.x
+    && a.y - pad < b.y + b.h
+    && a.y + a.h + pad > b.y;
+}}
+
+function updateEdgeLabelVisibility() {{
+  const labelOverlays = document.querySelectorAll('#canvasContent svg.edge-label-overlay');
+  labelOverlays.forEach(svg => {{
+    const labels = Array.from(svg.querySelectorAll('g.edge-label'));
+    if (!showEdgeLabels) {{
+      labels.forEach(lbl => lbl.classList.add('is-hidden'));
+      return;
+    }}
+    if (zoomScale < EDGE_LABEL_MIN_ZOOM) {{
+      labels.forEach(lbl => {{
+        lbl.classList.toggle('is-hidden', !isEdgeLabelPriority(lbl));
+      }});
+      return;
+    }}
+    const obstacles = edgeOverlayObstacleBoxes.get(svg.dataset.fnIndex || '0') || [];
+    const placed = [];
+    const priority = [];
+    const regular = [];
+    labels.forEach(lbl => {{
+      if (isEdgeLabelPriority(lbl)) priority.push(lbl);
+      else regular.push(lbl);
+    }});
+    const readBox = lbl => ({{
+      x: parseFloat(lbl.dataset.x || '0'),
+      y: parseFloat(lbl.dataset.y || '0'),
+      w: parseFloat(lbl.dataset.w || '0'),
+      h: parseFloat(lbl.dataset.h || '0')
+    }});
+    priority.forEach(lbl => {{
+      lbl.classList.remove('is-hidden');
+      placed.push(readBox(lbl));
+    }});
+    regular.forEach(lbl => {{
+      const box = readBox(lbl);
+      const collidesLabel = placed.some(prev => rectsOverlap(box, prev, 4));
+      const collidesBox = obstacles.some(prev => rectsOverlap(box, prev, 2));
+      const collides = collidesLabel || collidesBox;
+      lbl.classList.toggle('is-hidden', collides);
+      if (!collides) placed.push(box);
+    }});
+  }});
 }}
 
 function updateEdgeSelectionStyles() {{
@@ -5799,29 +6343,48 @@ function updateEdgeSelectionStyles() {{
     const defUrl = `url(#edge-arrow-default-${{idx}})`;
     const actUrl = `url(#edge-arrow-active-${{idx}})`;
     const dimUrl = `url(#edge-arrow-dim-${{idx}})`;
+    const labelLayer = svg.querySelector(':scope > g.edge-label-layer');
+    const body = svg.parentElement;
+    const labelSvg = body ? body.querySelector(':scope > svg.edge-label-overlay') : null;
     const activePaths = [];
+    const hasSelection = Boolean(selectedNodeId || selectedEdgeKey);
+
     svg.querySelectorAll('path.edge-path').forEach(p => {{
       p.classList.remove(
         'is-active',
+        'is-hovered',
         'is-incoming',
         'is-outgoing',
         'is-search-match',
         'is-dimmed'
       );
-      if (selectedNodeId) {{
-        const isIn = p.dataset.to === selectedNodeId;
-        const isOut = p.dataset.from === selectedNodeId;
-        if (isIn || isOut) {{
-          p.classList.add('is-active', isIn ? 'is-incoming' : 'is-outgoing');
+      const key = p.dataset.edgeKey || '';
+      const isHover = Boolean(hoveredEdgeKey && key === hoveredEdgeKey);
+      const isSelEdge = Boolean(selectedEdgeKey && key === selectedEdgeKey);
+      const isIn = Boolean(selectedNodeId && p.dataset.to === selectedNodeId);
+      const isOut = Boolean(selectedNodeId && p.dataset.from === selectedNodeId);
+
+      // Precedence: hasSelection > hoveredEdgeKey > hasSearch
+      if (hasSelection) {{
+        if (isSelEdge || isIn || isOut) {{
+          p.classList.add('is-active');
+          if (isIn) p.classList.add('is-incoming');
+          if (isOut) p.classList.add('is-outgoing');
+          if (isHover) p.classList.add('is-hovered');
           p.setAttribute('marker-end', actUrl);
           activePaths.push(p);
+        }} else if (isHover) {{
+          p.classList.add('is-hovered');
+          p.setAttribute('marker-end', actUrl);
         }} else {{
           p.classList.add('is-dimmed');
           p.setAttribute('marker-end', dimUrl);
         }}
-        return;
-      }}
-      if (matchSet) {{
+      }} else if (isHover) {{
+        p.classList.add('is-hovered');
+        p.setAttribute('marker-end', actUrl);
+        activePaths.push(p);
+      }} else if (matchSet) {{
         const fromMatch = matchSet.has(p.dataset.from);
         const toMatch = matchSet.has(p.dataset.to);
         if (fromMatch && toMatch) {{
@@ -5834,12 +6397,47 @@ function updateEdgeSelectionStyles() {{
           p.classList.add('is-dimmed');
           p.setAttribute('marker-end', dimUrl);
         }}
-        return;
+      }} else {{
+        p.setAttribute('marker-end', defUrl);
       }}
-      p.setAttribute('marker-end', defUrl);
     }});
-    activePaths.forEach(p => svg.appendChild(p));
+    activePaths.forEach(p => {{
+      if (labelLayer) svg.insertBefore(p, labelLayer);
+      else svg.appendChild(p);
+    }});
+
+    const labelHost = labelSvg || svg;
+    labelHost.querySelectorAll('g.edge-label').forEach(lbl => {{
+      lbl.classList.remove('is-active', 'is-hovered', 'is-dimmed');
+      const key = lbl.dataset.edgeKey || '';
+      const isHover = Boolean(hoveredEdgeKey && key === hoveredEdgeKey);
+      const isSelEdge = Boolean(selectedEdgeKey && key === selectedEdgeKey);
+      const isNodeEdge = Boolean(
+        selectedNodeId
+        && (lbl.dataset.from === selectedNodeId || lbl.dataset.to === selectedNodeId)
+      );
+      lbl.setAttribute('aria-pressed', isSelEdge ? 'true' : 'false');
+      if (hasSelection) {{
+        if (isSelEdge || isNodeEdge) {{
+          lbl.classList.add('is-active');
+          if (isHover) lbl.classList.add('is-hovered');
+        }} else if (isHover) {{
+          lbl.classList.add('is-hovered');
+        }} else {{
+          lbl.classList.add('is-dimmed');
+        }}
+      }} else if (isHover) {{
+        lbl.classList.add('is-hovered');
+      }} else if (matchSet) {{
+        const fromMatch = matchSet.has(lbl.dataset.from);
+        const toMatch = matchSet.has(lbl.dataset.to);
+        if (!fromMatch && !toMatch) {{
+          lbl.classList.add('is-dimmed');
+        }}
+      }}
+    }});
   }});
+  updateEdgeLabelVisibility();
 }}
 
 function syncExportButtonsState(enabled) {{
@@ -6095,6 +6693,46 @@ function serializeGraphToSvg() {{
         );
       }}
     }});
+
+    const labelOverlay = body.querySelector(':scope > svg.edge-label-overlay') || overlay;
+    if (labelOverlay && showEdgeLabels) {{
+      const visibleLabels = Array.from(
+        labelOverlay.querySelectorAll('g.edge-label:not(.is-hidden)')
+      );
+      if (visibleLabels.length > 0) {{
+        parts.push(`<g transform="translate(${{bx.toFixed(1)}}, ${{by.toFixed(1)}})">`);
+        visibleLabels.forEach(lbl => {{
+          const bg = lbl.querySelector('rect.edge-label-bg');
+          const txt = lbl.querySelector('text.edge-label-text');
+          if (!bg || !txt) return;
+          const isAct = lbl.classList.contains('is-active')
+            || lbl.classList.contains('is-hovered');
+          const isDim = lbl.classList.contains('is-dimmed');
+          const fill = isAct ? '#082032' : '#0b1326';
+          const stroke = isAct ? '#38bdf8' : '#64748b';
+          const swVal = isAct ? '1.5' : '1';
+          const opVal = isDim ? '0.28' : '1';
+          const txtCls = isAct ? 'svg-edge-label-txt-active' : 'svg-edge-label-txt';
+          const x = bg.getAttribute('x') || '0';
+          const y = bg.getAttribute('y') || '0';
+          const w = bg.getAttribute('width') || '40';
+          const h = bg.getAttribute('height') || '18';
+          const tx = txt.getAttribute('x') || '0';
+          const ty = txt.getAttribute('y') || '0';
+          parts.push(
+            `<g opacity="${{opVal}}">`
+            + `<rect x="${{xmlEsc(x)}}" y="${{xmlEsc(y)}}" `
+            + `width="${{xmlEsc(w)}}" height="${{xmlEsc(h)}}" `
+            + `rx="9" fill="${{fill}}" stroke="${{stroke}}" stroke-width="${{swVal}}"/>`
+            + `<text x="${{xmlEsc(tx)}}" y="${{xmlEsc(ty)}}" `
+            + `text-anchor="middle" dominant-baseline="central" `
+            + `class="${{txtCls}}">${{xmlEsc(txt.textContent || '')}}</text>`
+            + `</g>`
+          );
+        }});
+        parts.push('</g>');
+      }}
+    }}
   }});
 
   const totalW = Math.max(320, Math.ceil(maxX + pad));
@@ -6132,6 +6770,10 @@ function serializeGraphToSvg() {{
     + `fill:#f8fafc;}}`
     + `.svg-node-ty{{font:400 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
     + `fill:#94a3b8;}}`
+    + `.svg-edge-label-txt{{font:500 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,`
+    + `monospace;fill:#cbd5e1;}}`
+    + `.svg-edge-label-txt-active{{font:600 10.5px ui-monospace,SFMono-Regular,Menlo,`
+    + `Consolas,monospace;fill:#7dd3fc;}}`
     + `</style>`
     + `<rect width="100%" height="100%" fill="#0d1322"/>`
     + parts.join('')
@@ -6195,6 +6837,26 @@ function setupGraphExportControls() {{
 }}
 
 function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
+  if (!selectedNodeKey && selectedEdgeKey && selectedEdgeInfo) {{
+    const visibleEdges = edges.filter(e => cardById.has(e.from) && cardById.has(e.to));
+    const matchedEdge = visibleEdges.find(e => makeEdgeKey(e) === selectedEdgeKey)
+      || (selectedEdgeInfo.ssa_name
+        ? (visibleEdges.find(
+            e => e.ssa_name === selectedEdgeInfo.ssa_name
+              && (e.from === selectedEdgeInfo.from || e.to === selectedEdgeInfo.to)
+          ) || visibleEdges.find(e => e.ssa_name === selectedEdgeInfo.ssa_name))
+        : null);
+    if (matchedEdge) {{
+      selectEdge(matchedEdge, !showDiff);
+    }} else {{
+      selectedEdgeKey = null;
+      selectedEdgeInfo = null;
+      clearNodeHighlights();
+      resetInspector();
+      updateMlirActionBar();
+    }}
+    return;
+  }}
   if (!selectedNodeKey) {{
     updateMlirActionBar();
     return;
@@ -6408,7 +7070,7 @@ function renderMain() {{
   const prevFrame = !isSingle && currentIdx > 0 ? FRAMES[currentIdx - 1] : null;
   renderArenaPanel(f, prevFrame);
 
-  if (!selectedNodeKey) resetInspector();
+  if (!selectedNodeKey && !selectedEdgeKey) resetInspector();
   renderGraph();
   syncSplitterAria();
 }}
@@ -6700,6 +7362,9 @@ document.getElementById('diffToggleBtn').onclick = () => {{
   if (selectedNodeId && f && f.graph) {{
     const node = f.graph.nodes.find(n => n.id === selectedNodeId);
     if (node) highlightMlirForNode(node, f.graph.edges || [], !showDiff);
+  }} else if (selectedEdgeInfo && f && f.graph) {{
+    const prodNode = f.graph.nodes.find(n => n.id === selectedEdgeInfo.from) || null;
+    highlightMlirForNode(prodNode, f.graph.edges || [], !showDiff);
   }}
 }};
 const mlirCodeEl = document.getElementById('mlirCode');
@@ -6774,6 +7439,14 @@ if (mlirCodeEl) {{
   }});
 }}
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
+const edgeLabelsToggleBtn = document.getElementById('edgeLabelsToggleBtn');
+if (edgeLabelsToggleBtn) {{
+  edgeLabelsToggleBtn.onclick = () => {{
+    showEdgeLabels = !showEdgeLabels;
+    edgeLabelsToggleBtn.setAttribute('aria-pressed', showEdgeLabels ? 'true' : 'false');
+    updateEdgeLabelVisibility();
+  }};
+}}
 window.addEventListener('keydown', e => {{
   const active = document.activeElement;
   const inTextInput = Boolean(
@@ -6802,10 +7475,16 @@ window.addEventListener('keydown', e => {{
   if (
     e.key === 'Escape'
     && !inTextInput
-    && (selectedNodeId || selectedNodeKey || hoveredMlirNodeId || focusedMlirNodeId)
+    && (
+      selectedNodeId
+      || selectedNodeKey
+      || selectedEdgeKey
+      || hoveredMlirNodeId
+      || focusedMlirNodeId
+    )
   ) {{
     e.preventDefault();
-    if (selectedNodeId || selectedNodeKey) {{
+    if (selectedNodeId || selectedNodeKey || selectedEdgeKey) {{
       clearSelection();
     }} else {{
       hoveredMlirNodeId = null;
@@ -8413,5 +9092,49 @@ mod tests {
                 "rendered HTML missing wheel/drag-threshold invariant `{needle}`"
             );
         }
+    }
+
+    #[test]
+    fn timeline_html_emits_zoom_aware_edge_labels_inspector_and_export() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"id="edgeLabelsToggleBtn""#,
+            r#"aria-pressed="true""#,
+            ">Edge Labels</button>",
+            ".edge-labels-btn {",
+            ".edge-hit {",
+            "pointer-events: stroke;",
+            ".edge-label {",
+            "pointer-events: all;",
+            ".edge-label.is-hidden {",
+            ".edge-label-bg {",
+            ".edge-label-text {",
+            ".inspector-edge-badge {",
+            "const EDGE_LABEL_MIN_ZOOM = 0.65;",
+            "const EDGE_LABEL_MAX_CHARS = 24;",
+            ".edge-label-overlay {",
+            "function formatEdgePillType(ty)",
+            r#"rest.match(/^(\d+|\?|\*)x/)"#,
+            "function selectEdge(edge, shouldScroll)",
+            "function buildEdgeBezierGeometry(",
+            "function updateEdgeLabelVisibility()",
+            "function rectsOverlap(a, b, pad)",
+            "g.edge-label:not(.is-hidden)",
+            ".svg-edge-label-txt{",
+            "Tensor Edge",
+            "Full Type",
+            "selectedEdgeKey",
+            "hoveredEdgeKey",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing edge-label/inspector invariant `{needle}`"
+            );
+        }
+        assert!(
+            !html.contains("#475569"),
+            "timeline HTML must not introduce low-contrast #475569"
+        );
     }
 }
