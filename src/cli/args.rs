@@ -625,7 +625,8 @@ pub struct CodegenArgs {
     #[arg(long = "sysroot", value_name = "PATH")]
     pub sysroot: Option<String>,
 
-    /// Linker name or path for `-t lib` shared libraries (passed as `-fuse-ld=<linker>`)
+    /// Linker name or executable path for `-t lib` shared libraries (names use `-fuse-ld=<name>`;
+    /// paths use `--ld-path=<path>` on Clang or a temporary `-B` directory on GCC)
     #[arg(long = "linker", value_name = "NAME_OR_PATH")]
     pub linker: Option<String>,
 
@@ -2180,6 +2181,26 @@ mod tests {
             }
             _ => panic!("expected Commands::Codegen"),
         }
+    }
+
+    #[test]
+    fn test_codegen_linker_help_text_describes_clang_and_gcc_behavior() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let codegen = cmd
+            .find_subcommand_mut("codegen")
+            .expect("codegen subcommand");
+        let help = codegen.render_long_help().to_string();
+        assert!(
+            help.contains("--linker <NAME_OR_PATH>"),
+            "expected NAME_OR_PATH in help:\n{help}"
+        );
+        assert!(
+            help.contains("-fuse-ld=<name>")
+                && help.contains("--ld-path=<path>")
+                && help.contains("-B"),
+            "expected Clang and GCC linker behavior in help:\n{help}"
+        );
     }
 
     #[test]
