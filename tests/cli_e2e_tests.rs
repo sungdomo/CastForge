@@ -9707,3 +9707,183 @@ fn test_cli_inspect_list_cache_and_direct_pass_help_broken_pipe_clean_exit() {
     assert_closed_pipe_clean_exit(&["cache", "status", "--json"]);
     assert_closed_pipe_clean_exit(&["fuse-norm", "--help"]);
 }
+
+#[test]
+fn test_cli_export_sharded_safetensors_and_validation() {
+    use castforge::ir::{
+        DType, Dim, TensorEntry, TensorStore, TensorType, import_safetensors_file,
+    };
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("castforge_cli_sharded_export_{pid}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Source checkpoint: 3 tensors (16B + 64B + 16B = 96B total payload).
+    let mut src_store = TensorStore::new();
+    let w0: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
+    let w1: Vec<f32> = (0..16).map(|i| (i as f32) * 0.5).collect();
+    let w2: Vec<f32> = vec![-1.0, -2.0, -3.0, -4.0];
+    src_store.insert(TensorEntry::from_f32(
+        "layer.0.weight",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        w0.clone(),
+    ));
+    src_store.insert(TensorEntry::from_f32(
+        "embed.weight",
+        TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+        w1.clone(),
+    ));
+    src_store.insert(TensorEntry::from_f32(
+        "layer.1.weight",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+        w2.clone(),
+    ));
+    let src_st = dir.join("source.safetensors");
+    src_store
+        .save_safetensors_file(&src_st)
+        .expect("write source safetensors");
+    let src_s = src_st.to_str().expect("src utf8");
+
+    // 1. Export to `.safetensors.index.json` with `--max-shard-size 32B` (auto-detected format,
+    //    oversized 64B `embed.weight` placed in its own dedicated shard).
+    let out_idx = dir.join("model.safetensors.index.json");
+    let out_idx_s = out_idx.to_str().expect("idx utf8");
+    let res_idx = run_cli(
+        &["export", src_s, "-o", out_idx_s, "--max-shard-size", "32B"],
+        None,
+    );
+    assert!(
+        res_idx.status.success(),
+        "sharded index export failed: {}",
+        String::from_utf8_lossy(&res_idx.stderr)
+    );
+    assert!(out_idx.is_file());
+    assert!(dir.join("model-00001-of-00003.safetensors").is_file());
+    assert!(dir.join("model-00002-of-00003.safetensors").is_file());
+    assert!(dir.join("model-00003-of-00003.safetensors").is_file());
+
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_idx).expect("read manifest"))
+            .expect("parse manifest");
+    assert_eq!(manifest["metadata"]["total_size"].as_u64(), Some(96));
+    assert_eq!(
+        manifest["weight_map"]["layer.0.weight"].as_str(),
+        Some("model-00001-of-00003.safetensors")
+    );
+    assert_eq!(
+        manifest["weight_map"]["embed.weight"].as_str(),
+        Some("model-00002-of-00003.safetensors")
+    );
+    assert_eq!(
+        manifest["weight_map"]["layer.1.weight"].as_str(),
+        Some("model-00003-of-00003.safetensors")
+    );
+
+    // Round-trip via TensorStore::load_safetensors_path and import_safetensors_file.
+    let mut loaded_store = TensorStore::new();
+    assert_eq!(
+        loaded_store
+            .load_safetensors_path(&out_idx)
+            .expect("load sharded path"),
+        3
+    );
+    let imported_mod = import_safetensors_file(&out_idx).expect("import sharded index");
+    for (name, expected_shape, expected_vals) in [
+        ("layer.0.weight", vec![Dim::Static(2), Dim::Static(2)], &w0),
+        ("embed.weight", vec![Dim::Static(4), Dim::Static(4)], &w1),
+        ("layer.1.weight", vec![Dim::Static(2), Dim::Static(2)], &w2),
+    ] {
+        let e1 = loaded_store.get(name).expect("loaded tensor");
+        let e2 = imported_mod
+            .tensor_store
+            .get(name)
+            .expect("imported tensor");
+        assert_eq!(e1.ty.shape, expected_shape);
+        assert_eq!(e1.ty.dtype, DType::F32);
+        assert_eq!(&e1.to_f32_vec().expect("loaded vals"), expected_vals);
+        assert_eq!(&e2.to_f32_vec().expect("imported vals"), expected_vals);
+    }
+
+    // 2. Single-file fallback when `--max-shard-size` exceeds total bytes for `.safetensors`.
+    let out_single = dir.join("small.safetensors");
+    let res_single = run_cli(
+        &[
+            "export",
+            out_idx_s,
+            "-o",
+            out_single.to_str().expect("single utf8"),
+            "--max-shard-size",
+            "1KB",
+        ],
+        None,
+    );
+    assert!(
+        res_single.status.success(),
+        "single-file fallback failed: {}",
+        String::from_utf8_lossy(&res_single.stderr)
+    );
+    assert!(out_single.is_file());
+    assert!(!dir.join("small.safetensors.index.json").exists());
+
+    // 3. Target `.safetensors` with `--max-shard-size` smaller than total triggers sharding.
+    let out_split = dir.join("split.safetensors");
+    let res_split = run_cli(
+        &[
+            "export",
+            out_idx_s,
+            "-o",
+            out_split.to_str().expect("split utf8"),
+            "--max-shard-size",
+            "80B",
+        ],
+        None,
+    );
+    assert!(
+        res_split.status.success(),
+        "split export failed: {}",
+        String::from_utf8_lossy(&res_split.stderr)
+    );
+    assert!(dir.join("split.safetensors.index.json").is_file());
+    assert!(dir.join("split-00001-of-00002.safetensors").is_file());
+    assert!(dir.join("split-00002-of-00002.safetensors").is_file());
+
+    // 4. Reject `--max-shard-size` on non-SafeTensors formats with a clear error.
+    let out_onnx = dir.join("bad.onnx");
+    let res_onnx = run_cli(
+        &[
+            "export",
+            src_s,
+            "-o",
+            out_onnx.to_str().expect("onnx utf8"),
+            "--max-shard-size",
+            "1MB",
+        ],
+        None,
+    );
+    assert!(!res_onnx.status.success());
+    let onnx_err = String::from_utf8_lossy(&res_onnx.stderr);
+    assert!(
+        onnx_err.contains("--max-shard-size") && onnx_err.contains("safetensors"),
+        "expected clear non-safetensors error, got:\n{onnx_err}"
+    );
+
+    // 5. Reject invalid `--max-shard-size` values with actionable CLI errors.
+    for bad in ["0", "not-a-size", "5XB"] {
+        let res_bad = run_cli(
+            &["export", src_s, "-o", out_idx_s, "--max-shard-size", bad],
+            None,
+        );
+        assert!(
+            !res_bad.status.success(),
+            "expected failure for --max-shard-size {bad}"
+        );
+        let err = String::from_utf8_lossy(&res_bad.stderr);
+        assert!(
+            err.contains("Invalid shard size"),
+            "expected actionable shard size error for `{bad}`, got:\n{err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

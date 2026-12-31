@@ -3,7 +3,7 @@
 use crate::codegen::{validate_thread_count, validate_workgroup_size};
 use crate::ir::{
     DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, MAX_BYTECODE_VERSION,
-    MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy,
+    MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy, parse_safetensors_shard_size,
 };
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -956,7 +956,8 @@ pub struct ExportArgs {
     /// Input MLIR file path (reads from stdin if omitted or "-")
     pub input: Option<PathBuf>,
 
-    /// Output model file path (.mlirbc, .onnx, .onnx.json, .gguf, or .safetensors)
+    /// Output model file path (.mlirbc, .onnx, .onnx.json, .gguf, .safetensors, or
+    /// .safetensors.index.json)
     #[arg(short = 'o', long = "output")]
     pub output: PathBuf,
 
@@ -1034,6 +1035,15 @@ pub struct ExportArgs {
     /// Explicit GGML type override for the output/head tensor when exporting to GGUF
     #[arg(long = "gguf-output-tensor-type")]
     pub gguf_output_tensor_type: Option<String>,
+
+    /// Maximum tensor payload size per SafeTensors shard (e.g. `5GB`, `2GiB`, `500MB`, or byte
+    /// count; defaults to `5GB` when `-o` ends with `.safetensors.index.json`)
+    #[arg(
+        long = "max-shard-size",
+        value_name = "SIZE",
+        value_parser = parse_safetensors_shard_size
+    )]
+    pub max_shard_size: Option<u64>,
 }
 
 /// Command-line arguments for `castforge diff`.

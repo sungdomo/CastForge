@@ -40,8 +40,9 @@ pub fn detect_import_format(path: impl AsRef<Path>) -> Result<&'static str> {
 
 /// Detects the export format from an output file path.
 ///
-/// Recognizes `.mlirbc`, `.gguf`, `.safetensors`, `.st`, `.onnx` (binary protobuf), and
-/// `.onnx.json` / `.json` (`onnx-json`). Returns an explicit error for unrecognized extensions.
+/// Recognizes `.mlirbc`, `.gguf`, `.safetensors`, `.st`, sharded `.safetensors.index.json`,
+/// `.onnx` (binary protobuf), and `.onnx.json` / `.json` (`onnx-json`). Returns an explicit error
+/// for unrecognized extensions.
 pub fn detect_export_format(path: impl AsRef<Path>) -> Result<&'static str> {
     let path_ref = path.as_ref();
     let lower = path_ref.to_string_lossy().to_ascii_lowercase();
@@ -49,7 +50,10 @@ pub fn detect_export_format(path: impl AsRef<Path>) -> Result<&'static str> {
         Ok("mlirbc")
     } else if lower.ends_with(".gguf") {
         Ok("gguf")
-    } else if lower.ends_with(".safetensors") || lower.ends_with(".st") {
+    } else if lower.ends_with(".safetensors")
+        || lower.ends_with(".st")
+        || TensorStore::is_safetensors_index_path(path_ref)
+    {
         Ok("safetensors")
     } else if lower.ends_with(".onnx.json") || lower.ends_with(".json") {
         Ok("onnx-json")
@@ -59,7 +63,7 @@ pub fn detect_export_format(path: impl AsRef<Path>) -> Result<&'static str> {
         anyhow::bail!(
             "Unrecognized export file extension for `{}`. \
              Supported formats: mlirbc (.mlirbc), onnx (.onnx), onnx-json (.onnx.json, .json), \
-             gguf (.gguf), safetensors (.safetensors, .st). \
+             gguf (.gguf), safetensors (.safetensors, .st, .safetensors.index.json). \
              Specify the format explicitly (e.g., `-f/--format <format>`).",
             path_ref.display()
         );
@@ -119,6 +123,10 @@ mod tests {
         );
         assert_eq!(
             detect_export_format("out.st").expect("short st"),
+            "safetensors"
+        );
+        assert_eq!(
+            detect_export_format("model.safetensors.index.json").expect("sharded index"),
             "safetensors"
         );
         assert_eq!(detect_export_format("out.onnx").expect("onnx"), "onnx");
