@@ -1361,6 +1361,7 @@ class CastForge:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        no_cache: bool | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
         allow_lossy_narrowing: bool | None = None,
@@ -1383,6 +1384,7 @@ class CastForge:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            no_cache=no_cache,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
             allow_lossy_narrowing=allow_lossy_narrowing,
@@ -1429,6 +1431,7 @@ class InferenceSession:
         arch: str | None,
         intra_op_num_threads: int | None,
         cache_dir: str | os.PathLike[str] | None,
+        no_cache: bool | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
         allow_lossy_narrowing: bool | None = None,
@@ -1448,6 +1451,16 @@ class InferenceSession:
             cfg_dict["intra_op_num_threads"] = intra_op_num_threads
         if cache_dir is not None:
             cfg_dict["cache_dir"] = os.fspath(cache_dir)
+        if no_cache is not None:
+            if not isinstance(no_cache, bool):
+                raise CastForgeError("Invalid no_cache: expected a boolean")
+            cfg_dict["no_cache"] = no_cache
+        if cfg_dict.get("no_cache") is True:
+            raw_cache_dir = cfg_dict.get("cache_dir")
+            if isinstance(raw_cache_dir, str) and raw_cache_dir.strip():
+                raise CastForgeError(
+                    "Invalid session config: `no_cache` and `cache_dir` cannot both be set"
+                )
         if device is not None:
             if not isinstance(device, str):
                 raise CastForgeError("Invalid device: expected a string")
@@ -1633,6 +1646,7 @@ class InferenceSession:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        no_cache: bool | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
         allow_lossy_narrowing: bool | None = None,
@@ -1649,6 +1663,7 @@ class InferenceSession:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            no_cache=no_cache,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
             allow_lossy_narrowing=allow_lossy_narrowing,
@@ -1739,6 +1754,7 @@ class InferenceSession:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        no_cache: bool | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
         allow_lossy_narrowing: bool | None = None,
@@ -1757,6 +1773,7 @@ class InferenceSession:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            no_cache=no_cache,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
             allow_lossy_narrowing=allow_lossy_narrowing,
@@ -1788,6 +1805,7 @@ class InferenceSession:
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        no_cache: bool | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
         allow_lossy_narrowing: bool | None = None,
@@ -1808,6 +1826,7 @@ class InferenceSession:
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
             cache_dir=cache_dir,
+            no_cache=no_cache,
             device=device,
             allow_cpu_fallback=allow_cpu_fallback,
             allow_lossy_narrowing=allow_lossy_narrowing,

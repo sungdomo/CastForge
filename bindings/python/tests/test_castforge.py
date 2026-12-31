@@ -3059,6 +3059,136 @@ module @i64_id_mod {
                     sess.run_with_iobinding(io)
                     self.assertEqual(int(real_out), 123)
 
+    def test_session_no_cache_config_validation_and_forwarding(self) -> None:
+        cfg_true = InferenceSession._build_session_config(
+            execution_mode="compiled",
+            config=None,
+            arch=None,
+            intra_op_num_threads=None,
+            cache_dir=None,
+            no_cache=True,
+        )
+        self.assertEqual(cfg_true, {"execution_mode": "compiled", "no_cache": True})
+
+        cfg_false = InferenceSession._build_session_config(
+            execution_mode="compiled",
+            config=None,
+            arch=None,
+            intra_op_num_threads=None,
+            cache_dir="/tmp/cf_cache",
+            no_cache=False,
+        )
+        self.assertEqual(
+            cfg_false,
+            {
+                "execution_mode": "compiled",
+                "cache_dir": "/tmp/cf_cache",
+                "no_cache": False,
+            },
+        )
+
+        # Non-boolean `no_cache` values fail fast.
+        for bad_no_cache in (0, 1, "true", ["true"]):
+            with self.assertRaises(CastForgeError) as nc_ctx:
+                InferenceSession._build_session_config(
+                    execution_mode="compiled",
+                    config=None,
+                    arch=None,
+                    intra_op_num_threads=None,
+                    cache_dir=None,
+                    no_cache=bad_no_cache,  # type: ignore[arg-type]
+                )
+            self.assertIn("no_cache", str(nc_ctx.exception))
+
+        # Combining `no_cache=True` with a non-empty `cache_dir` fails fast.
+        with self.assertRaises(CastForgeError) as conflict_ctx:
+            InferenceSession._build_session_config(
+                execution_mode="compiled",
+                config=None,
+                arch=None,
+                intra_op_num_threads=None,
+                cache_dir="/tmp/cf_cache",
+                no_cache=True,
+            )
+        self.assertIn("no_cache", str(conflict_ctx.exception))
+        self.assertIn("cache_dir", str(conflict_ctx.exception))
+
+        # Verify forwarding through create_session, __init__, from_file, and from_bytes.
+        captured_cfgs: list[dict[str, Any]] = []
+
+        def _capture(self_sess: InferenceSession, *args: Any, **kwargs: Any) -> None:
+            _ = (self_sess, args)
+            captured_cfgs.append(dict(kwargs["cfg_dict"]))
+
+        with (
+            mock.patch.object(InferenceSession, "_init_from_mlir_text", _capture),
+            mock.patch.object(InferenceSession, "_init_from_file", _capture),
+            mock.patch.object(InferenceSession, "_init_from_bytes", _capture),
+        ):
+            self.cf.create_session(TENSOR_4D_MLIR, execution_mode="compiled", no_cache=True)
+            InferenceSession(
+                TENSOR_4D_MLIR, execution_mode="compiled", no_cache=True, client=self.cf
+            )
+            InferenceSession.from_file(
+                "model.mlir", execution_mode="compiled", no_cache=True, client=self.cf
+            )
+            InferenceSession.from_bytes(
+                TENSOR_4D_MLIR.encode("utf-8"),
+                execution_mode="compiled",
+                no_cache=True,
+                client=self.cf,
+            )
+
+        self.assertEqual(len(captured_cfgs), 4)
+        for cfg in captured_cfgs:
+            self.assertIs(cfg.get("no_cache"), True)
+
+    def test_session_compiled_no_cache_skips_disk_cache_static_and_dynamic(self) -> None:
+        a_vals = [float(i) for i in range(1, 9)]
+        b_vals = [float(i * 10) for i in range(1, 9)]
+        ref = self.cf.run(TENSOR_4D_MLIR, inputs=[a_vals, b_vals])["outputs"][0]
+
+        a_mv = memoryview(array.array("f", a_vals)).cast("B").cast("f", shape=(1, 2, 2, 2))
+        b_mv = memoryview(array.array("f", b_vals)).cast("B").cast("f", shape=(1, 2, 2, 2))
+
+        dyn_mlir = (
+            "module {\n"
+            "  func.func @add_dyn(%a: tensor<?xf32>, %b: tensor<?xf32>) -> tensor<?xf32> {\n"
+            "    %c = stablehlo.add %a, %b : tensor<?xf32>\n"
+            "    func.return %c : tensor<?xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        dyn_a = memoryview(array.array("f", [1.0, 2.0, 3.0, 4.0]))
+        dyn_b = memoryview(array.array("f", [10.0, 20.0, 30.0, 40.0]))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_cache = Path(tmpdir) / "env_cache"
+            prev_cache = os.environ.get("CASTFORGE_CACHE_DIR")
+            os.environ["CASTFORGE_CACHE_DIR"] = str(env_cache)
+            try:
+                with self.cf.create_session(
+                    TENSOR_4D_MLIR, execution_mode="compiled", no_cache=True
+                ) as static_sess:
+                    outs = static_sess.run([a_mv, b_mv])
+                    flat = [float(v) for v in memoryview(outs[0]).cast("B").cast("f")]
+                    for got, exp in zip(flat, ref, strict=True):
+                        self.assertAlmostEqual(got, exp, places=5)
+
+                with self.cf.create_session(
+                    dyn_mlir, execution_mode="compiled", no_cache=True
+                ) as dyn_sess:
+                    dyn_outs = dyn_sess.run([dyn_a, dyn_b])
+                    dyn_flat = [float(v) for v in memoryview(dyn_outs[0]).cast("B").cast("f")]
+                    self.assertEqual(dyn_flat, [11.0, 22.0, 33.0, 44.0])
+
+                self.assertFalse(env_cache.exists())
+            finally:
+                if prev_cache is None:
+                    os.environ.pop("CASTFORGE_CACHE_DIR", None)
+                else:
+                    os.environ["CASTFORGE_CACHE_DIR"] = prev_cache
+
 
 def _current_test_host_triple() -> str:
     import platform

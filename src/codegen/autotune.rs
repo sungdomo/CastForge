@@ -1592,6 +1592,7 @@ impl AutotuneEvalContext {
 #[derive(Debug, Clone)]
 struct JitCacheEntry {
     cache_root: PathBuf,
+    cache_dir_override: Option<PathBuf>,
     key: String,
 }
 
@@ -1983,11 +1984,11 @@ fn compile_jit_benchmark_inner(
     let resolved_cache = if options.no_cache {
         None
     } else {
-        crate::codegen::resolve_cache_dir(options.cache_dir.as_deref())
-            .map(crate::codegen::DiskArtifactCache::new)
+        crate::codegen::resolve_cache_dir_detailed(options.cache_dir.as_deref())
+            .map(|r| (crate::codegen::DiskArtifactCache::new(r.path), r.explicit))
     };
     let compiler_version = match (compiler_bin, &resolved_cache) {
-        (Some(bin), Some(cache)) => cache.resolve_compiler_version(bin),
+        (Some(bin), Some((cache, _))) => cache.resolve_compiler_version(bin),
         (Some(bin), None) => crate::codegen::compiler_version_fingerprint(bin),
         (None, _) => String::new(),
     };
@@ -2009,37 +2010,51 @@ fn compile_jit_benchmark_inner(
             eval_ctx,
         )
     };
-    let cache_lookup = resolved_cache.map(|cache| (cache, jit_cache_key(requested_omp)));
+    let cache_lookup =
+        resolved_cache.map(|(cache, explicit)| (cache, explicit, jit_cache_key(requested_omp)));
+    let mut cache_usable = true;
 
-    let cached_hit = if !skip_cache_read && let Some((cache, key)) = &cache_lookup {
+    let cached_hit = if !skip_cache_read && let Some((cache, explicit, key)) = &cache_lookup {
         let candidate_path = cache.artifact_path(key, "bench");
         let existed_before =
             fs::symlink_metadata(&candidate_path).is_ok_and(|m| m.file_type().is_file());
-        if let Some(cached_bytes) = cache.get_bytes(key, "bench")? {
-            let staged_path = tmp_dir.join("kernel_bench");
-            write_private_executable(&staged_path, &cached_bytes).with_context(|| {
-                format!(
-                    "Failed to stage verified JIT benchmark binary `{}`",
-                    staged_path.display()
-                )
-            })?;
-            Some((
-                staged_path,
-                requested_omp,
-                JitCacheEntry {
-                    cache_root: cache.root().to_path_buf(),
-                    key: key.clone(),
-                },
-            ))
-        } else {
-            if existed_before {
-                eprintln!(
-                    "warning: cached JIT benchmark binary `{}` failed integrity verification; \
-                     evicted entry and recompiling from source",
-                    candidate_path.display()
-                );
+        match cache.get_bytes(key, "bench") {
+            Ok(Some(cached_bytes)) => {
+                let staged_path = tmp_dir.join("kernel_bench");
+                write_private_executable(&staged_path, &cached_bytes).with_context(|| {
+                    format!(
+                        "Failed to stage verified JIT benchmark binary `{}`",
+                        staged_path.display()
+                    )
+                })?;
+                Some((
+                    staged_path,
+                    requested_omp,
+                    JitCacheEntry {
+                        cache_root: cache.root().to_path_buf(),
+                        cache_dir_override: options.cache_dir.clone(),
+                        key: key.clone(),
+                    },
+                ))
             }
-            None
+            Ok(None) => {
+                if existed_before {
+                    eprintln!(
+                        "warning: cached JIT benchmark binary `{}` failed integrity verification; \
+                         evicted entry and recompiling from source",
+                        candidate_path.display()
+                    );
+                }
+                None
+            }
+            Err(err) => {
+                if *explicit {
+                    return Err(err);
+                }
+                crate::codegen::warn_implicit_cache_fallback_once(cache.root(), &err);
+                cache_usable = false;
+                None
+            }
         }
     } else {
         None
@@ -2163,7 +2178,7 @@ fn compile_jit_benchmark_inner(
                     bail!("Native CPU JIT execution supports Rust and C99 targets");
                 }
             }
-            if let Some((cache, key)) = &cache_lookup {
+            if cache_usable && let Some((cache, explicit, key)) = &cache_lookup {
                 let store_key = if effective_openmp == requested_omp {
                     key.clone()
                 } else {
@@ -2171,9 +2186,18 @@ fn compile_jit_benchmark_inner(
                 };
                 let bin_bytes = fs::read(&bin_path)
                     .context("Failed to read compiled JIT benchmark binary for caching")?;
-                let _ = cache.put_atomic(&store_key, "bench", &bin_bytes, true)?;
-                if let Some(bin) = compiler_bin {
-                    cache.record_compiler_version(bin, &compiler_version);
+                match cache.put_atomic(&store_key, "bench", &bin_bytes, true) {
+                    Ok(_) => {
+                        if let Some(bin) = compiler_bin {
+                            cache.record_compiler_version(bin, &compiler_version);
+                        }
+                    }
+                    Err(err) => {
+                        if *explicit {
+                            return Err(err);
+                        }
+                        crate::codegen::warn_implicit_cache_fallback_once(cache.root(), &err);
+                    }
                 }
             }
             (bin_path, effective_openmp, None)
@@ -2277,7 +2301,7 @@ fn execute_compiled_jit_benchmark_with_context(
                     skip_verify: compiled.skip_verify,
                     atol: compiled.atol,
                     rtol: compiled.rtol,
-                    cache_dir: Some(cache_entry.cache_root.clone()),
+                    cache_dir: cache_entry.cache_dir_override.clone(),
                     no_cache: false,
                     wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
                 };

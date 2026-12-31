@@ -313,6 +313,7 @@ struct ParsedSessionConfig {
     mode: ExecutionMode,
     target_cfg: TargetConfig,
     cache_dir: Option<PathBuf>,
+    no_cache: bool,
     wgpu_device: crate::codegen::WgpuDeviceOptions,
     free_dim_overrides: IndexMap<String, i64>,
     shape_cache_size: usize,
@@ -405,6 +406,7 @@ struct ShapeJitState {
     fn_id: OpId,
     target_cfg: TargetConfig,
     cache_dir: Option<PathBuf>,
+    no_cache: bool,
     wgpu_device: crate::codegen::WgpuDeviceOptions,
     free_dim_overrides: IndexMap<String, i64>,
     capacity: usize,
@@ -423,6 +425,7 @@ impl ShapeJitState {
         fn_id: OpId,
         target_cfg: TargetConfig,
         cache_dir: Option<PathBuf>,
+        no_cache: bool,
         wgpu_device: crate::codegen::WgpuDeviceOptions,
         free_dim_overrides: IndexMap<String, i64>,
         capacity: usize,
@@ -433,6 +436,7 @@ impl ShapeJitState {
             fn_id,
             target_cfg,
             cache_dir,
+            no_cache,
             wgpu_device,
             free_dim_overrides,
             capacity: cap,
@@ -1320,6 +1324,7 @@ impl CastForgeSession {
             &self.function_name,
             &jit.target_cfg,
             jit.cache_dir.as_deref(),
+            jit.no_cache,
         )?;
         let entry = Arc::new(CompiledShapeEntry {
             lib,
@@ -1808,9 +1813,10 @@ fn compile_and_load_native_lib(
     function_name: &str,
     target_cfg: &TargetConfig,
     cache_dir: Option<&Path>,
+    no_cache: bool,
 ) -> Result<(CompiledNativeLib, bool), String> {
     let (artifact, cache_origin) = crate::codegen::targets::compile_shared_lib_cached_for_session(
-        module, target_cfg, cache_dir,
+        module, target_cfg, cache_dir, no_cache,
     )
     .map_err(|e| e.to_string())?;
     let sym = session_entry_symbol(&sanitize_ident(function_name));
@@ -1850,7 +1856,7 @@ fn compile_and_load_native_lib(
                     cached_path.display()
                 );
                 let fresh = crate::codegen::targets::recompile_shared_lib_cached(
-                    module, target_cfg, cache_dir,
+                    module, target_cfg, cache_dir, no_cache,
                 )
                 .map_err(|e| e.to_string())?;
                 let (fresh_bytes, fresh_omp) = match fresh {
@@ -2473,6 +2479,7 @@ unsafe fn build_session_from_module(
         mode: execution_mode,
         target_cfg,
         cache_dir,
+        no_cache,
         wgpu_device,
         free_dim_overrides,
         shape_cache_size,
@@ -2527,6 +2534,7 @@ unsafe fn build_session_from_module(
                         fn_id,
                         target_cfg,
                         cache_dir.clone(),
+                        no_cache,
                         wgpu_device.clone(),
                         free_dim_overrides.clone(),
                         shape_cache_size,
@@ -2543,6 +2551,7 @@ unsafe fn build_session_from_module(
                     &function_name,
                     &target_cfg,
                     cache_dir.as_deref(),
+                    no_cache,
                 )?;
                 let effective_threads = if effective_openmp {
                     target_cfg.intra_op_num_threads
@@ -2571,6 +2580,7 @@ unsafe fn build_session_from_module(
                     fn_id,
                     target_cfg,
                     cache_dir,
+                    no_cache,
                     wgpu_device,
                     free_dim_overrides,
                     shape_cache_size,
@@ -3967,6 +3977,7 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
             mode: ExecutionMode::Interpreter,
             target_cfg: TargetConfig::default(),
             cache_dir: None,
+            no_cache: false,
             wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
             free_dim_overrides: IndexMap::new(),
             shape_cache_size: DEFAULT_SHAPE_CACHE_SIZE,
@@ -4011,6 +4022,19 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
             return Err("Invalid `cache_dir` in config_json: expected string".to_string());
         }
     };
+
+    let no_cache = match obj.remove("no_cache") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => {
+            return Err("Invalid `no_cache` in config_json: expected boolean".to_string());
+        }
+    };
+    if no_cache && cache_dir.is_some() {
+        return Err(
+            "Invalid session config: `no_cache` and `cache_dir` cannot both be set".to_string(),
+        );
+    }
 
     let device = match obj.remove("device") {
         None | Some(serde_json::Value::Null) => None,
@@ -4112,6 +4136,7 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
         mode,
         target_cfg,
         cache_dir,
+        no_cache,
         wgpu_device: crate::codegen::WgpuDeviceOptions {
             device,
             allow_cpu_fallback,
@@ -8925,6 +8950,7 @@ mod tests {
             mode: ExecutionMode::Compiled,
             target_cfg: TargetConfig::default(),
             cache_dir: Some(cache_dir.clone()),
+            no_cache: false,
             wgpu_device: crate::codegen::WgpuDeviceOptions::default(),
             free_dim_overrides: IndexMap::new(),
             shape_cache_size: DEFAULT_SHAPE_CACHE_SIZE,

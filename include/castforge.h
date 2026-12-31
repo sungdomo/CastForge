@@ -214,7 +214,9 @@ typedef struct CastForgeTensor {
  * weights (`weights_path`), optionally running `pipeline_spec`, and optionally compiling a native
  * shared library when `config_json` sets `"execution_mode": "compiled"`. `config_json` also
  * accepts `TargetConfig` overrides including `"intra_op_num_threads"` (`>= 1`) to bound OpenMP
- * worker threads per compiled session.
+ * worker threads per compiled session, `"cache_dir"` (string path) to specify an explicit
+ * persistent disk cache directory, and `"no_cache"` (boolean) to disable persistent disk caching
+ * for the session (`"no_cache": true` cannot be combined with a non-empty `"cache_dir"`).
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_create(
