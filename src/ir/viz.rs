@@ -3788,6 +3788,7 @@ let selectedNodeKey = null;
 let selectedNodeId = null;
 let selectedEdgeKey = null;
 let selectedEdgeInfo = null;
+let selectedEdgePresent = false;
 let hoveredEdgeKey = null;
 const edgeOverlayObstacleBoxes = new Map();
 let showEdgeLabels = true;
@@ -4212,7 +4213,10 @@ function updateMlirActionBar() {{
     jumpBtn.disabled = true;
     jumpBtn.removeAttribute('aria-label');
   }};
-  const activeId = hoveredMlirNodeId || focusedMlirNodeId || selectedNodeId;
+  const edgeProducerId = (selectedEdgePresent && selectedEdgeInfo)
+    ? selectedEdgeInfo.from
+    : null;
+  const activeId = hoveredMlirNodeId || focusedMlirNodeId || selectedNodeId || edgeProducerId;
   if (!activeId || FRAMES.length === 0) {{
     setIdle();
     return;
@@ -4672,12 +4676,24 @@ function findRenderedCardById(nodeId) {{
   return null;
 }}
 
+function findRenderedEdgeLabelByKey(edgeKey) {{
+  if (!edgeKey) return null;
+  const labels = document.querySelectorAll('#canvasContent g.edge-label');
+  for (const el of labels) {{
+    if ((el.dataset.edgeKey || '') === edgeKey && !el.classList.contains('is-hidden')) {{
+      return el;
+    }}
+  }}
+  return null;
+}}
+
 function clearSelection() {{
   const prevId = selectedNodeId;
   selectedNodeId = null;
   selectedNodeKey = null;
   selectedEdgeKey = null;
   selectedEdgeInfo = null;
+  selectedEdgePresent = false;
   hoveredEdgeKey = null;
   hoveredMlirNodeId = null;
   focusedMlirNodeId = null;
@@ -4731,6 +4747,7 @@ function jumpToNodeById(targetId) {{
   if (!target) return;
   selectedEdgeKey = null;
   selectedEdgeInfo = null;
+  selectedEdgePresent = false;
   let card = findRenderedCardById(targetId);
   if (!card) {{
     const q = searchQuery.trim().toLowerCase();
@@ -4812,6 +4829,7 @@ function selectNode(node, cardEl, shouldScroll) {{
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
   selectedEdgeKey = null;
   selectedEdgeInfo = null;
+  selectedEdgePresent = false;
   selectedNodeId = node.id;
   selectedNodeKey = makeNodeKey(node, nodes, edges);
 
@@ -4968,6 +4986,7 @@ function selectNode(node, cardEl, shouldScroll) {{
         () => selectEdge(edge, true),
         ['#inspector .jump-pill', '#clearSelectionBtn', '#tabInspector']
       );
+      ensureEdgeInViewport(edge);
     }};
   }});
   setClearBtnVisible(true);
@@ -5040,6 +5059,63 @@ function formatEdgeLabelAria(pillText, tipText, prodName, consName) {{
   return `${{label}}, edge from ${{prodName}} to ${{consName}}`;
 }}
 
+function findMatchingEdge(edgeKey, edgeInfo, edges) {{
+  if (!edgeKey || !edgeInfo || !Array.isArray(edges)) return null;
+  if (edgeInfo.ssa_name) {{
+    return edges.find(
+      e => makeEdgeKey(e) === edgeKey && e.ssa_name === edgeInfo.ssa_name
+    ) || edges.find(
+      e => e.ssa_name === edgeInfo.ssa_name
+        && (e.from === edgeInfo.from || e.to === edgeInfo.to)
+    ) || edges.find(e => e.ssa_name === edgeInfo.ssa_name) || null;
+  }}
+  return edges.find(e => makeEdgeKey(e) === edgeKey) || null;
+}}
+
+function showEdgeInGraph(edge) {{
+  if (!edge) return;
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
+  const endpoints = [
+    nodes.find(n => n.id === edge.from),
+    nodes.find(n => n.id === edge.to)
+  ].filter(Boolean);
+  const q = searchQuery.trim().toLowerCase();
+  if (
+    q
+    && searchFilterOnly
+    && endpoints.some(ep => !nodeMatchesSearch(ep, q, edges))
+  ) {{
+    searchQuery = '';
+    activeMatchIdx = -1;
+    const inp = document.getElementById('graphSearchInput');
+    if (inp) inp.value = '';
+  }}
+  if (
+    activeCategories.size > 0
+    && endpoints.some(ep => !activeCategories.has(ep.category))
+  ) {{
+    activeCategories.clear();
+  }}
+  if (compactViewportQuery && compactViewportQuery.matches) {{
+    setActiveCompactPane('graph', false);
+  }}
+  renderGraph();
+  const matched = findMatchingEdge(makeEdgeKey(edge), edge, edges) || edge;
+  selectEdge(matched, true);
+  ensureEdgeInViewport(matched);
+  const pill = findRenderedEdgeLabelByKey(makeEdgeKey(matched));
+  if (pill && isFocusableElement(pill)) {{
+    pill.focus({{ preventScroll: true }});
+  }} else {{
+    const fallback = ['#inspector .jump-pill', '#clearSelectionBtn', '#tabInspector']
+      .map(resolveFallbackTarget)
+      .find(isFocusableElement);
+    if (fallback) fallback.focus({{ preventScroll: true }});
+  }}
+}}
+
 function selectEdge(edge, shouldScroll) {{
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
@@ -5053,6 +5129,7 @@ function selectEdge(edge, shouldScroll) {{
     ssa_name: edge.ssa_name || '',
     tensor_type: edge.tensor_type || ''
   }};
+  selectedEdgePresent = true;
 
   clearNodeHighlights();
   document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
@@ -5086,9 +5163,28 @@ function selectEdge(edge, shouldScroll) {{
   const consHtml = consNode
     ? renderJumpPillsHtml([consNode], 'consumer', 'Unknown', edges)
     : `<span class="inspector-rel-empty">${{esc(edge.to)}}</span>`;
+  const isEdgeVisible = Boolean(
+    findRenderedCardById(edge.from) && findRenderedCardById(edge.to)
+  );
+  const edgeLabel = ssa || selectedEdgeKey;
+  const hiddenNoticeHtml = isEdgeVisible
+    ? ''
+    : `
+      <div class="inspector-notice hidden-selection-notice">
+        <span class="inspector-notice-text">
+          Edge <code>${{esc(edgeLabel)}}</code> is hidden by the current graph filter.
+        </span>
+        <button
+          id="showHiddenEdgeBtn"
+          type="button"
+          class="mini-btn inspector-notice-btn"
+        >Show in graph</button>
+      </div>
+    `;
 
   const inspector = document.getElementById('inspector');
   inspector.innerHTML = `
+    ${{hiddenNoticeHtml}}
     <div class="inspector-edge-header">
       <span class="inspector-edge-badge">Tensor Edge</span>
       <code class="inspector-edge-ssa">${{esc(ssa ? 'SSA ' + ssa : 'Edge')}}</code>
@@ -5106,6 +5202,10 @@ function selectEdge(edge, shouldScroll) {{
       ${{consHtml}}
     </div>
   `;
+  const showEdgeBtn = document.getElementById('showHiddenEdgeBtn');
+  if (showEdgeBtn) {{
+    showEdgeBtn.onclick = () => showEdgeInGraph(edge);
+  }}
   inspector.querySelectorAll('.jump-pill[data-target-id]').forEach(btn => {{
     btn.onclick = () => jumpToNodeById(btn.dataset.targetId);
   }});
@@ -5878,6 +5978,57 @@ function ensureCardInViewport(card) {{
   applyViewportTransform();
 }}
 
+function ensureEdgeInViewport(edge) {{
+  const vp = document.getElementById('graphViewport');
+  if (!vp || !edge || isGraphOverlayActive()) return;
+  const vpRect = vp.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0) return;
+
+  let targetRect = null;
+  const pill = findRenderedEdgeLabelByKey(makeEdgeKey(edge));
+  if (pill) {{
+    const pillRect = pill.getBoundingClientRect();
+    if (pillRect.width > 0 && pillRect.height > 0) {{
+      targetRect = pillRect;
+    }}
+  }}
+  if (!targetRect) {{
+    const cards = [
+      findRenderedCardById(edge.from),
+      findRenderedCardById(edge.to)
+    ].filter(Boolean);
+    const rects = cards
+      .map(c => c.getBoundingClientRect())
+      .filter(r => r.width > 0 && r.height > 0);
+    if (rects.length === 0) return;
+    const left = Math.min(...rects.map(r => r.left));
+    const right = Math.max(...rects.map(r => r.right));
+    const top = Math.min(...rects.map(r => r.top));
+    const bottom = Math.max(...rects.map(r => r.bottom));
+    targetRect = {{
+      left,
+      right,
+      top,
+      bottom,
+      width: right - left,
+      height: bottom - top
+    }};
+  }}
+  const margin = 24;
+  const outX = targetRect.left < vpRect.left + margin
+    || targetRect.right > vpRect.right - margin;
+  const outY = targetRect.top < vpRect.top + margin
+    || targetRect.bottom > vpRect.bottom - margin;
+  if (!outX && !outY) return;
+  const targetCx = targetRect.left + targetRect.width / 2;
+  const targetCy = targetRect.top + targetRect.height / 2;
+  const vpCx = vpRect.left + vpRect.width / 2;
+  const vpCy = vpRect.top + vpRect.height / 2;
+  if (outX) panX += vpCx - targetCx;
+  if (outY) panY += vpCy - targetCy;
+  applyViewportTransform();
+}}
+
 function setupViewportPanZoom() {{
   const vp = document.getElementById('graphViewport');
   if (!vp) return;
@@ -6309,7 +6460,7 @@ function renderEdgeOverlays() {{
       }});
       el.addEventListener('click', ev => {{
         ev.stopPropagation();
-        if (selectedEdgeKey === edgeKey) {{
+        if (selectedEdgePresent && selectedEdgeKey === edgeKey) {{
           clearSelection();
         }} else {{
           selectEdge(edge, true);
@@ -6386,7 +6537,10 @@ function renderEdgeOverlays() {{
         grp.setAttribute('class', 'edge-label');
         grp.setAttribute('tabindex', '0');
         grp.setAttribute('role', 'button');
-        grp.setAttribute('aria-pressed', selectedEdgeKey === edgeKey ? 'true' : 'false');
+        grp.setAttribute(
+          'aria-pressed',
+          selectedEdgePresent && selectedEdgeKey === edgeKey ? 'true' : 'false'
+        );
         grp.setAttribute(
           'aria-label',
           formatEdgeLabelAria(pillText, tipText, prodName, consName)
@@ -6426,7 +6580,7 @@ function renderEdgeOverlays() {{
           if (ev.key !== 'Enter' && ev.key !== ' ') return;
           ev.preventDefault();
           ev.stopPropagation();
-          if (selectedEdgeKey === edgeKey) {{
+          if (selectedEdgePresent && selectedEdgeKey === edgeKey) {{
             clearSelection();
           }} else {{
             selectEdge(e, true);
@@ -6457,7 +6611,7 @@ function renderEdgeOverlays() {{
 
 function isEdgeLabelPriority(el) {{
   const key = el.dataset.edgeKey || '';
-  if (key && (key === selectedEdgeKey || key === hoveredEdgeKey)) {{
+  if (key && ((selectedEdgePresent && key === selectedEdgeKey) || key === hoveredEdgeKey)) {{
     return true;
   }}
   if (selectedNodeId) {{
@@ -6529,7 +6683,8 @@ function updateEdgeSelectionStyles() {{
     const body = svg.parentElement;
     const labelSvg = body ? body.querySelector(':scope > svg.edge-label-overlay') : null;
     const activePaths = [];
-    const hasSelection = Boolean(selectedNodeId || selectedEdgeKey);
+    const activeEdgeKey = selectedEdgePresent ? selectedEdgeKey : null;
+    const hasSelection = Boolean(selectedNodeId || activeEdgeKey);
 
     svg.querySelectorAll('path.edge-path').forEach(p => {{
       p.classList.remove(
@@ -6542,7 +6697,7 @@ function updateEdgeSelectionStyles() {{
       );
       const key = p.dataset.edgeKey || '';
       const isHover = Boolean(hoveredEdgeKey && key === hoveredEdgeKey);
-      const isSelEdge = Boolean(selectedEdgeKey && key === selectedEdgeKey);
+      const isSelEdge = Boolean(activeEdgeKey && key === activeEdgeKey);
       const isIn = Boolean(selectedNodeId && p.dataset.to === selectedNodeId);
       const isOut = Boolean(selectedNodeId && p.dataset.from === selectedNodeId);
 
@@ -6593,7 +6748,7 @@ function updateEdgeSelectionStyles() {{
       lbl.classList.remove('is-active', 'is-hovered', 'is-dimmed');
       const key = lbl.dataset.edgeKey || '';
       const isHover = Boolean(hoveredEdgeKey && key === hoveredEdgeKey);
-      const isSelEdge = Boolean(selectedEdgeKey && key === selectedEdgeKey);
+      const isSelEdge = Boolean(activeEdgeKey && key === activeEdgeKey);
       const isNodeEdge = Boolean(
         selectedNodeId
         && (lbl.dataset.from === selectedNodeId || lbl.dataset.to === selectedNodeId)
@@ -7026,22 +7181,28 @@ function setupGraphExportControls() {{
 
 function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
   if (!selectedNodeKey && selectedEdgeKey && selectedEdgeInfo) {{
-    const visibleEdges = edges.filter(e => cardById.has(e.from) && cardById.has(e.to));
-    const matchedEdge = visibleEdges.find(e => makeEdgeKey(e) === selectedEdgeKey)
-      || (selectedEdgeInfo.ssa_name
-        ? (visibleEdges.find(
-            e => e.ssa_name === selectedEdgeInfo.ssa_name
-              && (e.from === selectedEdgeInfo.from || e.to === selectedEdgeInfo.to)
-          ) || visibleEdges.find(e => e.ssa_name === selectedEdgeInfo.ssa_name))
-        : null);
+    const matchedEdge = findMatchingEdge(selectedEdgeKey, selectedEdgeInfo, edges);
     if (matchedEdge) {{
       selectEdge(matchedEdge, !showDiff);
     }} else {{
-      selectedEdgeKey = null;
-      selectedEdgeInfo = null;
+      selectedEdgePresent = false;
       clearNodeHighlights();
-      resetInspector();
+      const codeEl = document.getElementById('mlirCode');
+      if (codeEl) {{
+        codeEl.querySelectorAll('.mlir-line-match').forEach(el => {{
+          el.classList.remove('mlir-line-match');
+        }});
+      }}
+      updateInspectorTabBadge('');
       updateMlirActionBar();
+      const label = formatEdgeSsa(selectedEdgeInfo) || selectedEdgeKey;
+      document.getElementById('inspector').innerHTML = `
+        <div class="inspector-notice">
+          Selected edge <code>${{esc(label)}}</code> is not present in
+          step #${{f.step_index}} (<code>${{esc(f.pass_name)}}</code>).
+        </div>
+      `;
+      setClearBtnVisible(true);
     }}
     return;
   }}
@@ -7550,7 +7711,7 @@ document.getElementById('diffToggleBtn').onclick = () => {{
   if (selectedNodeId && f && f.graph) {{
     const node = f.graph.nodes.find(n => n.id === selectedNodeId);
     if (node) highlightMlirForNode(node, f.graph.edges || [], !showDiff);
-  }} else if (selectedEdgeInfo && f && f.graph) {{
+  }} else if (selectedEdgePresent && selectedEdgeInfo && f && f.graph) {{
     const prodNode = f.graph.nodes.find(n => n.id === selectedEdgeInfo.from) || null;
     highlightMlirForNode(prodNode, f.graph.edges || [], !showDiff);
   }}
@@ -9406,5 +9567,31 @@ mod tests {
             !html.contains("Inspect edge ${edgeDesc} from ${fromName} to ${toName}"),
             ".inspector-edge-btn aria-label must prefix visible edgeText via formatEdgeLabelAria"
         );
+    }
+
+    #[test]
+    fn timeline_html_unifies_edge_selection_parity_for_mlir_bar_notices_and_viewport() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            "let selectedEdgePresent = false;",
+            "const edgeProducerId = (selectedEdgePresent && selectedEdgeInfo)",
+            "selectedEdgeInfo.from",
+            "function findMatchingEdge(edgeKey, edgeInfo, edges)",
+            "function showEdgeInGraph(edge)",
+            "function findRenderedEdgeLabelByKey(edgeKey)",
+            "function ensureEdgeInViewport(edge)",
+            r#"id="showHiddenEdgeBtn""#,
+            "Edge <code>${esc(edgeLabel)}</code> is hidden by the current graph filter.",
+            "showEdgeBtn.onclick = () => showEdgeInGraph(edge);",
+            "Selected edge <code>${esc(label)}</code> is not present in",
+            "ensureEdgeInViewport(edge);",
+            "ensureEdgeInViewport(matched);",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing edge selection parity invariant `{needle}`"
+            );
+        }
     }
 }
