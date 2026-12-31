@@ -27,18 +27,18 @@ use crate::codegen::config::target_catalog;
 use crate::codegen::{
     AutotuneSearchSpace, CACHE_DIR_ENV, CodegenTarget, DiskArtifactCache, GemmLoopOrder,
     HardwareRoofline, IntermediateDiffSummary, IntermediateTensorDiff, JitAutotuneOptions,
-    JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NativeCompileOptions,
+    JitBenchmarkOptions, JitBenchmarkResult, ModuleCostReport, NO_CACHE_ENV, NativeCompileOptions,
     NativeEmitFormat, NumericDiffReport, OmittedSubgraphCounts, OpProfiler, OptimizeLoopIrPass,
     TargetConfig, TuningDatabase, VerificationSkipReason, analyze_module_cost_with_roofline,
     apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
     autotune_module_with_search_space, build_memory_plan, compare_intermediate_tensors,
     compare_output_tensors_with_metrics, compare_output_tensors_with_tol,
     compile_native_artifact_detailed, compute_workload_hash, emit_c_header, evaluate_function,
-    evaluate_function_profiled, evaluate_function_with_trace, evaluate_module,
+    evaluate_function_profiled, evaluate_function_with_trace, evaluate_module, format_byte_size,
     format_op_profile_table, format_tensor_type_label, generate_code_with_config,
-    generate_synthetic_inputs, jit_execute_and_benchmark_with_options, plan_native_compile,
-    resolve_cache_dir, tensor_len, trace_spans_from_records, validate_thread_count,
-    validate_workgroup_size, write_chrome_trace,
+    generate_synthetic_inputs, is_cache_disabled_by_env, jit_execute_and_benchmark_with_options,
+    parse_byte_size, plan_native_compile, resolve_cache_dir, resolve_cache_max_bytes, tensor_len,
+    trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
     SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
@@ -968,6 +968,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                 ldflag,
                 emit_format,
                 no_sidecar,
+                cache_dir,
+                no_cache,
                 free_dim_override,
                 strict_rewrites,
             } = *args;
@@ -1023,6 +1025,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                     ("--cflag", !cflag.is_empty()),
                     ("--ldflag", !ldflag.is_empty()),
                     ("--emit-format", emit_format.is_some()),
+                    ("--cache-dir", cache_dir.is_some()),
+                    ("--no-cache", no_cache),
                     ("--no-sidecar", no_sidecar),
                 ];
                 let bad_flags: Vec<&str> = native_flags
@@ -1200,7 +1204,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                         cflags: cflag,
                         ldflags: ldflag,
                         emit_format: parsed_format,
-                        cache_dir: None,
+                        cache_dir,
+                        no_cache,
                     };
                     let compile_plan =
                         plan_native_compile(&cfg, &native_opts, std::env::consts::ARCH)?;
@@ -1708,6 +1713,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                 json,
                 output,
                 report_out,
+                cache_dir,
+                no_cache,
             } = *args;
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let worker_jobs = match jobs {
@@ -1766,6 +1773,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                         cache_compile_failures,
                         jobs: worker_jobs,
                         search_space: Some(&search_space),
+                        cache_dir,
+                        no_cache,
                         wgpu_device,
                     },
                 )?
@@ -5486,44 +5495,59 @@ fn parse_duration_arg(raw: &str) -> Result<Duration> {
 }
 
 fn parse_byte_size_arg(raw: &str) -> Result<u64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("Invalid --max-bytes ``: expected a byte size (e.g. 1048576, 512M, 2G)");
+    parse_byte_size(raw).map_err(|err| anyhow::anyhow!("Invalid --max-bytes `{raw}`: {err}"))
+}
+
+fn cache_unavailable_error() -> anyhow::Error {
+    if is_cache_disabled_by_env() {
+        anyhow::anyhow!(
+            "Persistent disk cache is disabled via `{NO_CACHE_ENV}`; unset `{NO_CACHE_ENV}` to \
+             manage the disk cache"
+        )
+    } else {
+        anyhow::anyhow!(
+            "No cache directory configured and no platform default available; pass \
+             `--cache-dir <DIR>` or set `{CACHE_DIR_ENV}`"
+        )
     }
-    let split_idx = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    let (num_part, unit_part) = trimmed.split_at(split_idx);
-    if num_part.is_empty() {
-        anyhow::bail!("Invalid --max-bytes `{raw}`: expected leading non-negative integer");
+}
+
+fn format_cache_cap_label(max_bytes: Option<u64>) -> String {
+    match max_bytes {
+        Some(limit) => format!("{} ({limit} bytes)", format_byte_size(limit)),
+        None => "unlimited".to_string(),
     }
-    let val: u64 = num_part
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid --max-bytes `{raw}`: integer overflow"))?;
-    let mult: u64 = match unit_part.trim().to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1024,
-        "m" | "mb" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        other => anyhow::bail!(
-            "Invalid --max-bytes `{raw}`: unrecognized unit `{other}` (expected B, K, M, or G)"
-        ),
-    };
-    val.checked_mul(mult)
-        .ok_or_else(|| anyhow::anyhow!("Invalid --max-bytes `{raw}`: byte size overflows u64"))
 }
 
 fn run_cache_command(args: CacheArgs) -> Result<()> {
     use std::fmt::Write as _;
 
     let resolved = resolve_cache_dir(args.cache_dir.as_deref());
+    let max_bytes = resolve_cache_max_bytes();
     match args.command {
+        CacheCommand::Dir => {
+            if args.json {
+                let payload = serde_json::json!({
+                    "configured": resolved.is_some(),
+                    "cache_dir": resolved.as_ref().map(|p| p.display().to_string()),
+                    "max_bytes": max_bytes,
+                });
+                let text = format!("{}\n", serde_json::to_string_pretty(&payload)?);
+                return write_text_output(None, &text);
+            }
+            let Some(dir) = resolved else {
+                return Err(cache_unavailable_error());
+            };
+            let text = format!("{}\n", dir.display());
+            write_text_output(None, &text)
+        }
         CacheCommand::Status { verify } => {
             let Some(dir) = resolved else {
                 let text = if args.json {
                     let payload = serde_json::json!({
                         "configured": false,
                         "cache_dir": null,
+                        "max_bytes": max_bytes,
                         "exists": false,
                         "entry_count": 0,
                         "total_bytes": 0,
@@ -5533,40 +5557,59 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
                         "orphan_temp_files": 0,
                     });
                     format!("{}\n", serde_json::to_string_pretty(&payload)?)
+                } else if is_cache_disabled_by_env() {
+                    format!("Persistent disk cache is disabled ({NO_CACHE_ENV} is set)\n")
                 } else {
                     format!(
-                        "Persistent disk cache is disabled ({CACHE_DIR_ENV} is not set and \
-                         --cache-dir was not provided)\n"
+                        "Persistent disk cache is disabled ({CACHE_DIR_ENV} is not set and no \
+                         platform default cache directory is available)\n"
                     )
                 };
                 return write_text_output(None, &text);
             };
             let report = DiskArtifactCache::new(&dir).inspect_with_verify(verify)?;
             let text = if args.json {
-                format!("{}\n", serde_json::to_string_pretty(&report)?)
-            } else if !report.exists {
-                let mut out = String::new();
-                let _ = writeln!(
-                    out,
-                    "Cache directory: {} (does not exist yet)",
-                    dir.display()
-                );
-                let _ = writeln!(out, "Entries: 0 | Total bytes: 0");
-                out
+                let payload = serde_json::json!({
+                    "configured": true,
+                    "cache_dir": report.cache_dir,
+                    "max_bytes": max_bytes,
+                    "exists": report.exists,
+                    "entry_count": report.entry_count,
+                    "total_bytes": report.total_bytes,
+                    "sidecar_bytes": report.sidecar_bytes,
+                    "corrupt_entries": report.corrupt_entries,
+                    "orphan_sidecars": report.orphan_sidecars,
+                    "orphan_temp_files": report.orphan_temp_files,
+                });
+                format!("{}\n", serde_json::to_string_pretty(&payload)?)
             } else {
                 let mut out = String::new();
-                let _ = writeln!(out, "Cache directory: {}", report.cache_dir.display());
-                let _ = writeln!(
-                    out,
-                    "Valid entries: {} | Total bytes: {} (sidecars: {} bytes)",
-                    report.entry_count, report.total_bytes, report.sidecar_bytes
-                );
-                if report.problem_count() > 0 {
+                let cap_label = format_cache_cap_label(max_bytes);
+                if !report.exists {
                     let _ = writeln!(
                         out,
-                        "Problems: {} corrupt entries, {} orphan sidecars, {} orphan temp files",
-                        report.corrupt_entries, report.orphan_sidecars, report.orphan_temp_files
+                        "Cache directory: {} (does not exist yet)",
+                        dir.display()
                     );
+                    let _ = writeln!(out, "Entries: 0 | Total bytes: 0 | Max size: {cap_label}");
+                } else {
+                    let _ = writeln!(out, "Cache directory: {}", report.cache_dir.display());
+                    let _ = writeln!(
+                        out,
+                        "Valid entries: {} | Total bytes: {} (sidecars: {} bytes) | Max size: \
+                         {cap_label}",
+                        report.entry_count, report.total_bytes, report.sidecar_bytes
+                    );
+                    if report.problem_count() > 0 {
+                        let _ = writeln!(
+                            out,
+                            "Problems: {} corrupt entries, {} orphan sidecars, {} orphan temp \
+                             files",
+                            report.corrupt_entries,
+                            report.orphan_sidecars,
+                            report.orphan_temp_files
+                        );
+                    }
                 }
                 out
             };
@@ -5574,10 +5617,7 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
         }
         CacheCommand::Clear => {
             let Some(dir) = resolved else {
-                anyhow::bail!(
-                    "No cache directory configured; pass `--cache-dir <DIR>` or set \
-                     `{CACHE_DIR_ENV}`"
-                );
+                return Err(cache_unavailable_error());
             };
             let cleaned = DiskArtifactCache::new(&dir).clear()?;
             let text = if args.json {
@@ -5595,10 +5635,7 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
         }
         CacheCommand::Prune { max_age, max_bytes } => {
             let Some(dir) = resolved else {
-                anyhow::bail!(
-                    "No cache directory configured; pass `--cache-dir <DIR>` or set \
-                     `{CACHE_DIR_ENV}`"
-                );
+                return Err(cache_unavailable_error());
             };
             let parsed_age = max_age.as_deref().map(parse_duration_arg).transpose()?;
             let parsed_bytes = max_bytes.as_deref().map(parse_byte_size_arg).transpose()?;
@@ -7078,6 +7115,69 @@ mod tests {
             },
             _ => panic!("expected Commands::Cache"),
         }
+
+        let parsed_dir =
+            Cli::try_parse_from(["castforge", "cache", "dir", "--json"]).expect("cache dir");
+        match parsed_dir.command {
+            Commands::Cache(args) => {
+                assert!(args.json);
+                assert!(matches!(args.command, CacheCommand::Dir));
+            }
+            _ => panic!("expected Commands::Cache"),
+        }
+
+        let parsed_codegen = Cli::try_parse_from([
+            "castforge",
+            "codegen",
+            "-t",
+            "lib",
+            "--cache-dir",
+            "/tmp/cf_cache",
+        ])
+        .expect("codegen --cache-dir");
+        match parsed_codegen.command {
+            Commands::Codegen(args) => {
+                assert_eq!(args.cache_dir, Some(PathBuf::from("/tmp/cf_cache")));
+                assert!(!args.no_cache);
+            }
+            _ => panic!("expected Commands::Codegen"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "codegen",
+                "-t",
+                "lib",
+                "--no-cache",
+                "--cache-dir",
+                "/tmp/cf_cache",
+            ])
+            .is_err(),
+            "codegen --no-cache must conflict with --cache-dir"
+        );
+
+        let parsed_autotune =
+            Cli::try_parse_from(["castforge", "autotune", "--bench-jit", "--no-cache"])
+                .expect("autotune --no-cache");
+        match parsed_autotune.command {
+            Commands::Autotune(args) => {
+                assert!(args.no_cache);
+                assert!(args.cache_dir.is_none());
+            }
+            _ => panic!("expected Commands::Autotune"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "autotune",
+                "--bench-jit",
+                "--no-cache",
+                "--cache-dir",
+                "/tmp/cf_cache",
+            ])
+            .is_err(),
+            "autotune --no-cache must conflict with --cache-dir"
+        );
 
         let parsed_prune = Cli::try_parse_from([
             "castforge",

@@ -425,7 +425,14 @@ pub fn build_translator_chain_with_input(
                 let emit_format = p
                     .parse_opt(&["emit_format", "format"], NativeEmitFormat::try_parse)?
                     .unwrap_or_default();
+                let cache_dir = p.string_opt(&["cache_dir", "cache-dir"]).map(PathBuf::from);
+                let no_cache = p.bool_opt(&["no_cache", "no-cache"])?.unwrap_or(false);
                 p.finish()?;
+                if no_cache && cache_dir.is_some() {
+                    anyhow::bail!(
+                        "Stage `{name}`: options `no_cache` and `cache_dir` cannot both be set"
+                    );
+                }
                 if ar.is_some() && emit_format != NativeEmitFormat::Static {
                     anyhow::bail!(
                         "Option `ar` applies only to `emit_format=static` \
@@ -471,7 +478,8 @@ pub fn build_translator_chain_with_input(
                     cflags,
                     ldflags,
                     emit_format,
-                    cache_dir: None,
+                    cache_dir,
+                    no_cache,
                 };
                 chain.push(Box::new(SharedLibTranslator { config, options }));
                 last_out = "bytes";
@@ -1398,6 +1406,12 @@ mod tests {
         );
         assert!(
             build_translator_chain(&reg, "compile-lib(emit_format=object,ar=llvm-ar)").is_err()
+        );
+        assert!(build_translator_chain(&reg, "compile-lib(cache_dir=/tmp/cf_cache)").is_ok());
+        assert!(build_translator_chain(&reg, "compile-lib(no_cache=true)").is_ok());
+        assert!(
+            build_translator_chain(&reg, "compile-lib(cache_dir=/tmp/cf_cache,no_cache=true)")
+                .is_err()
         );
     }
 
