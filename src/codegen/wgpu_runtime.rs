@@ -1018,6 +1018,59 @@ mod imp {
             self.map_and_read_staging_raw_all(&state.staging_buffers)
         }
 
+        /// Uploads pre-encoded little-endian storage byte slices, dispatches all ordered WGSL
+        /// compute stages, and passes each mapped output staging slice directly to `on_output`
+        /// without allocating intermediate `Vec<u8>` host buffers.
+        pub fn execute_raw_bytes_with<F>(&self, inputs: &[&[u8]], mut on_output: F) -> Result<()>
+        where
+            F: FnMut(usize, &[u8], WgslStorageType) -> Result<()>,
+        {
+            let state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_raw_bytes_locked(inputs)?;
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("castforge_wgsl_raw_into_encoder"),
+                });
+            self.encode_compute_stages(&mut encoder)?;
+            for ((_, _, _, byte_size, out_buf), staging) in
+                self.output_buffers.iter().zip(state.staging_buffers.iter())
+            {
+                encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            }
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            let mut idx = 0usize;
+            self.with_mapped_staging_all(
+                &state.staging_buffers,
+                |mapped, elem_count, storage_type| {
+                    let out_idx = idx;
+                    idx += 1;
+                    let slice = if elem_count == 0 {
+                        &[][..]
+                    } else {
+                        let needed = elem_count
+                            .checked_mul(storage_type.byte_size())
+                            .ok_or_else(|| {
+                                anyhow!("Output element count {elem_count} overflows byte size")
+                            })?;
+                        if mapped.len() < needed {
+                            bail!(
+                                "wgpu readback buffer too small: expected at least {needed} \
+                                 bytes, got {}",
+                                mapped.len()
+                            );
+                        }
+                        &mapped[..needed]
+                    };
+                    on_output(out_idx, slice, storage_type)
+                },
+            )?;
+            Ok(())
+        }
+
         /// Uploads pre-encoded little-endian storage byte slices matching each input binding's
         /// [`WgslStorageType`], dispatches all ordered WGSL compute stages, synchronizes
         /// completion, and reads back raw storage bytes for the first output tensor.
@@ -2186,6 +2239,14 @@ mod imp {
 
         /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
         pub fn execute_raw_bytes_all(&self, _inputs: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_raw_bytes_with<F>(&self, _inputs: &[&[u8]], _on_output: F) -> Result<()>
+        where
+            F: FnMut(usize, &[u8], crate::codegen::WgslStorageType) -> Result<()>,
+        {
             Err(missing_feature_error())
         }
 

@@ -332,6 +332,26 @@ int32_t castforge_session_run(
 );
 
 /**
+ * Executes `session` with `num_inputs` contiguous `CastForgeTensor` input descriptors and writes
+ * outputs directly into `num_outputs` caller-owned `CastForgeTensor` output buffers.
+ *
+ * Each output descriptor must provide the expected `dtype`, `rank`, `shape`, and exact `byte_len`,
+ * with a non-null writable `data` pointer whenever `byte_len > 0`. Distinct output buffers must
+ * not overlap in memory, and non-null `out_error` must not overlap the `outputs` descriptor array
+ * or any non-empty `outputs[i].data` buffer. Inputs that alias output buffers or unaligned /
+ * big-endian output buffers are staged safely. Non-null `out_error` is initialized to NULL on
+ * entry.
+ */
+int32_t castforge_session_run_into(
+    const CastForgeSession *session,
+    const CastForgeTensor *inputs,
+    size_t num_inputs,
+    CastForgeTensor *outputs,
+    size_t num_outputs,
+    char **out_error
+);
+
+/**
  * Frees an output `CastForgeTensor` array and its owned data and shape buffers returned by
  * `castforge_session_run`. Safe to call with NULL or `num_tensors == 0`.
  */

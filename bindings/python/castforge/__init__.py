@@ -990,6 +990,17 @@ class CastForge:
             ]
             self._lib.castforge_session_run.restype = ctypes.c_int32
 
+            if hasattr(self._lib, "castforge_session_run_into"):
+                self._lib.castforge_session_run_into.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_CTensor),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(_CTensor),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_session_run_into.restype = ctypes.c_int32
+
             self._lib.castforge_free_tensors.argtypes = [
                 ctypes.POINTER(_CTensor),
                 ctypes.c_size_t,
@@ -2073,36 +2084,38 @@ class InferenceSession:
         return indices
 
     @staticmethod
-    def _prepare_dlpack_input(
+    def _prepare_dlpack_tensor(
         value: Any,
         spec: TensorSpec,
         keepalive: list[Any],
-    ) -> _CTensor:
+        *,
+        role: str = "Input",
+    ) -> tuple[_CTensor, tuple[int, ...], int, int]:
         device_info = value.__dlpack_device__()
         if not isinstance(device_info, tuple) or len(device_info) != 2:
             raise ValueError(
-                f"Input `{spec.name}` __dlpack_device__() must return a (device_type, device_id) "
-                f"tuple; got {device_info!r}"
+                f"{role} `{spec.name}` __dlpack_device__() must return a "
+                f"(device_type, device_id) tuple; got {device_info!r}"
             )
         device_type = int(device_info[0])
         if device_type != _DL_DEVICE_CPU:
             raise ValueError(
-                f"Input `{spec.name}` resides on unsupported DLPack device_type={device_type}; "
+                f"{role} `{spec.name}` resides on unsupported DLPack device_type={device_type}; "
                 "only CPU (kDLCPU=1) is supported"
             )
 
         capsule = value.__dlpack__()
         if not _pycapsule_is_valid(capsule, _DLPACK_CAPSULE_NAME):
             raise ValueError(
-                f"Input `{spec.name}` __dlpack__() did not return a valid `dltensor` PyCapsule"
+                f"{role} `{spec.name}` __dlpack__() did not return a valid `dltensor` PyCapsule"
             )
         raw_ptr = _pycapsule_get_pointer(capsule, _DLPACK_CAPSULE_NAME)
         if not raw_ptr:
-            raise ValueError(f"Input `{spec.name}` DLPack capsule contains a NULL pointer")
+            raise ValueError(f"{role} `{spec.name}` DLPack capsule contains a NULL pointer")
 
         if _pycapsule_set_name(capsule, _DLPACK_USED_CAPSULE_NAME) != 0:
             raise ValueError(
-                f"Failed to mark DLPack capsule for input `{spec.name}` as `used_dltensor`"
+                f"Failed to mark DLPack capsule for {role.lower()} `{spec.name}` as `used_dltensor`"
             )
 
         managed_ptr = ctypes.cast(raw_ptr, ctypes.POINTER(_DLManagedTensor))
@@ -2111,24 +2124,24 @@ class InferenceSession:
             dl_tensor = managed_ptr.contents.dl_tensor
             if int(dl_tensor.device.device_type) != _DL_DEVICE_CPU:
                 raise ValueError(
-                    f"Input `{spec.name}` DLTensor resides on unsupported "
+                    f"{role} `{spec.name}` DLTensor resides on unsupported "
                     f"device_type={int(dl_tensor.device.device_type)}; "
                     "only CPU (kDLCPU=1) is supported"
                 )
 
             ndim = int(dl_tensor.ndim)
             if ndim < 0:
-                raise ValueError(f"Input `{spec.name}` DLPack tensor has negative ndim={ndim}")
+                raise ValueError(f"{role} `{spec.name}` DLPack tensor has negative ndim={ndim}")
 
             if ndim > 0 and not dl_tensor.shape:
                 raise ValueError(
-                    f"Input `{spec.name}` DLPack tensor has NULL shape pointer for ndim={ndim}"
+                    f"{role} `{spec.name}` DLPack tensor has NULL shape pointer for ndim={ndim}"
                 )
             shape = tuple(int(dl_tensor.shape[i]) for i in range(ndim)) if ndim > 0 else ()
             for axis, dim in enumerate(shape):
                 if dim < 0:
                     raise ValueError(
-                        f"Input `{spec.name}` DLPack tensor has negative dimension "
+                        f"{role} `{spec.name}` DLPack tensor has negative dimension "
                         f"{dim} at axis {axis}"
                     )
 
@@ -2141,7 +2154,7 @@ class InferenceSession:
                     if dim > 1 and actual_stride != expected_stride:
                         actual_strides = tuple(int(dl_tensor.strides[i]) for i in range(ndim))
                         raise ValueError(
-                            f"Input `{spec.name}` DLPack tensor must be C-contiguous; "
+                            f"{role} `{spec.name}` DLPack tensor must be C-contiguous; "
                             f"got shape={shape} with strides={actual_strides}"
                         )
                     expected_stride *= dim
@@ -2151,13 +2164,13 @@ class InferenceSession:
             dl_lanes = int(dl_tensor.dtype.lanes)
             if dl_lanes != 1:
                 raise ValueError(
-                    f"Input `{spec.name}` DLPack tensor has unsupported lanes={dl_lanes}; "
+                    f"{role} `{spec.name}` DLPack tensor has unsupported lanes={dl_lanes}; "
                     "only lanes=1 is supported"
                 )
             dtype_code = _DLPACK_TO_DTYPE.get((dl_code, dl_bits, dl_lanes))
             if dtype_code is None:
                 raise ValueError(
-                    f"Input `{spec.name}` has unsupported DLPack dtype "
+                    f"{role} `{spec.name}` has unsupported DLPack dtype "
                     f"(code={dl_code}, bits={dl_bits}, lanes={dl_lanes})"
                 )
             if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
@@ -2167,7 +2180,7 @@ class InferenceSession:
 
             if dl_bits == 0 or dl_bits % 8 != 0:
                 raise ValueError(
-                    f"Input `{spec.name}` DLPack dtype bits={dl_bits} is not byte-aligned"
+                    f"{role} `{spec.name}` DLPack dtype bits={dl_bits} is not byte-aligned"
                 )
             byte_len = num_elements * (dl_bits // 8)
             base_ptr = int(dl_tensor.data or 0)
@@ -2175,7 +2188,7 @@ class InferenceSession:
             if byte_len > 0:
                 if base_ptr == 0:
                     raise ValueError(
-                        f"Input `{spec.name}` DLPack tensor has NULL data pointer for "
+                        f"{role} `{spec.name}` DLPack tensor has NULL data pointer for "
                         f"{byte_len} bytes"
                     )
                 data_ptr = base_ptr + byte_offset
@@ -2189,13 +2202,25 @@ class InferenceSession:
 
         keepalive.append(imported)
         keepalive.append(shape_arr)
-        return _CTensor(
+        ctensor = _CTensor(
             data=ctypes.c_void_p(data_ptr) if data_ptr else ctypes.c_void_p(),
             byte_len=byte_len,
             shape=shape_arr if ndim > 0 else ctypes.POINTER(ctypes.c_int64)(),
             rank=ndim,
             dtype=dtype_code,
         )
+        return ctensor, shape, dtype_code, byte_len
+
+    @staticmethod
+    def _prepare_dlpack_input(
+        value: Any,
+        spec: TensorSpec,
+        keepalive: list[Any],
+    ) -> _CTensor:
+        ctensor, _, _, _ = InferenceSession._prepare_dlpack_tensor(
+            value, spec, keepalive, role="Input"
+        )
+        return ctensor
 
     @staticmethod
     def _prepare_input_tensor(
@@ -2265,7 +2290,7 @@ class InferenceSession:
                 if byte_len > 0:
                     flat_mv = mv.cast("B")
                     c_buf = (ctypes.c_char * byte_len).from_buffer(flat_mv)
-                    keepalive.append(flat_mv)
+                    keepalive.append(_OwnedMemoryView(flat_mv))
                     keepalive.append(c_buf)
                     data_ptr = ctypes.addressof(c_buf)
                 else:
@@ -2444,9 +2469,446 @@ class InferenceSession:
             elif out_ptr and out_count.value > 0:
                 self._client._lib.castforge_free_tensors(out_ptr, out_count.value)
             for item in keepalive:
-                if isinstance(item, _ImportedDLPackTensor):
+                if isinstance(item, (_ImportedDLPackTensor, _OwnedMemoryView)):
                     item.release()
             self._client._free_ptr(out_err)
+
+    @staticmethod
+    def _validate_output_binding(
+        spec: TensorSpec,
+        dtype_code: int,
+        shape: tuple[int, ...],
+        byte_len: int,
+    ) -> None:
+        if dtype_code != spec.dtype_code:
+            got_name = CastForgeDType(dtype_code).name.lower()
+            raise ValueError(
+                f"Output `{spec.name}` dtype mismatch: expected `{spec.dtype}`, got `{got_name}`"
+            )
+        if len(shape) != len(spec.shape):
+            raise ValueError(
+                f"Output `{spec.name}` rank mismatch: expected rank {len(spec.shape)} "
+                f"(shape {spec.shape}), got rank {len(shape)} (shape {shape})"
+            )
+        for axis, (got, expected) in enumerate(zip(shape, spec.shape, strict=True)):
+            if got < 0:
+                raise ValueError(
+                    f"Output `{spec.name}` has negative dimension {got} at axis {axis}"
+                )
+            if expected >= 0 and got != expected:
+                raise ValueError(
+                    f"Output `{spec.name}` shape mismatch: expected {spec.shape}, got {shape}"
+                )
+        if all(dim >= 0 for dim in spec.shape) and byte_len != spec.byte_len:
+            raise ValueError(
+                f"Output `{spec.name}` byte length mismatch: expected {spec.byte_len} bytes, "
+                f"got {byte_len}"
+            )
+
+    @staticmethod
+    def _prepare_output_tensor(
+        value: Any,
+        spec: TensorSpec,
+        np_mod: Any | None,
+        keepalive: list[Any],
+    ) -> _CTensor:
+        keepalive.append(value)
+
+        if np_mod is not None and isinstance(value, np_mod.ndarray):
+            if not value.flags.writeable:
+                raise ValueError(f"Output `{spec.name}` NumPy array must be writeable")
+            if not value.flags.c_contiguous:
+                raise ValueError(f"Output `{spec.name}` NumPy array must be C-contiguous")
+            dtype_name = str(value.dtype.name)
+            dtype_code = _NP_NAME_TO_DTYPE.get(dtype_name)
+            if dtype_code is None:
+                raise TypeError(
+                    f"Unsupported NumPy dtype `{dtype_name}` for CastForge output tensor"
+                )
+            if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
+                CastForgeDType.INDEX
+            ):
+                dtype_code = int(CastForgeDType.INDEX)
+            shape = tuple(int(d) for d in value.shape)
+            byte_len = int(value.nbytes)
+            InferenceSession._validate_output_binding(spec, dtype_code, shape, byte_len)
+            shape_arr = (ctypes.c_int64 * len(shape))(*shape)
+            keepalive.append(shape_arr)
+            return _CTensor(
+                data=ctypes.c_void_p(int(value.ctypes.data)) if byte_len > 0 else ctypes.c_void_p(),
+                byte_len=byte_len,
+                shape=shape_arr if shape else ctypes.POINTER(ctypes.c_int64)(),
+                rank=len(shape),
+                dtype=dtype_code,
+            )
+
+        if callable(getattr(value, "__dlpack__", None)) and callable(
+            getattr(value, "__dlpack_device__", None)
+        ):
+            flags = getattr(value, "flags", None)
+            if getattr(flags, "writeable", None) is False:
+                raise ValueError(f"Output `{spec.name}` DLPack tensor must be writeable")
+            probe_mv: memoryview | None = None
+            try:
+                probe_mv = memoryview(value)
+            except TypeError:
+                probe_mv = None
+            if probe_mv is not None:
+                try:
+                    if probe_mv.readonly:
+                        raise ValueError(
+                            f"Output `{spec.name}` DLPack buffer must be writable; got read-only "
+                            f"{type(value).__name__}"
+                        )
+                finally:
+                    probe_mv.release()
+            ctensor, shape, dtype_code, byte_len = InferenceSession._prepare_dlpack_tensor(
+                value, spec, keepalive, role="Output"
+            )
+            InferenceSession._validate_output_binding(spec, dtype_code, shape, byte_len)
+            return ctensor
+
+        try:
+            mv = memoryview(value)
+        except TypeError as exc:
+            raise TypeError(
+                f"Output `{spec.name}` must be a writable NumPy ndarray, CPU DLPack tensor, or "
+                "writable Python buffer-protocol object (bytearray, memoryview, array.array); "
+                f"got {type(value).__name__}"
+            ) from exc
+
+        try:
+            if mv.readonly:
+                raise ValueError(
+                    f"Output `{spec.name}` buffer must be writable; got read-only "
+                    f"{type(value).__name__}"
+                )
+            if not mv.c_contiguous:
+                raise ValueError(f"Output `{spec.name}` buffer must be C-contiguous")
+
+            byte_len = int(mv.nbytes)
+            if isinstance(value, bytearray):
+                if not all(dim >= 0 for dim in spec.shape):
+                    raise ValueError(
+                        f"Output `{spec.name}` has dynamic shape {spec.shape}; raw bytearray "
+                        "outputs require a static output shape (use a typed shaped array, "
+                        "memoryview, NumPy ndarray, or DLPack tensor instead)"
+                    )
+                dtype_code = spec.dtype_code
+                shape = spec.shape
+            else:
+                inferred = _dtype_from_format(mv.format, mv.itemsize)
+                dtype_code = inferred if inferred is not None else spec.dtype_code
+                if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
+                    CastForgeDType.INDEX
+                ):
+                    dtype_code = int(CastForgeDType.INDEX)
+                shape = tuple(int(d) for d in mv.shape) if mv.shape is not None else ()
+
+            InferenceSession._validate_output_binding(spec, dtype_code, shape, byte_len)
+
+            if byte_len > 0:
+                flat_mv = mv.cast("B")
+                c_buf = (ctypes.c_char * byte_len).from_buffer(flat_mv)
+                keepalive.append(_OwnedMemoryView(flat_mv))
+                keepalive.append(c_buf)
+                data_ptr = ctypes.addressof(c_buf)
+            else:
+                data_ptr = 0
+        finally:
+            mv.release()
+
+        shape_arr = (ctypes.c_int64 * len(shape))(*shape)
+        keepalive.append(shape_arr)
+        return _CTensor(
+            data=ctypes.c_void_p(data_ptr) if data_ptr else ctypes.c_void_p(),
+            byte_len=byte_len,
+            shape=shape_arr if shape else ctypes.POINTER(ctypes.c_int64)(),
+            rank=len(shape),
+            dtype=dtype_code,
+        )
+
+    def io_binding(self) -> IOBinding:
+        """Create a reusable ONNX Runtime-style `IOBinding` for preallocated inference runs."""
+        if not self._handle.value:
+            raise CastForgeError("InferenceSession is closed")
+        return IOBinding(self)
+
+    def run_with_iobinding(self, io_binding: IOBinding) -> None:
+        """Execute this session using caller-preallocated buffers bound on `io_binding`."""
+        if not self._handle.value:
+            raise CastForgeError("InferenceSession is closed")
+        if not isinstance(io_binding, IOBinding):
+            raise TypeError(
+                f"io_binding must be an IOBinding instance, got {type(io_binding).__name__}"
+            )
+        if io_binding._session is not self:
+            raise ValueError("IOBinding belongs to a different InferenceSession")
+        if io_binding._closed:
+            raise CastForgeError("IOBinding is closed")
+        if not hasattr(self._client._lib, "castforge_session_run_into"):
+            raise CastForgeError(
+                f"Loaded native library `{self._client._lib_path}` does not export "
+                "`castforge_session_run_into`. Rebuild with "
+                "`cargo build -p castforge-capi --release` or reinstall `castforge`."
+            )
+
+        if io_binding._bound_inputs != len(self._inputs):
+            for spec, slot in zip(self._inputs, io_binding._input_slots, strict=True):
+                if slot is None:
+                    raise CastForgeError(
+                        f"Input `{spec.name}` is not bound on IOBinding for "
+                        f"`@{self._function_name}`"
+                    )
+        if io_binding._bound_outputs != len(self._outputs):
+            for spec, slot in zip(self._outputs, io_binding._output_slots, strict=True):
+                if slot is None:
+                    raise CastForgeError(
+                        f"Output `{spec.name}` is not bound on IOBinding for "
+                        f"`@{self._function_name}`"
+                    )
+
+        out_err = ctypes.c_void_p()
+        try:
+            rc = self._client._lib.castforge_session_run_into(
+                self._handle,
+                io_binding._c_inputs_arr,
+                len(self._inputs),
+                io_binding._c_outputs_arr,
+                len(self._outputs),
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                err_msg = self._client._take_string(out_err)
+                raise CastForgeError(err_msg or f"castforge_session_run_into failed (rc={rc})")
+        finally:
+            self._client._free_ptr(out_err)
+
+
+class _OwnedMemoryView:
+    """Wrapper for an internally created `memoryview` released on binding cleanup."""
+
+    def __init__(self, view: memoryview) -> None:
+        self._view: memoryview | None = view
+
+    def release(self) -> None:
+        view = self._view
+        self._view = None
+        if view is not None:
+            view.release()
+
+
+def _release_keepalive(keepalive: list[Any]) -> None:
+    for item in keepalive:
+        if isinstance(item, (_ImportedDLPackTensor, _OwnedMemoryView)):
+            item.release()
+    keepalive.clear()
+
+
+class _BoundTensorSlot:
+    """Owns cached C descriptor keepalive references for a single `IOBinding` tensor slot."""
+
+    def __init__(self, buffer: Any, keepalive: list[Any]) -> None:
+        self.buffer: Any = buffer
+        self._keepalive: list[Any] = keepalive
+        self._released: bool = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        _release_keepalive(self._keepalive)
+        self.buffer = None
+
+
+class IOBinding:
+    """Reusable input/output buffer binding for zero-allocation `InferenceSession` runs.
+
+    Created via `session.io_binding()` and executed via `session.run_with_iobinding(io_binding)`.
+    Prepared C tensor descriptors, shape arrays, and strong buffer references are cached at bind
+    time so repeated executions avoid per-step descriptor and output wrapper allocation.
+    """
+
+    def __init__(self, session: InferenceSession) -> None:
+        self._session: InferenceSession = session
+        self._input_exact_matches: dict[str, list[int]] = {}
+        self._input_stripped_matches: dict[str, list[int]] = {}
+        for idx, spec in enumerate(session._inputs):
+            self._input_exact_matches.setdefault(spec.name, []).append(idx)
+            self._input_stripped_matches.setdefault(spec.name.lstrip("%"), []).append(idx)
+        self._output_exact_matches: dict[str, list[int]] = {}
+        self._output_stripped_matches: dict[str, list[int]] = {}
+        for idx, spec in enumerate(session._outputs):
+            self._output_exact_matches.setdefault(spec.name, []).append(idx)
+            self._output_stripped_matches.setdefault(spec.name.lstrip("%"), []).append(idx)
+
+        self._input_slots: list[_BoundTensorSlot | None] = [None] * len(session._inputs)
+        self._output_slots: list[_BoundTensorSlot | None] = [None] * len(session._outputs)
+        self._bound_inputs: int = 0
+        self._bound_outputs: int = 0
+        self._c_inputs_arr: Any = (
+            (_CTensor * len(session._inputs))() if session._inputs else ctypes.POINTER(_CTensor)()
+        )
+        self._c_outputs_arr: Any = (
+            (_CTensor * len(session._outputs))() if session._outputs else ctypes.POINTER(_CTensor)()
+        )
+        self._closed: bool = False
+
+    def _resolve_input_index(self, name: str) -> int:
+        if not isinstance(name, str):
+            raise TypeError(f"Input name must be str, got {type(name).__name__}")
+        matches = self._input_exact_matches.get(name)
+        if matches is not None:
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous input name `{name}` for `@{self._session._function_name}` "
+                    f"(matches indices {matches})"
+                )
+            return matches[0]
+        matches = self._input_stripped_matches.get(name.lstrip("%"))
+        if matches is not None:
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous input name `{name}` for `@{self._session._function_name}` "
+                    f"(matches indices {matches})"
+                )
+            return matches[0]
+        valid = [spec.name for spec in self._session._inputs]
+        raise KeyError(
+            f"Unknown input `{name}` for `@{self._session._function_name}`; expected one of {valid}"
+        )
+
+    def _resolve_output_index(self, name: str) -> int:
+        if not isinstance(name, str):
+            raise TypeError(f"Output name must be str, got {type(name).__name__}")
+        matches = self._output_exact_matches.get(name)
+        if matches is not None:
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous output name `{name}` for `@{self._session._function_name}` "
+                    f"(matches indices {matches})"
+                )
+            return matches[0]
+        matches = self._output_stripped_matches.get(name.lstrip("%"))
+        if matches is not None:
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous output name `{name}` for `@{self._session._function_name}` "
+                    f"(matches indices {matches})"
+                )
+            return matches[0]
+        valid = [spec.name for spec in self._session._outputs]
+        raise KeyError(
+            f"Unknown output `{name}` for `@{self._session._function_name}`; "
+            f"expected one of {valid}"
+        )
+
+    def bind_cpu_input(self, name: str, value: Any) -> None:
+        """Bind a CPU input tensor by name (NumPy ndarray, buffer-protocol object, or DLPack)."""
+        if self._closed:
+            raise CastForgeError("IOBinding is closed")
+        idx = self._resolve_input_index(name)
+        spec = self._session._inputs[idx]
+        keepalive: list[Any] = [value]
+        try:
+            ctensor = InferenceSession._prepare_input_tensor(
+                value, spec, self._session._np_mod, keepalive
+            )
+        except BaseException:
+            _release_keepalive(keepalive)
+            raise
+
+        prev = self._input_slots[idx]
+        if prev is not None:
+            prev.release()
+        else:
+            self._bound_inputs += 1
+        self._input_slots[idx] = _BoundTensorSlot(value, keepalive)
+        self._c_inputs_arr[idx] = ctensor
+
+    def bind_input(self, name: str, value: Any) -> None:
+        """Bind an input tensor by name (alias for `bind_cpu_input`)."""
+        self.bind_cpu_input(name, value)
+
+    def bind_output(self, name: str, buffer: Any) -> None:
+        """Bind a writable preallocated CPU output buffer by name."""
+        if self._closed:
+            raise CastForgeError("IOBinding is closed")
+        idx = self._resolve_output_index(name)
+        spec = self._session._outputs[idx]
+        keepalive: list[Any] = []
+        try:
+            ctensor = InferenceSession._prepare_output_tensor(
+                buffer, spec, self._session._np_mod, keepalive
+            )
+        except BaseException:
+            _release_keepalive(keepalive)
+            raise
+
+        prev = self._output_slots[idx]
+        if prev is not None:
+            prev.release()
+        else:
+            self._bound_outputs += 1
+        self._output_slots[idx] = _BoundTensorSlot(buffer, keepalive)
+        self._c_outputs_arr[idx] = ctensor
+
+    def clear_binding_inputs(self) -> None:
+        """Release all bound input tensors and their keepalive handles."""
+        for idx, slot in enumerate(self._input_slots):
+            if slot is not None:
+                slot.release()
+                self._input_slots[idx] = None
+        self._bound_inputs = 0
+
+    def clear_binding_outputs(self) -> None:
+        """Release all bound output buffers and their keepalive handles."""
+        for idx, slot in enumerate(self._output_slots):
+            if slot is not None:
+                slot.release()
+                self._output_slots[idx] = None
+        self._bound_outputs = 0
+
+    def get_outputs(self) -> list[Any]:
+        """Return the bound output buffer objects in session output order."""
+        if self._closed:
+            raise CastForgeError("IOBinding is closed")
+        out: list[Any] = []
+        for spec, slot in zip(self._session._outputs, self._output_slots, strict=True):
+            if slot is None:
+                raise CastForgeError(
+                    f"Output `{spec.name}` is not bound on IOBinding for "
+                    f"`@{self._session._function_name}`"
+                )
+            out.append(slot.buffer)
+        return out
+
+    def close(self) -> None:
+        """Release all bound input/output references and mark this binding closed."""
+        if self._closed:
+            return
+        self._closed = True
+        self.clear_binding_inputs()
+        self.clear_binding_outputs()
+
+    def __enter__(self) -> IOBinding:
+        if self._closed:
+            raise CastForgeError("IOBinding is closed")
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def list_devices(lib_path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
@@ -2459,6 +2921,7 @@ __all__ = [
     "CastForgeDType",
     "CastForgeError",
     "CastForgeTensor",
+    "IOBinding",
     "InferenceSession",
     "SUPPORTED_ABI_VERSION",
     "TargetConfig",

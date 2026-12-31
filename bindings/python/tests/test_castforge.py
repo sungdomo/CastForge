@@ -36,6 +36,7 @@ from castforge import (  # noqa: E402
     CastForgeError,
     CastForgeTensor,
     InferenceSession,
+    IOBinding,
     TargetConfig,
     TensorSpec,
     _DLDataType,
@@ -2370,6 +2371,280 @@ module @i64_id_mod {
             self.assertEqual(list(zero_sess.run()[0]), [3.0, 4.0])
             with self.assertRaisesRegex(ValueError, "Unexpected input key"):
                 zero_sess.run({"unexpected": a_mv})
+
+    def test_iobinding_buffers_dlpack_and_repeated_inplace_updates(self) -> None:
+        for mode in ("interpreter", "compiled"):
+            with self.cf.create_session(ADD_MLIR, execution_mode=mode) as sess:
+                out_spec = sess.get_outputs()[0]
+                with sess.io_binding() as io:
+                    self.assertIsInstance(io, IOBinding)
+                    a_arr = array.array("f", [1.0, 2.0, 3.0, 4.0])
+                    b_arr = array.array("f", [10.0, 20.0, 30.0, 40.0])
+                    out_buf = bytearray(16)
+                    out_mv = memoryview(out_buf).cast("f")
+
+                    io.bind_cpu_input("a", a_arr)
+                    io.bind_input("%b", b_arr)
+                    io.bind_output(out_spec.name, out_mv)
+                    self.assertEqual(io.get_outputs(), [out_mv])
+
+                    # Step 1: initial run writes in-place into out_mv/out_buf.
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(list(out_mv), [11.0, 22.0, 33.0, 44.0])
+
+                    # Step 2: mutate bound inputs in-place and re-run without re-binding.
+                    a_arr[0] = 5.0
+                    b_arr[3] = 60.0
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(list(out_mv), [15.0, 22.0, 33.0, 64.0])
+
+                    # Step 3: bind raw bytearray output directly.
+                    raw_out = bytearray(16)
+                    io.bind_output(out_spec.name.lstrip("%"), raw_out)
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(list(struct.unpack("<4f", raw_out)), [15.0, 22.0, 33.0, 64.0])
+
+                    # Step 4: CPU DLPack input and output binding with proper deleter lifecycle.
+                    dl_a = _MockDLPackTensor(
+                        struct.pack("<4f", 2.0, 4.0, 6.0, 8.0),
+                        (4,),
+                        (_DL_DTYPE_FLOAT, 32, 1),
+                    )
+                    dl_out = _MockDLPackTensor(
+                        bytes(16),
+                        (4,),
+                        (_DL_DTYPE_FLOAT, 32, 1),
+                    )
+                    io.bind_input("a", dl_a)
+                    io.bind_output(out_spec.name, dl_out)
+                    self.assertEqual(dl_a.deleter_calls, 0)
+                    self.assertEqual(dl_out.deleter_calls, 0)
+
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(
+                        list(struct.unpack("<4f", dl_out._buf.raw)),
+                        [12.0, 24.0, 36.0, 68.0],
+                    )
+
+                    io.clear_binding_inputs()
+                    io.clear_binding_outputs()
+                    self.assertEqual(dl_a.deleter_calls, 1)
+                    self.assertEqual(dl_out.deleter_calls, 1)
+
+                # User's own memoryview must still be usable after IOBinding closes.
+                self.assertEqual(list(out_mv), [15.0, 22.0, 33.0, 64.0])
+                out_mv.release()
+
+    def test_iobinding_numpy_arrays_and_readonly_rejection(self) -> None:
+        if _NP is None:
+            self.skipTest("NumPy is not installed")
+        with self.cf.create_session(ADD_MLIR, execution_mode="compiled") as sess:
+            out_name = sess.get_outputs()[0].name
+            a = _NP.array([1.0, 2.0, 3.0, 4.0], dtype=_NP.float32)
+            b = _NP.array([0.5, 1.5, 2.5, 3.5], dtype=_NP.float32)
+            out = _NP.zeros((4,), dtype=_NP.float32)
+            out_ptr = int(out.ctypes.data)
+
+            with sess.io_binding() as io:
+                io.bind_cpu_input("a", a)
+                io.bind_cpu_input("b", b)
+                io.bind_output(out_name, out)
+                sess.run_with_iobinding(io)
+                self.assertEqual(out.tolist(), [1.5, 3.5, 5.5, 7.5])
+                self.assertEqual(int(out.ctypes.data), out_ptr)
+
+                a[:] = [10.0, 20.0, 30.0, 40.0]
+                sess.run_with_iobinding(io)
+                self.assertEqual(out.tolist(), [10.5, 21.5, 32.5, 43.5])
+
+                ro = _NP.zeros((4,), dtype=_NP.float32)
+                ro.flags.writeable = False
+                with self.assertRaisesRegex(ValueError, "writeable"):
+                    io.bind_output(out_name, ro)
+
+                non_contig = _NP.zeros((8,), dtype=_NP.float32)[::2]
+                with self.assertRaisesRegex(ValueError, "C-contiguous"):
+                    io.bind_output(out_name, non_contig)
+
+                wrong_shape = _NP.zeros((2, 2), dtype=_NP.float32)
+                with self.assertRaisesRegex(ValueError, "rank mismatch"):
+                    io.bind_output(out_name, wrong_shape)
+
+    def test_iobinding_validation_errors_and_missing_symbol_guard(self) -> None:
+        with (
+            self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess,
+            self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as other_sess,
+        ):
+            out_name = sess.get_outputs()[0].name
+            io = sess.io_binding()
+
+            # Read-only bytes and read-only memoryview rejected as outputs.
+            with self.assertRaisesRegex(ValueError, "writable"):
+                io.bind_output(out_name, bytes(16))
+            ro_mv = memoryview(bytearray(16)).cast("f").toreadonly()
+            try:
+                with self.assertRaisesRegex(ValueError, "writable"):
+                    io.bind_output(out_name, ro_mv)
+            finally:
+                ro_mv.release()
+
+            # Wrong byte length / wrong shape rejected.
+            with self.assertRaisesRegex(ValueError, "byte length mismatch"):
+                io.bind_output(out_name, bytearray(8))
+            with self.assertRaisesRegex(ValueError, "shape mismatch"):
+                io.bind_output(out_name, array.array("f", [0.0, 0.0]))
+
+            # Non-CPU DLPack and non-contiguous DLPack rejected with ValueError.
+            gpu_dl = _MockDLPackTensor(
+                bytes(16),
+                (4,),
+                (_DL_DTYPE_FLOAT, 32, 1),
+                device=(2, 0),
+            )
+            with self.assertRaisesRegex(ValueError, "only CPU"):
+                io.bind_output(out_name, gpu_dl)
+
+            non_contig_dl = _MockDLPackTensor(
+                bytes(16),
+                (4,),
+                (_DL_DTYPE_FLOAT, 32, 1),
+                strides=(2,),
+            )
+            with self.assertRaisesRegex(ValueError, "C-contiguous"):
+                io.bind_output(out_name, non_contig_dl)
+            self.assertEqual(non_contig_dl.deleter_calls, 1)
+
+            # Unbound inputs/outputs rejected.
+            with self.assertRaisesRegex(CastForgeError, "not bound"):
+                sess.run_with_iobinding(io)
+
+            # Mismatched session rejected.
+            with self.assertRaisesRegex(ValueError, "different InferenceSession"):
+                other_sess.run_with_iobinding(io)
+
+            # Missing symbol guard on older shared library.
+            io.bind_input("a", array.array("f", [1.0, 2.0, 3.0, 4.0]))
+            io.bind_input("b", array.array("f", [1.0, 2.0, 3.0, 4.0]))
+            io.bind_output(out_name, bytearray(16))
+
+            class _LegacyLib:
+                pass
+
+            with mock.patch.object(sess._client, "_lib", _LegacyLib()):
+                with self.assertRaisesRegex(CastForgeError, "castforge_session_run_into"):
+                    sess.run_with_iobinding(io)
+
+            io.close()
+            with self.assertRaisesRegex(CastForgeError, "closed"):
+                sess.run_with_iobinding(io)
+
+        # Closed session rejected.
+        with self.assertRaisesRegex(CastForgeError, "closed"):
+            sess.io_binding()
+        with self.assertRaisesRegex(CastForgeError, "closed"):
+            sess.run_with_iobinding(io)
+
+    def test_iobinding_index_bytearray_readonly_dlpack_and_ambiguous_names(self) -> None:
+        # 1. INDEX buffer-protocol coercion (array.array("q") -> INDEX).
+        idx_spec = TensorSpec("idx", (2,), "index", int(CastForgeDType.INDEX), 2, 16)
+        out_arr = array.array("q", [0, 0])
+        keepalive: list[Any] = []
+        ctensor = InferenceSession._prepare_output_tensor(out_arr, idx_spec, None, keepalive)
+        try:
+            self.assertEqual(ctensor.dtype, int(CastForgeDType.INDEX))
+            self.assertEqual(ctensor.byte_len, 16)
+            self.assertEqual(ctensor.rank, 1)
+        finally:
+            from castforge import _release_keepalive
+
+            _release_keepalive(keepalive)
+
+        # 2. Static 2D U8 bytearray succeeds; dynamic-shape bytearray raises clear ValueError.
+        u8_2d_mlir = (
+            "module @u8_2d {\n"
+            "  func.func @id_u8(%x: tensor<2x3xui8>) -> tensor<2x3xui8> {\n"
+            "    func.return %x : tensor<2x3xui8>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.cf.create_session(u8_2d_mlir, execution_mode="interpreter") as u8_sess:
+            raw_in = memoryview(bytearray([1, 2, 3, 4, 5, 6])).cast("B", shape=(2, 3))
+            raw_out = bytearray(6)
+            try:
+                with u8_sess.io_binding() as io:
+                    io.bind_input(u8_sess.get_inputs()[0].name, raw_in)
+                    io.bind_output(u8_sess.get_outputs()[0].name, raw_out)
+                    u8_sess.run_with_iobinding(io)
+                self.assertEqual(list(raw_out), [1, 2, 3, 4, 5, 6])
+            finally:
+                raw_in.release()
+
+        dyn_mlir = (
+            "module @dyn_ba {\n"
+            "  func.func @id_dyn(%x: tensor<?xf32>) -> tensor<?xf32> {\n"
+            "    func.return %x : tensor<?xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.cf.create_session(dyn_mlir, execution_mode="interpreter") as dyn_sess:
+            with dyn_sess.io_binding() as io:
+                with self.assertRaisesRegex(ValueError, "dynamic shape"):
+                    io.bind_output(dyn_sess.get_outputs()[0].name, bytearray(16))
+
+        # 3. Read-only DLPack producers (flags.writeable=False or readonly buffer) rejected.
+        class _ReadOnlyFlagDLPack(_MockDLPackTensor):
+            class _Flags:
+                writeable = False
+
+            flags = _Flags()
+
+        class _ReadOnlyBufDLPack(_MockDLPackTensor):
+            def __init__(self, data: bytes) -> None:
+                super().__init__(data, (4,), (_DL_DTYPE_FLOAT, 32, 1))
+                self._ro_data = data
+
+            def __buffer__(self, flags: int) -> memoryview:
+                return memoryview(self._ro_data)
+
+        with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess:
+            out_name = sess.get_outputs()[0].name
+            ro_flag = _ReadOnlyFlagDLPack(bytes(16), (4,), (_DL_DTYPE_FLOAT, 32, 1))
+            ro_buf = _ReadOnlyBufDLPack(bytes(16))
+            with sess.io_binding() as io:
+                with self.assertRaisesRegex(ValueError, "writeable"):
+                    io.bind_output(out_name, ro_flag)
+                with self.assertRaisesRegex(ValueError, "writable"):
+                    io.bind_output(out_name, ro_buf)
+            self.assertEqual(ro_flag.deleter_calls, 0)
+            self.assertEqual(ro_buf.deleter_calls, 0)
+
+            # 4. Non-str and ambiguous IOBinding input/output names rejected.
+            ambig_in_specs = (
+                TensorSpec("%x", (4,), "f32", int(CastForgeDType.F32), 4, 16),
+                TensorSpec("%%x", (4,), "f32", int(CastForgeDType.F32), 4, 16),
+            )
+            ambig_out_specs = (
+                TensorSpec("%y", (4,), "f32", int(CastForgeDType.F32), 4, 16),
+                TensorSpec("%%y", (4,), "f32", int(CastForgeDType.F32), 4, 16),
+            )
+            with (
+                mock.patch.object(sess, "_inputs", ambig_in_specs),
+                mock.patch.object(sess, "_outputs", ambig_out_specs),
+            ):
+                with sess.io_binding() as io:
+                    with self.assertRaises(TypeError):
+                        io.bind_input(123, bytearray(16))  # type: ignore[arg-type]
+                    with self.assertRaises(TypeError):
+                        io.bind_output(123, bytearray(16))  # type: ignore[arg-type]
+                    with self.assertRaisesRegex(ValueError, "Ambiguous input name"):
+                        io.bind_input("x", bytearray(16))
+                    with self.assertRaisesRegex(ValueError, "Ambiguous output name"):
+                        io.bind_output("y", bytearray(16))
+                    # Exact matches remain unambiguous.
+                    io.bind_input("%x", bytearray(16))
+                    io.bind_input("%%x", bytearray(16))
+                    io.bind_output("%y", bytearray(16))
+                    io.bind_output("%%y", bytearray(16))
 
 
 def _current_test_host_triple() -> str:

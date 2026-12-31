@@ -2364,6 +2364,39 @@ pub unsafe extern "C" fn castforge_session_run(
     )
 }
 
+/// Executes a prepared [`CastForgeSession`] on contiguous binary [`CastForgeTensor`] inputs and
+/// writes outputs directly into caller-owned [`CastForgeTensor`] buffers.
+///
+/// # Safety
+///
+/// - `session` must be a valid non-null pointer to a live [`CastForgeSession`].
+/// - If `num_inputs > 0`, `inputs` must point to `num_inputs` valid [`CastForgeTensor`] structs
+///   whose `data` and `shape` buffers remain readable for the duration of this call.
+/// - If `num_outputs > 0`, `outputs` must point to `num_outputs` valid [`CastForgeTensor`] structs
+///   whose `shape` buffers remain readable and whose non-empty `data` buffers are writable and
+///   mutually non-overlapping for the duration of this call.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+pub unsafe extern "C" fn castforge_session_run_into(
+    session: *const CastForgeSession,
+    inputs: *const CastForgeTensor,
+    num_inputs: usize,
+    outputs: *mut CastForgeTensor,
+    num_outputs: usize,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_session_run_into",
+        &[out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            session_run_into_inner(session, inputs, num_inputs, outputs, num_outputs, out_error)
+        },
+    )
+}
+
 /// Enumerates live host `wgpu` compute adapters and writes a JSON object (`{"devices": [...]}`)
 /// containing canonical URIs, backend names, device types, and compute limits into
 /// `*out_devices_json`.
@@ -2995,6 +3028,937 @@ unsafe fn session_run_inner(
         *out_num_outputs = out_count;
     }
     Ok(())
+}
+
+const FAST_STACK_TENSOR_CAP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct RawInputTensor<'a> {
+    data: *const u8,
+    byte_len: usize,
+    shape: &'a [i64],
+    dtype: CastForgeDType,
+}
+
+impl RawInputTensor<'_> {
+    fn byte_range(&self) -> Option<(usize, usize)> {
+        if self.byte_len == 0 {
+            None
+        } else {
+            let start = self.data.addr();
+            Some((start, start.saturating_add(self.byte_len)))
+        }
+    }
+
+    unsafe fn as_bytes(&self) -> &[u8] {
+        if self.byte_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.data, self.byte_len) }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawOutputTensor<'a> {
+    data: *mut u8,
+    byte_len: usize,
+    shape: &'a [i64],
+    dtype: CastForgeDType,
+}
+
+impl RawOutputTensor<'_> {
+    fn byte_range(&self) -> Option<(usize, usize)> {
+        if self.byte_len == 0 {
+            None
+        } else {
+            let start = self.data.addr();
+            Some((start, start.saturating_add(self.byte_len)))
+        }
+    }
+
+    unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
+        if self.byte_len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.data, self.byte_len) }
+        }
+    }
+}
+
+unsafe fn validate_input_tensor_raw<'a>(
+    idx: usize,
+    tensor: &'a CastForgeTensor,
+    spec: &SessionTensorSpec,
+) -> Result<RawInputTensor<'a>, String> {
+    let dtype = CastForgeDType::from_raw(tensor.dtype)?;
+    let expected_dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+    if dtype != expected_dtype {
+        return Err(format!(
+            "Input {idx} (`{}`) dtype mismatch: expected `{}` ({}), got `{}` ({})",
+            spec.name,
+            expected_dtype.as_str(),
+            spec.dtype_code,
+            dtype.as_str(),
+            tensor.dtype
+        ));
+    }
+    if tensor.rank != spec.shape.len() {
+        return Err(format!(
+            "Input {idx} (`{}`) rank mismatch: expected rank {} (shape {:?}), got rank {}",
+            spec.name,
+            spec.shape.len(),
+            spec.shape,
+            tensor.rank
+        ));
+    }
+    let actual_shape: &'a [i64] = if tensor.rank == 0 {
+        &[]
+    } else if tensor.shape.is_null() {
+        return Err(format!(
+            "Input {idx} (`{}`) has null shape pointer with rank {}",
+            spec.name, tensor.rank
+        ));
+    } else {
+        unsafe { std::slice::from_raw_parts(tensor.shape, tensor.rank) }
+    };
+
+    let mut actual_elems: usize = 1;
+    for (dim_idx, (&got, &expected)) in actual_shape.iter().zip(spec.shape.iter()).enumerate() {
+        if got < 0 {
+            return Err(format!(
+                "Input {idx} (`{}`) has negative dimension {got} at axis {dim_idx}",
+                spec.name
+            ));
+        }
+        if expected >= 0 && got != expected {
+            return Err(format!(
+                "Input {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
+                spec.name, spec.shape, actual_shape
+            ));
+        }
+        let d = usize::try_from(got)
+            .map_err(|_| format!("Input {idx} dimension {got} overflows usize"))?;
+        actual_elems = actual_elems
+            .checked_mul(d)
+            .ok_or_else(|| format!("Input {idx} (`{}`) element count overflow", spec.name))?;
+    }
+
+    let expected_bytes = actual_elems
+        .checked_mul(dtype.byte_size())
+        .ok_or_else(|| format!("Input {idx} (`{}`) byte length overflow", spec.name))?;
+    if tensor.byte_len != expected_bytes {
+        return Err(format!(
+            "Input {idx} (`{}`) byte length mismatch: expected {expected_bytes} bytes, got {}",
+            spec.name, tensor.byte_len
+        ));
+    }
+    if tensor.byte_len > isize::MAX as usize {
+        return Err(format!(
+            "Input {idx} (`{}`) byte length {} exceeds platform limit",
+            spec.name, tensor.byte_len
+        ));
+    }
+    if tensor.byte_len > 0 && tensor.data.is_null() {
+        return Err(format!(
+            "Input {idx} (`{}`) has null data pointer with byte_len {}",
+            spec.name, tensor.byte_len
+        ));
+    }
+    Ok(RawInputTensor {
+        data: tensor.data.cast_const(),
+        byte_len: tensor.byte_len,
+        shape: actual_shape,
+        dtype,
+    })
+}
+
+unsafe fn validate_output_tensor_raw<'a>(
+    idx: usize,
+    tensor: &'a CastForgeTensor,
+    spec: &SessionTensorSpec,
+    sym_bindings: &HashMap<&str, i64>,
+) -> Result<RawOutputTensor<'a>, String> {
+    let dtype = CastForgeDType::from_raw(tensor.dtype)?;
+    let expected_dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+    if dtype != expected_dtype {
+        return Err(format!(
+            "Output {idx} (`{}`) dtype mismatch: expected `{}` ({}), got `{}` ({})",
+            spec.name,
+            expected_dtype.as_str(),
+            spec.dtype_code,
+            dtype.as_str(),
+            tensor.dtype
+        ));
+    }
+    if tensor.rank != spec.shape.len() {
+        return Err(format!(
+            "Output {idx} (`{}`) rank mismatch: expected rank {} (shape {:?}), got rank {}",
+            spec.name,
+            spec.shape.len(),
+            spec.shape,
+            tensor.rank
+        ));
+    }
+    let actual_shape: &'a [i64] = if tensor.rank == 0 {
+        &[]
+    } else if tensor.shape.is_null() {
+        return Err(format!(
+            "Output {idx} (`{}`) has null shape pointer with rank {}",
+            spec.name, tensor.rank
+        ));
+    } else {
+        unsafe { std::slice::from_raw_parts(tensor.shape, tensor.rank) }
+    };
+
+    let mut actual_elems: usize = 1;
+    for (dim_idx, (&got, dim)) in actual_shape.iter().zip(spec.dims.iter()).enumerate() {
+        if got < 0 {
+            return Err(format!(
+                "Output {idx} (`{}`) has negative dimension {got} at axis {dim_idx}",
+                spec.name
+            ));
+        }
+        match dim {
+            Dim::Static(expected) if got != *expected => {
+                return Err(format!(
+                    "Output {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
+                    spec.name, spec.shape, actual_shape
+                ));
+            }
+            Dim::Symbolic(sym) => {
+                if let Some(&bound) = sym_bindings.get(sym.as_str())
+                    && got != bound
+                {
+                    return Err(format!(
+                        "Output {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
+                         mismatch: expected {bound}, got {got}",
+                        spec.name
+                    ));
+                }
+            }
+            Dim::Static(_) | Dim::Dynamic => {}
+        }
+        let d = usize::try_from(got)
+            .map_err(|_| format!("Output {idx} dimension {got} overflows usize"))?;
+        actual_elems = actual_elems
+            .checked_mul(d)
+            .ok_or_else(|| format!("Output {idx} (`{}`) element count overflow", spec.name))?;
+    }
+
+    let expected_bytes = actual_elems
+        .checked_mul(dtype.byte_size())
+        .ok_or_else(|| format!("Output {idx} (`{}`) byte length overflow", spec.name))?;
+    if tensor.byte_len != expected_bytes {
+        return Err(format!(
+            "Output {idx} (`{}`) byte length mismatch: expected {expected_bytes} bytes, got {}",
+            spec.name, tensor.byte_len
+        ));
+    }
+    if tensor.byte_len > isize::MAX as usize {
+        return Err(format!(
+            "Output {idx} (`{}`) byte length {} exceeds platform limit",
+            spec.name, tensor.byte_len
+        ));
+    }
+    if tensor.byte_len > 0 && tensor.data.is_null() {
+        return Err(format!(
+            "Output {idx} (`{}`) has null data pointer with byte_len {}",
+            spec.name, tensor.byte_len
+        ));
+    }
+    Ok(RawOutputTensor {
+        data: tensor.data,
+        byte_len: tensor.byte_len,
+        shape: actual_shape,
+        dtype,
+    })
+}
+
+fn check_disjoint_outputs(
+    outputs: &[RawOutputTensor<'_>],
+    specs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    if outputs.len() <= 1 {
+        return Ok(());
+    }
+    if outputs.len() <= SORTED_OVERLAP_THRESHOLD {
+        for i in 0..outputs.len() {
+            let Some(ri) = outputs[i].byte_range() else {
+                continue;
+            };
+            for j in (i + 1)..outputs.len() {
+                let Some(rj) = outputs[j].byte_range() else {
+                    continue;
+                };
+                if byte_ranges_overlap(ri, rj) {
+                    return Err(format!(
+                        "Output {i} (`{}`) and output {j} (`{}`) buffers overlap in memory",
+                        specs[i].name, specs[j].name
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(outputs.len());
+    for (idx, out) in outputs.iter().enumerate() {
+        if let Some((start, end)) = out.byte_range() {
+            ranges.push((start, end, idx));
+        }
+    }
+    ranges.sort_unstable_by_key(|&(start, _, idx)| (start, idx));
+    let mut prev: Option<(usize, usize)> = None;
+    for &(start, end, idx) in &ranges {
+        if let Some((prev_end, prev_idx)) = prev
+            && start < prev_end
+        {
+            let (first, second) = if prev_idx < idx {
+                (prev_idx, idx)
+            } else {
+                (idx, prev_idx)
+            };
+            return Err(format!(
+                "Output {first} (`{}`) and output {second} (`{}`) buffers overlap in memory",
+                specs[first].name, specs[second].name
+            ));
+        }
+        prev = Some((end, idx));
+    }
+    Ok(())
+}
+
+fn validate_outputs_against_concrete_specs(
+    outputs: &[RawOutputTensor<'_>],
+    specs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    if outputs.len() != specs.len() {
+        return Err(format!(
+            "Output count mismatch: expected {}, got {}",
+            specs.len(),
+            outputs.len()
+        ));
+    }
+    for (idx, (out, spec)) in outputs.iter().zip(specs.iter()).enumerate() {
+        if out.shape != spec.shape.as_slice() {
+            return Err(format!(
+                "Output {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
+                spec.name, spec.shape, out.shape
+            ));
+        }
+        if out.byte_len != spec.byte_len {
+            return Err(format!(
+                "Output {idx} (`{}`) byte length mismatch: expected {} bytes, got {}",
+                spec.name, spec.byte_len, out.byte_len
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn copy_staged_words_to_output(words: &[u64], out: &mut RawOutputTensor<'_>) {
+    let elem_size = out.dtype.byte_size();
+    let dst = unsafe { out.as_bytes_mut() };
+    let mut offset = 0usize;
+    let total = dst.len();
+    for &word in words {
+        if offset >= total {
+            break;
+        }
+        let raw = word.to_ne_bytes();
+        let take = (total - offset).min(8);
+        dst[offset..offset + take].copy_from_slice(&raw[..take]);
+        offset += take;
+    }
+    if !cfg!(target_endian = "little") && elem_size > 1 {
+        for chunk in dst.chunks_exact_mut(elem_size) {
+            chunk.reverse();
+        }
+    }
+}
+
+fn check_out_error_disjoint_from_outputs(
+    out_error: *mut *mut c_char,
+    outputs: *mut CastForgeTensor,
+    num_outputs: usize,
+    raw_outputs: &[RawOutputTensor<'_>],
+    specs: &[SessionTensorSpec],
+) -> Result<(), String> {
+    if out_error.is_null() {
+        return Ok(());
+    }
+    let err_start = out_error.addr();
+    let Some(err_end) = err_start.checked_add(size_of::<*mut c_char>()) else {
+        return Err("out_error pointer range overflow".to_string());
+    };
+    let err_range = (err_start, err_end);
+    if num_outputs > 0 && !outputs.is_null() {
+        let desc_start = outputs.addr();
+        let desc_bytes = num_outputs
+            .checked_mul(size_of::<CastForgeTensor>())
+            .ok_or_else(|| "outputs descriptor array byte length overflow".to_string())?;
+        let Some(desc_end) = desc_start.checked_add(desc_bytes) else {
+            return Err("outputs descriptor array pointer range overflow".to_string());
+        };
+        if byte_ranges_overlap(err_range, (desc_start, desc_end)) {
+            return Err("out_error pointer overlaps the outputs descriptor array".to_string());
+        }
+    }
+    for (idx, out) in raw_outputs.iter().enumerate() {
+        if let Some(out_range) = out.byte_range()
+            && byte_ranges_overlap(err_range, out_range)
+        {
+            return Err(format!(
+                "out_error pointer overlaps output {idx} (`{}`) buffer in memory",
+                specs[idx].name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn invoke_compiled_into_with_lib(
+    lib: &CompiledNativeLib,
+    out_specs: &[SessionTensorSpec],
+    inputs: &[RawInputTensor<'_>],
+    outputs: &mut [RawOutputTensor<'_>],
+    intra_op_num_threads: i32,
+) -> Result<(), String> {
+    if out_specs.is_empty() {
+        return Err("Compiled session has no output specification".to_string());
+    }
+    validate_outputs_against_concrete_specs(outputs, out_specs)?;
+    for (idx, spec) in out_specs.iter().enumerate() {
+        let out_dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        if !out_dtype.is_supported_in_session() {
+            return Err(format!(
+                "Unsupported dtype `{}` for compiled session output #{idx} (`{}`)",
+                spec.dtype, spec.name
+            ));
+        }
+    }
+
+    let num_inputs = inputs.len();
+    let num_outputs = outputs.len();
+    let mut staged_inputs: Vec<(usize, Vec<u64>)> = Vec::new();
+    let mut staged_outputs: Vec<(usize, Vec<u64>)> = Vec::new();
+
+    if num_inputs <= FAST_STACK_TENSOR_CAP && num_outputs <= FAST_STACK_TENSOR_CAP {
+        let dummy_ins = [0u64; FAST_STACK_TENSOR_CAP];
+        let mut input_ptrs = [std::ptr::null::<c_void>(); FAST_STACK_TENSOR_CAP];
+        let mut direct_in_ranges = [(0usize, 0usize); FAST_STACK_TENSOR_CAP];
+        let mut direct_in_count = 0usize;
+
+        for (idx, input) in inputs.iter().enumerate() {
+            let Some(in_range) = input.byte_range() else {
+                input_ptrs[idx] = std::ptr::from_ref(&dummy_ins[idx]).cast::<c_void>();
+                continue;
+            };
+            // SAFETY: No `&mut [u8]` output slices exist yet.
+            let bytes = unsafe { input.as_bytes() };
+            let overlaps_output = outputs
+                .iter()
+                .filter_map(RawOutputTensor::byte_range)
+                .any(|out_range| byte_ranges_overlap(in_range, out_range));
+            let overlaps_direct_in = direct_in_ranges[..direct_in_count]
+                .iter()
+                .any(|&prev| byte_ranges_overlap(prev, in_range));
+            if !overlaps_output && !overlaps_direct_in && input_can_use_direct(bytes, input.dtype) {
+                input_ptrs[idx] = input.data.cast::<c_void>();
+                direct_in_ranges[direct_in_count] = in_range;
+                direct_in_count += 1;
+            } else {
+                staged_inputs.push((idx, stage_native_input_bytes(bytes, input.dtype)?));
+            }
+        }
+        for (idx, words) in &staged_inputs {
+            input_ptrs[*idx] = words.as_ptr().cast::<c_void>();
+        }
+
+        let mut dummy_outs = [0u64; FAST_STACK_TENSOR_CAP];
+        let mut output_ptrs = [std::ptr::null_mut::<c_void>(); FAST_STACK_TENSOR_CAP];
+        for (idx, out) in outputs.iter().enumerate() {
+            if out.byte_len == 0 {
+                output_ptrs[idx] = std::ptr::from_mut(&mut dummy_outs[idx]).cast::<c_void>();
+            } else if (cfg!(target_endian = "little") || out.dtype.byte_size() == 1)
+                && out.data.addr().is_multiple_of(out.dtype.c_alignment())
+            {
+                output_ptrs[idx] = out.data.cast::<c_void>();
+            } else {
+                staged_outputs.push((idx, vec![0u64; out.byte_len.div_ceil(8)]));
+            }
+        }
+        for (idx, words) in &mut staged_outputs {
+            output_ptrs[*idx] = words.as_mut_ptr().cast::<c_void>();
+        }
+
+        // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
+        // match the validated compiled kernel signature.
+        unsafe {
+            lib.invoke(
+                &input_ptrs[..num_inputs],
+                &output_ptrs[..num_outputs],
+                intra_op_num_threads,
+            );
+        }
+    } else {
+        let dummy_ins = vec![0u64; num_inputs];
+        let mut input_ptrs = vec![std::ptr::null::<c_void>(); num_inputs];
+        let mut direct_in_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(num_inputs);
+        let mut stage_flags = vec![false; num_inputs];
+
+        for (idx, input) in inputs.iter().enumerate() {
+            let Some(in_range) = input.byte_range() else {
+                continue;
+            };
+            // SAFETY: No `&mut [u8]` output slices exist yet.
+            let bytes = unsafe { input.as_bytes() };
+            let overlaps_output = outputs
+                .iter()
+                .filter_map(RawOutputTensor::byte_range)
+                .any(|out_range| byte_ranges_overlap(in_range, out_range));
+            if !overlaps_output && input_can_use_direct(bytes, input.dtype) {
+                direct_in_ranges.push((in_range.0, in_range.1, idx));
+            } else {
+                stage_flags[idx] = true;
+            }
+        }
+        mark_sorted_overlapping_indices(&mut direct_in_ranges, &mut stage_flags);
+
+        for (idx, input) in inputs.iter().enumerate() {
+            if input.byte_len == 0 {
+                input_ptrs[idx] = std::ptr::from_ref(&dummy_ins[idx]).cast::<c_void>();
+            } else if stage_flags[idx] {
+                let bytes = unsafe { input.as_bytes() };
+                staged_inputs.push((idx, stage_native_input_bytes(bytes, input.dtype)?));
+            } else {
+                input_ptrs[idx] = input.data.cast::<c_void>();
+            }
+        }
+        for (idx, words) in &staged_inputs {
+            input_ptrs[*idx] = words.as_ptr().cast::<c_void>();
+        }
+
+        let mut dummy_outs = vec![0u64; num_outputs];
+        let mut output_ptrs = vec![std::ptr::null_mut::<c_void>(); num_outputs];
+        for (idx, out) in outputs.iter().enumerate() {
+            if out.byte_len == 0 {
+                output_ptrs[idx] = std::ptr::from_mut(&mut dummy_outs[idx]).cast::<c_void>();
+            } else if (cfg!(target_endian = "little") || out.dtype.byte_size() == 1)
+                && out.data.addr().is_multiple_of(out.dtype.c_alignment())
+            {
+                output_ptrs[idx] = out.data.cast::<c_void>();
+            } else {
+                staged_outputs.push((idx, vec![0u64; out.byte_len.div_ceil(8)]));
+            }
+        }
+        for (idx, words) in &mut staged_outputs {
+            output_ptrs[*idx] = words.as_mut_ptr().cast::<c_void>();
+        }
+
+        // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
+        // match the validated compiled kernel signature.
+        unsafe {
+            lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads);
+        }
+    }
+
+    for (idx, words) in &staged_outputs {
+        copy_staged_words_to_output(words, &mut outputs[*idx]);
+    }
+    Ok(())
+}
+
+fn invoke_wgpu_into_with_executor(
+    executor: &crate::codegen::WgpuExecutor,
+    in_specs: &[SessionTensorSpec],
+    out_specs: &[SessionTensorSpec],
+    inputs: &[RawInputTensor<'_>],
+    outputs: &mut [RawOutputTensor<'_>],
+    allow_lossy_narrowing: bool,
+) -> Result<(), String> {
+    if out_specs.is_empty() {
+        return Err("Wgpu session has no output specification".to_string());
+    }
+    validate_outputs_against_concrete_specs(outputs, out_specs)?;
+    let plan = executor.plan();
+    if plan.outputs.len() != out_specs.len() {
+        return Err(format!(
+            "Wgpu dispatch plan has {} output descriptor(s), expected {}",
+            plan.outputs.len(),
+            out_specs.len()
+        ));
+    }
+
+    let mut input_storage_types: Vec<Option<WgslStorageType>> = vec![None; inputs.len()];
+    for binding in &plan.bindings {
+        if let WgslBindingKind::Input { param_index } = binding.kind
+            && let Some(slot) = input_storage_types.get_mut(param_index)
+        {
+            *slot = Some(binding.storage_type);
+        }
+    }
+
+    let mut marshaled_inputs: Vec<Cow<'_, [u8]>> = Vec::with_capacity(inputs.len());
+    for (idx, (raw_in, spec)) in inputs.iter().zip(in_specs.iter()).enumerate() {
+        let storage_type = input_storage_types
+            .get(idx)
+            .copied()
+            .flatten()
+            .ok_or_else(|| {
+                format!(
+                    "Wgpu dispatch plan missing input binding at parameter index {idx} (`{}`)",
+                    spec.name
+                )
+            })?;
+        let overlaps_output = raw_in.byte_range().is_some_and(|in_range| {
+            outputs
+                .iter()
+                .filter_map(RawOutputTensor::byte_range)
+                .any(|out_range| byte_ranges_overlap(in_range, out_range))
+        });
+        // SAFETY: No `&mut [u8]` output slices exist yet.
+        let bytes = unsafe { raw_in.as_bytes() };
+        let marshaled = marshal_host_bytes_to_wgsl(
+            bytes,
+            raw_in.dtype,
+            storage_type,
+            idx,
+            &spec.name,
+            allow_lossy_narrowing,
+        )?;
+        let safe_marshaled = if overlaps_output {
+            match marshaled {
+                Cow::Borrowed(slice) => Cow::Owned(slice.to_vec()),
+                owned @ Cow::Owned(_) => owned,
+            }
+        } else {
+            marshaled
+        };
+        marshaled_inputs.push(safe_marshaled);
+    }
+
+    let raw_input_slices: Vec<&[u8]> = marshaled_inputs.iter().map(Cow::as_ref).collect();
+    let mut written = 0usize;
+    executor
+        .execute_raw_bytes_with(&raw_input_slices, |idx, raw_bytes, storage_type| {
+            let out_spec = out_specs.get(idx).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Wgpu executor returned output index {idx} out of bounds for {} output(s)",
+                    out_specs.len()
+                )
+            })?;
+            let raw_out = outputs.get_mut(idx).ok_or_else(|| {
+                anyhow::anyhow!("Wgpu executor output index {idx} out of bounds for caller outputs")
+            })?;
+            // SAFETY: Distinct outputs were validated non-overlapping and any input aliasing an
+            // output was copied into owned storage above.
+            let out_dtype = raw_out.dtype;
+            let dst = unsafe { raw_out.as_bytes_mut() };
+            unmarshal_wgsl_bytes_into_host(
+                raw_bytes,
+                dst,
+                out_dtype,
+                storage_type,
+                idx,
+                &out_spec.name,
+            )
+            .map_err(anyhow::Error::msg)?;
+            written += 1;
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    if written != out_specs.len() {
+        return Err(format!(
+            "Wgpu executor returned {written} output(s), expected {}",
+            out_specs.len()
+        ));
+    }
+    Ok(())
+}
+
+unsafe fn session_run_into_inner(
+    session: *const CastForgeSession,
+    inputs: *const CastForgeTensor,
+    num_inputs: usize,
+    outputs: *mut CastForgeTensor,
+    num_outputs: usize,
+    out_error: *mut *mut c_char,
+) -> Result<(), String> {
+    if session.is_null() {
+        return Err("Null pointer passed to castforge_session_run_into".to_string());
+    }
+    if num_inputs > 0 && inputs.is_null() {
+        return Err("Null inputs pointer with non-zero num_inputs".to_string());
+    }
+    if num_outputs > 0 && outputs.is_null() {
+        return Err("Null outputs pointer with non-zero num_outputs".to_string());
+    }
+    let sess = unsafe { &*session };
+    if num_inputs != sess.inputs.len() {
+        return Err(format!(
+            "Expected {} input tensor(s) for `@{}` but got {}",
+            sess.inputs.len(),
+            sess.function_name,
+            num_inputs
+        ));
+    }
+    if num_outputs != sess.outputs.len() {
+        return Err(format!(
+            "Expected {} output tensor(s) for `@{}` but got {}",
+            sess.outputs.len(),
+            sess.function_name,
+            num_outputs
+        ));
+    }
+
+    let input_slice: &[CastForgeTensor] = if num_inputs == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(inputs, num_inputs) }
+    };
+    let output_slice: &[CastForgeTensor] = if num_outputs == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(outputs, num_outputs) }
+    };
+
+    // Fast zero-allocation path for static compiled sessions with small tensor counts.
+    if sess.execution_mode == ExecutionMode::Compiled
+        && let Some(lib) = sess.compiled_lib.as_ref()
+        && num_inputs <= FAST_STACK_TENSOR_CAP
+        && num_outputs <= FAST_STACK_TENSOR_CAP
+    {
+        let empty_sym: HashMap<&str, i64> = HashMap::new();
+        let mut raw_inputs = [RawInputTensor {
+            data: std::ptr::null(),
+            byte_len: 0,
+            shape: &[],
+            dtype: CastForgeDType::F32,
+        }; FAST_STACK_TENSOR_CAP];
+        for (idx, (tensor, spec)) in input_slice.iter().zip(sess.inputs.iter()).enumerate() {
+            raw_inputs[idx] = unsafe { validate_input_tensor_raw(idx, tensor, spec)? };
+        }
+        let mut raw_outputs = [RawOutputTensor {
+            data: std::ptr::null_mut(),
+            byte_len: 0,
+            shape: &[],
+            dtype: CastForgeDType::F32,
+        }; FAST_STACK_TENSOR_CAP];
+        for (idx, (tensor, spec)) in output_slice.iter().zip(sess.outputs.iter()).enumerate() {
+            raw_outputs[idx] =
+                unsafe { validate_output_tensor_raw(idx, tensor, spec, &empty_sym)? };
+        }
+        check_disjoint_outputs(&raw_outputs[..num_outputs], &sess.outputs)?;
+        check_out_error_disjoint_from_outputs(
+            out_error,
+            outputs,
+            num_outputs,
+            &raw_outputs[..num_outputs],
+            &sess.outputs,
+        )?;
+        return invoke_compiled_into_with_lib(
+            lib,
+            &sess.outputs,
+            &raw_inputs[..num_inputs],
+            &mut raw_outputs[..num_outputs],
+            sess.effective_runtime_num_threads_i32(),
+        );
+    }
+
+    let mut raw_inputs: Vec<RawInputTensor<'_>> = Vec::with_capacity(num_inputs);
+    for (idx, (tensor, spec)) in input_slice.iter().zip(sess.inputs.iter()).enumerate() {
+        raw_inputs.push(unsafe { validate_input_tensor_raw(idx, tensor, spec)? });
+    }
+
+    let mut sym_bindings: HashMap<&str, i64> = HashMap::new();
+    for (idx, (raw_in, spec)) in raw_inputs.iter().zip(sess.inputs.iter()).enumerate() {
+        for (dim_idx, (dim, &actual)) in spec.dims.iter().zip(raw_in.shape.iter()).enumerate() {
+            if let Dim::Symbolic(sym) = dim {
+                if let Some(&prev) = sym_bindings.get(sym.as_str()) {
+                    if prev != actual {
+                        return Err(format!(
+                            "Input {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
+                             mismatch: previously bound to {prev}, got {actual}",
+                            spec.name
+                        ));
+                    }
+                } else {
+                    sym_bindings.insert(sym.as_str(), actual);
+                }
+            }
+        }
+    }
+
+    let mut raw_outputs: Vec<RawOutputTensor<'_>> = Vec::with_capacity(num_outputs);
+    for (idx, (tensor, spec)) in output_slice.iter().zip(sess.outputs.iter()).enumerate() {
+        raw_outputs.push(unsafe { validate_output_tensor_raw(idx, tensor, spec, &sym_bindings)? });
+    }
+    check_disjoint_outputs(&raw_outputs, &sess.outputs)?;
+    check_out_error_disjoint_from_outputs(
+        out_error,
+        outputs,
+        num_outputs,
+        &raw_outputs,
+        &sess.outputs,
+    )?;
+
+    match sess.execution_mode {
+        ExecutionMode::Interpreter => {
+            let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
+                "Interpreter IR module is not loaded for this session".to_string()
+            })?;
+            let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
+            for (idx, (raw_in, spec)) in raw_inputs.iter().zip(sess.inputs.iter()).enumerate() {
+                // SAFETY: No `&mut [u8]` output slices exist yet.
+                let bytes = unsafe { raw_in.as_bytes() };
+                f32_inputs.push(bytes_to_f32_vec(
+                    bytes,
+                    raw_in.dtype,
+                    sess.allow_lossy_narrowing,
+                    idx,
+                    &spec.name,
+                )?);
+            }
+            let f32_outputs =
+                evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?;
+            if f32_outputs.len() != sess.outputs.len() {
+                return Err(format!(
+                    "Interpreter returned {} output(s), expected {}",
+                    f32_outputs.len(),
+                    sess.outputs.len()
+                ));
+            }
+            for (idx, ((vals, spec), raw_out)) in f32_outputs
+                .iter()
+                .zip(sess.outputs.iter())
+                .zip(raw_outputs.iter())
+                .enumerate()
+            {
+                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
+                if raw_out.shape != resolved_shape.as_slice() {
+                    return Err(format!(
+                        "Output {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
+                        spec.name, resolved_shape, raw_out.shape
+                    ));
+                }
+                let expected_bytes = vals
+                    .len()
+                    .checked_mul(raw_out.dtype.byte_size())
+                    .ok_or_else(|| {
+                        format!("Output {idx} (`{}`) byte length overflow", spec.name)
+                    })?;
+                if raw_out.byte_len != expected_bytes {
+                    return Err(format!(
+                        "Output {idx} (`{}`) byte length mismatch: expected {expected_bytes} \
+                         bytes, got {}",
+                        spec.name, raw_out.byte_len
+                    ));
+                }
+                validate_f32_slice_for_dtype(
+                    vals,
+                    raw_out.dtype,
+                    sess.allow_lossy_narrowing,
+                    idx,
+                    &spec.name,
+                )?;
+            }
+            for (idx, ((vals, spec), raw_out)) in f32_outputs
+                .iter()
+                .zip(sess.outputs.iter())
+                .zip(raw_outputs.iter_mut())
+                .enumerate()
+            {
+                // SAFETY: Distinct outputs were validated non-overlapping and no input borrows
+                // remain alive.
+                let out_dtype = raw_out.dtype;
+                let dst = unsafe { raw_out.as_bytes_mut() };
+                f32_slice_to_bytes_into(
+                    vals,
+                    dst,
+                    out_dtype,
+                    sess.allow_lossy_narrowing,
+                    idx,
+                    &spec.name,
+                )?;
+            }
+            Ok(())
+        }
+        ExecutionMode::Compiled => {
+            if let Some(lib) = sess.compiled_lib.as_ref() {
+                invoke_compiled_into_with_lib(
+                    lib,
+                    &sess.outputs,
+                    &raw_inputs,
+                    &mut raw_outputs,
+                    sess.effective_runtime_num_threads_i32(),
+                )
+            } else {
+                let jit = sess.shape_jit.as_ref().ok_or_else(|| {
+                    "Compiled native library is not loaded for this session".to_string()
+                })?;
+                let shape_key: ShapeKey = raw_inputs.iter().map(|i| i.shape.to_vec()).collect();
+                let validated_for_jit: Vec<(&[u8], &[i64], CastForgeDType)> = raw_inputs
+                    .iter()
+                    .map(|i| (unsafe { i.as_bytes() }, i.shape, i.dtype))
+                    .collect();
+                let entry = sess.get_or_compile_native_entry(
+                    jit,
+                    &shape_key,
+                    &validated_for_jit,
+                    &sym_bindings,
+                )?;
+                drop(validated_for_jit);
+                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)?;
+                invoke_compiled_into_with_lib(
+                    &entry.lib,
+                    &entry.outputs,
+                    &raw_inputs,
+                    &mut raw_outputs,
+                    sess.effective_runtime_num_threads_i32(),
+                )
+            }
+        }
+        ExecutionMode::Wgpu => {
+            if let Some(executor) = sess.wgpu_executor.as_ref() {
+                invoke_wgpu_into_with_executor(
+                    executor,
+                    &sess.inputs,
+                    &sess.outputs,
+                    &raw_inputs,
+                    &mut raw_outputs,
+                    sess.allow_lossy_narrowing,
+                )
+            } else {
+                let jit = sess
+                    .shape_jit
+                    .as_ref()
+                    .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
+                let shape_key: ShapeKey = raw_inputs.iter().map(|i| i.shape.to_vec()).collect();
+                let validated_for_jit: Vec<(&[u8], &[i64], CastForgeDType)> = raw_inputs
+                    .iter()
+                    .map(|i| (unsafe { i.as_bytes() }, i.shape, i.dtype))
+                    .collect();
+                let entry = sess.get_or_compile_wgpu_entry(
+                    jit,
+                    &shape_key,
+                    &validated_for_jit,
+                    &sym_bindings,
+                )?;
+                drop(validated_for_jit);
+                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)?;
+                invoke_wgpu_into_with_executor(
+                    &entry.executor,
+                    &sess.inputs,
+                    &entry.outputs,
+                    &raw_inputs,
+                    &mut raw_outputs,
+                    sess.allow_lossy_narrowing,
+                )
+            }
+        }
+    }
 }
 
 fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
@@ -4130,6 +5094,155 @@ fn unmarshal_wgsl_bytes_to_host(
     }
 }
 
+fn unmarshal_wgsl_bytes_into_host(
+    raw_bytes: &[u8],
+    dst: &mut [u8],
+    dtype: CastForgeDType,
+    storage_type: WgslStorageType,
+    output_idx: usize,
+    output_name: &str,
+) -> Result<(), String> {
+    let storage_elem_size = storage_type.byte_size();
+    if !raw_bytes.len().is_multiple_of(storage_elem_size) {
+        return Err(format!(
+            "Wgpu output {output_idx} (`{output_name}`) raw storage byte length {} is not \
+             divisible by {storage_elem_size}",
+            raw_bytes.len()
+        ));
+    }
+    let count = raw_bytes.len() / storage_elem_size;
+    let host_byte_len = count.checked_mul(dtype.byte_size()).ok_or_else(|| {
+        format!(
+            "Wgpu output {output_idx} (`{output_name}`) element count {count} overflows host \
+             byte size"
+        )
+    })?;
+    if dst.len() != host_byte_len {
+        return Err(format!(
+            "Wgpu output {output_idx} (`{output_name}`) destination byte length mismatch: \
+             expected {host_byte_len} bytes, got {}",
+            dst.len()
+        ));
+    }
+
+    match (dtype, storage_type) {
+        (CastForgeDType::F32, WgslStorageType::F32)
+        | (CastForgeDType::I32, WgslStorageType::I32)
+        | (CastForgeDType::U32, WgslStorageType::U32) => {
+            dst.copy_from_slice(raw_bytes);
+            Ok(())
+        }
+        (CastForgeDType::I1, WgslStorageType::U32) => {
+            for (d, &chunk) in dst.iter_mut().zip(raw_bytes.as_chunks::<4>().0) {
+                *d = u8::from(u32::from_le_bytes(chunk) != 0);
+            }
+            Ok(())
+        }
+        (CastForgeDType::I8, WgslStorageType::I32) => {
+            for (d, &chunk) in dst.iter_mut().zip(raw_bytes.as_chunks::<4>().0) {
+                *d = (i32::from_le_bytes(chunk) as i8) as u8;
+            }
+            Ok(())
+        }
+        (CastForgeDType::I16, WgslStorageType::I32) => {
+            for (d, &chunk) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(raw_bytes.as_chunks::<4>().0)
+            {
+                let v = i32::from_le_bytes(chunk) as i16;
+                *d = v.to_le_bytes();
+            }
+            Ok(())
+        }
+        (CastForgeDType::U8, WgslStorageType::U32) => {
+            for (d, &chunk) in dst.iter_mut().zip(raw_bytes.as_chunks::<4>().0) {
+                *d = u32::from_le_bytes(chunk) as u8;
+            }
+            Ok(())
+        }
+        (CastForgeDType::U16, WgslStorageType::U32) => {
+            for (d, &chunk) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(raw_bytes.as_chunks::<4>().0)
+            {
+                let v = u32::from_le_bytes(chunk) as u16;
+                *d = v.to_le_bytes();
+            }
+            Ok(())
+        }
+        (CastForgeDType::I64 | CastForgeDType::Index, WgslStorageType::I32) => {
+            for (d, &chunk) in dst
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(raw_bytes.as_chunks::<4>().0)
+            {
+                let v = i64::from(i32::from_le_bytes(chunk));
+                *d = v.to_le_bytes();
+            }
+            Ok(())
+        }
+        (CastForgeDType::U64, WgslStorageType::U32) => {
+            for (d, &chunk) in dst
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(raw_bytes.as_chunks::<4>().0)
+            {
+                let v = u64::from(u32::from_le_bytes(chunk));
+                *d = v.to_le_bytes();
+            }
+            Ok(())
+        }
+        (CastForgeDType::F16, WgslStorageType::F32) => {
+            for (d, &chunk) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(raw_bytes.as_chunks::<4>().0)
+            {
+                let bits = f32_to_f16_bits(f32::from_le_bytes(chunk));
+                *d = bits.to_le_bytes();
+            }
+            Ok(())
+        }
+        (CastForgeDType::BF16, WgslStorageType::F32) => {
+            for (d, &chunk) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(raw_bytes.as_chunks::<4>().0)
+            {
+                let bits = crate::ir::f32_to_bf16_bits(f32::from_le_bytes(chunk));
+                *d = bits.to_le_bytes();
+            }
+            Ok(())
+        }
+        (CastForgeDType::F64, WgslStorageType::F32) => {
+            for (d, &chunk) in dst
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(raw_bytes.as_chunks::<4>().0)
+            {
+                let v = f64::from(f32::from_le_bytes(chunk));
+                *d = v.to_le_bytes();
+            }
+            Ok(())
+        }
+        _ => Err(format!(
+            "Unsupported Wgpu output unmarshaling for output {output_idx} (`{output_name}`): \
+             WGSL `{}` storage cannot be unmarshaled to host dtype `{}`",
+            wgsl_storage_type_label(storage_type),
+            dtype.as_str()
+        )),
+    }
+}
+
 fn bytes_to_f32_vec(
     bytes: &[u8],
     dtype: CastForgeDType,
@@ -4292,35 +5405,14 @@ fn bytes_to_f32_vec(
     Ok(out)
 }
 
-fn f32_slice_to_bytes(
+fn validate_f32_slice_for_dtype(
     values: &[f32],
     dtype: CastForgeDType,
     allow_lossy_narrowing: bool,
     output_idx: usize,
     output_name: &str,
-) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(values.len() * dtype.byte_size());
+) -> Result<(), String> {
     match dtype {
-        CastForgeDType::F32 => {
-            #[cfg(target_endian = "little")]
-            {
-                let byte_len = size_of_val(values);
-                if byte_len > 0 {
-                    // SAFETY: `values` is a valid slice of initialized `f32` values
-                    // spanning `byte_len` bytes, and `out` does not overlap `values`.
-                    let src = unsafe {
-                        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len)
-                    };
-                    out.extend_from_slice(src);
-                }
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                for &v in values {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
         CastForgeDType::F64 => {
             if !allow_lossy_narrowing {
                 return Err(format!(
@@ -4329,73 +5421,183 @@ fn f32_slice_to_bytes(
                      has 24-bit significand precision). {LOSSY_NARROWING_REMEDIATION}"
                 ));
             }
-            for &v in values {
-                out.extend_from_slice(&f64::from(v).to_le_bytes());
-            }
-        }
-        CastForgeDType::F16 => {
-            for &v in values {
-                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-            }
-        }
-        CastForgeDType::BF16 => {
-            for &v in values {
-                let bits = (v.to_bits() >> 16) as u16;
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-        }
-        CastForgeDType::I1 => {
-            for &v in values {
-                out.push(u8::from(v != 0.0));
-            }
-        }
-        CastForgeDType::I8 => {
-            for &v in values {
-                out.push((v.round().clamp(-128.0, 127.0) as i8) as u8);
-            }
-        }
-        CastForgeDType::I16 => {
-            for &v in values {
-                let iv = v.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
-                out.extend_from_slice(&iv.to_le_bytes());
-            }
         }
         CastForgeDType::I32 => {
-            for (elem_idx, &v) in values.iter().enumerate() {
-                if !allow_lossy_narrowing
-                    && (!v.is_finite()
-                        || !(F32_MIN_EXACT_INT_F32..=F32_MAX_EXACT_INT_F32).contains(&v))
-                {
-                    return Err(format!(
-                        "Interpreter output {output_idx} (`{output_name}`) with dtype `i32` \
-                         element {elem_idx} value {v} is non-finite or exceeds exact f32 24-bit \
-                         integer range ({F32_MIN_EXACT_INT_I32}..={F32_MAX_EXACT_INT_I32}). \
-                         {LOSSY_NARROWING_REMEDIATION}"
-                    ));
+            if !allow_lossy_narrowing {
+                for (elem_idx, &v) in values.iter().enumerate() {
+                    if !v.is_finite()
+                        || !(F32_MIN_EXACT_INT_F32..=F32_MAX_EXACT_INT_F32).contains(&v)
+                    {
+                        return Err(format!(
+                            "Interpreter output {output_idx} (`{output_name}`) with dtype `i32` \
+                             element {elem_idx} value {v} is non-finite or exceeds exact f32 \
+                             24-bit integer range \
+                             ({F32_MIN_EXACT_INT_I32}..={F32_MAX_EXACT_INT_I32}). \
+                             {LOSSY_NARROWING_REMEDIATION}"
+                        ));
+                    }
                 }
-                out.extend_from_slice(&(v.round() as i32).to_le_bytes());
             }
         }
         CastForgeDType::I64 | CastForgeDType::Index => {
-            for (elem_idx, &v) in values.iter().enumerate() {
-                if !allow_lossy_narrowing
-                    && (!v.is_finite()
-                        || !(F32_MIN_EXACT_INT_F32..=F32_MAX_EXACT_INT_F32).contains(&v))
-                {
-                    return Err(format!(
-                        "Interpreter output {output_idx} (`{output_name}`) with dtype `{}` \
-                         element {elem_idx} value {v} is non-finite or exceeds exact f32 24-bit \
-                         integer range ({F32_MIN_EXACT_INT_I64}..={F32_MAX_EXACT_INT_I64}). \
-                         {LOSSY_NARROWING_REMEDIATION}",
-                        dtype.as_str()
-                    ));
+            if !allow_lossy_narrowing {
+                for (elem_idx, &v) in values.iter().enumerate() {
+                    if !v.is_finite()
+                        || !(F32_MIN_EXACT_INT_F32..=F32_MAX_EXACT_INT_F32).contains(&v)
+                    {
+                        return Err(format!(
+                            "Interpreter output {output_idx} (`{output_name}`) with dtype `{}` \
+                             element {elem_idx} value {v} is non-finite or exceeds exact f32 \
+                             24-bit integer range \
+                             ({F32_MIN_EXACT_INT_I64}..={F32_MAX_EXACT_INT_I64}). \
+                             {LOSSY_NARROWING_REMEDIATION}",
+                            dtype.as_str()
+                        ));
+                    }
                 }
-                out.extend_from_slice(&(v.round() as i64).to_le_bytes());
+            }
+        }
+        CastForgeDType::U32 => {
+            if !allow_lossy_narrowing {
+                for (elem_idx, &v) in values.iter().enumerate() {
+                    if !v.is_finite() || !(0.0..=F32_MAX_EXACT_INT_F32).contains(&v) {
+                        return Err(format!(
+                            "Interpreter output {output_idx} (`{output_name}`) with dtype `ui32` \
+                             element {elem_idx} value {v} is non-finite or outside exact f32 \
+                             24-bit unsigned integer range (0..={F32_MAX_EXACT_INT_U32}). \
+                             {LOSSY_NARROWING_REMEDIATION}"
+                        ));
+                    }
+                }
+            }
+        }
+        CastForgeDType::U64 => {
+            if !allow_lossy_narrowing {
+                for (elem_idx, &v) in values.iter().enumerate() {
+                    if !v.is_finite() || !(0.0..=F32_MAX_EXACT_INT_F32).contains(&v) {
+                        return Err(format!(
+                            "Interpreter output {output_idx} (`{output_name}`) with dtype `ui64` \
+                             element {elem_idx} value {v} is non-finite or outside exact f32 \
+                             24-bit unsigned integer range (0..={F32_MAX_EXACT_INT_U64}). \
+                             {LOSSY_NARROWING_REMEDIATION}"
+                        ));
+                    }
+                }
+            }
+        }
+        CastForgeDType::I4
+        | CastForgeDType::U4
+        | CastForgeDType::F8E4M3FN
+        | CastForgeDType::F8E5M2
+        | CastForgeDType::QuantUniform => {
+            return Err(format!(
+                "Unsupported dtype `{}` in f32_slice_to_bytes",
+                dtype.as_str()
+            ));
+        }
+        CastForgeDType::F32
+        | CastForgeDType::F16
+        | CastForgeDType::BF16
+        | CastForgeDType::I1
+        | CastForgeDType::I8
+        | CastForgeDType::I16
+        | CastForgeDType::U8
+        | CastForgeDType::U16 => {}
+    }
+    Ok(())
+}
+
+fn f32_slice_to_bytes_into(
+    values: &[f32],
+    dst: &mut [u8],
+    dtype: CastForgeDType,
+    allow_lossy_narrowing: bool,
+    output_idx: usize,
+    output_name: &str,
+) -> Result<(), String> {
+    let expected_bytes = values
+        .len()
+        .checked_mul(dtype.byte_size())
+        .ok_or_else(|| format!("Output {output_idx} (`{output_name}`) byte length overflow"))?;
+    if dst.len() != expected_bytes {
+        return Err(format!(
+            "Output {output_idx} (`{output_name}`) destination byte length mismatch: expected \
+             {expected_bytes} bytes, got {}",
+            dst.len()
+        ));
+    }
+    validate_f32_slice_for_dtype(
+        values,
+        dtype,
+        allow_lossy_narrowing,
+        output_idx,
+        output_name,
+    )?;
+    match dtype {
+        CastForgeDType::F32 => {
+            #[cfg(target_endian = "little")]
+            {
+                if !dst.is_empty() {
+                    // SAFETY: `values` is a valid slice of initialized `f32` values spanning
+                    // `dst.len()` bytes, and `dst` does not overlap `values`.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), dst.len())
+                    };
+                    dst.copy_from_slice(src);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
+                    *d = v.to_le_bytes();
+                }
+            }
+        }
+        CastForgeDType::F64 => {
+            for (d, &v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values.iter()) {
+                *d = f64::from(v).to_le_bytes();
+            }
+        }
+        CastForgeDType::F16 => {
+            for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(values.iter()) {
+                *d = f32_to_f16_bits(v).to_le_bytes();
+            }
+        }
+        CastForgeDType::BF16 => {
+            for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(values.iter()) {
+                let bits = (v.to_bits() >> 16) as u16;
+                *d = bits.to_le_bytes();
+            }
+        }
+        CastForgeDType::I1 => {
+            for (d, &v) in dst.iter_mut().zip(values.iter()) {
+                *d = u8::from(v != 0.0);
+            }
+        }
+        CastForgeDType::I8 => {
+            for (d, &v) in dst.iter_mut().zip(values.iter()) {
+                *d = (v.round().clamp(-128.0, 127.0) as i8) as u8;
+            }
+        }
+        CastForgeDType::I16 => {
+            for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(values.iter()) {
+                let iv = v.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+                *d = iv.to_le_bytes();
+            }
+        }
+        CastForgeDType::I32 => {
+            for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
+                *d = (v.round() as i32).to_le_bytes();
+            }
+        }
+        CastForgeDType::I64 | CastForgeDType::Index => {
+            for (d, &v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values.iter()) {
+                *d = (v.round() as i64).to_le_bytes();
             }
         }
         CastForgeDType::U8 => {
-            for &v in values {
-                out.push(v.round().clamp(0.0, 255.0) as u8);
+            for (d, &v) in dst.iter_mut().zip(values.iter()) {
+                *d = v.round().clamp(0.0, 255.0) as u8;
             }
         }
         CastForgeDType::I4
@@ -4409,42 +5611,41 @@ fn f32_slice_to_bytes(
             ));
         }
         CastForgeDType::U16 => {
-            for &v in values {
+            for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(values.iter()) {
                 let uv = v.round().clamp(0.0, f32::from(u16::MAX)) as u16;
-                out.extend_from_slice(&uv.to_le_bytes());
+                *d = uv.to_le_bytes();
             }
         }
         CastForgeDType::U32 => {
-            for (elem_idx, &v) in values.iter().enumerate() {
-                if !allow_lossy_narrowing
-                    && (!v.is_finite() || !(0.0..=F32_MAX_EXACT_INT_F32).contains(&v))
-                {
-                    return Err(format!(
-                        "Interpreter output {output_idx} (`{output_name}`) with dtype `ui32` \
-                         element {elem_idx} value {v} is non-finite or outside exact f32 24-bit \
-                         unsigned integer range (0..={F32_MAX_EXACT_INT_U32}). \
-                         {LOSSY_NARROWING_REMEDIATION}"
-                    ));
-                }
-                out.extend_from_slice(&(v.round().max(0.0) as u32).to_le_bytes());
+            for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values.iter()) {
+                *d = (v.round().max(0.0) as u32).to_le_bytes();
             }
         }
         CastForgeDType::U64 => {
-            for (elem_idx, &v) in values.iter().enumerate() {
-                if !allow_lossy_narrowing
-                    && (!v.is_finite() || !(0.0..=F32_MAX_EXACT_INT_F32).contains(&v))
-                {
-                    return Err(format!(
-                        "Interpreter output {output_idx} (`{output_name}`) with dtype `ui64` \
-                         element {elem_idx} value {v} is non-finite or outside exact f32 24-bit \
-                         unsigned integer range (0..={F32_MAX_EXACT_INT_U64}). \
-                         {LOSSY_NARROWING_REMEDIATION}"
-                    ));
-                }
-                out.extend_from_slice(&(v.round().max(0.0) as u64).to_le_bytes());
+            for (d, &v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values.iter()) {
+                *d = (v.round().max(0.0) as u64).to_le_bytes();
             }
         }
     }
+    Ok(())
+}
+
+fn f32_slice_to_bytes(
+    values: &[f32],
+    dtype: CastForgeDType,
+    allow_lossy_narrowing: bool,
+    output_idx: usize,
+    output_name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; values.len() * dtype.byte_size()];
+    f32_slice_to_bytes_into(
+        values,
+        &mut out,
+        dtype,
+        allow_lossy_narrowing,
+        output_idx,
+        output_name,
+    )?;
     Ok(out)
 }
 
