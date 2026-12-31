@@ -14,7 +14,7 @@ use crate::protocol::{
     StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
     validate_and_extract_streaming_inputs_with_batching,
 };
-use crate::registry::{ModelRegistry, decode_and_validate_http_model_name};
+use crate::registry::{ModelControlMode, ModelRegistry, decode_and_validate_http_model_name};
 use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
@@ -1506,6 +1506,11 @@ fn check_auth(
     }
 }
 
+fn is_server_ready(ready: &AtomicBool, registry: &ModelRegistry) -> bool {
+    ready.load(Ordering::Acquire)
+        && (registry.control_mode() == ModelControlMode::Explicit || registry.has_loaded_models())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     req: &ParsedRequest,
@@ -1542,7 +1547,7 @@ fn dispatch_request(
         if method != "GET" {
             return HttpResponse::method_not_allowed("GET", "expected GET for /health");
         }
-        return if ready.load(Ordering::Acquire) {
+        return if is_server_ready(ready, registry) {
             HttpResponse::json(
                 200,
                 "OK",
@@ -1594,7 +1599,7 @@ fn dispatch_request(
         if method != "GET" {
             return HttpResponse::method_not_allowed("GET", "expected GET for /v2/health/ready");
         }
-        return if ready.load(Ordering::Acquire) {
+        return if is_server_ready(ready, registry) {
             HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
         } else {
             HttpResponse::json(
@@ -5784,7 +5789,7 @@ mod tests {
         loader.add("extra", vec![("1".to_string(), 5.0)]);
 
         let registry = Arc::new(ModelRegistry::with_repository(
-            crate::registry::ModelControlMode::Explicit,
+            ModelControlMode::Explicit,
             Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
         ));
         registry.load_model("scaler").expect("preload scaler");
@@ -6017,7 +6022,7 @@ mod tests {
     fn test_in_flight_inference_completes_during_concurrent_unload() {
         let loader = Arc::new(InMemoryRepoLoader::new());
         let registry = Arc::new(ModelRegistry::with_repository(
-            crate::registry::ModelControlMode::Explicit,
+            ModelControlMode::Explicit,
             loader,
         ));
         registry
@@ -6929,7 +6934,7 @@ mod tests {
         );
 
         let registry = Arc::new(ModelRegistry::with_repository(
-            crate::registry::ModelControlMode::Explicit,
+            ModelControlMode::Explicit,
             Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
         ));
         let config = HttpServerConfig {
@@ -7067,7 +7072,7 @@ mod tests {
     fn test_malformed_and_forbidden_encoded_model_names_return_400() {
         let loader = Arc::new(InMemoryRepoLoader::new());
         let registry = Arc::new(ModelRegistry::with_repository(
-            crate::registry::ModelControlMode::Explicit,
+            ModelControlMode::Explicit,
             Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
         ));
         let config = HttpServerConfig {
@@ -7132,6 +7137,103 @@ mod tests {
             let (st, _) = send_raw_http(addr, req.as_bytes());
             assert_eq!(st, 405, "expected 405 for `{req}`");
         }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_readiness_probes_gate_on_loaded_models_in_none_mode() {
+        let registry = Arc::new(ModelRegistry::new());
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, Arc::clone(&registry))
+            .expect("bind empty none-mode registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Empty registry in None mode: /health and /v2/health/ready return 503; /v2/health/live 200
+        let (st, health) = send_raw_http(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 503);
+        assert_eq!(health["status"], "unavailable");
+
+        let (st, ready) = send_raw_http(
+            addr,
+            b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 503);
+        assert_eq!(ready["ready"], false);
+
+        let (st, live) = send_raw_http(
+            addr,
+            b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(live["live"], true);
+
+        // Once a model is registered, /health and /v2/health/ready flip to 200 OK
+        registry
+            .register("demo", "1", Arc::new(AddBackend::new()))
+            .expect("register demo model");
+
+        let (st, health) = send_raw_http(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 200);
+        assert_eq!(health["status"], "ok");
+
+        let (st, ready) = send_raw_http(
+            addr,
+            b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(ready["ready"], true);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_readiness_probes_stay_ready_when_empty_in_explicit_mode() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            loader,
+        ));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server =
+            HttpServer::bind_registry(config, registry).expect("bind empty explicit-mode registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let (st, health) = send_raw_http(addr, b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 200);
+        assert_eq!(health["status"], "ok");
+
+        let (st, ready) = send_raw_http(
+            addr,
+            b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(ready["ready"], true);
+
+        let (st, live) = send_raw_http(
+            addr,
+            b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(live["live"], true);
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");

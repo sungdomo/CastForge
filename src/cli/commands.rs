@@ -2584,6 +2584,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     model_repository: args.model_repository.as_deref(),
                     metadata: args.metadata.as_deref(),
                     model_control_mode,
+                    exit_on_error: args.exit_on_error,
                     host: &args.host,
                     port: args.port,
                     workers: args.workers,
