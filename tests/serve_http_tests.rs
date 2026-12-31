@@ -1528,3 +1528,265 @@ fn test_castforge_serve_e2e_metrics_and_kserve_stats_toggle() {
     );
     assert_eq!(st, 404);
 }
+
+#[test]
+fn test_castforge_serve_repository_fail_fast_exit_on_error_and_partial_load() {
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. Repository where zero models load in `none` control mode exits non-zero before binding.
+    let empty_fail_repo = fresh_temp_dir("repo_zero_loaded");
+    let _cleanup1 = DirCleanup(empty_fail_repo.clone());
+    let broken_dir = empty_fail_repo.join("broken/1");
+    fs::create_dir_all(&broken_dir).expect("create broken model dir");
+    fs::write(broken_dir.join("libbroken.so"), b"not-a-valid-so").expect("write dummy so");
+
+    let out = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            empty_fail_repo.to_str().expect("utf8 repo"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .output()
+        .expect("run castforge serve on broken repo");
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when zero models load in none mode"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no models loaded"),
+        "expected clear zero-loaded startup error, got stderr:\n{stderr}"
+    );
+
+    // 2. Partial load: 1 valid model + 1 failing model (missing sidecar).
+    let partial_repo = fresh_temp_dir("repo_partial_load");
+    let _cleanup2 = DirCleanup(partial_repo.clone());
+    compile_mlir_artifact(&partial_repo.join("good/1"), ADD_MLIR, "libgood.so");
+    let bad_dir = partial_repo.join("missing_meta/1");
+    fs::create_dir_all(&bad_dir).expect("create missing_meta dir");
+    fs::write(bad_dir.join("libmissing.so"), b"fake-so").expect("write fake so");
+
+    // 2a. With --exit-on-error, startup fails immediately despite `good` being valid.
+    let strict_out = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            partial_repo.to_str().expect("utf8 repo"),
+            "--exit-on-error",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .output()
+        .expect("run castforge serve --exit-on-error");
+    assert!(
+        !strict_out.status.success(),
+        "expected non-zero exit with --exit-on-error on partial failure"
+    );
+    let strict_stderr = String::from_utf8_lossy(&strict_out.stderr);
+    assert!(
+        strict_stderr.contains("--exit-on-error") && strict_stderr.contains("missing_sidecar"),
+        "expected --exit-on-error failure reason, got stderr:\n{strict_stderr}"
+    );
+
+    // 2b. Without --exit-on-error, server starts with `good` loaded and exposes sanitized reason
+    // for `missing_meta` in POST /v2/repository/index.
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            partial_repo.to_str().expect("utf8 repo"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve on partial repo");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    let (st, ready) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(ready["ready"], true);
+
+    let (st, index) = send_http(
+        addr,
+        b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let entries = index.as_array().expect("index array");
+    let bad_entry = entries
+        .iter()
+        .find(|e| e["name"] == "missing_meta")
+        .expect("missing_meta entry in index");
+    assert_eq!(bad_entry["state"], "UNAVAILABLE");
+    let reason = bad_entry["reason"]
+        .as_str()
+        .expect("reason for missing_meta");
+    let repo_str = partial_repo.to_string_lossy();
+    assert!(
+        reason.contains("missing_sidecar")
+            && reason.contains("missing_meta/1/libmissing.so.castforge.json")
+            && !reason.contains(&*repo_str),
+        "unexpected sanitized index reason: {reason}"
+    );
+}
+
+#[test]
+fn test_castforge_serve_explicit_empty_readiness_and_structured_load_errors() {
+    let repo = fresh_temp_dir("repo_structured_errors");
+    let _cleanup = DirCleanup(repo.clone());
+    let repo_str = repo.to_string_lossy().into_owned();
+    let canon_repo_str = fs::canonicalize(&repo)
+        .expect("canonicalize repo")
+        .to_string_lossy()
+        .into_owned();
+
+    // Start explicit-mode server with an empty repository -> must stay ready.
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            &repo_str,
+            "--model-control-mode",
+            "explicit",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn explicit serve on empty repo");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    for (path, key, expected) in [
+        ("/health", "status", json!("ok")),
+        ("/v2/health/ready", "ready", json!(true)),
+        ("/v2/health/live", "live", json!(true)),
+    ] {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        let (st, body) = send_http(addr, req.as_bytes());
+        assert_eq!(st, 200, "expected 200 on {path}, got {st}: {body}");
+        assert_eq!(body[key], expected);
+    }
+
+    // Prepare 4 failing models in the repository:
+    // 1. missing_sidecar
+    let missing_dir = repo.join("err_missing/1");
+    fs::create_dir_all(&missing_dir).expect("mkdir err_missing");
+    fs::write(missing_dir.join("libmissing.so"), b"fake").expect("write missing so");
+
+    // 2. invalid_sidecar (malformed JSON)
+    let invalid_dir = repo.join("err_invalid_json/1");
+    fs::create_dir_all(&invalid_dir).expect("mkdir err_invalid_json");
+    let invalid_so = invalid_dir.join("libinvalid.so");
+    fs::write(&invalid_so, b"fake").expect("write invalid so");
+    fs::write(sidecar_path_for_lib(&invalid_so), b"{not valid json").expect("write bad json");
+
+    // 3. integrity_mismatch (SHA-256 tamper)
+    let tampered_so = compile_mlir_artifact(&repo.join("err_sha/1"), ADD_MLIR, "libsha.so");
+    let mut tampered_bytes = fs::read(&tampered_so).expect("read sha so");
+    tampered_bytes.push(0xAA);
+    fs::write(&tampered_so, tampered_bytes).expect("write tampered so");
+
+    // 4. unsupported_backend_spec (sidecar modified to declare unsupported dtype)
+    let dtype_so = compile_mlir_artifact(&repo.join("err_dtype/1"), ADD_MLIR, "libdtype.so");
+    let dtype_sidecar_path = sidecar_path_for_lib(&dtype_so);
+    let mut sidecar_json: Value =
+        serde_json::from_str(&fs::read_to_string(&dtype_sidecar_path).expect("read sidecar"))
+            .expect("parse sidecar");
+    sidecar_json["inputs"][0]["dtype"] = json!("f8E4M3FN");
+    sidecar_json["inputs"][0]["dtype_code"] = json!(10);
+    fs::write(
+        &dtype_sidecar_path,
+        serde_json::to_string_pretty(&sidecar_json).expect("serialize sidecar"),
+    )
+    .expect("write modified sidecar");
+
+    let cases = [
+        ("err_missing", "missing_sidecar"),
+        ("err_invalid_json", "invalid_sidecar"),
+        ("err_sha", "integrity_mismatch"),
+        ("err_dtype", "unsupported_backend_spec"),
+    ];
+
+    for (model_name, expected_category) in cases {
+        let load_req = format!(
+            "POST /v2/repository/models/{model_name}/load HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Length: 0\r\n\r\n"
+        );
+        let (st, load_body) = send_http(addr, load_req.as_bytes());
+        assert_eq!(st, 400, "expected 400 for {model_name}, got: {load_body}");
+        let load_err = load_body["error"]
+            .as_str()
+            .expect("error string in /load response");
+        assert!(
+            load_err.contains(expected_category),
+            "expected category `{expected_category}` in /load error for `{model_name}`, \
+             got: {load_err}"
+        );
+        assert!(
+            !load_err.contains(&repo_str) && !load_err.contains(&canon_repo_str),
+            "host path leaked in /load error for `{model_name}`: {load_err}"
+        );
+    }
+
+    // Verify all 4 categories and sanitized reasons appear in POST /v2/repository/index.
+    let (st, index) = send_http(
+        addr,
+        b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let entries = index.as_array().expect("index array");
+    for (model_name, expected_category) in cases {
+        let entry = entries
+            .iter()
+            .find(|e| e["name"] == model_name)
+            .unwrap_or_else(|| panic!("missing `{model_name}` in repository index: {index}"));
+        assert_eq!(entry["state"], "UNAVAILABLE");
+        let reason = entry["reason"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing reason for `{model_name}` in index: {entry}"));
+        assert!(
+            reason.contains(expected_category),
+            "expected `{expected_category}` in index reason for `{model_name}`, got: {reason}"
+        );
+        assert!(
+            !reason.contains(&repo_str) && !reason.contains(&canon_repo_str),
+            "host path leaked in index reason for `{model_name}`: {reason}"
+        );
+    }
+}

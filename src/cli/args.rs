@@ -1623,6 +1623,15 @@ pub struct ServeArgs {
     )]
     pub model_control_mode: ModelControlModeArg,
 
+    /// Exit immediately at startup if any model in `--model-repository` fails to load
+    #[arg(
+        long = "exit-on-error",
+        default_value_t = false,
+        requires = "model_repository",
+        conflicts_with = "model"
+    )]
+    pub exit_on_error: bool,
+
     /// Host address to bind the HTTP listener on
     #[arg(long = "host", default_value = "127.0.0.1")]
     pub host: String,
@@ -1847,6 +1856,7 @@ mod tests {
                 assert_eq!(args.model_repository, None);
                 assert_eq!(args.metadata, None);
                 assert_eq!(args.model_control_mode, ModelControlModeArg::None);
+                assert!(!args.exit_on_error);
                 assert_eq!(args.host, "127.0.0.1");
                 assert_eq!(args.port, 8080);
                 assert_eq!(args.workers, None);
@@ -1960,7 +1970,7 @@ mod tests {
             .is_err()
         );
 
-        // Model repository mode + explicit control mode
+        // Model repository mode + explicit control mode + --exit-on-error
         let repo = Cli::try_parse_from([
             "castforge",
             "serve",
@@ -1968,6 +1978,7 @@ mod tests {
             "/srv/models",
             "--model-control-mode",
             "explicit",
+            "--exit-on-error",
         ])
         .expect("serve with --model-repository should parse");
         match repo.command {
@@ -1976,9 +1987,16 @@ mod tests {
                 assert_eq!(args.model_repository, Some(PathBuf::from("/srv/models")));
                 assert_eq!(args.metadata, None);
                 assert_eq!(args.model_control_mode, ModelControlModeArg::Explicit);
+                assert!(args.exit_on_error);
             }
             _ => panic!("expected Commands::Serve"),
         }
+
+        // --exit-on-error without --model-repository -> error
+        assert!(
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so", "--exit-on-error"])
+                .is_err()
+        );
 
         let batched = Cli::try_parse_from([
             "castforge",

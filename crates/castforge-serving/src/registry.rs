@@ -255,6 +255,14 @@ impl ModelRegistry {
         self.control_mode
     }
 
+    /// Returns `true` when at least one model version is currently loaded in the registry.
+    pub fn has_loaded_models(&self) -> bool {
+        let Ok(guard) = self.models.read() else {
+            return false;
+        };
+        guard.values().any(|versions| !versions.is_empty())
+    }
+
     /// Registers a single `(model_name, version)` backend directly into the registry.
     pub fn register(
         &self,
@@ -831,5 +839,31 @@ mod tests {
         // Invalid decoded names are still rejected by decoded helpers.
         assert!(registry.load_decoded_model("../secret").is_err());
         assert!(registry.unload_decoded_model(" lead").is_err());
+    }
+
+    #[test]
+    fn test_has_loaded_models_tracks_registration_and_unload() {
+        let empty = ModelRegistry::new();
+        assert!(!empty.has_loaded_models());
+
+        let single =
+            ModelRegistry::from_single_backend(Arc::new(DummyBackend::new("single", "1", 1.0)));
+        assert!(single.has_loaded_models());
+
+        let loader = Arc::new(MockLoader::new());
+        loader.set_model("alpha", vec![("1".to_string(), 1.0)]);
+        let repo_reg = ModelRegistry::with_repository(ModelControlMode::Explicit, loader);
+        assert!(!repo_reg.has_loaded_models());
+
+        repo_reg.load_model("alpha").expect("load alpha");
+        assert!(repo_reg.has_loaded_models());
+
+        repo_reg.unload_model("alpha").expect("unload alpha");
+        assert!(!repo_reg.has_loaded_models());
+
+        empty
+            .register("beta", "1", Arc::new(DummyBackend::new("beta", "1", 2.0)))
+            .expect("register beta");
+        assert!(empty.has_loaded_models());
     }
 }

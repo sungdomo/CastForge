@@ -306,6 +306,198 @@ impl FilesystemModelLoader {
     }
 }
 
+const MAX_SANITIZED_ERROR_CAUSE_CHARS: usize = 240;
+
+fn classify_load_error(raw: &str, is_backend_init: bool) -> &'static str {
+    if is_backend_init {
+        if raw.contains("does not support dtype")
+            || raw.contains("Unsupported dtype")
+            || raw.contains("requires at least 1 output")
+        {
+            return "unsupported_backend_spec";
+        }
+        return "load_failed";
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    if raw.contains("Failed to read artifact metadata sidecar")
+        && (raw.contains("omits sidecar generation")
+            || lower.contains("no such file")
+            || lower.contains("not found")
+            || lower.contains("cannot find the file"))
+    {
+        return "missing_sidecar";
+    }
+    if raw.contains("Artifact integrity mismatch") {
+        return "integrity_mismatch";
+    }
+    if raw.contains("Invalid artifact metadata sidecar")
+        || raw.contains("Invalid UTF-8 in artifact metadata sidecar")
+        || raw.contains("Failed to read artifact metadata sidecar")
+        || raw.contains("Artifact metadata `")
+        || raw.contains("num_elements mismatch")
+        || raw.contains("byte_len mismatch")
+        || raw.contains("element count overflow")
+        || raw.contains("byte length overflow")
+        || raw.contains("overflows usize")
+    {
+        return "invalid_sidecar";
+    }
+    if raw.contains("Precompiled artifact has unsupported or mismatched dtype")
+        || raw.contains("Precompiled artifact requires at least 1 output")
+        || raw.contains("Precompiled artifact requires static non-negative shapes")
+        || raw.contains("Unknown CastForgeDType")
+        || raw.contains("Unsupported dtype")
+        || raw.contains("does not support dtype")
+    {
+        return "unsupported_backend_spec";
+    }
+    if raw.contains("Unsupported artifact ABI version")
+        || raw.contains("Unsupported compiled session ABI version")
+        || raw.contains("Artifact host triple mismatch")
+        || raw.contains("dlopen failed")
+        || raw.contains("dlsym failed")
+        || raw.contains("Failed to read precompiled shared library")
+        || raw.contains("Failed to create temporary library directory")
+        || raw.contains("Failed to write compiled shared library")
+        || raw.contains("Invalid compiled library path")
+        || raw.contains("Invalid compiled symbol name")
+        || raw.contains("only supported on Unix/Linux hosts")
+        || raw.contains("intra_op_num_threads")
+    {
+        return "abi_or_library_error";
+    }
+    "load_failed"
+}
+
+fn format_repo_relative_label(repo_root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(repo_root)
+        .ok()
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+}
+
+fn is_path_prefix_boundary(prev: Option<char>) -> bool {
+    matches!(
+        prev,
+        None | Some(' ' | '\t' | '\n' | '\r' | '`' | '\'' | '"' | '(' | '[' | ':' | '=' | ',')
+    )
+}
+
+fn is_path_token_char(c: char) -> bool {
+    !c.is_whitespace() && !matches!(c, '`' | '\'' | '"' | ')' | ']' | ',' | ';')
+}
+
+fn redact_absolute_host_paths(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let prev = if i == 0 { None } else { Some(chars[i - 1]) };
+        let starts_unix_abs = chars[i] == '/'
+            && is_path_prefix_boundary(prev)
+            && chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        let starts_win_abs = chars[i].is_ascii_alphabetic()
+            && is_path_prefix_boundary(prev)
+            && chars.get(i + 1) == Some(&':')
+            && matches!(chars.get(i + 2), Some('\\' | '/'));
+
+        if starts_unix_abs || starts_win_abs {
+            let start = i;
+            i += if starts_win_abs { 3 } else { 1 };
+            while i < chars.len() && is_path_token_char(chars[i]) {
+                if chars[i] == ':'
+                    && chars
+                        .get(i + 1)
+                        .is_none_or(|next| next.is_whitespace() || matches!(next, '`' | '\'' | '"'))
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start + 1 {
+                out.push_str("<host-path>");
+            } else {
+                out.push(chars[start]);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    for (count, (idx, _)) in input.char_indices().enumerate() {
+        if count == max_chars {
+            let mut truncated = input[..idx].trim_end().to_string();
+            truncated.push_str("...");
+            return truncated;
+        }
+    }
+    input.to_string()
+}
+
+fn sanitize_load_error_cause(raw: &str, repo_root: &Path, so_path: &Path) -> String {
+    let mut sanitized = raw.to_string();
+    let sidecar_path = sidecar_path_for_lib(so_path);
+
+    if let Some(rel_sidecar) = format_repo_relative_label(repo_root, &sidecar_path) {
+        let sidecar_str = sidecar_path.to_string_lossy();
+        sanitized = sanitized.replace(&*sidecar_str, &rel_sidecar);
+    }
+    if let Some(rel_so) = format_repo_relative_label(repo_root, so_path) {
+        let so_str = so_path.to_string_lossy();
+        sanitized = sanitized.replace(&*so_str, &rel_so);
+    }
+
+    let repo_root_str = repo_root.to_string_lossy();
+    let repo_with_slash = format!("{repo_root_str}/");
+    let repo_with_backslash = format!("{repo_root_str}\\");
+    sanitized = sanitized.replace(&repo_with_slash, "");
+    sanitized = sanitized.replace(&repo_with_backslash, "");
+    sanitized = sanitized.replace(&*repo_root_str, "<model-repository>");
+
+    let temp_dir = std::env::temp_dir();
+    let temp_str = temp_dir.to_string_lossy();
+    let trimmed_temp = temp_str.trim_end_matches(['/', '\\']);
+    if !trimmed_temp.is_empty() {
+        sanitized = sanitized.replace(trimmed_temp, "<temp-dir>");
+    }
+    if let Ok(canon_temp) = std::fs::canonicalize(&temp_dir) {
+        let canon_str = canon_temp.to_string_lossy();
+        let trimmed_canon = canon_str.trim_end_matches(['/', '\\']);
+        if !trimmed_canon.is_empty() {
+            sanitized = sanitized.replace(trimmed_canon, "<temp-dir>");
+        }
+    }
+
+    sanitized = redact_absolute_host_paths(&sanitized);
+
+    let normalized = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&normalized, MAX_SANITIZED_ERROR_CAUSE_CHARS)
+}
+
+fn format_sanitized_load_error(
+    model_name: &str,
+    version: &str,
+    raw: &str,
+    repo_root: &Path,
+    so_path: &Path,
+    is_backend_init: bool,
+) -> String {
+    let category = classify_load_error(raw, is_backend_init);
+    let cause = sanitize_load_error_cause(raw, repo_root, so_path);
+    let action = if is_backend_init {
+        "failed to initialize backend for"
+    } else {
+        "failed to load"
+    };
+    format!("{action} `{model_name}` version `{version}` ({category}): {cause}")
+}
+
 impl ModelLoader for FilesystemModelLoader {
     fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
         let mut discovered = Vec::new();
@@ -349,8 +541,13 @@ impl ModelLoader for FilesystemModelLoader {
                      `{}`: {e}",
                     so_path.display()
                 );
-                ServingError::invalid_arg(format!(
-                    "failed to load `{model_name}` version `{version}`"
+                ServingError::invalid_arg(format_sanitized_load_error(
+                    model_name,
+                    &version,
+                    &e,
+                    &self.repo_root,
+                    &so_path,
+                    false,
                 ))
             })?;
             let backend = SessionInferenceBackend::new_with_name_and_version(
@@ -359,12 +556,18 @@ impl ModelLoader for FilesystemModelLoader {
                 version.clone(),
             )
             .map_err(|e| {
+                let raw = format!("{e:#}");
                 eprintln!(
                     "castforge-serve: failed to initialize backend for `{model_name}` version \
-                     `{version}`: {e}"
+                     `{version}`: {raw}"
                 );
-                ServingError::invalid_arg(format!(
-                    "failed to initialize backend for `{model_name}` version `{version}`"
+                ServingError::invalid_arg(format_sanitized_load_error(
+                    model_name,
+                    &version,
+                    &raw,
+                    &self.repo_root,
+                    &so_path,
+                    true,
                 ))
             })?;
             loaded.push(LoadedModelVersion {
@@ -400,6 +603,8 @@ pub struct ServeOptions<'a> {
     pub metadata: Option<&'a Path>,
     /// Model repository lifecycle control mode (`none` or `explicit`).
     pub model_control_mode: ModelControlMode,
+    /// Exit immediately at startup if any model in `--model-repository` fails to load.
+    pub exit_on_error: bool,
     /// Bind host address (default `"127.0.0.1"`).
     pub host: &'a str,
     /// Bind TCP port (default `8080`).
@@ -671,6 +876,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         (Some(_), None) if opts.model_control_mode == ModelControlMode::Explicit => {
             anyhow::bail!("--model-control-mode explicit requires --model-repository");
         }
+        (Some(_), None) if opts.exit_on_error => {
+            anyhow::bail!("--exit-on-error requires --model-repository");
+        }
         _ => {}
     }
 
@@ -753,10 +961,23 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
                 Err(err) => {
                     eprintln!("Warning: failed to load model `{name}` at startup: {err}");
                     registry.record_unavailable(&name, err.message());
+                    if opts.exit_on_error {
+                        anyhow::bail!(
+                            "failed to load model `{name}` at startup with --exit-on-error: {}",
+                            err.message()
+                        );
+                    }
                 }
             }
         }
         let summary = registry.loaded_summary();
+        if opts.model_control_mode == ModelControlMode::None && summary.is_empty() {
+            anyhow::bail!(
+                "no models loaded from repository `{}` in `none` control mode \
+                 (start with `--model-control-mode explicit` to serve an empty repository)",
+                repo_dir.display()
+            );
+        }
         let server = HttpServer::bind_registry(config, registry)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("Failed to start CastForge HTTP inference server")?;
@@ -993,6 +1214,7 @@ mod tests {
             model: Some(model_path),
             model_repository: None,
             model_control_mode: ModelControlMode::None,
+            exit_on_error: false,
             metadata: None,
             host: "127.0.0.1",
             port: 0,
@@ -1073,5 +1295,151 @@ mod tests {
             ..ok_meta
         };
         assert!(validate_session_dynamic_batching(&rank0).is_err());
+    }
+
+    #[test]
+    fn test_run_serve_rejects_empty_repo_in_none_mode_and_exit_on_error_with_single_model() {
+        let base_opts = ServeOptions {
+            model: Some(Path::new("dummy.so")),
+            model_repository: None,
+            model_control_mode: ModelControlMode::None,
+            exit_on_error: true,
+            metadata: None,
+            host: "127.0.0.1",
+            port: 0,
+            workers: Some(1),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: true,
+            max_batch_size: None,
+            max_batch_delay_us: None,
+            preferred_batch_sizes: &[],
+        };
+        let single_err =
+            run_serve(&base_opts).expect_err("--exit-on-error with --model must be rejected");
+        assert!(
+            single_err.to_string().contains("--exit-on-error"),
+            "unexpected error: {single_err}"
+        );
+
+        let empty_dir = std::env::temp_dir().join(format!(
+            "castforge_empty_repo_none_mode_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).expect("create empty repo dir");
+
+        let empty_repo_opts = ServeOptions {
+            model: None,
+            model_repository: Some(&empty_dir),
+            exit_on_error: false,
+            ..base_opts
+        };
+        let empty_err =
+            run_serve(&empty_repo_opts).expect_err("empty repo in none mode must fail startup");
+        assert!(
+            empty_err.to_string().contains("no models loaded"),
+            "unexpected error: {empty_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn test_sanitize_and_classify_load_errors_strip_host_paths_and_cap_length() {
+        let repo_root = Path::new("/srv/secret/models");
+        let so_path = Path::new("/srv/secret/models/demo/1/libdemo.so");
+
+        let missing = format_sanitized_load_error(
+            "demo",
+            "1",
+            "Failed to read artifact metadata sidecar \
+             `/srv/secret/models/demo/1/libdemo.so.castforge.json`: No such file or directory \
+             (os error 2). Note: `castforge codegen -t lib` omits sidecar generation when \
+             `--no-sidecar` is passed.",
+            repo_root,
+            so_path,
+            false,
+        );
+        assert!(missing.contains("(missing_sidecar)"));
+        assert!(missing.contains("demo/1/libdemo.so.castforge.json"));
+        assert!(!missing.contains("/srv/secret"));
+
+        let invalid_json = format_sanitized_load_error(
+            "demo",
+            "1",
+            "Invalid artifact metadata sidecar \
+             `/srv/secret/models/demo/1/libdemo.so.castforge.json`: expected value at line 1",
+            repo_root,
+            so_path,
+            false,
+        );
+        assert!(invalid_json.contains("(invalid_sidecar)"));
+        assert!(invalid_json.contains("demo/1/libdemo.so.castforge.json"));
+        assert!(!invalid_json.contains("/srv/secret"));
+
+        let mismatch = format_sanitized_load_error(
+            "demo",
+            "1",
+            "Artifact integrity mismatch for `/srv/secret/models/demo/1/libdemo.so`: \
+             sidecar lib_sha256 is `aaa`, actual is `bbb`",
+            repo_root,
+            so_path,
+            false,
+        );
+        assert!(mismatch.contains("(integrity_mismatch)"));
+        assert!(mismatch.contains("demo/1/libdemo.so"));
+        assert!(!mismatch.contains("/srv/secret"));
+
+        let temp_prefix = std::env::temp_dir();
+        let temp_sample = temp_prefix
+            .join("castforge_session_lib_99")
+            .join("libcastforge_session_kernel.so");
+        let temp_prefix_trimmed = temp_prefix
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_string();
+        let dlopen_msg = format!(
+            "dlopen failed for compiled session: {}: invalid ELF header",
+            temp_sample.display()
+        );
+        let dlopen_err =
+            format_sanitized_load_error("demo", "1", &dlopen_msg, repo_root, so_path, false);
+        assert!(dlopen_err.contains("(abi_or_library_error)"));
+        assert!(!dlopen_err.contains(&temp_prefix_trimmed));
+        assert!(dlopen_err.contains("<temp-dir>"));
+
+        let host_err = format_sanitized_load_error(
+            "demo",
+            "1",
+            "dlopen failed for compiled session: /opt/secret/libkernel.so: invalid ELF header",
+            repo_root,
+            so_path,
+            false,
+        );
+        assert!(!host_err.contains("/opt/secret"));
+        assert!(host_err.contains("<host-path>"));
+
+        let unsupported_dtype = format_sanitized_load_error(
+            "demo",
+            "1",
+            "Unsupported dtype for input `x`: castforge serve does not support dtype `f8e4m3fn`",
+            repo_root,
+            so_path,
+            true,
+        );
+        assert!(unsupported_dtype.contains("failed to initialize backend for `demo` version `1`"));
+        assert!(unsupported_dtype.contains("(unsupported_backend_spec)"));
+
+        let generic_long = format!("unexpected failure {}", "x".repeat(400));
+        let capped =
+            format_sanitized_load_error("demo", "1", &generic_long, repo_root, so_path, false);
+        assert!(capped.contains("(load_failed)"));
+        assert!(capped.ends_with("..."));
+        assert!(capped.len() < 340);
     }
 }
