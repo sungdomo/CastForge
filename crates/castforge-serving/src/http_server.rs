@@ -62,6 +62,7 @@ const SHUTDOWN_ACCEPT_WAIT: Duration = Duration::from_secs(2);
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const CORS_ALLOW_HEADERS: &str =
     "Content-Type, Authorization, X-API-Key, Inference-Header-Content-Length";
+const CORS_EXPOSE_HEADERS: &str = "Inference-Header-Content-Length, Retry-After";
 const SOCKET_READ_BUF_BYTES: usize = 16 * 1024;
 const TIMEOUT_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 const COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
@@ -2750,7 +2751,10 @@ fn write_response(
                      Access-Control-Allow-Headers: {CORS_ALLOW_HEADERS}\r\n{vary}"
                 )
             } else {
-                format!("Access-Control-Allow-Origin: {origin}\r\n{vary}")
+                format!(
+                    "Access-Control-Allow-Origin: {origin}\r\n\
+                     Access-Control-Expose-Headers: {CORS_EXPOSE_HEADERS}\r\n{vary}"
+                )
             }
         }
         None => String::new(),
@@ -4588,8 +4592,14 @@ mod tests {
         assert!(resp.contains("Vary: Origin\r\n"));
         assert!(resp.contains("X-API-Key"));
         assert!(resp.contains("Inference-Header-Content-Length"));
+        assert!(
+            !resp
+                .to_ascii_lowercase()
+                .contains("access-control-expose-headers:"),
+            "preflight must omit Access-Control-Expose-Headers: {resp}"
+        );
 
-        // Normal authenticated response carries ACAO + Vary: Origin.
+        // Normal authenticated response carries ACAO, ACEH, and Vary: Origin.
         let (st, head, _) = send_raw_http_with_headers(
             addr,
             b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
@@ -4600,10 +4610,255 @@ mod tests {
             header_value(&head, "Access-Control-Allow-Origin"),
             Some("https://app.example.com")
         );
+        assert_eq!(
+            header_value(&head, "Access-Control-Expose-Headers"),
+            Some(CORS_EXPOSE_HEADERS)
+        );
         assert_eq!(header_value(&head, "Vary"), Some("Origin"));
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_write_response_cors_expose_headers_unit() {
+        fn capture_response(resp: &HttpResponse, cors_allow_origin: Option<&str>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let client = TcpStream::connect(addr).expect("connect loopback");
+            let (mut server_stream, _) = listener.accept().expect("accept loopback");
+            write_response(&mut server_stream, resp, None, cors_allow_origin)
+                .expect("write response");
+            drop(server_stream);
+            let mut client = client;
+            let mut raw = String::new();
+            client.read_to_string(&mut raw).expect("read response");
+            raw
+        }
+
+        let json_resp = HttpResponse::json(200, "OK", &json!({"ok": true}));
+
+        // Specific origin on non-preflight emits ACAO, ACEH, and Vary: Origin.
+        let raw_origin = capture_response(&json_resp, Some("https://app.example.com"));
+        assert_eq!(
+            header_value(&raw_origin, "Access-Control-Allow-Origin"),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            header_value(&raw_origin, "Access-Control-Expose-Headers"),
+            Some("Inference-Header-Content-Length, Retry-After")
+        );
+        assert_eq!(header_value(&raw_origin, "Vary"), Some("Origin"));
+
+        // Wildcard origin on non-preflight emits ACAO and ACEH without Vary: Origin.
+        let raw_star = capture_response(&json_resp, Some("*"));
+        assert_eq!(
+            header_value(&raw_star, "Access-Control-Allow-Origin"),
+            Some("*")
+        );
+        assert_eq!(
+            header_value(&raw_star, "Access-Control-Expose-Headers"),
+            Some("Inference-Header-Content-Length, Retry-After")
+        );
+        assert!(header_value(&raw_star, "Vary").is_none());
+
+        // Preflight response omits Access-Control-Expose-Headers and Content-Length.
+        let preflight = HttpResponse::cors_preflight();
+        let raw_preflight = capture_response(&preflight, Some("https://app.example.com"));
+        assert!(raw_preflight.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(header_value(&raw_preflight, "Access-Control-Expose-Headers").is_none());
+        assert!(header_value(&raw_preflight, "Content-Length").is_none());
+
+        // Disabled CORS omits all CORS headers.
+        let raw_none = capture_response(&json_resp, None);
+        assert!(header_value(&raw_none, "Access-Control-Allow-Origin").is_none());
+        assert!(header_value(&raw_none, "Access-Control-Expose-Headers").is_none());
+    }
+
+    #[test]
+    fn test_cors_expose_headers_binary_inference_and_disabled_cors() {
+        let a_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = [5.0f32, 6.0, 7.0, 8.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let json_hdr = serde_json::to_vec(&json!({
+            "id": "cors-bin-1",
+            "parameters": {"binary_data_output": true},
+            "inputs": [
+                {
+                    "name": "a",
+                    "shape": [4],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                },
+                {
+                    "name": "b",
+                    "shape": [4],
+                    "datatype": "FP32",
+                    "parameters": {"binary_data_size": 16}
+                }
+            ]
+        }))
+        .expect("serialize header");
+        let total_len = json_hdr.len() + a_bytes.len() + b_bytes.len();
+        let mut raw_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Inference-Header-Content-Length: {}\r\n\
+             Content-Length: {total_len}\r\nConnection: close\r\n\r\n",
+            json_hdr.len()
+        )
+        .into_bytes();
+        raw_req.extend_from_slice(&json_hdr);
+        raw_req.extend_from_slice(&a_bytes);
+        raw_req.extend_from_slice(&b_bytes);
+
+        // 1. CORS enabled: binary inference response returns both headers.
+        let cors_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            cors_allow_origin: Some("https://app.example.com".to_string()),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(cors_cfg, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let (st, head, raw_body) = send_raw_http_bytes(addr, &raw_req);
+        assert_eq!(st, 200);
+        let resp_hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
+            .expect("response Inference-Header-Content-Length")
+            .parse()
+            .expect("numeric header len");
+        assert_eq!(raw_body.len(), resp_hdr_len + 16);
+        assert_eq!(
+            header_value(&head, "Access-Control-Allow-Origin"),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            header_value(&head, "Access-Control-Expose-Headers"),
+            Some(CORS_EXPOSE_HEADERS)
+        );
+        assert_eq!(header_value(&head, "Vary"), Some("Origin"));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+
+        // 2. CORS disabled: binary inference omits Access-Control-Expose-Headers and ACAO.
+        let no_cors_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            cors_allow_origin: None,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(no_cors_cfg, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let (st, head, _) = send_raw_http_bytes(addr, &raw_req);
+        assert_eq!(st, 200);
+        assert!(header_value(&head, "Inference-Header-Content-Length").is_some());
+        assert!(header_value(&head, "Access-Control-Allow-Origin").is_none());
+        assert!(header_value(&head, "Access-Control-Expose-Headers").is_none());
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_cors_expose_headers_on_503_overload_response() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let backend = BlockingInferBackend {
+            metadata: AddBackend::new().metadata,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            max_queue_size: 1,
+            read_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_secs(5),
+            cors_allow_origin: Some("https://app.example.com".to_string()),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(backend)).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || server.serve(stop));
+
+        let payload = serde_json::to_string(&json!({
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 1.0, 1.0, 1.0]}
+            ]
+        }))
+        .expect("serialize");
+        let infer_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+
+        let req1_bytes = infer_req.into_bytes();
+        let h1 = thread::spawn(move || send_raw_http(addr, &req1_bytes));
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            entered.load(Ordering::Acquire),
+            "first request should enter worker"
+        );
+
+        let h2 = thread::spawn(move || {
+            send_raw_http(
+                addr,
+                b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+        });
+        thread::sleep(Duration::from_millis(20));
+
+        let (st, head, _) = send_raw_http_with_headers(
+            addr,
+            b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 503);
+        assert_eq!(header_value(&head, "Retry-After"), Some("1"));
+        assert_eq!(
+            header_value(&head, "Access-Control-Allow-Origin"),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            header_value(&head, "Access-Control-Expose-Headers"),
+            Some(CORS_EXPOSE_HEADERS)
+        );
+        assert_eq!(header_value(&head, "Vary"), Some("Origin"));
+
+        release.store(true, Ordering::Release);
+        let (st1, _) = h1.join().expect("join req1");
+        assert_eq!(st1, 200);
+        let (st2, _) = h2.join().expect("join req2");
+        assert_eq!(st2, 200);
+
+        shutdown.store(true, Ordering::Release);
+        server_handle
+            .join()
+            .expect("join server")
+            .expect("clean server exit");
     }
 
     #[test]
