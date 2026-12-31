@@ -492,8 +492,8 @@ pub struct RunArgs {
     #[arg(short = 'o', long = "output")]
     pub output: Option<PathBuf>,
 
-    /// Unsupported on `run` (rejected up front); use `codegen -t lib --threads <N>` or
-    /// `bench --threads <N>` for multi-threaded execution
+    /// Runtime intra-op OpenMP worker thread override for ABI v3 `--artifact` libraries
+    /// (must be >= 1; unsupported without `--artifact`)
     #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
     pub threads: Option<usize>,
 
@@ -736,7 +736,8 @@ pub struct BenchArgs {
     #[arg(long = "arch")]
     pub arch: Option<String>,
 
-    /// Maximum intra-op OpenMP worker threads for native JIT benchmarking (must be >= 1)
+    /// Maximum intra-op OpenMP worker threads for native JIT benchmarking or runtime override
+    /// on ABI v3 `--artifact` libraries (must be >= 1)
     #[arg(long = "threads", value_name = "N", value_parser = parse_threads_arg)]
     pub threads: Option<usize>,
 
