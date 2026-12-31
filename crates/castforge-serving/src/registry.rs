@@ -443,6 +443,11 @@ impl ModelRegistry {
     /// repository when [`ModelControlMode::Explicit`] is active.
     pub fn load_model(&self, raw_model_name: &str) -> ServingResult<()> {
         let model_name = decode_and_validate_http_model_name(raw_model_name)?;
+        self.load_decoded_model(&model_name)
+    }
+
+    pub(crate) fn load_decoded_model(&self, model_name: &str) -> ServingResult<()> {
+        let model_name = validate_decoded_model_name(model_name)?;
         if self.control_mode != ModelControlMode::Explicit {
             return Err(ServingError::invalid_arg(
                 "model load is disabled; start server with --model-control-mode explicit",
@@ -454,7 +459,7 @@ impl ModelRegistry {
             ));
         };
 
-        let _op_guard = self.model_locks[model_lock_stripe(&model_name)]
+        let _op_guard = self.model_locks[model_lock_stripe(model_name)]
             .lock()
             .map_err(|_| ServingError::invalid_state("per-model operation lock poisoned"))?;
 
@@ -462,20 +467,20 @@ impl ModelRegistry {
             .models
             .read()
             .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?
-            .contains_key(&model_name);
+            .contains_key(model_name);
 
-        let loaded = match loader.load_model(&model_name) {
+        let loaded = match loader.load_model(model_name) {
             Ok(versions) if !versions.is_empty() => versions,
             Ok(_) => {
                 let msg = format!("no valid model versions found for `{model_name}`");
                 if !already_loaded {
-                    self.record_unavailable(&model_name, &msg);
+                    self.record_unavailable(model_name, &msg);
                 }
                 return Err(ServingError::invalid_arg(msg));
             }
             Err(err) => {
                 if !already_loaded && !matches!(err, ServingError::NotFound(_)) {
-                    self.record_unavailable(&model_name, err.message());
+                    self.record_unavailable(model_name, err.message());
                 }
                 return Err(err);
             }
@@ -490,11 +495,11 @@ impl ModelRegistry {
             .models
             .write()
             .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?;
-        guard.insert(model_name.clone(), version_map);
+        guard.insert(model_name.to_string(), version_map);
         drop(guard);
 
         if let Ok(mut reasons) = self.model_reasons.write() {
-            reasons.remove(&model_name);
+            reasons.remove(model_name);
         }
         Ok(())
     }
@@ -505,13 +510,18 @@ impl ModelRegistry {
     /// completion while new requests immediately observe `404 Not Found`.
     pub fn unload_model(&self, raw_model_name: &str) -> ServingResult<()> {
         let model_name = decode_and_validate_http_model_name(raw_model_name)?;
+        self.unload_decoded_model(&model_name)
+    }
+
+    pub(crate) fn unload_decoded_model(&self, model_name: &str) -> ServingResult<()> {
+        let model_name = validate_decoded_model_name(model_name)?;
         if self.control_mode != ModelControlMode::Explicit {
             return Err(ServingError::invalid_arg(
                 "model unload is disabled; start server with --model-control-mode explicit",
             ));
         }
 
-        let _op_guard = self.model_locks[model_lock_stripe(&model_name)]
+        let _op_guard = self.model_locks[model_lock_stripe(model_name)]
             .lock()
             .map_err(|_| ServingError::invalid_state("per-model operation lock poisoned"))?;
 
@@ -520,7 +530,7 @@ impl ModelRegistry {
                 .models
                 .write()
                 .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?;
-            guard.remove(&model_name)
+            guard.remove(model_name)
         };
 
         if removed.is_none() {
@@ -779,5 +789,47 @@ mod tests {
             1,
             "loads for the same model must serialize"
         );
+    }
+
+    #[test]
+    fn test_load_and_unload_decoded_model_single_decode_semantics() {
+        let loader = Arc::new(MockLoader::new());
+        loader.set_model("add%20ok", vec![("1".to_string(), 1.0)]);
+        loader.set_model("my model", vec![("1".to_string(), 2.0)]);
+        loader.set_model("a+b", vec![("1".to_string(), 3.0)]);
+        loader.set_model("v1@prod", vec![("1".to_string(), 4.0)]);
+        loader.set_model("mod\u{00e8}le", vec![("1".to_string(), 5.0)]);
+
+        let registry = ModelRegistry::with_repository(ModelControlMode::Explicit, loader);
+
+        // Public load_model/unload_model percent-decode once for API compatibility.
+        registry
+            .load_model("add%2520ok")
+            .expect("public load_model decodes add%2520ok -> add%20ok");
+        assert!(registry.resolve("add%20ok", None).is_some());
+        assert!(registry.resolve("add ok", None).is_none());
+        registry
+            .unload_model("add%2520ok")
+            .expect("public unload_model decodes add%2520ok -> add%20ok");
+        assert!(registry.resolve("add%20ok", None).is_none());
+
+        // Crate-internal decoded helpers never double-decode literal `%` sequences.
+        for decoded in ["add%20ok", "my model", "a+b", "v1@prod", "mod\u{00e8}le"] {
+            registry
+                .load_decoded_model(decoded)
+                .expect("load_decoded_model");
+            assert!(
+                registry.resolve(decoded, None).is_some(),
+                "expected `{decoded}` to resolve"
+            );
+            registry
+                .unload_decoded_model(decoded)
+                .expect("unload_decoded_model");
+            assert!(registry.resolve(decoded, None).is_none());
+        }
+
+        // Invalid decoded names are still rejected by decoded helpers.
+        assert!(registry.load_decoded_model("../secret").is_err());
+        assert!(registry.unload_decoded_model(" lead").is_err());
     }
 }

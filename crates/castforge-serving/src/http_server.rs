@@ -14,7 +14,7 @@ use crate::protocol::{
     StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
     validate_and_extract_streaming_inputs_with_batching,
 };
-use crate::registry::ModelRegistry;
+use crate::registry::{ModelRegistry, decode_and_validate_http_model_name};
 use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
@@ -1457,6 +1457,11 @@ fn parse_repository_route(rest: &str) -> Option<RepositoryRoute<'_>> {
     }
 }
 
+fn decode_http_model_name(raw_model: &str) -> Result<String, HttpResponse> {
+    decode_and_validate_http_model_name(raw_model)
+        .map_err(|err| HttpResponse::error(400, "Bad Request", err.message()))
+}
+
 fn missing_model_or_version_response(
     registry: &ModelRegistry,
     model_name: &str,
@@ -1625,7 +1630,11 @@ fn dispatch_request(
                             "expected POST for /v2/repository/models/<model_name>/load",
                         );
                     }
-                    match registry.load_model(model) {
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return resp,
+                    };
+                    match registry.load_decoded_model(&model_name) {
                         Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
                         Err(ServingError::NotFound(msg)) => {
                             HttpResponse::error(404, "Not Found", msg)
@@ -1643,7 +1652,11 @@ fn dispatch_request(
                             "expected POST for /v2/repository/models/<model_name>/unload",
                         );
                     }
-                    match registry.unload_model(model) {
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return resp,
+                    };
+                    match registry.unload_decoded_model(&model_name) {
                         Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
                         Err(ServingError::NotFound(msg)) => {
                             HttpResponse::error(404, "Not Found", msg)
@@ -1683,8 +1696,12 @@ fn dispatch_request(
                             "expected POST for /v2/models/<model_name>/infer",
                         );
                     }
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return resp,
+                    };
                     let (resolved_version, backend) =
-                        match resolve_model_and_version(registry, model, version) {
+                        match resolve_model_and_version(registry, &model_name, version) {
                             Ok(resolved) => resolved,
                             Err(resp) => return resp,
                         };
@@ -1693,7 +1710,7 @@ fn dispatch_request(
                         req.inference_header_content_length,
                         backend.as_ref(),
                         batch_submitter,
-                        Some(model),
+                        Some(&model_name),
                         (!resolved_version.is_empty()).then_some(resolved_version.as_str()),
                         metrics,
                         queue_wait,
@@ -1713,15 +1730,19 @@ fn dispatch_request(
                             "expected GET for /v2/models/<model_name>/stats",
                         );
                     }
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return resp,
+                    };
                     let (resolved_version, _) =
-                        match resolve_model_and_version(registry, model, version) {
+                        match resolve_model_and_version(registry, &model_name, version) {
                             Ok(resolved) => resolved,
                             Err(resp) => return resp,
                         };
                     HttpResponse::json(
                         200,
                         "OK",
-                        &metrics.kserve_model_stats(model, Some(&resolved_version)),
+                        &metrics.kserve_model_stats(&model_name, Some(&resolved_version)),
                     )
                 }
                 ModelRoute::Ready { model, version } => {
@@ -1731,7 +1752,11 @@ fn dispatch_request(
                             "expected GET for /v2/models/<model_name>/ready",
                         );
                     }
-                    if let Err(resp) = resolve_model_and_version(registry, model, version) {
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return resp,
+                    };
+                    if let Err(resp) = resolve_model_and_version(registry, &model_name, version) {
                         return resp;
                     }
                     if ready.load(Ordering::Acquire) {
@@ -1751,8 +1776,12 @@ fn dispatch_request(
                             "expected GET for /v2/models/<model_name>",
                         );
                     }
-                    let Some(metadata) = registry.model_metadata(model, version) else {
-                        return missing_model_or_version_response(registry, model, version);
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return resp,
+                    };
+                    let Some(metadata) = registry.model_metadata(&model_name, version) else {
+                        return missing_model_or_version_response(registry, &model_name, version);
                     };
                     HttpResponse::json(200, "OK", &metadata)
                 }
@@ -6876,6 +6905,234 @@ mod tests {
             assert_eq!(parsed["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
         }
         assert_eq!(backend.recorded_batch_sizes(), vec![2]);
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_percent_encoded_model_names_across_repository_and_serving_routes() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        let cases = [
+            ("my%20model", "my model", 2.0f32, 3.0f32),
+            ("a%2Bb", "a+b", 4.0f32, 5.0f32),
+            ("v1%40prod", "v1@prod", 6.0f32, 7.0f32),
+            ("mod%C3%A8le", "mod\u{00e8}le", 8.0f32, 9.0f32),
+            ("add%2520ok", "add%20ok", 11.0f32, 12.0f32),
+        ];
+        for &(_, decoded, s1, s2) in &cases {
+            loader.add(decoded, vec![("1".to_string(), s1), ("2".to_string(), s2)]);
+        }
+        // Also register "add ok" with distinct scales to prove "add%2520ok" is not double-decoded.
+        loader.add(
+            "add ok",
+            vec![("1".to_string(), 99.0), ("2".to_string(), 100.0)],
+        );
+
+        let registry = Arc::new(ModelRegistry::with_repository(
+            crate::registry::ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
+        ));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, registry).expect("bind_registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let infer_body =
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+
+        for &(encoded, decoded, s1, s2) in &cases {
+            let load_req = format!(
+                "POST /v2/repository/models/{encoded}/load HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Length: 0\r\n\r\n"
+            );
+            let (st, _) = send_raw_http(addr, load_req.as_bytes());
+            assert_eq!(st, 200, "load failed for `{encoded}`");
+
+            let meta_req = format!("GET /v2/models/{encoded} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, meta) = send_raw_http(addr, meta_req.as_bytes());
+            assert_eq!(st, 200, "metadata failed for `{encoded}`");
+            assert_eq!(meta["name"], decoded);
+            assert_eq!(meta["versions"], json!(["1", "2"]));
+
+            let meta_v1_req =
+                format!("GET /v2/models/{encoded}/versions/1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, meta_v1) = send_raw_http(addr, meta_v1_req.as_bytes());
+            assert_eq!(st, 200, "v1 metadata failed for `{encoded}`");
+            assert_eq!(meta_v1["name"], decoded);
+
+            let ready_req =
+                format!("GET /v2/models/{encoded}/ready HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, ready_body) = send_raw_http(addr, ready_req.as_bytes());
+            assert_eq!(st, 200, "ready failed for `{encoded}`");
+            assert_eq!(ready_body["ready"], json!(true));
+
+            let ready_v1_req = format!(
+                "GET /v2/models/{encoded}/versions/1/ready HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            let (st, ready_v1) = send_raw_http(addr, ready_v1_req.as_bytes());
+            assert_eq!(st, 200, "v1 ready failed for `{encoded}`");
+            assert_eq!(ready_v1["ready"], json!(true));
+
+            let infer_req = format!(
+                "POST /v2/models/{encoded}/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Length: {}\r\n\r\n{infer_body}",
+                infer_body.len()
+            );
+            let (st, infer_resp) = send_raw_http(addr, infer_req.as_bytes());
+            assert_eq!(st, 200, "infer failed for `{encoded}`");
+            assert_eq!(infer_resp["model_name"], decoded);
+            assert_eq!(infer_resp["model_version"], "2");
+            assert_eq!(infer_resp["outputs"][0]["data"], json!([s2, s2 * 2.0]));
+
+            let infer_v1_req = format!(
+                "POST /v2/models/{encoded}/versions/1/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Length: {}\r\n\r\n{infer_body}",
+                infer_body.len()
+            );
+            let (st, infer_v1_resp) = send_raw_http(addr, infer_v1_req.as_bytes());
+            assert_eq!(st, 200, "v1 infer failed for `{encoded}`");
+            assert_eq!(infer_v1_resp["model_name"], decoded);
+            assert_eq!(infer_v1_resp["model_version"], "1");
+            assert_eq!(infer_v1_resp["outputs"][0]["data"], json!([s1, s1 * 2.0]));
+
+            let stats_req =
+                format!("GET /v2/models/{encoded}/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, stats_resp) = send_raw_http(addr, stats_req.as_bytes());
+            assert_eq!(st, 200, "stats failed for `{encoded}`");
+            assert_eq!(stats_resp["model_stats"][0]["name"], decoded);
+            assert_eq!(stats_resp["model_stats"][0]["version"], "2");
+            assert_eq!(stats_resp["model_stats"][0]["inference_count"], json!(1));
+
+            let stats_v1_req = format!(
+                "GET /v2/models/{encoded}/versions/1/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            let (st, stats_v1_resp) = send_raw_http(addr, stats_v1_req.as_bytes());
+            assert_eq!(st, 200, "v1 stats failed for `{encoded}`");
+            assert_eq!(stats_v1_resp["model_stats"][0]["name"], decoded);
+            assert_eq!(stats_v1_resp["model_stats"][0]["version"], "1");
+            assert_eq!(stats_v1_resp["model_stats"][0]["inference_count"], json!(1));
+        }
+
+        // Aggregate /v2/models/stats must record canonical decoded names, never raw encoded ones.
+        let (st, all_stats) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let stat_names: Vec<&str> = all_stats["model_stats"]
+            .as_array()
+            .expect("model_stats array")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        for &(encoded, decoded, _, _) in &cases {
+            assert!(
+                stat_names.contains(&decoded),
+                "expected decoded `{decoded}` in aggregate stats"
+            );
+            if encoded != decoded {
+                assert!(
+                    !stat_names.contains(&encoded),
+                    "raw encoded `{encoded}` must not appear in aggregate stats"
+                );
+            }
+        }
+
+        for &(encoded, _, _, _) in &cases {
+            let unload_req = format!(
+                "POST /v2/repository/models/{encoded}/unload HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Length: 0\r\n\r\n"
+            );
+            let (st, _) = send_raw_http(addr, unload_req.as_bytes());
+            assert_eq!(st, 200, "unload failed for `{encoded}`");
+
+            let ready_req =
+                format!("GET /v2/models/{encoded}/ready HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (st, _) = send_raw_http(addr, ready_req.as_bytes());
+            assert_eq!(st, 404, "expected 404 after unload for `{encoded}`");
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_malformed_and_forbidden_encoded_model_names_return_400() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        let registry = Arc::new(ModelRegistry::with_repository(
+            crate::registry::ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
+        ));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, registry).expect("bind_registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let bad_names = [
+            "bad%2",
+            "bad%ZZ",
+            "%2e%2e",
+            "..%2Fsecret",
+            "foo%00bar",
+            "%20lead",
+        ];
+        for bad in bad_names {
+            let post_paths = [
+                format!("/v2/repository/models/{bad}/load"),
+                format!("/v2/repository/models/{bad}/unload"),
+                format!("/v2/models/{bad}/infer"),
+                format!("/v2/models/{bad}/versions/1/infer"),
+            ];
+            for path in post_paths {
+                let req =
+                    format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+                let (st, body) = send_raw_http(addr, req.as_bytes());
+                assert_eq!(st, 400, "expected 400 for POST {path}, got {body}");
+            }
+
+            let get_paths = [
+                format!("/v2/models/{bad}"),
+                format!("/v2/models/{bad}/versions/1"),
+                format!("/v2/models/{bad}/ready"),
+                format!("/v2/models/{bad}/versions/1/ready"),
+                format!("/v2/models/{bad}/stats"),
+                format!("/v2/models/{bad}/versions/1/stats"),
+            ];
+            for path in get_paths {
+                let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                let (st, body) = send_raw_http(addr, req.as_bytes());
+                assert_eq!(st, 400, "expected 400 for GET {path}, got {body}");
+            }
+        }
+
+        // Preserve existing HTTP method validation order (405 before model-name decoding).
+        let wrong_method_cases = [
+            "GET /v2/models/bad%ZZ/infer HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "POST /v2/models/bad%ZZ/ready HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "POST /v2/models/bad%ZZ/stats HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "POST /v2/models/bad%ZZ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            "GET /v2/repository/models/bad%ZZ/load HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /v2/repository/models/bad%ZZ/unload HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ];
+        for req in wrong_method_cases {
+            let (st, _) = send_raw_http(addr, req.as_bytes());
+            assert_eq!(st, 405, "expected 405 for `{req}`");
+        }
+
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
     }
