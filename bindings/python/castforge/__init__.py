@@ -1948,20 +1948,95 @@ class InferenceSession:
         if inputs is None:
             return []
         if isinstance(inputs, Mapping):
+            exact_input_names = {spec.name for spec in self._inputs}
+            stripped_counts: dict[str, int] = {}
+            for spec in self._inputs:
+                s = spec.name.lstrip("%")
+                stripped_counts[s] = stripped_counts.get(s, 0) + 1
             ordered: list[Any] = []
+            matched_keys: set[str] = set()
             for spec in self._inputs:
                 stripped = spec.name.lstrip("%")
-                if spec.name in inputs:
+                has_exact = spec.name in inputs
+                has_stripped = (
+                    stripped != spec.name
+                    and stripped not in exact_input_names
+                    and stripped in inputs
+                )
+                if has_exact and has_stripped:
+                    raise ValueError(
+                        f"Duplicate input keys `{spec.name}` and `{stripped}` provided for "
+                        f"`@{self._function_name}`"
+                    )
+                if has_exact:
+                    matched_keys.add(spec.name)
                     ordered.append(inputs[spec.name])
-                elif stripped in inputs:
+                elif has_stripped:
+                    if stripped_counts.get(stripped, 0) > 1:
+                        raise ValueError(
+                            f"Ambiguous input key `{stripped}` for `@{self._function_name}`"
+                        )
+                    matched_keys.add(stripped)
                     ordered.append(inputs[stripped])
                 else:
                     raise KeyError(
                         f"Missing required input `{spec.name}` (or `{stripped}`) for "
                         f"`@{self._function_name}`"
                     )
+            unexpected = [key for key in inputs if key not in matched_keys]
+            if unexpected:
+                unexpected_str = ", ".join(repr(key) for key in unexpected)
+                raise ValueError(
+                    f"Unexpected input key(s) {unexpected_str} for `@{self._function_name}`"
+                )
             return ordered
         return list(inputs)
+
+    def _resolve_output_indices(self, output_names: Sequence[str] | None) -> list[int] | None:
+        if output_names is None:
+            return None
+        if isinstance(output_names, (str, bytes, bytearray, memoryview)) or not isinstance(
+            output_names, Sequence
+        ):
+            raise TypeError(
+                "output_names must be a sequence of output name strings, not "
+                f"{type(output_names).__name__}"
+            )
+
+        exact_matches: dict[str, list[int]] = {}
+        stripped_matches: dict[str, list[int]] = {}
+        for idx, spec in enumerate(self._outputs):
+            exact_matches.setdefault(spec.name, []).append(idx)
+            stripped_matches.setdefault(spec.name.lstrip("%"), []).append(idx)
+
+        indices: list[int] = []
+        for name in output_names:
+            if not isinstance(name, str):
+                raise TypeError(f"output_names entries must be str, got {type(name).__name__}")
+            matches = exact_matches.get(name)
+            if matches is not None:
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"Ambiguous output name `{name}` for `@{self._function_name}` "
+                        f"(matches indices {matches})"
+                    )
+                indices.append(matches[0])
+                continue
+            matches = stripped_matches.get(name)
+            if matches is not None:
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"Ambiguous output name `{name}` for `@{self._function_name}` "
+                        f"(matches indices {matches})"
+                    )
+                indices.append(matches[0])
+                continue
+            available = [spec.name for spec in self._outputs]
+            raise ValueError(
+                f"Unknown output name `{name}` for `@{self._function_name}`; "
+                f"available outputs: {available}"
+            )
+        return indices
 
     @staticmethod
     def _prepare_dlpack_input(
@@ -2244,6 +2319,7 @@ class InferenceSession:
         self,
         inputs: Sequence[Any] | Mapping[str, Any] | None = None,
         *,
+        output_names: Sequence[str] | None = None,
         output_format: str = "auto",
         return_tensors: bool = False,
     ) -> list[Any]:
@@ -2262,6 +2338,7 @@ class InferenceSession:
         if resolved_format == "numpy" and np_mod is None:
             raise CastForgeError("output_format='numpy' requires NumPy to be installed")
 
+        selected_indices = self._resolve_output_indices(output_names)
         ordered_inputs = self._resolve_input_sequence(inputs)
         if len(ordered_inputs) != len(self._inputs):
             raise CastForgeError(
@@ -2299,12 +2376,30 @@ class InferenceSession:
                 raise CastForgeError(err_msg or f"castforge_session_run failed (rc={rc})")
 
             count = int(out_count.value)
-            if count == 0 or not out_ptr:
+            if selected_indices is not None and not selected_indices:
                 return []
+            if count == 0 or not out_ptr:
+                if selected_indices:
+                    raise CastForgeError(
+                        f"Selected output index {selected_indices[0]} out of range for 0 returned "
+                        f"output tensor(s) from `@{self._function_name}`"
+                    )
+                return []
+
+            if selected_indices is None:
+                target_indices: Sequence[int] = range(count)
+            else:
+                for idx in selected_indices:
+                    if idx < 0 or idx >= count:
+                        raise CastForgeError(
+                            f"Selected output index {idx} out of range for {count} returned "
+                            f"output tensor(s) from `@{self._function_name}`"
+                        )
+                target_indices = selected_indices
 
             batch_owner = _NativeTensorBatchOwner(self._client._lib, out_ptr, count)
             results: list[Any] = []
-            for idx in range(count):
+            for idx in target_indices:
                 results.append(
                     self._decode_output_tensor(out_ptr[idx], batch_owner, np_mod, resolved_format)
                 )
