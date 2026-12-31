@@ -7277,7 +7277,7 @@ mod tests {
         let empty = TensorStore::new();
         let idx_path = dir.join("empty.safetensors.index.json");
         let err = empty
-            .save_safetensors_sharded(&idx_path, SafetensorsSaveOptions::default())
+            .save_safetensors_sharded(&idx_path, SafetensorsShardOptions::default())
             .expect_err("empty store must reject index.json export");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(!idx_path.exists());
@@ -7308,7 +7308,7 @@ mod tests {
         let mut zero_store = TensorStore::new();
         zero_store.insert(TensorEntry::from_f32(
             "empty_mat",
-            vec![Dim::Static(0), Dim::Static(4)],
+            TensorType::new(vec![Dim::Static(0), Dim::Static(4)], DType::F32),
             Vec::new(),
         ));
         let zero_path = dir.join("zero_elem.safetensors");
