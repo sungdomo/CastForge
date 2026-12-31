@@ -3,14 +3,14 @@
 
 use crate::batcher::{
     BatchCoordinatorConfig, BatchCoordinatorShared, BatchSubmitError, BatchSubmitter,
-    run_batch_coordinator,
+    CompletedBatchItem, run_batch_coordinator,
 };
-use crate::metrics::{PROMETHEUS_CONTENT_TYPE, ServingMetrics};
+use crate::metrics::{ActiveRequestGuard, PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse,
     KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY,
     KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse, ModelMetadataResponse,
-    RepositoryIndexRequest, ServerMetadataResponse, StreamingInferenceRequest,
+    RepositoryIndexRequest, SelectedOutputSpec, ServerMetadataResponse, StreamingInferenceRequest,
     StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
     validate_and_extract_streaming_inputs_with_batching,
 };
@@ -139,13 +139,26 @@ pub trait InferenceBackend: Send + Sync + 'static {
         Ok(vec![out_bytes])
     }
 
+    /// Returns `true` when this backend overrides [`Self::infer_batch`] with native batched
+    /// execution rather than relying on the default sequential per-item loop.
+    ///
+    /// When `false` (the default), the dynamic batch coordinator executes coalesced items
+    /// individually so a later item's failure never discards earlier item outputs. Backends that
+    /// override [`Self::infer_batch`] should also return `true` here so coalesced requests run in
+    /// one combined [`Self::infer_batch`] call (with automatic per-item isolation on error or
+    /// panic).
+    fn supports_native_batching(&self) -> bool {
+        false
+    }
+
     /// Executes typed multi-output inference on concatenated little-endian raw byte buffers along
     /// axis 0 for a combined dynamic batch of size `batch_size`.
     ///
-    /// Backends that support native batched execution should override this method. The default
-    /// implementation delegates directly to [`Self::infer`] when `batch_size == 1`, and otherwise
-    /// splits each input evenly into `batch_size` single-item chunks, invokes [`Self::infer`] per
-    /// item, and concatenates each output tensor along axis 0.
+    /// Backends that support native batched execution should override this method and
+    /// [`Self::supports_native_batching`]. The default implementation delegates directly to
+    /// [`Self::infer`] when `batch_size == 1`, and otherwise splits each input evenly into
+    /// `batch_size` single-item chunks, invokes [`Self::infer`] per item, and concatenates each
+    /// output tensor along axis 0.
     fn infer_batch(&self, inputs: &[Vec<u8>], batch_size: usize) -> Result<Vec<Vec<u8>>, String> {
         if batch_size == 0 {
             return Err("infer_batch requires batch_size >= 1".to_string());
@@ -428,7 +441,8 @@ impl HttpServer {
                      and cannot be used with a multi-model repository",
                 ));
             };
-            let _ = BatchCoordinatorShared::new(batch_cfg, backend.metadata())?;
+            let _ =
+                BatchCoordinatorShared::<ParkedBatchRequest>::new(batch_cfg, backend.metadata())?;
         }
         let bind_addr = format_bind_addr(&config.host, config.port);
         let listener = TcpListener::bind(&bind_addr).map_err(|e| {
@@ -570,7 +584,10 @@ impl HttpServer {
                         "dynamic batching (max_batch_size) is only supported in single-model mode",
                     )
                 })?;
-                Some(BatchCoordinatorShared::new(batch_cfg, backend.metadata())?)
+                Some(BatchCoordinatorShared::<ParkedBatchRequest>::new(
+                    batch_cfg,
+                    backend.metadata(),
+                )?)
             }
             None => None,
         };
@@ -581,7 +598,7 @@ impl HttpServer {
                 stop: &'a AtomicBool,
                 shared_tx: &'a Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
                 shared_overload_tx: &'a Mutex<Option<mpsc::SyncSender<TcpStream>>>,
-                batch_shared: Option<&'a Arc<BatchCoordinatorShared>>,
+                batch_shared: Option<&'a Arc<BatchCoordinatorShared<ParkedBatchRequest>>>,
             }
             impl Drop for ScopeShutdownGuard<'_> {
                 fn drop(&mut self) {
@@ -610,6 +627,50 @@ impl HttpServer {
                 .as_ref()
                 .map(BatchCoordinatorShared::new_submitter);
             if let Some(ref batch) = batch_shared {
+                let reply_cap = batch.max_queue_size().max(batch.max_batch_size());
+                let (batch_resp_tx, batch_resp_rx) =
+                    mpsc::sync_channel::<CompletedBatchItem<ParkedBatchRequest>>(reply_cap);
+                let shared_batch_resp_rx = Arc::new(Mutex::new(batch_resp_rx));
+                let resp_workers = self.config.workers.max(2).min(reply_cap.max(1));
+
+                for resp_id in 0..resp_workers {
+                    let resp_rx = Arc::clone(&shared_batch_resp_rx);
+                    let resp_idle_tx = idle_tx.clone();
+                    let resp_tx_slot = Arc::clone(&shared_tx);
+                    let resp_queued_count = Arc::clone(&queued_count);
+                    let resp_overload_slot = Arc::clone(&shared_overload_tx);
+                    let resp_ready = Arc::clone(&ready);
+                    let resp_metrics = metrics.clone();
+                    let resp_cors = cors_allow_origin.clone();
+                    let resp_write_timeout = self.config.write_timeout;
+                    let resp_read_timeout = self.config.read_timeout;
+                    thread::Builder::new()
+                        .name(format!("castforge-http-batch-resp-{resp_id}"))
+                        .spawn_scoped(scope, move || {
+                            run_batch_response_writer(
+                                &resp_rx,
+                                &resp_ready,
+                                resp_cors.as_deref(),
+                                resp_metrics.as_deref(),
+                                resp_read_timeout,
+                                resp_write_timeout,
+                                keep_alive_timeout,
+                                max_keep_alive_requests,
+                                max_idle_connections,
+                                &resp_idle_tx,
+                                &resp_tx_slot,
+                                &resp_queued_count,
+                                &resp_overload_slot,
+                                queue_pressure_threshold,
+                            );
+                        })
+                        .map_err(|e| {
+                            ServingError::resource_limit(format!(
+                                "failed to spawn HTTP batch response writer thread: {e}"
+                            ))
+                        })?;
+                }
+
                 let batch_for_thread = Arc::clone(batch);
                 let batch_backend = batch_backend.as_ref().map(Arc::clone).ok_or_else(|| {
                     ServingError::invalid_state("single backend missing for batch coordinator")
@@ -617,7 +678,11 @@ impl HttpServer {
                 thread::Builder::new()
                     .name("castforge-http-batch".to_string())
                     .spawn_scoped(scope, move || {
-                        run_batch_coordinator(&batch_for_thread, batch_backend.as_ref());
+                        run_batch_coordinator(
+                            &batch_for_thread,
+                            batch_backend.as_ref(),
+                            batch_resp_tx,
+                        );
                     })
                     .map_err(|e| {
                         ServingError::resource_limit(format!(
@@ -692,7 +757,7 @@ impl HttpServer {
                                 &ready_flag,
                                 verifier.as_deref(),
                                 cors.as_deref(),
-                                worker_metrics.as_deref(),
+                                worker_metrics.as_ref(),
                                 max_body_bytes,
                                 max_header_bytes,
                                 read_timeout,
@@ -1231,6 +1296,195 @@ struct ParkedConnection {
     idle_deadline: Instant,
 }
 
+struct ParkedBatchRequest {
+    stream: TcpStream,
+    conn_buf: Option<ConnBuf>,
+    requests_served: usize,
+    req_keep_alive: bool,
+    backend: Arc<dyn InferenceBackend>,
+    resolved_model_name: String,
+    requested_version: Option<String>,
+    request_id: Option<String>,
+    selected_specs: Vec<SelectedOutputSpec>,
+    request_batch_size: usize,
+    infer_start: Instant,
+    compute_input_dur: Duration,
+    queue_wait: Duration,
+    active_guard: Option<ActiveRequestGuard>,
+}
+
+enum DispatchOutcome {
+    Response(HttpResponse),
+    /// Validated inference request was handed off to the dynamic batch coordinator along with
+    /// ownership of the client socket.
+    HandedOff,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_response_writer(
+    batch_resp_rx: &Mutex<mpsc::Receiver<CompletedBatchItem<ParkedBatchRequest>>>,
+    ready: &AtomicBool,
+    cors_allow_origin: Option<&str>,
+    metrics: Option<&ServingMetrics>,
+    read_timeout: Duration,
+    write_timeout: Duration,
+    keep_alive_timeout: Option<Duration>,
+    max_keep_alive_requests: usize,
+    max_idle_connections: usize,
+    idle_tx: &mpsc::Sender<ParkedConnection>,
+    tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
+    queued_count: &AtomicUsize,
+    overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+    queue_pressure_threshold: usize,
+) {
+    let keep_alive_enabled =
+        keep_alive_timeout.is_some() && max_keep_alive_requests > 0 && max_idle_connections > 0;
+    let idle_timeout = keep_alive_timeout
+        .map(|t| read_timeout.min(t))
+        .unwrap_or(Duration::ZERO);
+
+    loop {
+        let completed = {
+            let Ok(guard) = batch_resp_rx.lock() else {
+                break;
+            };
+            match guard.recv() {
+                Ok(item) => item,
+                Err(_) => break,
+            }
+        };
+        let mut parked = completed.context;
+        let metadata = parked.backend.metadata();
+        let metric_model = parked.resolved_model_name.as_str();
+        let metric_version = parked
+            .requested_version
+            .as_deref()
+            .or_else(|| metadata.versions.first().map(String::as_str))
+            .unwrap_or("");
+
+        let (response, force_close) = match completed.reply {
+            Ok(outcome) => {
+                let resp = finalize_infer_response(
+                    outcome.outputs,
+                    metadata,
+                    Some(metric_model),
+                    parked.requested_version.as_deref(),
+                    parked.request_id.as_deref(),
+                    &parked.selected_specs,
+                    parked.request_batch_size,
+                    true,
+                    metrics,
+                    parked.infer_start,
+                    parked.queue_wait,
+                    outcome.batch_wait,
+                    parked.compute_input_dur,
+                    outcome.compute_infer,
+                    outcome.execution_count_delta,
+                );
+                (resp, false)
+            }
+            Err(failure) if failure.shutting_down => {
+                if let Some(m) = metrics {
+                    let total_wait = parked.queue_wait.saturating_add(failure.batch_wait);
+                    m.record_inference_failure(
+                        metric_model,
+                        metric_version,
+                        true,
+                        total_wait,
+                        Some(parked.compute_input_dur),
+                        None,
+                        parked
+                            .queue_wait
+                            .saturating_add(parked.infer_start.elapsed()),
+                    );
+                }
+                let mut resp = HttpResponse::error(503, "Service Unavailable", failure.message);
+                resp.retry_after_secs = Some(1);
+                (resp, true)
+            }
+            Err(failure) => {
+                if let Some(m) = metrics {
+                    let total_wait = parked.queue_wait.saturating_add(failure.batch_wait);
+                    m.record_inference_failure(
+                        metric_model,
+                        metric_version,
+                        true,
+                        total_wait,
+                        Some(parked.compute_input_dur),
+                        Some(failure.compute_infer),
+                        parked
+                            .queue_wait
+                            .saturating_add(parked.infer_start.elapsed()),
+                    );
+                }
+                (
+                    HttpResponse::error(500, "Internal Server Error", failure.message),
+                    false,
+                )
+            }
+        };
+
+        let under_queue_pressure = queued_count.load(Ordering::Acquire) >= queue_pressure_threshold;
+        let keep_alive = !force_close
+            && keep_alive_enabled
+            && parked.req_keep_alive
+            && parked.requests_served < max_keep_alive_requests
+            && ready.load(Ordering::Acquire)
+            && !under_queue_pressure;
+
+        let keep_alive_header = keep_alive.then(|| KeepAliveHeader {
+            timeout_secs: idle_timeout.as_secs().max(1),
+            max_requests: max_keep_alive_requests.saturating_sub(parked.requests_served),
+        });
+
+        let _ = parked.stream.set_write_timeout(Some(write_timeout));
+        let write_ok = write_response(
+            &mut parked.stream,
+            &response,
+            keep_alive_header,
+            cors_allow_origin,
+        )
+        .is_ok();
+
+        drop(parked.active_guard.take());
+
+        if !write_ok || !keep_alive {
+            let _ = parked.stream.shutdown(Shutdown::Write);
+            continue;
+        }
+
+        if let Some(conn_buf) = parked.conn_buf
+            && !conn_buf.is_empty()
+        {
+            let active = ActiveConnection {
+                stream: parked.stream,
+                conn_buf,
+                requests_served: parked.requests_served,
+                enqueued_at: Instant::now(),
+            };
+            match try_enqueue_work(tx_slot, queued_count, active) {
+                Ok(()) => {}
+                Err(TrySendError::Full(rejected)) => {
+                    route_to_overload(overload_slot, rejected.stream, metrics);
+                }
+                Err(TrySendError::Disconnected(rejected)) => {
+                    let _ = rejected.stream.shutdown(Shutdown::Write);
+                }
+            }
+            continue;
+        }
+
+        let idle_conn = ParkedConnection {
+            stream: parked.stream,
+            requests_served: parked.requests_served,
+            idle_deadline: Instant::now() + idle_timeout,
+        };
+        if let Err(mpsc::SendError(failed)) = idle_tx.send(idle_conn) {
+            let _ = failed.stream.shutdown(Shutdown::Write);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct KeepAliveHeader {
     timeout_secs: u64,
@@ -1244,14 +1498,14 @@ struct ReadTimeoutState {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
-    mut conn: ActiveConnection,
+    conn: ActiveConnection,
     queue_wait: Duration,
     registry: &ModelRegistry,
-    batch_submitter: Option<&BatchSubmitter>,
+    batch_submitter: Option<&BatchSubmitter<ParkedBatchRequest>>,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
-    metrics: Option<&ServingMetrics>,
+    metrics: Option<&Arc<ServingMetrics>>,
     max_body_bytes: usize,
     max_header_bytes: usize,
     read_timeout: Duration,
@@ -1274,11 +1528,15 @@ fn handle_connection(
         .unwrap_or(Duration::ZERO);
     let mut timeout_state = ReadTimeoutState::default();
     let mut pending_queue_wait = queue_wait;
+    let mut conn_slot = Some(conn);
 
     loop {
+        let Some(active_conn) = conn_slot.as_mut() else {
+            return;
+        };
         let (response, keep_alive) = match read_http_request(
-            &mut conn.stream,
-            &mut conn.conn_buf,
+            &mut active_conn.stream,
+            &mut active_conn.conn_buf,
             api_key_verifier,
             cors_allow_origin.is_some(),
             max_header_bytes,
@@ -1287,24 +1545,32 @@ fn handle_connection(
             &mut timeout_state,
         ) {
             Ok(req) => {
-                conn.requests_served += 1;
+                active_conn.requests_served += 1;
                 let req_queue_wait = std::mem::replace(&mut pending_queue_wait, Duration::ZERO);
-                let _active_guard = metrics.map(ServingMetrics::enter_active_request);
-                let resp = dispatch_request(
+                let mut active_guard = metrics.map(ServingMetrics::enter_active_request);
+                let resp = match dispatch_request(
                     &req,
+                    &mut conn_slot,
+                    &mut active_guard,
                     registry,
                     batch_submitter,
                     ready,
                     api_key_verifier,
                     cors_allow_origin,
-                    metrics,
+                    metrics.map(Arc::as_ref),
                     req_queue_wait,
-                );
+                ) {
+                    DispatchOutcome::Response(resp) => resp,
+                    DispatchOutcome::HandedOff => return,
+                };
+                let requests_served = conn_slot
+                    .as_ref()
+                    .map_or(max_keep_alive_requests, |c| c.requests_served);
                 let under_queue_pressure =
                     queued_count.load(Ordering::Acquire) >= queue_pressure_threshold;
                 let keep = keep_alive_enabled
                     && req.keep_alive
-                    && conn.requests_served < max_keep_alive_requests
+                    && requests_served < max_keep_alive_requests
                     && ready.load(Ordering::Acquire)
                     && !under_queue_pressure;
                 (resp, keep)
@@ -1330,13 +1596,16 @@ fn handle_connection(
             }
         };
 
+        let Some(active_conn) = conn_slot.as_mut() else {
+            return;
+        };
         let keep_alive_header = keep_alive.then(|| KeepAliveHeader {
             timeout_secs: idle_timeout.as_secs().max(1),
-            max_requests: max_keep_alive_requests.saturating_sub(conn.requests_served),
+            max_requests: max_keep_alive_requests.saturating_sub(active_conn.requests_served),
         });
 
         if write_response(
-            &mut conn.stream,
+            &mut active_conn.stream,
             &response,
             keep_alive_header,
             cors_allow_origin,
@@ -1347,9 +1616,12 @@ fn handle_connection(
             break;
         }
 
-        if !conn.conn_buf.is_empty() {
+        if !active_conn.conn_buf.is_empty() {
             continue;
         }
+        let Some(conn) = conn_slot.take() else {
+            return;
+        };
         // Release potentially large (up to max_body_bytes) read buffer before parking.
         drop(conn.conn_buf);
 
@@ -1364,7 +1636,9 @@ fn handle_connection(
         return;
     }
 
-    let _ = conn.stream.shutdown(Shutdown::Write);
+    if let Some(conn) = conn_slot {
+        let _ = conn.stream.shutdown(Shutdown::Write);
+    }
 }
 
 enum ModelRoute<'a> {
@@ -1514,40 +1788,48 @@ fn is_server_ready(ready: &AtomicBool, registry: &ModelRegistry) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     req: &ParsedRequest,
+    conn_slot: &mut Option<ActiveConnection>,
+    active_guard: &mut Option<ActiveRequestGuard>,
     registry: &ModelRegistry,
-    batch_submitter: Option<&BatchSubmitter>,
+    batch_submitter: Option<&BatchSubmitter<ParkedBatchRequest>>,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
     metrics: Option<&ServingMetrics>,
     queue_wait: Duration,
-) -> HttpResponse {
+) -> DispatchOutcome {
     let path = req.path.as_str();
     let method = req.method.as_str();
 
     if method == "OPTIONS" && cors_allow_origin.is_some() {
-        return HttpResponse::cors_preflight();
+        return DispatchOutcome::Response(HttpResponse::cors_preflight());
     }
 
     if path == "/metrics"
         && let Some(metrics) = metrics
     {
         if method != "GET" {
-            return HttpResponse::method_not_allowed("GET", "expected GET for /metrics");
+            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                "GET",
+                "expected GET for /metrics",
+            ));
         }
-        return HttpResponse::text(
+        return DispatchOutcome::Response(HttpResponse::text(
             200,
             "OK",
             PROMETHEUS_CONTENT_TYPE,
             metrics.render_prometheus(),
-        );
+        ));
     }
 
     if path == "/health" {
         if method != "GET" {
-            return HttpResponse::method_not_allowed("GET", "expected GET for /health");
+            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                "GET",
+                "expected GET for /health",
+            ));
         }
-        return if is_server_ready(ready, registry) {
+        return DispatchOutcome::Response(if is_server_ready(ready, registry) {
             HttpResponse::json(
                 200,
                 "OK",
@@ -1563,12 +1845,15 @@ fn dispatch_request(
                     status: "unavailable".to_string(),
                 },
             )
-        };
+        });
     }
 
     if path == "/v2" {
         if method != "GET" {
-            return HttpResponse::method_not_allowed("GET", "expected GET for /v2");
+            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                "GET",
+                "expected GET for /v2",
+            ));
         }
         let mut extensions = vec![KSERVE_EXT_BINARY_DATA.to_string()];
         if metrics.is_some() {
@@ -1577,7 +1862,7 @@ fn dispatch_request(
         if registry.has_repository() {
             extensions.push(KSERVE_EXT_MODEL_REPOSITORY.to_string());
         }
-        return HttpResponse::json(
+        return DispatchOutcome::Response(HttpResponse::json(
             200,
             "OK",
             &ServerMetadataResponse {
@@ -1585,21 +1870,31 @@ fn dispatch_request(
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 extensions,
             },
-        );
+        ));
     }
 
     if path == "/v2/health/live" {
         if method != "GET" {
-            return HttpResponse::method_not_allowed("GET", "expected GET for /v2/health/live");
+            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                "GET",
+                "expected GET for /v2/health/live",
+            ));
         }
-        return HttpResponse::json(200, "OK", &HealthLiveResponse { live: true });
+        return DispatchOutcome::Response(HttpResponse::json(
+            200,
+            "OK",
+            &HealthLiveResponse { live: true },
+        ));
     }
 
     if path == "/v2/health/ready" {
         if method != "GET" {
-            return HttpResponse::method_not_allowed("GET", "expected GET for /v2/health/ready");
+            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                "GET",
+                "expected GET for /v2/health/ready",
+            ));
         }
-        return if is_server_ready(ready, registry) {
+        return DispatchOutcome::Response(if is_server_ready(ready, registry) {
             HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
         } else {
             HttpResponse::json(
@@ -1607,37 +1902,41 @@ fn dispatch_request(
                 "Service Unavailable",
                 &HealthReadyResponse { ready: false },
             )
-        };
+        });
     }
 
     if let Some(rest) = path.strip_prefix("/v2/repository/") {
         if !registry.has_repository() {
-            return HttpResponse::error(404, "Not Found", format!("route `{path}` not found"));
+            return DispatchOutcome::Response(HttpResponse::error(
+                404,
+                "Not Found",
+                format!("route `{path}` not found"),
+            ));
         }
         if let Err(resp) = check_auth(req, api_key_verifier) {
-            return resp;
+            return DispatchOutcome::Response(resp);
         }
         if let Some(route) = parse_repository_route(rest) {
-            return match route {
+            let resp = match route {
                 RepositoryRoute::Index => {
                     if method != "POST" {
-                        return HttpResponse::method_not_allowed(
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/repository/index",
-                        );
+                        ));
                     }
                     handle_repository_index(&req.body, registry)
                 }
                 RepositoryRoute::Load { model } => {
                     if method != "POST" {
-                        return HttpResponse::method_not_allowed(
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/repository/models/<model_name>/load",
-                        );
+                        ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return resp,
+                        Err(resp) => return DispatchOutcome::Response(resp),
                     };
                     match registry.load_decoded_model(&model_name) {
                         Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
@@ -1652,14 +1951,14 @@ fn dispatch_request(
                 }
                 RepositoryRoute::Unload { model } => {
                     if method != "POST" {
-                        return HttpResponse::method_not_allowed(
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/repository/models/<model_name>/unload",
-                        );
+                        ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return resp,
+                        Err(resp) => return DispatchOutcome::Response(resp),
                     };
                     match registry.unload_decoded_model(&model_name) {
                         Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
@@ -1673,47 +1972,59 @@ fn dispatch_request(
                     }
                 }
             };
+            return DispatchOutcome::Response(resp);
         }
     }
 
     if let Some(rest) = path.strip_prefix("/v2/models/") {
         if let Err(resp) = check_auth(req, api_key_verifier) {
-            return resp;
+            return DispatchOutcome::Response(resp);
         }
         if rest == "stats" && registry.resolve("stats", None).is_none() {
             let Some(metrics) = metrics else {
-                return HttpResponse::error(404, "Not Found", format!("route `{path}` not found"));
+                return DispatchOutcome::Response(HttpResponse::error(
+                    404,
+                    "Not Found",
+                    format!("route `{path}` not found"),
+                ));
             };
             if method != "GET" {
-                return HttpResponse::method_not_allowed(
+                return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                     "GET",
                     "expected GET for /v2/models/stats",
-                );
+                ));
             }
-            return HttpResponse::json(200, "OK", &metrics.kserve_all_models_stats());
+            return DispatchOutcome::Response(HttpResponse::json(
+                200,
+                "OK",
+                &metrics.kserve_all_models_stats(),
+            ));
         }
         if let Some(route) = parse_model_route(rest) {
             return match route {
                 ModelRoute::Infer { model, version } => {
                     if method != "POST" {
-                        return HttpResponse::method_not_allowed(
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/models/<model_name>/infer",
-                        );
+                        ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return resp,
+                        Err(resp) => return DispatchOutcome::Response(resp),
                     };
                     let (resolved_version, backend) =
                         match resolve_model_and_version(registry, &model_name, version) {
                             Ok(resolved) => resolved,
-                            Err(resp) => return resp,
+                            Err(resp) => return DispatchOutcome::Response(resp),
                         };
                     handle_infer_with_batching(
                         &req.body,
                         req.inference_header_content_length,
-                        backend.as_ref(),
+                        req.keep_alive,
+                        conn_slot,
+                        active_guard,
+                        backend,
                         batch_submitter,
                         Some(&model_name),
                         (!resolved_version.is_empty()).then_some(resolved_version.as_str()),
@@ -1723,48 +2034,48 @@ fn dispatch_request(
                 }
                 ModelRoute::Stats { model, version } => {
                     let Some(metrics) = metrics else {
-                        return HttpResponse::error(
+                        return DispatchOutcome::Response(HttpResponse::error(
                             404,
                             "Not Found",
                             format!("route `{path}` not found"),
-                        );
+                        ));
                     };
                     if method != "GET" {
-                        return HttpResponse::method_not_allowed(
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                             "GET",
                             "expected GET for /v2/models/<model_name>/stats",
-                        );
+                        ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return resp,
+                        Err(resp) => return DispatchOutcome::Response(resp),
                     };
                     let (resolved_version, _) =
                         match resolve_model_and_version(registry, &model_name, version) {
                             Ok(resolved) => resolved,
-                            Err(resp) => return resp,
+                            Err(resp) => return DispatchOutcome::Response(resp),
                         };
-                    HttpResponse::json(
+                    DispatchOutcome::Response(HttpResponse::json(
                         200,
                         "OK",
                         &metrics.kserve_model_stats(&model_name, Some(&resolved_version)),
-                    )
+                    ))
                 }
                 ModelRoute::Ready { model, version } => {
                     if method != "GET" {
-                        return HttpResponse::method_not_allowed(
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                             "GET",
                             "expected GET for /v2/models/<model_name>/ready",
-                        );
+                        ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return resp,
+                        Err(resp) => return DispatchOutcome::Response(resp),
                     };
                     if let Err(resp) = resolve_model_and_version(registry, &model_name, version) {
-                        return resp;
+                        return DispatchOutcome::Response(resp);
                     }
-                    if ready.load(Ordering::Acquire) {
+                    DispatchOutcome::Response(if ready.load(Ordering::Acquire) {
                         HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
                     } else {
                         HttpResponse::json(
@@ -1772,29 +2083,37 @@ fn dispatch_request(
                             "Service Unavailable",
                             &HealthReadyResponse { ready: false },
                         )
-                    }
+                    })
                 }
                 ModelRoute::Metadata { model, version } => {
                     if method != "GET" {
-                        return HttpResponse::method_not_allowed(
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
                             "GET",
                             "expected GET for /v2/models/<model_name>",
-                        );
+                        ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return resp,
+                        Err(resp) => return DispatchOutcome::Response(resp),
                     };
                     let Some(metadata) = registry.model_metadata(&model_name, version) else {
-                        return missing_model_or_version_response(registry, &model_name, version);
+                        return DispatchOutcome::Response(missing_model_or_version_response(
+                            registry,
+                            &model_name,
+                            version,
+                        ));
                     };
-                    HttpResponse::json(200, "OK", &metadata)
+                    DispatchOutcome::Response(HttpResponse::json(200, "OK", &metadata))
                 }
             };
         }
     }
 
-    HttpResponse::error(404, "Not Found", format!("route `{path}` not found"))
+    DispatchOutcome::Response(HttpResponse::error(
+        404,
+        "Not Found",
+        format!("route `{path}` not found"),
+    ))
 }
 
 fn handle_repository_index(body: &[u8], registry: &ModelRegistry) -> HttpResponse {
@@ -1828,11 +2147,10 @@ fn handle_infer(
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
 ) -> HttpResponse {
-    handle_infer_with_batching(
+    handle_infer_sync(
         body,
         inference_header_content_length,
         backend,
-        None,
         resolved_model_name,
         requested_version,
         None,
@@ -1841,11 +2159,10 @@ fn handle_infer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_infer_with_batching(
+fn handle_infer_sync(
     body: &[u8],
     inference_header_content_length: Option<usize>,
     backend: &dyn InferenceBackend,
-    batch_submitter: Option<&BatchSubmitter>,
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
     metrics: Option<&ServingMetrics>,
@@ -1902,13 +2219,12 @@ fn handle_infer_with_batching(
         }
     };
     let request_id = request.id.take();
-    let max_batch_size = batch_submitter.map(BatchSubmitter::max_batch_size);
     let (ordered_inputs, selected_specs, request_batch_size) =
         match validate_and_extract_streaming_inputs_with_batching(
             request,
             metadata,
             binary_payload,
-            max_batch_size,
+            None,
         ) {
             Ok(extracted) => extracted,
             Err(e) => {
@@ -1928,73 +2244,262 @@ fn handle_infer_with_batching(
     }
 
     let compute_start = Instant::now();
-    let (raw_outputs, batch_wait, execution_count_delta) = if let Some(submitter) = batch_submitter
-    {
-        match submitter.submit(ordered_inputs, request_batch_size) {
-            Ok(Ok(outcome)) => (
-                outcome.outputs,
-                outcome.batch_wait,
-                outcome.execution_count_delta,
-            ),
-            Ok(Err(e)) => {
-                record_fail(
-                    true,
-                    Duration::ZERO,
-                    Some(compute_input_dur),
-                    Some(compute_start.elapsed()),
-                );
-                return HttpResponse::error(500, "Internal Server Error", e);
-            }
-            Err(BatchSubmitError::QueueFull) => {
-                if let Some(m) = metrics {
-                    m.record_overload_rejection();
-                }
-                let mut resp = HttpResponse::error(
-                    503,
-                    "Service Unavailable",
-                    "dynamic batch queue is full; retry later",
-                );
-                resp.retry_after_secs = Some(1);
-                return resp;
-            }
-            Err(BatchSubmitError::ShuttingDown) => {
-                let mut resp = HttpResponse::error(
-                    503,
-                    "Service Unavailable",
-                    "server is shutting down; retry later",
-                );
-                resp.retry_after_secs = Some(1);
-                return resp;
-            }
-        }
-    } else {
-        match backend.infer(&ordered_inputs) {
-            Ok(out) => (out, Duration::ZERO, 1),
-            Err(e) => {
-                record_fail(
-                    true,
-                    Duration::ZERO,
-                    Some(compute_input_dur),
-                    Some(compute_start.elapsed()),
-                );
-                return HttpResponse::error(
-                    500,
-                    "Internal Server Error",
-                    format!("inference execution failed: {e}"),
-                );
-            }
+    let raw_outputs = match backend.infer(&ordered_inputs) {
+        Ok(out) => out,
+        Err(e) => {
+            record_fail(
+                true,
+                Duration::ZERO,
+                Some(compute_input_dur),
+                Some(compute_start.elapsed()),
+            );
+            return HttpResponse::error(
+                500,
+                "Internal Server Error",
+                format!("inference execution failed: {e}"),
+            );
         }
     };
+    let compute_infer_dur = compute_start.elapsed();
+    finalize_infer_response(
+        raw_outputs,
+        metadata,
+        resolved_model_name,
+        requested_version,
+        request_id.as_deref(),
+        &selected_specs,
+        request_batch_size,
+        false,
+        metrics,
+        infer_start,
+        queue_wait,
+        Duration::ZERO,
+        compute_input_dur,
+        compute_infer_dur,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_infer_with_batching(
+    body: &[u8],
+    inference_header_content_length: Option<usize>,
+    req_keep_alive: bool,
+    conn_slot: &mut Option<ActiveConnection>,
+    active_guard: &mut Option<ActiveRequestGuard>,
+    backend: Arc<dyn InferenceBackend>,
+    batch_submitter: Option<&BatchSubmitter<ParkedBatchRequest>>,
+    resolved_model_name: Option<&str>,
+    requested_version: Option<&str>,
+    metrics: Option<&ServingMetrics>,
+    queue_wait: Duration,
+) -> DispatchOutcome {
+    let Some(submitter) = batch_submitter else {
+        return DispatchOutcome::Response(handle_infer_sync(
+            body,
+            inference_header_content_length,
+            backend.as_ref(),
+            resolved_model_name,
+            requested_version,
+            metrics,
+            queue_wait,
+        ));
+    };
+
+    let infer_start = Instant::now();
+    let metadata = backend.metadata();
+    let metric_model = resolved_model_name.unwrap_or(&metadata.name);
+    let metric_version = requested_version
+        .or_else(|| metadata.versions.first().map(String::as_str))
+        .unwrap_or("");
+    let record_fail = |is_server_error: bool,
+                       extra_wait: Duration,
+                       compute_input: Option<Duration>,
+                       compute_infer: Option<Duration>| {
+        if let Some(m) = metrics {
+            let total_wait = queue_wait.saturating_add(extra_wait);
+            m.record_inference_failure(
+                metric_model,
+                metric_version,
+                is_server_error,
+                total_wait,
+                compute_input,
+                compute_infer,
+                queue_wait.saturating_add(infer_start.elapsed()),
+            );
+        }
+    };
+
+    let (json_body, binary_payload) = match inference_header_content_length {
+        Some(header_len) => {
+            if header_len > body.len() {
+                record_fail(false, Duration::ZERO, None, None);
+                return DispatchOutcome::Response(HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    format!(
+                        "Inference-Header-Content-Length ({header_len}) exceeds request body \
+                         length ({})",
+                        body.len()
+                    ),
+                ));
+            }
+            (&body[..header_len], Some(&body[header_len..]))
+        }
+        None => (body, None),
+    };
+
+    let mut request: StreamingInferenceRequest<'_> = match serde_json::from_slice(json_body) {
+        Ok(req) => req,
+        Err(e) => {
+            record_fail(false, Duration::ZERO, None, None);
+            return DispatchOutcome::Response(HttpResponse::error(
+                400,
+                "Bad Request",
+                format!("invalid JSON payload: {e}"),
+            ));
+        }
+    };
+    let request_id = request.id.take();
+    let max_batch_size = Some(submitter.max_batch_size());
+    let (ordered_inputs, selected_specs, request_batch_size) =
+        match validate_and_extract_streaming_inputs_with_batching(
+            request,
+            metadata,
+            binary_payload,
+            max_batch_size,
+        ) {
+            Ok(extracted) => extracted,
+            Err(e) => {
+                record_fail(false, Duration::ZERO, None, None);
+                return DispatchOutcome::Response(HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    e.message(),
+                ));
+            }
+        };
+    let compute_input_dur = infer_start.elapsed();
+
+    if metadata.outputs.is_empty() {
+        record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
+        return DispatchOutcome::Response(HttpResponse::error(
+            500,
+            "Internal Server Error",
+            "served model has no output tensor metadata",
+        ));
+    }
+
+    let Some(conn) = conn_slot.take() else {
+        record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
+        return DispatchOutcome::Response(HttpResponse::error(
+            500,
+            "Internal Server Error",
+            "missing connection state for dynamic batch handoff",
+        ));
+    };
+    // Release potentially large (up to max_body_bytes) read buffer when no pipelined bytes remain.
+    let conn_buf = if conn.conn_buf.is_empty() {
+        drop(conn.conn_buf);
+        None
+    } else {
+        Some(conn.conn_buf)
+    };
+    let parked = ParkedBatchRequest {
+        stream: conn.stream,
+        conn_buf,
+        requests_served: conn.requests_served,
+        req_keep_alive,
+        backend: Arc::clone(&backend),
+        resolved_model_name: metric_model.to_string(),
+        requested_version: requested_version.map(str::to_owned),
+        request_id,
+        selected_specs,
+        request_batch_size,
+        infer_start,
+        compute_input_dur,
+        queue_wait,
+        active_guard: active_guard.take(),
+    };
+
+    match submitter.try_submit(ordered_inputs, request_batch_size, parked) {
+        Ok(()) => DispatchOutcome::HandedOff,
+        Err((err, mut reclaimed)) => {
+            *active_guard = reclaimed.active_guard.take();
+            *conn_slot = Some(ActiveConnection {
+                stream: reclaimed.stream,
+                conn_buf: reclaimed.conn_buf.unwrap_or_else(ConnBuf::new),
+                requests_served: reclaimed.requests_served,
+                enqueued_at: Instant::now(),
+            });
+            match err {
+                BatchSubmitError::QueueFull => {
+                    if let Some(m) = metrics {
+                        m.record_overload_rejection();
+                    }
+                    record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
+                    let mut resp = HttpResponse::error(
+                        503,
+                        "Service Unavailable",
+                        "dynamic batch queue is full; retry later",
+                    );
+                    resp.retry_after_secs = Some(1);
+                    DispatchOutcome::Response(resp)
+                }
+                BatchSubmitError::ShuttingDown => {
+                    record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
+                    let mut resp = HttpResponse::error(
+                        503,
+                        "Service Unavailable",
+                        "server is shutting down; retry later",
+                    );
+                    resp.retry_after_secs = Some(1);
+                    DispatchOutcome::Response(resp)
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_infer_response(
+    raw_outputs: Vec<Vec<u8>>,
+    metadata: &ModelMetadataResponse,
+    resolved_model_name: Option<&str>,
+    requested_version: Option<&str>,
+    request_id: Option<&str>,
+    selected_specs: &[SelectedOutputSpec],
+    request_batch_size: usize,
+    batched: bool,
+    metrics: Option<&ServingMetrics>,
+    infer_start: Instant,
+    queue_wait: Duration,
+    batch_wait: Duration,
+    compute_input_dur: Duration,
+    compute_infer_dur: Duration,
+    execution_count_delta: u64,
+) -> HttpResponse {
+    let metric_model = resolved_model_name.unwrap_or(&metadata.name);
+    let metric_version = requested_version
+        .or_else(|| metadata.versions.first().map(String::as_str))
+        .unwrap_or("");
     let total_queue_wait = queue_wait.saturating_add(batch_wait);
-    let compute_infer_dur = compute_start.elapsed().saturating_sub(batch_wait);
+    let record_fail = || {
+        if let Some(m) = metrics {
+            m.record_inference_failure(
+                metric_model,
+                metric_version,
+                true,
+                total_queue_wait,
+                Some(compute_input_dur),
+                Some(compute_infer_dur),
+                queue_wait.saturating_add(infer_start.elapsed()),
+            );
+        }
+    };
 
     if raw_outputs.len() != metadata.outputs.len() {
-        record_fail(
-            true,
-            batch_wait,
-            Some(compute_input_dur),
-            Some(compute_infer_dur),
-        );
+        record_fail();
         return HttpResponse::error(
             500,
             "Internal Server Error",
@@ -2018,37 +2523,22 @@ fn handle_infer_with_batching(
         let dtype = match KServeDataType::parse(&out_spec.datatype) {
             Ok(d) => d,
             Err(e) => {
-                record_fail(
-                    true,
-                    batch_wait,
-                    Some(compute_input_dur),
-                    Some(compute_infer_dur),
-                );
+                record_fail();
                 return HttpResponse::error(500, "Internal Server Error", e.message());
             }
         };
-        let (expected_elems, output_shape) = if batch_submitter.is_some() {
+        let (expected_elems, output_shape) = if batched {
             let elems = match out_spec.num_elements_for_batch(request_batch_size) {
                 Ok(n) => n,
                 Err(e) => {
-                    record_fail(
-                        true,
-                        batch_wait,
-                        Some(compute_input_dur),
-                        Some(compute_infer_dur),
-                    );
+                    record_fail();
                     return HttpResponse::error(500, "Internal Server Error", e.message());
                 }
             };
             let shape = match out_spec.shape_for_batch(request_batch_size) {
                 Ok(s) => Cow::Owned(s),
                 Err(e) => {
-                    record_fail(
-                        true,
-                        batch_wait,
-                        Some(compute_input_dur),
-                        Some(compute_infer_dur),
-                    );
+                    record_fail();
                     return HttpResponse::error(500, "Internal Server Error", e.message());
                 }
             };
@@ -2057,12 +2547,7 @@ fn handle_infer_with_batching(
             let elems = match out_spec.num_elements() {
                 Ok(n) => n,
                 Err(e) => {
-                    record_fail(
-                        true,
-                        batch_wait,
-                        Some(compute_input_dur),
-                        Some(compute_infer_dur),
-                    );
+                    record_fail();
                     return HttpResponse::error(500, "Internal Server Error", e.message());
                 }
             };
@@ -2070,12 +2555,7 @@ fn handle_infer_with_batching(
         };
         if selected.binary {
             let Some(expected_bytes) = expected_elems.checked_mul(dtype.byte_size()) else {
-                record_fail(
-                    true,
-                    batch_wait,
-                    Some(compute_input_dur),
-                    Some(compute_infer_dur),
-                );
+                record_fail();
                 return HttpResponse::error(
                     500,
                     "Internal Server Error",
@@ -2086,12 +2566,7 @@ fn handle_infer_with_batching(
                 );
             };
             if raw_bytes.len() != expected_bytes {
-                record_fail(
-                    true,
-                    batch_wait,
-                    Some(compute_input_dur),
-                    Some(compute_infer_dur),
-                );
+                record_fail();
                 return HttpResponse::error(
                     500,
                     "Internal Server Error",
@@ -2119,12 +2594,7 @@ fn handle_infer_with_batching(
                 match StreamingTensorData::new(dtype, raw_bytes, &out_spec.name, expected_elems) {
                     Ok(d) => d,
                     Err(e) => {
-                        record_fail(
-                            true,
-                            batch_wait,
-                            Some(compute_input_dur),
-                            Some(compute_infer_dur),
-                        );
+                        record_fail();
                         return HttpResponse::error(500, "Internal Server Error", e.message());
                     }
                 };
@@ -2142,7 +2612,7 @@ fn handle_infer_with_batching(
     let response = StreamingInferenceResponse {
         model_name: resolved_model_name.unwrap_or(&metadata.name),
         model_version: requested_version.or_else(|| metadata.versions.first().map(String::as_str)),
-        id: request_id.as_deref(),
+        id: request_id,
         parameters: None,
         outputs,
     };
@@ -2188,12 +2658,7 @@ fn handle_infer_with_batching(
             );
         }
     } else {
-        record_fail(
-            true,
-            batch_wait,
-            Some(compute_input_dur),
-            Some(compute_infer_dur),
-        );
+        record_fail();
     }
     http_resp
 }
@@ -6218,6 +6683,10 @@ mod tests {
             &self.meta
         }
 
+        fn supports_native_batching(&self) -> bool {
+            true
+        }
+
         fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
             self.infer_batch(inputs, 1)
         }
@@ -6237,7 +6706,7 @@ mod tests {
                 .lock()
                 .expect("lock batch_sizes")
                 .push(batch_size);
-            if self.fail_next.swap(false, Ordering::AcqRel) {
+            if self.fail_next.load(Ordering::Acquire) {
                 return Err("injected batch failure".to_string());
             }
             let x = &inputs[0];
@@ -6726,7 +7195,8 @@ mod tests {
             );
         }
 
-        // Subsequent request must still succeed.
+        // Clear failure injection; subsequent request must still succeed.
+        backend.fail_next.store(false, Ordering::Release);
         let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[5.0,6.0]}],
             "outputs":[{"name":"y_double"}]}"#;
         let (st_ok, _, resp_ok) = post_json_infer(addr, "dyn_model", body);
@@ -7235,6 +7705,699 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(live["live"], true);
 
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    struct SelectiveErrorOrPanicBackend {
+        meta: ModelMetadataResponse,
+        native_batch: bool,
+        panic_on_negative: bool,
+        single_calls: AtomicUsize,
+    }
+
+    impl SelectiveErrorOrPanicBackend {
+        fn new(native_batch: bool, panic_on_negative: bool) -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: "selective_model".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                },
+                native_batch,
+                panic_on_negative,
+                single_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn run_values(&self, input: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+            let mut out = Vec::with_capacity(input.len());
+            for &chunk in input.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                if v < 0.0 {
+                    if self.panic_on_negative {
+                        panic!("selective panic on negative input");
+                    }
+                    return Err("selective error on negative input".to_string());
+                }
+                out.extend_from_slice(&(v * 3.0).to_le_bytes());
+            }
+            Ok(vec![out])
+        }
+    }
+
+    impl InferenceBackend for SelectiveErrorOrPanicBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn supports_native_batching(&self) -> bool {
+            self.native_batch
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            self.single_calls.fetch_add(1, Ordering::AcqRel);
+            self.run_values(&inputs[0])
+        }
+
+        fn infer_batch(
+            &self,
+            inputs: &[Vec<u8>],
+            batch_size: usize,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            if !self.native_batch {
+                if batch_size == 1 {
+                    return self.infer(inputs);
+                }
+                return Err("sequential backend should not hit combined infer_batch".to_string());
+            }
+            self.run_values(&inputs[0])
+        }
+    }
+
+    #[test]
+    fn test_dynamic_batching_isolates_per_item_error_and_panic() {
+        for (native_batch, panic_on_negative) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let backend = Arc::new(SelectiveErrorOrPanicBackend::new(
+                native_batch,
+                panic_on_negative,
+            ));
+            let config = HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                max_batch_size: Some(2),
+                max_batch_delay: Some(Duration::from_millis(200)),
+                ..HttpServerConfig::default()
+            };
+            let server =
+                HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+                    .expect("bind");
+            let addr = server.local_addr();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&shutdown);
+            let handle = thread::spawn(move || server.serve(stop));
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b_ok = Arc::clone(&barrier);
+            let valid_client = thread::spawn(move || {
+                let body = r#"{"id":"ok-item","parameters":{"binary_data_output":true},
+                    "inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[2.5,4.0]}]}"#;
+                b_ok.wait();
+                post_raw_infer(addr, "selective_model", body)
+            });
+            let b_bad = Arc::clone(&barrier);
+            let bad_client = thread::spawn(move || {
+                let body = r#"{"id":"bad-item",
+                    "inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[-1.0,2.0]}]}"#;
+                b_bad.wait();
+                post_json_infer(addr, "selective_model", body)
+            });
+
+            let (ok_status, ok_head, ok_payload) = valid_client.join().expect("join valid");
+            let (bad_status, _, bad_resp) = bad_client.join().expect("join bad");
+
+            assert_eq!(ok_status, 200, "valid item must succeed");
+            let header_len: usize = header_value(&ok_head, "Inference-Header-Content-Length")
+                .expect("binary header len")
+                .parse()
+                .expect("parse header len");
+            let expected_bytes: Vec<u8> = [7.5f32, 12.0f32]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            assert_eq!(&ok_payload[header_len..], expected_bytes.as_slice());
+
+            assert_eq!(bad_status, 500, "failing item must return 500");
+            let err_text = bad_resp["error"].as_str().unwrap_or("");
+            if panic_on_negative {
+                assert!(
+                    err_text.contains("selective panic on negative input"),
+                    "unexpected error: {err_text}"
+                );
+            } else {
+                assert!(
+                    err_text.contains("selective error on negative input"),
+                    "unexpected error: {err_text}"
+                );
+            }
+
+            if !native_batch {
+                // Sequential backend executed each item once without discarding/re-running valid.
+                assert_eq!(backend.single_calls.load(Ordering::Acquire), 2);
+            }
+
+            shutdown.store(true, Ordering::Release);
+            handle.join().expect("join server").expect("clean exit");
+        }
+    }
+
+    #[test]
+    fn test_dynamic_batching_probes_and_metrics_stay_responsive_during_batch_wait() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut backend_inner = DynamicBatchTestBackend::new(-1);
+        backend_inner.gate_entered = Some(Arc::clone(&entered));
+        backend_inner.gate_release = Some(Arc::clone(&release));
+        let backend = Arc::new(backend_inner);
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(200)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Send 4 concurrent inference requests on workers=2, max_batch_size=4, delay=200ms.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut clients = Vec::new();
+        for idx in 0..4usize {
+            let b = Arc::clone(&barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"id":"p-{idx}","inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}],"outputs":[{{"name":"y_double"}}]}}"#,
+                    idx + 1,
+                    idx + 2
+                );
+                b.wait();
+                post_json_infer(addr, "dyn_model", &body)
+            }));
+        }
+
+        // Wait until the batch enters the backend (all 4 requests are parked off HTTP workers).
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(entered.load(Ordering::Acquire));
+
+        let probe_start = Instant::now();
+        let (live_st, live_json) = send_raw_http(
+            addr,
+            b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let (ready_st, ready_json) = send_raw_http(
+            addr,
+            b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let (metrics_st, _, metrics_body) = send_raw_http_text(
+            addr,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let probe_elapsed = probe_start.elapsed();
+
+        assert_eq!(live_st, 200);
+        assert_eq!(live_json["live"], true);
+        assert_eq!(ready_st, 200);
+        assert_eq!(ready_json["ready"], true);
+        assert_eq!(metrics_st, 200);
+        assert!(metrics_body.contains("castforge_requests_active"));
+        assert!(
+            probe_elapsed < Duration::from_millis(120),
+            "probes and metrics must respond well before 200ms delay, took {probe_elapsed:?}"
+        );
+
+        release.store(true, Ordering::Release);
+        for c in clients {
+            let (st, _, _) = c.join().expect("join infer client");
+            assert_eq!(st, 200);
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_fills_batch_larger_than_workers_immediately() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(250)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let start = Instant::now();
+        let mut clients = Vec::new();
+        for idx in 0..4usize {
+            let b = Arc::clone(&barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"id":"w-{idx}","inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}],"outputs":[{{"name":"y_double"}}]}}"#,
+                    (idx as f32) + 1.0,
+                    (idx as f32) + 2.0
+                );
+                b.wait();
+                post_json_infer(addr, "dyn_model", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (st, _, resp) = client.join().expect("join");
+            assert_eq!(st, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 2.0;
+            assert_eq!(resp["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(180),
+            "4 requests on workers=2, max_batch_size=4 should dispatch before 250ms, took \
+             {elapsed:?}"
+        );
+        assert_eq!(backend.recorded_batch_sizes(), vec![4]);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_failure_and_503_metrics_attribution() {
+        // Part A: Failed batched request attributes batch_wait to queue, not compute_infer.
+        let fail_backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        fail_backend.fail_next.store(true, Ordering::Release);
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(80)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(
+            config,
+            Arc::clone(&fail_backend) as Arc<dyn InferenceBackend>,
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+        let (st, _, _) = post_json_infer(addr, "dyn_model", body);
+        assert_eq!(st, 500);
+
+        let (stats_st, stats_json) = send_raw_http(
+            addr,
+            b"GET /v2/models/dyn_model/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(stats_st, 200);
+        let inf_stats = &stats_json["model_stats"][0]["inference_stats"];
+        assert_eq!(inf_stats["fail"]["count"], 1);
+        let queue_ns = inf_stats["queue"]["ns"].as_u64().expect("queue ns");
+        let compute_ns = inf_stats["compute_infer"]["ns"]
+            .as_u64()
+            .expect("compute_infer ns");
+        assert!(
+            queue_ns >= 50_000_000,
+            "expected batch_wait in queue stats (>=50ms), got {queue_ns}ns"
+        );
+        assert!(
+            compute_ns < 40_000_000,
+            "expected compute_infer without batch_wait (<40ms), got {compute_ns}ns"
+        );
+        let (m_st, _, m_text) =
+            send_raw_http_text(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(m_st, 200);
+        assert!(
+            m_text.contains(
+                "castforge_inference_requests_total{model=\"dyn_model\",version=\"1\",\
+                 status=\"server_error\"} 1"
+            ),
+            "missing server_error count in metrics:\n{m_text}"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+
+        // Part B: QueueFull 503 increments server_error and model fail stats.
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut gated_inner = DynamicBatchTestBackend::new(-1);
+        gated_inner.gate_entered = Some(Arc::clone(&entered));
+        gated_inner.gate_release = Some(Arc::clone(&release));
+        let gated_backend = Arc::new(gated_inner);
+        let qf_config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::ZERO),
+            max_batch_queue_size: Some(1),
+            ..HttpServerConfig::default()
+        };
+        let qf_server = HttpServer::bind(
+            qf_config,
+            Arc::clone(&gated_backend) as Arc<dyn InferenceBackend>,
+        )
+        .expect("bind");
+        let qf_addr = qf_server.local_addr();
+        let qf_shutdown = Arc::new(AtomicBool::new(false));
+        let qf_stop = Arc::clone(&qf_shutdown);
+        let qf_handle = thread::spawn(move || qf_server.serve(qf_stop));
+
+        let h1 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(entered.load(Ordering::Acquire));
+
+        let h2 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+
+        let (st503, head503, _) = post_json_infer(qf_addr, "dyn_model", body);
+        assert_eq!(st503, 503);
+        assert_eq!(header_value(&head503, "Retry-After"), Some("1"));
+
+        let (qf_stats_st, qf_stats) = send_raw_http(
+            qf_addr,
+            b"GET /v2/models/dyn_model/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(qf_stats_st, 200);
+        assert_eq!(
+            qf_stats["model_stats"][0]["inference_stats"]["fail"]["count"],
+            1
+        );
+        let (qf_m_st, _, qf_m_text) =
+            send_raw_http_text(qf_addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(qf_m_st, 200);
+        assert!(
+            qf_m_text.contains(
+                "castforge_inference_requests_total{model=\"dyn_model\",version=\"1\",\
+                 status=\"server_error\"} 1"
+            ),
+            "QueueFull 503 must increment server_error:\n{qf_m_text}"
+        );
+
+        release.store(true, Ordering::Release);
+        assert_eq!(h1.join().expect("join h1").0, 200);
+        assert_eq!(h2.join().expect("join h2").0, 200);
+        qf_shutdown.store(true, Ordering::Release);
+        qf_handle.join().expect("join server").expect("clean exit");
+
+        // Part C: ShuttingDown 503 increments server_error and model fail stats.
+        let closed_backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let cfg = BatchCoordinatorConfig {
+            max_batch_size: 2,
+            max_batch_delay: Duration::ZERO,
+            preferred_batch_sizes: Vec::new(),
+            max_queue_size: 2,
+        };
+        let shared =
+            BatchCoordinatorShared::<ParkedBatchRequest>::new(cfg, closed_backend.metadata())
+                .expect("shared");
+        let (reply_tx, _reply_rx) = mpsc::sync_channel(2);
+        // Coordinator exits immediately (0 submitters), marking `closed = true`.
+        run_batch_coordinator(&shared, closed_backend.as_ref(), reply_tx);
+        let closed_submitter = shared.new_submitter();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let local = listener.local_addr().expect("local_addr");
+        let _client = TcpStream::connect(local).expect("connect");
+        let (server_stream, _) = listener.accept().expect("accept");
+        let mut conn_slot = Some(ActiveConnection::new(server_stream));
+        let metrics = Arc::new(ServingMetrics::new(Arc::new(AtomicUsize::new(0))));
+        let mut guard = Some(metrics.enter_active_request());
+        let outcome = handle_infer_with_batching(
+            body.as_bytes(),
+            None,
+            false,
+            &mut conn_slot,
+            &mut guard,
+            Arc::clone(&closed_backend) as Arc<dyn InferenceBackend>,
+            Some(&closed_submitter),
+            Some("dyn_model"),
+            Some("1"),
+            Some(metrics.as_ref()),
+            Duration::ZERO,
+        );
+        let DispatchOutcome::Response(resp) = outcome else {
+            panic!("closed coordinator must return immediate 503 response");
+        };
+        assert_eq!(resp.status, 503);
+        assert_eq!(resp.retry_after_secs, Some(1));
+        assert!(conn_slot.is_some(), "reclaimed connection must be restored");
+        let stats = metrics.kserve_model_stats("dyn_model", Some("1"));
+        assert_eq!(stats.model_stats[0].inference_stats.fail.count, 1);
+        let prom = metrics.render_prometheus();
+        assert!(
+            prom.contains(
+                "castforge_inference_requests_total{model=\"dyn_model\",version=\"1\",\
+                 status=\"server_error\"} 1"
+            ),
+            "ShuttingDown 503 must increment server_error:\n{prom}"
+        );
+    }
+
+    #[test]
+    fn test_dynamic_batching_keep_alive_reuse_and_shutdown_drain() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(8),
+            max_batch_delay: Some(Duration::from_millis(20)),
+            keep_alive_timeout: Some(Duration::from_secs(2)),
+            max_keep_alive_requests: 10,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Reuse one keep-alive TCP socket across two sequential batched inference requests.
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let body = r#"{"id":"ka-1","inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+            "data":[2.0,3.0]}],"outputs":[{"name":"y_double"}]}"#;
+        let req1 = format!(
+            "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut buf = Vec::new();
+        stream.write_all(req1.as_bytes()).expect("write req1");
+        let (st1, head1, resp1) = read_one_http_response(&mut stream, &mut buf);
+        assert_eq!(st1, 200);
+        assert_eq!(header_value(&head1, "Connection"), Some("keep-alive"));
+        assert_eq!(resp1["outputs"][0]["data"], json!([4.0, 6.0]));
+
+        let body2 = r#"{"id":"ka-2","inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+            "data":[5.0,6.0]}],"outputs":[{"name":"y_double"}]}"#;
+        let req2 = format!(
+            "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body2}",
+            body2.len()
+        );
+        stream.write_all(req2.as_bytes()).expect("write req2");
+        let (st2, _, resp2) = read_one_http_response(&mut stream, &mut buf);
+        assert_eq!(st2, 200);
+        assert_eq!(resp2["outputs"][0]["data"], json!([10.0, 12.0]));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+
+        // Graceful shutdown with more parked batch requests (4) than workers (2) flushes cleanly.
+        let drain_backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let drain_cfg = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(8),
+            max_batch_delay: Some(Duration::from_secs(5)),
+            ..HttpServerConfig::default()
+        };
+        let drain_server = HttpServer::bind(
+            drain_cfg,
+            Arc::clone(&drain_backend) as Arc<dyn InferenceBackend>,
+        )
+        .expect("bind");
+        let drain_addr = drain_server.local_addr();
+        let drain_shutdown = Arc::new(AtomicBool::new(false));
+        let drain_stop = Arc::clone(&drain_shutdown);
+        let drain_handle = thread::spawn(move || drain_server.serve(drain_stop));
+
+        let mut clients = Vec::new();
+        for idx in 0..4usize {
+            clients.push(thread::spawn(move || {
+                let b = format!(
+                    r#"{{"id":"d-{idx}","inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}],"outputs":[{{"name":"y_double"}}]}}"#,
+                    idx + 1,
+                    idx + 2
+                );
+                post_json_infer(drain_addr, "dyn_model", &b)
+            }));
+        }
+        thread::sleep(Duration::from_millis(40));
+        let drain_start = Instant::now();
+        drain_shutdown.store(true, Ordering::Release);
+
+        for c in clients {
+            let (st, _, _) = c.join().expect("join drain client");
+            assert!(
+                st == 200 || st == 503,
+                "expected 200 flush or 503 shutdown, got {st}"
+            );
+        }
+        drain_handle
+            .join()
+            .expect("join drain server")
+            .expect("clean exit");
+        assert!(
+            drain_start.elapsed() < Duration::from_secs(1),
+            "shutdown drain should complete promptly, took {:?}",
+            drain_start.elapsed()
+        );
+    }
+
+    struct LargeResponseBackend {
+        meta: ModelMetadataResponse,
+        big_bytes: usize,
+        call_idx: AtomicUsize,
+    }
+
+    impl LargeResponseBackend {
+        fn new(big_bytes: usize) -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: "large_resp".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: "FP32".to_string(),
+                        shape: vec![-1, 1],
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: "UINT8".to_string(),
+                        shape: vec![-1, big_bytes as i64],
+                    }],
+                },
+                big_bytes,
+                call_idx: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl InferenceBackend for LargeResponseBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn infer(&self, _inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            let idx = self.call_idx.fetch_add(1, Ordering::AcqRel);
+            let mut out = vec![0u8; self.big_bytes];
+            out[0] = (idx & 0xff) as u8;
+            Ok(vec![out])
+        }
+    }
+
+    #[test]
+    fn test_batch_response_writer_avoids_head_of_line_blocking() {
+        // 8 MiB response exceeds loopback TCP send+recv buffers so a non-reading peer stalls
+        // its writer thread until write_timeout (1000ms).
+        let big_bytes = 8 * 1024 * 1024;
+        let backend = Arc::new(LargeResponseBackend::new(big_bytes));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            write_timeout: Duration::from_millis(1000),
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(10)),
+            max_queue_size: 8,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, backend).expect("bind server");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let payload = concat!(
+            r#"{"inputs":[{"name":"x","shape":[1,1],"datatype":"FP32","data":[[1.0]]}],"#,
+            r#""outputs":[{"name":"y","parameters":{"binary_data":true}}]}"#
+        )
+        .as_bytes();
+        let req = format!(
+            "POST /v2/models/large_resp/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+
+        // Slow client sends a request and never reads, stalling one writer thread.
+        let mut slow_stream = TcpStream::connect(addr).expect("connect slow");
+        slow_stream.write_all(req.as_bytes()).expect("slow hdr");
+        slow_stream.write_all(payload).expect("slow body");
+        thread::sleep(Duration::from_millis(40));
+
+        // Fast client must still complete promptly on a parallel response writer thread.
+        let fast_start = Instant::now();
+        let mut fast_stream = TcpStream::connect(addr).expect("connect fast");
+        let _ = fast_stream.set_read_timeout(Some(Duration::from_secs(2)));
+        fast_stream.write_all(req.as_bytes()).expect("fast hdr");
+        fast_stream.write_all(payload).expect("fast body");
+        let mut resp_bytes = Vec::new();
+        fast_stream.read_to_end(&mut resp_bytes).expect("read fast");
+        let fast_elapsed = fast_start.elapsed();
+
+        let status_line = resp_bytes
+            .split(|&b| b == b'\n')
+            .next()
+            .map(|l| String::from_utf8_lossy(l).into_owned())
+            .unwrap_or_default();
+        assert!(
+            status_line.contains("200 OK"),
+            "expected fast client 200 OK, got `{status_line}`"
+        );
+        assert!(
+            fast_elapsed < Duration::from_millis(500),
+            "fast client was head-of-line blocked by slow reader: took {fast_elapsed:?}"
+        );
+
+        drop(slow_stream);
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
     }

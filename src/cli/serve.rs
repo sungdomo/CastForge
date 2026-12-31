@@ -927,13 +927,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
              mode for dynamic batching"
         );
     }
-    if let Some(max_batch) = config.max_batch_size {
-        if max_batch > worker_count {
-            eprintln!(
-                "Warning: --max-batch-size ({max_batch}) exceeds --workers ({worker_count}); \
-                 at most {worker_count} concurrent requests can queue simultaneously."
-            );
-        }
+    if config.max_batch_size.is_some() {
         eprintln!(
             "Notice: precompiled SessionInferenceBackend executes dynamic batches sequentially \
              per item (default infer_batch)."
