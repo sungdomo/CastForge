@@ -1464,6 +1464,13 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     --text: #f8fafc;
     --muted: #94a3b8;
     --accent: #38bdf8;
+    --dimmed-surface: #131c2e;
+    --dimmed-surface-head: #0c1322;
+    --dimmed-chip-bg: #0d1829;
+    --dimmed-edge-bg: #0b1326;
+    --dimmed-border: #64748b;
+    --dimmed-text: #b6c4d6;
+    --dimmed-text-muted: #94a3b8;
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   .sr-only {{
@@ -2166,9 +2173,6 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .edge-label.is-hidden {{
     display: none;
   }}
-  .edge-label.is-dimmed {{
-    opacity: 0.28;
-  }}
   .edge-label-bg {{
     fill: #0b1326;
     stroke: var(--border-interactive);
@@ -2182,12 +2186,21 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     fill: #cbd5e1;
     user-select: none;
   }}
+  .edge-label.is-dimmed .edge-label-bg {{
+    fill: var(--dimmed-edge-bg);
+    stroke: var(--dimmed-border);
+    stroke-dasharray: 3 2;
+  }}
+  .edge-label.is-dimmed .edge-label-text {{
+    fill: var(--dimmed-text-muted);
+  }}
   .edge-label:hover .edge-label-bg,
   .edge-label.is-hovered .edge-label-bg,
   .edge-label.is-active .edge-label-bg {{
     fill: #082032;
     stroke: #38bdf8;
     stroke-width: 1.5;
+    stroke-dasharray: none;
     filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.5));
   }}
   .edge-label:hover .edge-label-text,
@@ -2202,6 +2215,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .edge-label:focus-visible .edge-label-bg {{
     stroke: #7dd3fc;
     stroke-width: 2;
+    stroke-dasharray: none;
     filter: drop-shadow(0 0 6px rgba(125, 211, 252, 0.65));
   }}
   .inputs-strip {{
@@ -2920,24 +2934,73 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .node-card.search-dimmed,
   .arg-chip.search-dimmed {{
-    opacity: 0.34;
-    transition: opacity 0.15s, border-color 0.15s, box-shadow 0.15s;
+    transition: border-color 0.15s, background 0.15s, box-shadow 0.15s, color 0.15s;
   }}
-  .node-card.search-dimmed:hover,
-  .arg-chip.search-dimmed:hover {{
-    opacity: 0.75;
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) {{
+    background: var(--dimmed-surface);
+    border-color: var(--dimmed-border);
+    border-style: dashed;
+    box-shadow: none;
   }}
-  .node-card.search-dimmed:focus-visible,
-  .arg-chip.search-dimmed:focus-visible {{
-    opacity: 1;
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .node-head {{
+    background: var(--dimmed-surface-head);
+    border-bottom-color: rgba(100, 116, 139, 0.35);
   }}
-  .node-card.selected.search-dimmed,
-  .arg-chip.selected.search-dimmed,
-  .node-card.is-producer.search-dimmed,
-  .arg-chip.is-producer.search-dimmed,
-  .node-card.is-consumer.search-dimmed,
-  .arg-chip.is-consumer.search-dimmed {{
-    opacity: 1;
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .node-cat {{
+    background: var(--dimmed-surface-head);
+    border-color: var(--dimmed-border);
+    color: var(--dimmed-text);
+  }}
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .node-ssa,
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .node-op {{
+    color: var(--dimmed-text);
+  }}
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .node-target {{
+    background: var(--dimmed-surface-head);
+    border-color: var(--dimmed-border);
+    color: var(--dimmed-text);
+  }}
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .node-ty {{
+    color: var(--dimmed-text-muted);
+  }}
+  .node-card.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .node-input-pill {{
+    background: var(--dimmed-surface-head);
+    border-color: var(--dimmed-border);
+    color: var(--dimmed-text-muted);
+  }}
+  .arg-chip.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) {{
+    background: var(--dimmed-chip-bg);
+    border-color: var(--dimmed-border);
+    border-style: dashed;
+    box-shadow: none;
+  }}
+  .arg-chip.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .arg-chip-ssa {{
+    color: var(--dimmed-text);
+  }}
+  .arg-chip.search-dimmed:not(
+    :hover, :focus-visible, .selected, .is-producer, .is-consumer
+  ) .arg-chip-ty {{
+    color: var(--dimmed-text-muted);
   }}
   .node-card.search-active-match,
   .arg-chip.search-active-match {{
@@ -6707,12 +6770,15 @@ function serializeGraphToSvg() {{
           if (!bg || !txt) return;
           const isAct = lbl.classList.contains('is-active')
             || lbl.classList.contains('is-hovered');
-          const isDim = lbl.classList.contains('is-dimmed');
+          const isDim = lbl.classList.contains('is-dimmed') && !isAct;
           const fill = isAct ? '#082032' : '#0b1326';
           const stroke = isAct ? '#38bdf8' : '#64748b';
           const swVal = isAct ? '1.5' : '1';
-          const opVal = isDim ? '0.28' : '1';
-          const txtCls = isAct ? 'svg-edge-label-txt-active' : 'svg-edge-label-txt';
+          const dashAttr = isDim ? ' stroke-dasharray="3 2"' : '';
+          const opVal = '1';
+          const txtCls = isAct
+            ? 'svg-edge-label-txt-active'
+            : (isDim ? 'svg-edge-label-txt-dimmed' : 'svg-edge-label-txt');
           const x = bg.getAttribute('x') || '0';
           const y = bg.getAttribute('y') || '0';
           const w = bg.getAttribute('width') || '40';
@@ -6723,7 +6789,8 @@ function serializeGraphToSvg() {{
             `<g opacity="${{opVal}}">`
             + `<rect x="${{xmlEsc(x)}}" y="${{xmlEsc(y)}}" `
             + `width="${{xmlEsc(w)}}" height="${{xmlEsc(h)}}" `
-            + `rx="9" fill="${{fill}}" stroke="${{stroke}}" stroke-width="${{swVal}}"/>`
+            + `rx="9" fill="${{fill}}" stroke="${{stroke}}" `
+            + `stroke-width="${{swVal}}"${{dashAttr}}/>`
             + `<text x="${{xmlEsc(tx)}}" y="${{xmlEsc(ty)}}" `
             + `text-anchor="middle" dominant-baseline="central" `
             + `class="${{txtCls}}">${{xmlEsc(txt.textContent || '')}}</text>`
@@ -6772,6 +6839,8 @@ function serializeGraphToSvg() {{
     + `fill:#94a3b8;}}`
     + `.svg-edge-label-txt{{font:500 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,`
     + `monospace;fill:#cbd5e1;}}`
+    + `.svg-edge-label-txt-dimmed{{font:500 10.5px ui-monospace,SFMono-Regular,Menlo,`
+    + `Consolas,monospace;fill:#94a3b8;}}`
     + `.svg-edge-label-txt-active{{font:600 10.5px ui-monospace,SFMono-Regular,Menlo,`
     + `Consolas,monospace;fill:#7dd3fc;}}`
     + `</style>`
@@ -9135,5 +9204,53 @@ mod tests {
             !html.contains("#475569"),
             "timeline HTML must not introduce low-contrast #475569"
         );
+    }
+
+    #[test]
+    fn timeline_html_uses_compliant_semantic_dimming_tokens_without_low_opacity() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            "--dimmed-surface: #131c2e;",
+            "--dimmed-surface-head: #0c1322;",
+            "--dimmed-chip-bg: #0d1829;",
+            "--dimmed-edge-bg: #0b1326;",
+            "--dimmed-border: #64748b;",
+            "--dimmed-text: #b6c4d6;",
+            "--dimmed-text-muted: #94a3b8;",
+            ".edge-label.is-dimmed .edge-label-bg {",
+            "fill: var(--dimmed-edge-bg);",
+            "stroke: var(--dimmed-border);",
+            "stroke-dasharray: 3 2;",
+            ".edge-label.is-dimmed .edge-label-text {",
+            "fill: var(--dimmed-text-muted);",
+            "background: var(--dimmed-surface);",
+            "background: var(--dimmed-surface-head);",
+            "background: var(--dimmed-chip-bg);",
+            "border-color: var(--dimmed-border);",
+            "border-style: dashed;",
+            "color: var(--dimmed-text);",
+            "color: var(--dimmed-text-muted);",
+            ":hover, :focus-visible, .selected, .is-producer, .is-consumer",
+            "const dashAttr = isDim ? ' stroke-dasharray=\"3 2\"' : '';",
+            "const opVal = '1';",
+            ".svg-edge-label-txt-dimmed{",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing semantic dimming token invariant `{needle}`"
+            );
+        }
+
+        for forbidden in [
+            "opacity: 0.34;",
+            "opacity: 0.28;",
+            "const opVal = isDim ? '0.28' : '1';",
+        ] {
+            assert!(
+                !html.contains(forbidden),
+                "rendered HTML must not dim active controls with `{forbidden}`"
+            );
+        }
     }
 }
