@@ -960,6 +960,16 @@ class CastForge:
                 ]
                 self._lib.castforge_session_create_from_lib.restype = ctypes.c_int32
 
+            if hasattr(self._lib, "castforge_session_create_from_lib_with_config"):
+                self._lib.castforge_session_create_from_lib_with_config.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.c_char_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_session_create_from_lib_with_config.restype = ctypes.c_int32
+
             self._lib.castforge_session_destroy.argtypes = [ctypes.c_void_p]
             self._lib.castforge_session_destroy.restype = None
 
@@ -1788,34 +1798,58 @@ class InferenceSession:
         artifact_path: str | os.PathLike[str],
         *,
         metadata_path: str | os.PathLike[str] | None = None,
+        intra_op_num_threads: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
         """Load a precompiled `.so` artifact and JSON sidecar without MLIR or a C compiler."""
+        if intra_op_num_threads is not None and (
+            isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int)
+        ):
+            raise CastForgeError("Invalid intra_op_num_threads: expected an integer >= 1")
+
         self = cls.__new__(cls)
         self._client = client if client is not None else CastForge(lib_path=lib_path)
         self._handle = ctypes.c_void_p()
 
-        if not hasattr(self._client._lib, "castforge_session_create_from_lib"):
-            raise CastForgeError(
-                "Loaded libcastforge does not export `castforge_session_create_from_lib`"
-            )
         art_bytes = self._client._encode_c_str(os.fspath(artifact_path), "artifact_path")
         meta_bytes = self._client._encode_optional_c_str(metadata_path, "metadata_path")
         out_sess = ctypes.c_void_p()
         out_err = ctypes.c_void_p()
         try:
-            rc = self._client._lib.castforge_session_create_from_lib(
-                art_bytes,
-                meta_bytes,
-                ctypes.byref(out_sess),
-                ctypes.byref(out_err),
-            )
+            if intra_op_num_threads is not None:
+                if not hasattr(self._client._lib, "castforge_session_create_from_lib_with_config"):
+                    raise CastForgeError(
+                        "Loaded libcastforge does not export "
+                        "`castforge_session_create_from_lib_with_config`"
+                    )
+                cfg_bytes = self._client._encode_c_str(
+                    json.dumps({"intra_op_num_threads": intra_op_num_threads}),
+                    "config_json",
+                )
+                rc = self._client._lib.castforge_session_create_from_lib_with_config(
+                    art_bytes,
+                    meta_bytes,
+                    cfg_bytes,
+                    ctypes.byref(out_sess),
+                    ctypes.byref(out_err),
+                )
+                fn_label = "castforge_session_create_from_lib_with_config"
+            else:
+                if not hasattr(self._client._lib, "castforge_session_create_from_lib"):
+                    raise CastForgeError(
+                        "Loaded libcastforge does not export `castforge_session_create_from_lib`"
+                    )
+                rc = self._client._lib.castforge_session_create_from_lib(
+                    art_bytes,
+                    meta_bytes,
+                    ctypes.byref(out_sess),
+                    ctypes.byref(out_err),
+                )
+                fn_label = "castforge_session_create_from_lib"
             if rc != 0:
                 err_msg = self._client._take_string(out_err)
-                raise CastForgeError(
-                    err_msg or f"castforge_session_create_from_lib failed (rc={rc})"
-                )
+                raise CastForgeError(err_msg or f"{fn_label} failed (rc={rc})")
             self._handle = out_sess
         finally:
             self._client._free_ptr(out_err)

@@ -15,7 +15,7 @@ use crate::codegen::{
 use crate::ir::{DType, Dim, Module, OpId, Type, f16_bits_to_f32, f32_to_f16_bits};
 use crate::passes::{Pass, SpecializeShapesPass};
 use indexmap::IndexMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -519,6 +519,7 @@ fn session_entry_symbol(symbol_name: &str) -> String {
 struct CompiledNativeLib {
     handle: *mut c_void,
     fn_ptr: *mut c_void,
+    session_abi_version: u32,
     temp_dir: Option<PathBuf>,
 }
 
@@ -548,6 +549,7 @@ impl CompiledNativeLib {
         symbol_name: &str,
         temp_dir: Option<PathBuf>,
         uses_openmp: bool,
+        session_abi_version: u32,
     ) -> Result<Self, String> {
         let resolved_path = if let Ok(canon) = std::fs::canonicalize(lib_path) {
             canon
@@ -622,12 +624,18 @@ impl CompiledNativeLib {
         Ok(Self {
             handle,
             fn_ptr,
+            session_abi_version,
             temp_dir,
         })
     }
 
     #[cfg(unix)]
-    fn load(so_bytes: &[u8], symbol_name: &str, uses_openmp: bool) -> Result<Self, String> {
+    fn load(
+        so_bytes: &[u8],
+        symbol_name: &str,
+        uses_openmp: bool,
+        session_abi_version: u32,
+    ) -> Result<Self, String> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -644,17 +652,31 @@ impl CompiledNativeLib {
             let _ = std::fs::remove_dir_all(&temp_dir);
             return Err(format!("Failed to write compiled shared library: {e}"));
         }
-        Self::load_path_with_temp(&lib_path, symbol_name, Some(temp_dir), uses_openmp)
+        Self::load_path_with_temp(
+            &lib_path,
+            symbol_name,
+            Some(temp_dir),
+            uses_openmp,
+            session_abi_version,
+        )
     }
 
     #[cfg(not(unix))]
-    fn load(_so_bytes: &[u8], _symbol_name: &str, _uses_openmp: bool) -> Result<Self, String> {
+    fn load(
+        _so_bytes: &[u8],
+        _symbol_name: &str,
+        _uses_openmp: bool,
+        _session_abi_version: u32,
+    ) -> Result<Self, String> {
         Err("Compiled native session execution is only supported on Unix/Linux hosts".to_string())
     }
 
-    unsafe fn invoke(&self, input_ptrs: &[*const c_void], output_ptrs: &[*mut c_void]) {
-        let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void) =
-            unsafe { std::mem::transmute(self.fn_ptr) };
+    unsafe fn invoke(
+        &self,
+        input_ptrs: &[*const c_void],
+        output_ptrs: &[*mut c_void],
+        intra_op_num_threads: i32,
+    ) {
         let in_ptr = if input_ptrs.is_empty() {
             std::ptr::null()
         } else {
@@ -665,7 +687,15 @@ impl CompiledNativeLib {
         } else {
             output_ptrs.as_ptr()
         };
-        unsafe { f(in_ptr, out_ptr) };
+        if self.session_abi_version == 2 {
+            let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void) =
+                unsafe { std::mem::transmute(self.fn_ptr) };
+            unsafe { f(in_ptr, out_ptr) };
+        } else {
+            let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void, i32) =
+                unsafe { std::mem::transmute(self.fn_ptr) };
+            unsafe { f(in_ptr, out_ptr, intra_op_num_threads) };
+        }
     }
 }
 
@@ -768,6 +798,21 @@ impl CastForgeSession {
         lib_path: &Path,
         metadata_path: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::from_precompiled_lib_with_threads(lib_path, metadata_path, None)
+    }
+
+    /// Opens a precompiled native `.so` artifact and its companion JSON metadata sidecar with an
+    /// optional runtime `intra_op_num_threads` override (`1..=i32::MAX`, or `None` to inherit the
+    /// sidecar / OpenMP runtime default).
+    pub fn from_precompiled_lib_with_threads(
+        lib_path: &Path,
+        metadata_path: Option<&Path>,
+        intra_op_num_threads: Option<usize>,
+    ) -> Result<Self, String> {
+        let requested_threads = match intra_op_num_threads {
+            Some(n) => Some(crate::codegen::validate_thread_count(n).map_err(|e| e.to_string())?),
+            None => None,
+        };
         let sidecar = metadata_path
             .map(Path::to_path_buf)
             .unwrap_or_else(|| sidecar_path_for_lib(lib_path));
@@ -802,6 +847,28 @@ impl CastForgeSession {
             )
         })?;
         meta.validate_for_runtime()?;
+        if meta.session_abi_version == 2
+            && let Some(n) = requested_threads
+            && (meta.openmp_enabled || requested_threads != meta.intra_op_num_threads)
+        {
+            return Err(format!(
+                "Cannot override runtime `intra_op_num_threads = {n}` for session ABI v2 \
+                 artifact `{}`: runtime thread overrides require session ABI v3; rebuild the \
+                 artifact with `castforge codegen -t lib`",
+                lib_path.display()
+            ));
+        }
+        if !meta.openmp_enabled
+            && let Some(n) = requested_threads
+            && n >= 2
+        {
+            return Err(format!(
+                "Cannot set runtime `intra_op_num_threads = {n}` for precompiled artifact `{}`: \
+                 artifact was compiled without OpenMP (`openmp_enabled: false`); rebuild with \
+                 OpenMP enabled or use `intra_op_num_threads = 1` / `None`",
+                lib_path.display()
+            ));
+        }
         let lib_bytes = read_regular_file_bounded(lib_path, None).map_err(|e| {
             format!(
                 "Failed to read precompiled shared library `{}` for integrity check: {e}",
@@ -819,7 +886,12 @@ impl CastForgeSession {
         }
 
         let entry_sym = session_entry_symbol(&meta.symbol);
-        let lib = CompiledNativeLib::load(&lib_bytes, &entry_sym, meta.openmp_enabled)?;
+        let lib = CompiledNativeLib::load(
+            &lib_bytes,
+            &entry_sym,
+            meta.openmp_enabled,
+            meta.session_abi_version,
+        )?;
         let inputs = meta
             .inputs
             .into_iter()
@@ -831,9 +903,9 @@ impl CastForgeSession {
             .map(session_spec_from_artifact)
             .collect();
         let effective_threads = if meta.openmp_enabled {
-            meta.intra_op_num_threads
+            requested_threads.or(meta.intra_op_num_threads)
         } else {
-            meta.intra_op_num_threads.or(Some(1))
+            Some(1)
         };
 
         Ok(Self {
@@ -849,6 +921,13 @@ impl CastForgeSession {
             wgpu_executor: None,
             shape_jit: None,
         })
+    }
+
+    fn effective_runtime_num_threads_i32(&self) -> i32 {
+        match self.intra_op_num_threads {
+            Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
+            None => 0,
+        }
     }
 
     /// Returns shape-specialized JIT cache statistics when this session uses lazy per-shape
@@ -1130,7 +1209,11 @@ impl CastForgeSession {
         // non-overlapping buffers whose byte lengths match the compiled kernel signature
         // validated against `self.inputs` and `self.outputs`.
         unsafe {
-            lib.invoke(&workspace.input_ptrs, &workspace.output_ptrs);
+            lib.invoke(
+                &workspace.input_ptrs,
+                &workspace.output_ptrs,
+                self.effective_runtime_num_threads_i32(),
+            );
         }
         workspace.input_ptrs.clear();
         workspace.output_ptrs.clear();
@@ -1195,7 +1278,12 @@ impl CastForgeSession {
             .compiled_lib
             .as_ref()
             .ok_or_else(|| "Compiled native library is not loaded".to_string())?;
-        invoke_compiled_raw_with_lib(lib, &self.outputs, validated_inputs)
+        invoke_compiled_raw_with_lib(
+            lib,
+            &self.outputs,
+            validated_inputs,
+            self.effective_runtime_num_threads_i32(),
+        )
     }
 
     fn get_or_compile_native_entry(
@@ -1385,7 +1473,11 @@ impl CastForgeSession {
             out_f32.as_mut_ptr().cast::<c_void>()
         };
         unsafe {
-            lib.invoke(&input_ptrs, &[out_ptr]);
+            lib.invoke(
+                &input_ptrs,
+                &[out_ptr],
+                self.effective_runtime_num_threads_i32(),
+            );
         }
         Ok(out_f32)
     }
@@ -1444,6 +1536,7 @@ fn invoke_compiled_raw_with_lib(
     lib: &CompiledNativeLib,
     outputs: &[SessionTensorSpec],
     validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+    intra_op_num_threads: i32,
 ) -> Result<Vec<(CastForgeDType, Vec<u8>)>, String> {
     if outputs.is_empty() {
         return Err("Compiled session has no output specification".to_string());
@@ -1480,7 +1573,7 @@ fn invoke_compiled_raw_with_lib(
     // byte lengths match the compiled kernel signature validated against `validated_inputs` and
     // `outputs`.
     unsafe {
-        lib.invoke(&input_ptrs, &output_ptrs);
+        lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads);
     }
 
     Ok(prepared_outputs
@@ -1494,8 +1587,9 @@ fn invoke_compiled_with_lib(
     lib: &CompiledNativeLib,
     outputs: &[SessionTensorSpec],
     validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+    intra_op_num_threads: i32,
 ) -> Result<Vec<SessionTensorData>, String> {
-    invoke_compiled_raw_with_lib(lib, outputs, validated_inputs).map(|raws| {
+    invoke_compiled_raw_with_lib(lib, outputs, validated_inputs, intra_op_num_threads).map(|raws| {
         raws.into_iter()
             .zip(outputs.iter())
             .map(|((dtype, bytes), out_spec)| SessionTensorData {
@@ -1738,7 +1832,12 @@ fn compile_and_load_native_lib(
             (bytes, openmp_enabled)
         }
     };
-    match CompiledNativeLib::load(&bytes, &sym, openmp_enabled) {
+    match CompiledNativeLib::load(
+        &bytes,
+        &sym,
+        openmp_enabled,
+        crate::codegen::ARTIFACT_SESSION_ABI_VERSION,
+    ) {
         Ok(lib) => Ok((lib, openmp_enabled)),
         Err(first_err) => {
             if let Some(origin) = cache_origin {
@@ -1773,7 +1872,12 @@ fn compile_and_load_native_lib(
                     }
                 };
                 Ok((
-                    CompiledNativeLib::load(&fresh_bytes, &sym, fresh_omp)?,
+                    CompiledNativeLib::load(
+                        &fresh_bytes,
+                        &sym,
+                        fresh_omp,
+                        crate::codegen::ARTIFACT_SESSION_ABI_VERSION,
+                    )?,
                     fresh_omp,
                 ))
             } else {
@@ -2128,7 +2232,55 @@ pub unsafe extern "C" fn castforge_session_create_from_lib(
         "castforge_session_create_from_lib",
         &[out_session.cast::<()>(), out_error.cast::<()>()],
         out_error,
-        || unsafe { session_create_from_lib_inner(lib_path, metadata_path, out_session) },
+        || unsafe {
+            session_create_from_lib_inner(
+                "castforge_session_create_from_lib",
+                lib_path,
+                metadata_path,
+                std::ptr::null(),
+                out_session,
+            )
+        },
+    )
+}
+
+/// Creates a compiled inference session directly from a precompiled native shared library
+/// (`lib_path`), its companion JSON metadata sidecar (`metadata_path`, or
+/// `<lib_path>.castforge.json` when null or empty), and an optional JSON runtime configuration
+/// (`config_json`, e.g. `{"intra_op_num_threads": 4}`), without parsing MLIR or invoking a
+/// compiler.
+///
+/// # Safety
+///
+/// - `lib_path` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `metadata_path` and `config_json` may be null or valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_session_create_from_lib_with_config(
+    lib_path: *const c_char,
+    metadata_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_session);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_session_create_from_lib_with_config",
+        &[out_session.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe {
+            session_create_from_lib_inner(
+                "castforge_session_create_from_lib_with_config",
+                lib_path,
+                metadata_path,
+                config_json,
+                out_session,
+            )
+        },
     )
 }
 
@@ -2590,23 +2742,47 @@ unsafe fn session_create_from_bytes_inner(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PrecompiledSessionConfigJson {
+    intra_op_num_threads: Option<usize>,
+}
+
+fn parse_precompiled_session_config(
+    config_json: Option<&str>,
+) -> Result<PrecompiledSessionConfigJson, String> {
+    let Some(raw) = config_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(PrecompiledSessionConfigJson::default());
+    };
+    serde_json::from_str::<PrecompiledSessionConfigJson>(raw)
+        .map_err(|e| format!("Invalid config_json: {e}"))
+}
+
 unsafe fn session_create_from_lib_inner(
+    api_name: &str,
     lib_path: *const c_char,
     metadata_path: *const c_char,
+    config_json: *const c_char,
     out_session: *mut *mut CastForgeSession,
 ) -> Result<(), String> {
     if lib_path.is_null() || out_session.is_null() {
-        return Err("Null pointer passed to castforge_session_create_from_lib".to_string());
+        return Err(format!("Null pointer passed to {api_name}"));
     }
     let lib_str = unsafe { read_required_c_str(lib_path, "lib_path") }?.trim();
     if lib_str.is_empty() {
-        return Err("Empty `lib_path` passed to castforge_session_create_from_lib".to_string());
+        return Err(format!("Empty `lib_path` passed to {api_name}"));
     }
     let meta_opt = unsafe { read_optional_c_str(metadata_path, "metadata_path") }?
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(Path::new);
-    let session = CastForgeSession::from_precompiled_lib(Path::new(lib_str), meta_opt)?;
+    let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?;
+    let cfg = parse_precompiled_session_config(cfg_str)?;
+    let session = CastForgeSession::from_precompiled_lib_with_threads(
+        Path::new(lib_str),
+        meta_opt,
+        cfg.intra_op_num_threads,
+    )?;
     unsafe {
         *out_session = Box::into_raw(Box::new(session));
     }
@@ -2761,10 +2937,15 @@ unsafe fn session_run_inner(
                     &sym_bindings,
                 )?;
                 verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)?;
-                invoke_compiled_with_lib(&entry.lib, &entry.outputs, &validated_inputs)?
-                    .into_iter()
-                    .map(|out| build_owned_tensor(out.bytes, &out.shape, out.dtype))
-                    .collect()
+                invoke_compiled_with_lib(
+                    &entry.lib,
+                    &entry.outputs,
+                    &validated_inputs,
+                    sess.effective_runtime_num_threads_i32(),
+                )?
+                .into_iter()
+                .map(|out| build_owned_tensor(out.bytes, &out.shape, out.dtype))
+                .collect()
             }
         }
         ExecutionMode::Wgpu => {

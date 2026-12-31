@@ -400,6 +400,36 @@ pub unsafe extern "C" fn castforge_session_create_from_lib(
     }
 }
 
+/// Creates a compiled inference session directly from a precompiled native shared library,
+/// its companion JSON metadata sidecar, and an optional JSON runtime configuration (such as
+/// `{"intra_op_num_threads": 4}`), without parsing MLIR or invoking a host compiler.
+///
+/// # Safety
+///
+/// - `lib_path` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `metadata_path` and `config_json` may be null or valid UTF-8 C strings.
+/// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_create_from_lib_with_config(
+    lib_path: *const c_char,
+    metadata_path: *const c_char,
+    config_json: *const c_char,
+    out_session: *mut *mut CastForgeSession,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        castforge::ffi::castforge_session_create_from_lib_with_config(
+            lib_path,
+            metadata_path,
+            config_json,
+            out_session,
+            out_error,
+        )
+    }
+}
+
 /// Destroys a session created by `castforge_session_create` or
 /// `castforge_session_create_from_lib`. Safe to call with null.
 ///

@@ -1047,7 +1047,8 @@ module @py_gguf_quant {
         cfg_par = TargetConfig(intra_op_num_threads=4)
         self.assertEqual(cfg_par.to_dict(), {"intra_op_num_threads": 4})
         code_par = self.cf.compile(GEMM_MLIR, target="c", pipeline="", config=cfg_par)
-        self.assertIn("num_threads(4)", code_par)
+        self.assertIn("if(cf_num_threads != 1) num_threads(cf_num_threads)", code_par)
+        self.assertNotIn("num_threads(4)", code_par)
 
         cfg_single = TargetConfig(arch="x86_64-avx2", intra_op_num_threads=1)
         code_single = self.cf.compile(GEMM_MLIR, target="c", pipeline="", config=cfg_single)
@@ -1140,7 +1141,7 @@ module @py_gguf_quant {
             sidecar_path = Path(f"{so_file}.castforge.json")
             meta_obj = {
                 "abi_version": SUPPORTED_ABI_VERSION,
-                "session_abi_version": 2,
+                "session_abi_version": 3,
                 "host_triple": _current_test_host_triple(),
                 "function": sess1.function_name,
                 "symbol": sess1.function_name,
@@ -1196,6 +1197,106 @@ module @py_gguf_quant {
                     Path(tmpdir) / "missing.so", metadata_path=bad_sidecar, client=self.cf
                 )
             self.assertIn("ABI version", str(ctx.exception))
+
+    def test_from_lib_runtime_intra_op_num_threads(self) -> None:
+        a_vals = [1.0 if i // 16 == i % 16 else 0.0 for i in range(256)]
+        b_vals = [float(i + 1) for i in range(256)]
+        a_mv = memoryview(array.array("f", a_vals)).cast("B").cast("f", shape=(16, 16))
+        b_mv = memoryview(array.array("f", b_vals)).cast("B").cast("f", shape=(16, 16))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_dir = Path(tmpdir) / "omp_cache"
+            with self.cf.create_session(
+                GEMM_MLIR,
+                execution_mode="compiled",
+                intra_op_num_threads=2,
+                cache_dir=cache_dir,
+            ) as build_sess:
+                omp_enabled = build_sess.openmp_enabled
+                fn_name = build_sess.function_name
+                in_specs = build_sess.get_inputs()
+                out_specs = build_sess.get_outputs()
+
+            cached_sos = list(cache_dir.glob("*.so"))
+            self.assertEqual(len(cached_sos), 1)
+            so_file = cached_sos[0]
+            sidecar_path = Path(f"{so_file}.castforge.json")
+            meta_obj = {
+                "abi_version": SUPPORTED_ABI_VERSION,
+                "session_abi_version": 3,
+                "host_triple": _current_test_host_triple(),
+                "function": fn_name,
+                "symbol": fn_name,
+                "lib_sha256": __import__("hashlib").sha256(so_file.read_bytes()).hexdigest(),
+                "openmp_enabled": omp_enabled,
+                "inputs": [
+                    {
+                        "name": spec.name,
+                        "shape": list(spec.shape),
+                        "dtype": spec.dtype,
+                        "dtype_code": spec.dtype_code,
+                        "num_elements": spec.num_elements,
+                        "byte_len": spec.byte_len,
+                    }
+                    for spec in in_specs
+                ],
+                "outputs": [
+                    {
+                        "name": spec.name,
+                        "shape": list(spec.shape),
+                        "dtype": spec.dtype,
+                        "dtype_code": spec.dtype_code,
+                        "num_elements": spec.num_elements,
+                        "byte_len": spec.byte_len,
+                    }
+                    for spec in out_specs
+                ],
+            }
+            sidecar_path.write_text(json.dumps(meta_obj), encoding="utf-8")
+
+            # Invalid thread counts fail cleanly.
+            with self.assertRaises(CastForgeError):
+                InferenceSession.from_lib(so_file, intra_op_num_threads=0, client=self.cf)
+            with self.assertRaises(CastForgeError):
+                InferenceSession.from_lib(so_file, intra_op_num_threads=True, client=self.cf)
+
+            if omp_enabled:
+                for threads in (None, 1, 2, 4):
+                    with InferenceSession.from_lib(
+                        so_file, intra_op_num_threads=threads, client=self.cf
+                    ) as sess:
+                        self.assertTrue(sess.openmp_enabled)
+                        self.assertEqual(sess.intra_op_num_threads, threads)
+                        outs = sess.run([a_mv, b_mv])
+                        flat = [float(v) for v in memoryview(outs[0]).cast("B").cast("f")]
+                        for got, exp in zip(flat, b_vals, strict=True):
+                            self.assertAlmostEqual(got, exp, places=4)
+
+            # Non-OpenMP sidecar rejects intra_op_num_threads >= 2 and accepts None / 1.
+            single_meta = dict(meta_obj)
+            single_meta["openmp_enabled"] = False
+            single_meta["intra_op_num_threads"] = 1
+            single_sidecar = Path(tmpdir) / "single.castforge.json"
+            single_sidecar.write_text(json.dumps(single_meta), encoding="utf-8")
+
+            with self.assertRaises(CastForgeError) as ctx:
+                InferenceSession.from_lib(
+                    so_file,
+                    metadata_path=single_sidecar,
+                    intra_op_num_threads=2,
+                    client=self.cf,
+                )
+            self.assertIn("openmp_enabled: false", str(ctx.exception))
+
+            for threads in (None, 1):
+                with InferenceSession.from_lib(
+                    so_file,
+                    metadata_path=single_sidecar,
+                    intra_op_num_threads=threads,
+                    client=self.cf,
+                ) as sess:
+                    self.assertFalse(sess.openmp_enabled)
+                    self.assertEqual(sess.intra_op_num_threads, 1)
 
     def test_session_input_variants_without_numpy_and_numpy_cache(self) -> None:
         import castforge as cf_mod

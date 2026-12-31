@@ -2798,4 +2798,36 @@ module {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_native_artifact_cache_key_is_thread_agnostic_when_openmp_enabled() {
+        let src = r#"
+module {
+  func.func @gemm(%a: tensor<8x8xf32>, %b: tensor<8x8xf32>) -> tensor<8x8xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<8x8xf32>, tensor<8x8xf32>) -> tensor<8x8xf32>
+    func.return %c : tensor<8x8xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg_default = TargetConfig::default().with_parallel(true);
+        let cfg_t2 = TargetConfig::default().with_intra_op_num_threads(2);
+        let cfg_t4 = TargetConfig::default().with_intra_op_num_threads(4);
+        let plan = plan_native_compile(&cfg_default, &NativeCompileOptions::default(), "x86_64")
+            .expect("native compile plan");
+
+        let k_none = native_artifact_cache_key(&module, &cfg_default, &plan, true, "gcc 13.3.0");
+        let k_t2 = native_artifact_cache_key(&module, &cfg_t2, &plan, true, "gcc 13.3.0");
+        let k_t4 = native_artifact_cache_key(&module, &cfg_t4, &plan, true, "gcc 13.3.0");
+        let k_fallback =
+            native_artifact_cache_key(&module, &cfg_default, &plan, false, "gcc 13.3.0");
+
+        assert_eq!(k_none, k_t2);
+        assert_eq!(k_none, k_t4);
+        assert_ne!(
+            k_none, k_fallback,
+            "openmp_enabled=false fallback key must remain distinct from openmp_enabled=true"
+        );
+    }
 }
