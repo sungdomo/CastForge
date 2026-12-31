@@ -1417,13 +1417,13 @@ pub fn compile_native_artifact_detailed(
     options: &NativeCompileOptions,
 ) -> Result<CompiledNativeOutput> {
     let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
-    let cache_root = if options.no_cache {
+    let resolved_cache = if options.no_cache {
         None
     } else {
-        crate::codegen::resolve_cache_dir(options.cache_dir.as_deref())
+        crate::codegen::resolve_cache_dir_detailed(options.cache_dir.as_deref())
     };
-    if let Some(cache_root) = cache_root {
-        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+    if let Some(resolved) = resolved_cache {
+        let cache = crate::codegen::DiskArtifactCache::new(resolved.path);
         let cc_version = cache.resolve_compiler_version(&plan.cc);
         let requested_omp = config.uses_openmp_parallel();
         let lookup_key =
@@ -1432,11 +1432,21 @@ pub fn compile_native_artifact_detailed(
         let candidate_path = cache.artifact_path(&lookup_key, ext);
         let existed_before =
             fs::symlink_metadata(&candidate_path).is_ok_and(|m| m.file_type().is_file());
-        if let Some(bytes) = cache.get_bytes(&lookup_key, ext)? {
-            return Ok(CompiledNativeOutput {
-                bytes,
-                openmp_enabled: requested_omp,
-            });
+        match cache.get_bytes(&lookup_key, ext) {
+            Ok(Some(bytes)) => {
+                return Ok(CompiledNativeOutput {
+                    bytes,
+                    openmp_enabled: requested_omp,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if resolved.explicit {
+                    return Err(err);
+                }
+                crate::codegen::warn_implicit_cache_fallback_once(cache.root(), &err);
+                return compile_native_artifact_uncached(module, config, &plan);
+            }
         }
         if existed_before {
             eprintln!(
@@ -1452,8 +1462,17 @@ pub fn compile_native_artifact_detailed(
             native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled, &cc_version)
         };
         let executable = plan.emit_format == NativeEmitFormat::Shared;
-        let _ = cache.put_atomic(&store_key, ext, &compiled.bytes, executable)?;
-        cache.record_compiler_version(&plan.cc, &cc_version);
+        match cache.put_atomic(&store_key, ext, &compiled.bytes, executable) {
+            Ok(_) => {
+                cache.record_compiler_version(&plan.cc, &cc_version);
+            }
+            Err(err) => {
+                if resolved.explicit {
+                    return Err(err);
+                }
+                crate::codegen::warn_implicit_cache_fallback_once(cache.root(), &err);
+            }
+        }
         return Ok(compiled);
     }
     compile_native_artifact_uncached(module, config, &plan)
@@ -1493,7 +1512,7 @@ pub fn compile_shared_lib_cached(
     config: &TargetConfig,
     cache_dir: Option<&Path>,
 ) -> Result<crate::codegen::CompiledArtifact> {
-    let (artifact, _) = compile_shared_lib_cached_inner(module, config, cache_dir, false)?;
+    let (artifact, _) = compile_shared_lib_cached_inner(module, config, cache_dir, false, false)?;
     Ok(artifact)
 }
 
@@ -1503,11 +1522,12 @@ pub(crate) fn compile_shared_lib_cached_for_session(
     module: &Module,
     config: &TargetConfig,
     cache_dir: Option<&Path>,
+    no_cache: bool,
 ) -> Result<(
     crate::codegen::CompiledArtifact,
     Option<CachedSharedLibOrigin>,
 )> {
-    compile_shared_lib_cached_inner(module, config, cache_dir, false)
+    compile_shared_lib_cached_inner(module, config, cache_dir, no_cache, false)
 }
 
 /// Recompiles `module` cleanly from source, bypassing any existing cached `.so` lookup and
@@ -1516,8 +1536,9 @@ pub(crate) fn recompile_shared_lib_cached(
     module: &Module,
     config: &TargetConfig,
     cache_dir: Option<&Path>,
+    no_cache: bool,
 ) -> Result<crate::codegen::CompiledArtifact> {
-    let (artifact, _) = compile_shared_lib_cached_inner(module, config, cache_dir, true)?;
+    let (artifact, _) = compile_shared_lib_cached_inner(module, config, cache_dir, no_cache, true)?;
     Ok(artifact)
 }
 
@@ -1525,6 +1546,7 @@ fn compile_shared_lib_cached_inner(
     module: &Module,
     config: &TargetConfig,
     cache_dir: Option<&Path>,
+    no_cache: bool,
     skip_cache_read: bool,
 ) -> Result<(
     crate::codegen::CompiledArtifact,
@@ -1532,11 +1554,17 @@ fn compile_shared_lib_cached_inner(
 )> {
     let options = NativeCompileOptions {
         cache_dir: cache_dir.map(Path::to_path_buf),
+        no_cache,
         ..NativeCompileOptions::default()
     };
     let plan = plan_native_compile(config, &options, std::env::consts::ARCH)?;
-    if let Some(cache_root) = crate::codegen::resolve_cache_dir(cache_dir) {
-        let cache = crate::codegen::DiskArtifactCache::new(cache_root);
+    let resolved_cache = if no_cache {
+        None
+    } else {
+        crate::codegen::resolve_cache_dir_detailed(cache_dir)
+    };
+    if let Some(resolved) = resolved_cache {
+        let cache = crate::codegen::DiskArtifactCache::new(resolved.path);
         let cc_version = cache.resolve_compiler_version(&plan.cc);
         let requested_omp = config.uses_openmp_parallel();
         let lookup_key =
@@ -1545,17 +1573,34 @@ fn compile_shared_lib_cached_inner(
             let candidate_path = cache.artifact_path(&lookup_key, "so");
             let existed_before =
                 fs::symlink_metadata(&candidate_path).is_ok_and(|m| m.file_type().is_file());
-            if let Some(bytes) = cache.get_bytes(&lookup_key, "so")? {
-                return Ok((
-                    crate::codegen::CompiledArtifact::InMemory {
-                        bytes,
-                        openmp_enabled: requested_omp,
-                    },
-                    Some(CachedSharedLibOrigin {
-                        cache_root: cache.root().to_path_buf(),
-                        key: lookup_key,
-                    }),
-                ));
+            match cache.get_bytes(&lookup_key, "so") {
+                Ok(Some(bytes)) => {
+                    return Ok((
+                        crate::codegen::CompiledArtifact::InMemory {
+                            bytes,
+                            openmp_enabled: requested_omp,
+                        },
+                        Some(CachedSharedLibOrigin {
+                            cache_root: cache.root().to_path_buf(),
+                            key: lookup_key,
+                        }),
+                    ));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if resolved.explicit {
+                        return Err(err);
+                    }
+                    crate::codegen::warn_implicit_cache_fallback_once(cache.root(), &err);
+                    let compiled = compile_native_artifact_uncached(module, config, &plan)?;
+                    return Ok((
+                        crate::codegen::CompiledArtifact::InMemory {
+                            bytes: compiled.bytes,
+                            openmp_enabled: compiled.openmp_enabled,
+                        },
+                        None,
+                    ));
+                }
             }
             if existed_before {
                 eprintln!(
@@ -1571,8 +1616,17 @@ fn compile_shared_lib_cached_inner(
         } else {
             native_artifact_cache_key(module, config, &plan, compiled.openmp_enabled, &cc_version)
         };
-        let _ = cache.put_atomic(&store_key, "so", &compiled.bytes, true)?;
-        cache.record_compiler_version(&plan.cc, &cc_version);
+        match cache.put_atomic(&store_key, "so", &compiled.bytes, true) {
+            Ok(_) => {
+                cache.record_compiler_version(&plan.cc, &cc_version);
+            }
+            Err(err) => {
+                if resolved.explicit {
+                    return Err(err);
+                }
+                crate::codegen::warn_implicit_cache_fallback_once(cache.root(), &err);
+            }
+        }
         return Ok((
             crate::codegen::CompiledArtifact::InMemory {
                 bytes: compiled.bytes,

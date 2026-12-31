@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -224,27 +224,174 @@ pub fn is_cache_disabled_by_env() -> bool {
         .is_some_and(|v| is_truthy_env_value(&v))
 }
 
-fn resolve_cache_max_bytes_from_str(raw: Option<&str>) -> Option<u64> {
+static IMPLICIT_CACHE_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
+static INVALID_CACHE_MAX_BYTES_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn emit_warning_once(
+    flag: &AtomicBool,
+    build_msg: impl FnOnce() -> String,
+    emit: impl FnOnce(&str),
+) {
+    if !flag.swap(true, Ordering::Relaxed) {
+        let msg = build_msg();
+        emit(&msg);
+    }
+}
+
+/// Formats the stderr warning emitted when an implicit default disk cache directory fails and
+/// compilation falls back to uncached execution.
+pub(crate) fn format_implicit_cache_fallback_warning(
+    cache_root: &Path,
+    err: &anyhow::Error,
+) -> String {
+    format!(
+        "warning: default disk cache at `{}` is unavailable ({err}); \
+         continuing without disk caching \
+         (hint: fix permissions with `chmod 700 {}`, set `{CACHE_DIR_ENV}` to a writable \
+         directory, or set `{NO_CACHE_ENV}=1` to silence this warning)",
+        cache_root.display(),
+        cache_root.display(),
+    )
+}
+
+/// Emits a process-wide one-time stderr warning when an implicit default disk cache fails.
+pub(crate) fn warn_implicit_cache_fallback_once(cache_root: &Path, err: &anyhow::Error) {
+    emit_warning_once(
+        &IMPLICIT_CACHE_FALLBACK_WARNED,
+        || format_implicit_cache_fallback_warning(cache_root, err),
+        |msg| eprintln!("{msg}"),
+    );
+}
+
+fn format_invalid_cache_max_bytes_warning(raw: &str, err: &anyhow::Error) -> String {
+    format!(
+        "warning: ignoring invalid {CACHE_MAX_BYTES_ENV} value `{raw}` ({err}); \
+         falling back to default {}",
+        format_byte_size(DEFAULT_CACHE_MAX_BYTES),
+    )
+}
+
+fn resolve_cache_max_bytes_from_str_with_warn(
+    raw: Option<&str>,
+    warned: &AtomicBool,
+    emit: impl FnOnce(&str),
+) -> Option<u64> {
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(DEFAULT_CACHE_MAX_BYTES);
     };
     match parse_byte_size(val) {
         Ok(0) => None,
         Ok(limit) => Some(limit),
-        Err(_) => Some(DEFAULT_CACHE_MAX_BYTES),
+        Err(err) => {
+            emit_warning_once(
+                warned,
+                || format_invalid_cache_max_bytes_warning(val, &err),
+                emit,
+            );
+            Some(DEFAULT_CACHE_MAX_BYTES)
+        }
     }
+}
+
+#[cfg(test)]
+fn resolve_cache_max_bytes_from_str(raw: Option<&str>) -> Option<u64> {
+    let dummy = AtomicBool::new(false);
+    resolve_cache_max_bytes_from_str_with_warn(raw, &dummy, |_| {})
 }
 
 /// Resolves the configured maximum persistent disk cache size in bytes from
 /// [`CACHE_MAX_BYTES_ENV`] (`CASTFORGE_CACHE_MAX_BYTES`).
 ///
 /// Defaults to [`DEFAULT_CACHE_MAX_BYTES`] (`2 GiB`). Returns `None` when explicitly set to `0`
-/// (unlimited).
+/// (unlimited). Emits a one-time warning to stderr if `CASTFORGE_CACHE_MAX_BYTES` cannot be
+/// parsed.
 pub fn resolve_cache_max_bytes() -> Option<u64> {
     let raw = std::env::var(CACHE_MAX_BYTES_ENV).ok();
-    resolve_cache_max_bytes_from_str(raw.as_deref())
+    resolve_cache_max_bytes_from_str_with_warn(
+        raw.as_deref(),
+        &INVALID_CACHE_MAX_BYTES_WARNED,
+        |msg| eprintln!("{msg}"),
+    )
 }
 
+/// Resolved persistent disk cache directory together with whether it was explicitly configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCacheDir {
+    /// Filesystem root of the persistent disk cache.
+    pub path: PathBuf,
+    /// `true` when configured explicitly via `--cache-dir`, API `cache_dir`, or
+    /// [`CACHE_DIR_ENV`]; `false` when resolved from XDG or platform defaults.
+    pub explicit: bool,
+}
+
+fn resolve_cache_dir_detailed_from_env(
+    explicit: Option<&Path>,
+    no_cache_env: Option<&str>,
+    cache_dir_env: Option<std::ffi::OsString>,
+    xdg_cache_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+) -> Option<ResolvedCacheDir> {
+    if let Some(path) = explicit
+        && !path.as_os_str().is_empty()
+    {
+        return Some(ResolvedCacheDir {
+            path: path.to_path_buf(),
+            explicit: true,
+        });
+    }
+    if no_cache_env.is_some_and(is_truthy_env_value) {
+        return None;
+    }
+    if let Some(dir) = cache_dir_env.filter(|v| !v.is_empty()) {
+        return Some(ResolvedCacheDir {
+            path: PathBuf::from(dir),
+            explicit: true,
+        });
+    }
+    if let Some(xdg) = xdg_cache_home.filter(|v| !v.is_empty() && Path::new(v).is_absolute()) {
+        return Some(ResolvedCacheDir {
+            path: PathBuf::from(xdg).join("castforge"),
+            explicit: false,
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = local_app_data;
+        home.filter(|v| !v.is_empty()).map(|h| ResolvedCacheDir {
+            path: PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("castforge"),
+            explicit: false,
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = home;
+        local_app_data
+            .filter(|v| !v.is_empty())
+            .map(|d| ResolvedCacheDir {
+                path: PathBuf::from(d).join("castforge").join("cache"),
+                explicit: false,
+            })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = local_app_data;
+        home.filter(|v| !v.is_empty()).map(|h| ResolvedCacheDir {
+            path: PathBuf::from(h).join(".cache").join("castforge"),
+            explicit: false,
+        })
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = (home, local_app_data);
+        None
+    }
+}
+
+#[cfg(test)]
 fn resolve_cache_dir_from_env(
     explicit: Option<&Path>,
     no_cache_env: Option<&str>,
@@ -253,48 +400,30 @@ fn resolve_cache_dir_from_env(
     home: Option<std::ffi::OsString>,
     local_app_data: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    if let Some(path) = explicit
-        && !path.as_os_str().is_empty()
-    {
-        return Some(path.to_path_buf());
-    }
-    if no_cache_env.is_some_and(is_truthy_env_value) {
-        return None;
-    }
-    if let Some(dir) = cache_dir_env.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(xdg) = xdg_cache_home.filter(|v| !v.is_empty() && Path::new(v).is_absolute()) {
-        return Some(PathBuf::from(xdg).join("castforge"));
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = local_app_data;
-        home.filter(|v| !v.is_empty()).map(|h| {
-            PathBuf::from(h)
-                .join("Library")
-                .join("Caches")
-                .join("castforge")
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = home;
-        local_app_data
-            .filter(|v| !v.is_empty())
-            .map(|d| PathBuf::from(d).join("castforge").join("cache"))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = local_app_data;
-        home.filter(|v| !v.is_empty())
-            .map(|h| PathBuf::from(h).join(".cache").join("castforge"))
-    }
-    #[cfg(not(any(unix, target_os = "windows")))]
-    {
-        let _ = (home, local_app_data);
-        None
-    }
+    resolve_cache_dir_detailed_from_env(
+        explicit,
+        no_cache_env,
+        cache_dir_env,
+        xdg_cache_home,
+        home,
+        local_app_data,
+    )
+    .map(|resolved| resolved.path)
+}
+
+/// Resolves the effective disk cache directory together with whether it was explicitly
+/// configured (`explicit` argument or [`CACHE_DIR_ENV`]) versus resolved from XDG or platform
+/// defaults.
+pub fn resolve_cache_dir_detailed(explicit: Option<&Path>) -> Option<ResolvedCacheDir> {
+    let no_cache_env = std::env::var(NO_CACHE_ENV).ok();
+    resolve_cache_dir_detailed_from_env(
+        explicit,
+        no_cache_env.as_deref(),
+        std::env::var_os(CACHE_DIR_ENV),
+        std::env::var_os("XDG_CACHE_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+    )
 }
 
 /// Resolves the effective disk cache directory in priority order:
@@ -308,15 +437,7 @@ fn resolve_cache_dir_from_env(
 ///
 /// Returns `None` cleanly when no cache or home environment variables are available.
 pub fn resolve_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
-    let no_cache_env = std::env::var(NO_CACHE_ENV).ok();
-    resolve_cache_dir_from_env(
-        explicit,
-        no_cache_env.as_deref(),
-        std::env::var_os(CACHE_DIR_ENV),
-        std::env::var_os("XDG_CACHE_HOME"),
-        std::env::var_os("HOME"),
-        std::env::var_os("LOCALAPPDATA"),
-    )
+    resolve_cache_dir_detailed(explicit).map(|resolved| resolved.path)
 }
 
 /// Returns the canonical host target triple (e.g. `x86_64-unknown-linux-gnu` or
@@ -3762,6 +3883,122 @@ mod tests {
             resolve_cache_max_bytes_from_str(Some("not-a-size")),
             Some(DEFAULT_CACHE_MAX_BYTES)
         );
+    }
+
+    #[test]
+    fn test_resolve_cache_dir_detailed_explicit_vs_implicit() {
+        use std::ffi::OsString;
+
+        let explicit = PathBuf::from("/explicit/cache");
+        let env_dir = Some(OsString::from("/env/cache"));
+        let xdg = Some(OsString::from("/xdg/cache"));
+        let home = Some(OsString::from("/home/tester"));
+        let local_app_data = Some(OsString::from("C:\\Users\\tester\\AppData\\Local"));
+
+        let from_arg = resolve_cache_dir_detailed_from_env(
+            Some(&explicit),
+            None,
+            env_dir.clone(),
+            xdg.clone(),
+            home.clone(),
+            local_app_data.clone(),
+        )
+        .expect("explicit arg resolves");
+        assert_eq!(from_arg.path, explicit);
+        assert!(from_arg.explicit);
+
+        let from_env = resolve_cache_dir_detailed_from_env(
+            None,
+            None,
+            env_dir,
+            xdg.clone(),
+            home.clone(),
+            local_app_data.clone(),
+        )
+        .expect("CASTFORGE_CACHE_DIR resolves");
+        assert_eq!(from_env.path, PathBuf::from("/env/cache"));
+        assert!(from_env.explicit);
+
+        let from_xdg = resolve_cache_dir_detailed_from_env(
+            None,
+            None,
+            None,
+            xdg,
+            home.clone(),
+            local_app_data.clone(),
+        )
+        .expect("XDG_CACHE_HOME resolves");
+        assert_eq!(from_xdg.path, PathBuf::from("/xdg/cache").join("castforge"));
+        assert!(!from_xdg.explicit);
+
+        let from_default =
+            resolve_cache_dir_detailed_from_env(None, None, None, None, home, local_app_data)
+                .expect("platform default resolves");
+        assert!(!from_default.explicit);
+    }
+
+    #[test]
+    fn test_implicit_cache_fallback_warning_format_and_once() {
+        let root = Path::new("/tmp/castforge-ro-cache");
+        let err = anyhow::anyhow!("permission denied");
+        let msg = format_implicit_cache_fallback_warning(root, &err);
+        assert!(msg.contains("/tmp/castforge-ro-cache"), "msg: {msg}");
+        assert!(msg.contains("permission denied"), "msg: {msg}");
+        assert!(msg.contains("chmod 700"), "msg: {msg}");
+        assert!(msg.contains(CACHE_DIR_ENV), "msg: {msg}");
+        assert!(msg.contains("CASTFORGE_NO_CACHE=1"), "msg: {msg}");
+
+        let flag = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+        emit_warning_once(&flag, || msg.clone(), |s| emitted.push(s.to_string()));
+        emit_warning_once(&flag, || msg.clone(), |s| emitted.push(s.to_string()));
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0], msg);
+    }
+
+    #[test]
+    fn test_resolve_cache_max_bytes_invalid_warns_once() {
+        let flag = AtomicBool::new(false);
+        let mut emitted = Vec::new();
+
+        // Valid and empty inputs must not warn or set the flag.
+        assert_eq!(
+            resolve_cache_max_bytes_from_str_with_warn(None, &flag, |s| {
+                emitted.push(s.to_string())
+            }),
+            Some(DEFAULT_CACHE_MAX_BYTES)
+        );
+        assert_eq!(
+            resolve_cache_max_bytes_from_str_with_warn(Some("512M"), &flag, |s| {
+                emitted.push(s.to_string())
+            }),
+            Some(512 * 1024 * 1024)
+        );
+        assert!(emitted.is_empty());
+
+        // First invalid value emits a clear warning and falls back to DEFAULT_CACHE_MAX_BYTES.
+        assert_eq!(
+            resolve_cache_max_bytes_from_str_with_warn(Some("bogus-size"), &flag, |s| {
+                emitted.push(s.to_string())
+            }),
+            Some(DEFAULT_CACHE_MAX_BYTES)
+        );
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            emitted[0].contains(CACHE_MAX_BYTES_ENV),
+            "msg: {}",
+            emitted[0]
+        );
+        assert!(emitted[0].contains("bogus-size"), "msg: {}", emitted[0]);
+
+        // Second invalid value is suppressed by the once flag.
+        assert_eq!(
+            resolve_cache_max_bytes_from_str_with_warn(Some("still-bad"), &flag, |s| {
+                emitted.push(s.to_string())
+            }),
+            Some(DEFAULT_CACHE_MAX_BYTES)
+        );
+        assert_eq!(emitted.len(), 1);
     }
 
     #[test]
