@@ -2646,6 +2646,419 @@ module @i64_id_mod {
                     io.bind_output("%y", bytearray(16))
                     io.bind_output("%%y", bytearray(16))
 
+    def test_endianness_validation_memoryview_and_numpy(self) -> None:
+        from castforge import _dtype_from_format
+
+        # 1. Direct _dtype_from_format validation on both little-endian and big-endian hosts.
+        with mock.patch.object(sys, "byteorder", "little"):
+            self.assertEqual(_dtype_from_format("<f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format("=f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format("@f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format("f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format(">b", 1), int(CastForgeDType.I8))
+            self.assertEqual(_dtype_from_format("<B", 1), int(CastForgeDType.U8))
+            self.assertEqual(_dtype_from_format("!?", 1), int(CastForgeDType.I1))
+            for fmt, size in ((">f", 4), ("!f", 4), (">q", 8), ("!d", 8)):
+                with self.assertRaisesRegex(
+                    ValueError, "Input `x`.*non-native big-endian.*native byte order"
+                ):
+                    _dtype_from_format(fmt, size, role="Input", name="x")
+
+        with mock.patch.object(sys, "byteorder", "big"):
+            self.assertEqual(_dtype_from_format(">f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format("!f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format("=f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format("@f", 4), int(CastForgeDType.F32))
+            self.assertEqual(_dtype_from_format("<b", 1), int(CastForgeDType.I8))
+            self.assertEqual(_dtype_from_format(">B", 1), int(CastForgeDType.U8))
+            self.assertEqual(_dtype_from_format("<?", 1), int(CastForgeDType.I1))
+            for fmt, size in (("<f", 4), ("<q", 8), ("<d", 8)):
+                with self.assertRaisesRegex(
+                    ValueError, "Output `y`.*non-native little-endian.*native byte order"
+                ):
+                    _dtype_from_format(fmt, size, role="Output", name="y")
+
+        # 2. End-to-end memoryview foreign-endian rejection in run, bind_cpu_input, bind_output.
+        with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess:
+            out_name = sess.get_outputs()[0].name
+            be_arr = (ctypes.c_float.__ctype_be__ * 4)(1.0, 2.0, 3.0, 4.0)
+            le_arr = (ctypes.c_float.__ctype_le__ * 4)(1.0, 2.0, 3.0, 4.0)
+            native_b = array.array("f", [10.0, 20.0, 30.0, 40.0])
+
+            with mock.patch.object(sys, "byteorder", "little"):
+                with self.assertRaisesRegex(ValueError, "Input `a`.*non-native.*native byte order"):
+                    sess.run([be_arr, native_b])
+                with sess.io_binding() as io:
+                    with self.assertRaisesRegex(
+                        ValueError, "Input `a`.*non-native.*native byte order"
+                    ):
+                        io.bind_cpu_input("a", be_arr)
+                    with self.assertRaisesRegex(
+                        ValueError, f"Output `{out_name}`.*non-native.*native byte order"
+                    ):
+                        io.bind_output(out_name, be_arr)
+
+            with mock.patch.object(sys, "byteorder", "big"):
+                with self.assertRaisesRegex(ValueError, "Input `a`.*non-native.*native byte order"):
+                    sess.run([le_arr, native_b])
+                with sess.io_binding() as io:
+                    with self.assertRaisesRegex(
+                        ValueError, "Input `a`.*non-native.*native byte order"
+                    ):
+                        io.bind_cpu_input("a", le_arr)
+                    with self.assertRaisesRegex(
+                        ValueError, f"Output `{out_name}`.*non-native.*native byte order"
+                    ):
+                        io.bind_output(out_name, le_arr)
+
+        # 3. Single-byte buffers continue to succeed regardless of host byte order.
+        u8_mlir = (
+            "module @u8_id {\n"
+            "  func.func @id_u8(%x: tensor<4xui8>) -> tensor<4xui8> {\n"
+            "    func.return %x : tensor<4xui8>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.cf.create_session(u8_mlir, execution_mode="interpreter") as u8_sess:
+            u8_in = (ctypes.c_uint8 * 4)(1, 2, 3, 4)
+            u8_out = (ctypes.c_uint8 * 4)()
+            for order in ("little", "big"):
+                with mock.patch.object(sys, "byteorder", order):
+                    outs = u8_sess.run([u8_in])
+                    self.assertEqual(list(outs[0]), [1, 2, 3, 4])
+                    with u8_sess.io_binding() as io:
+                        io.bind_cpu_input(u8_sess.get_inputs()[0].name, u8_in)
+                        io.bind_output(u8_sess.get_outputs()[0].name, u8_out)
+                        u8_sess.run_with_iobinding(io)
+                        self.assertEqual(list(u8_out), [1, 2, 3, 4])
+
+        # 4. NumPy foreign-endian rejection via mock NumPy (runs even when NumPy is not installed).
+        class _MockFlags:
+            def __init__(self, *, writeable: bool = True, c_contiguous: bool = True) -> None:
+                self.writeable = writeable
+                self.c_contiguous = c_contiguous
+
+        class _MockDType:
+            def __init__(self, name: str, *, isnative: bool, itemsize: int) -> None:
+                self.name = name
+                self.isnative = isnative
+                self.itemsize = itemsize
+
+            def __str__(self) -> str:
+                return f">{self.name}" if not self.isnative else self.name
+
+        class _MockCtypes:
+            def __init__(self, data: int) -> None:
+                self.data = data
+
+        class _MockNDArray:
+            def __init__(
+                self,
+                buf: bytearray,
+                shape: tuple[int, ...],
+                dtype: _MockDType,
+                *,
+                writeable: bool = True,
+                c_contiguous: bool = True,
+            ) -> None:
+                self._buf = buf
+                self._c_view = (ctypes.c_char * len(buf)).from_buffer(buf) if buf else None
+                self.shape = shape
+                self.dtype = dtype
+                self.nbytes = len(buf)
+                self.flags = _MockFlags(writeable=writeable, c_contiguous=c_contiguous)
+                self.ctypes = _MockCtypes(
+                    ctypes.addressof(self._c_view) if self._c_view is not None else 0
+                )
+
+        class _MockNumPy:
+            ndarray = _MockNDArray
+
+            @staticmethod
+            def ascontiguousarray(val: Any, dtype: Any = None) -> _MockNDArray:
+                if isinstance(val, _MockNDArray):
+                    return val
+                raise TypeError("unexpected conversion")
+
+        with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess:
+            out_name = sess.get_outputs()[0].name
+            foreign_f32 = _MockNDArray(
+                bytearray(16), (4,), _MockDType("float32", isnative=False, itemsize=4)
+            )
+            native_f32 = _MockNDArray(
+                bytearray(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)),
+                (4,),
+                _MockDType("float32", isnative=True, itemsize=4),
+            )
+            with mock.patch.object(sess, "_np_mod", _MockNumPy):
+                with self.assertRaisesRegex(
+                    ValueError, "Input `a`.*non-native byte order.*native byte order"
+                ):
+                    sess.run([foreign_f32, native_f32])
+                with sess.io_binding() as io:
+                    with self.assertRaisesRegex(
+                        ValueError, "Input `a`.*non-native byte order.*native byte order"
+                    ):
+                        io.bind_cpu_input("a", foreign_f32)
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"Output `{out_name}`.*non-native byte order.*native byte-order",
+                    ):
+                        io.bind_output(out_name, foreign_f32)
+
+        if _NP is not None:
+            foreign_f4 = ">f4" if sys.byteorder == "little" else "<f4"
+            with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess:
+                out_name = sess.get_outputs()[0].name
+                a_foreign = _NP.array([1.0, 2.0, 3.0, 4.0], dtype=foreign_f4)
+                b_native = _NP.array([10.0, 20.0, 30.0, 40.0], dtype=_NP.float32)
+                out_foreign = _NP.zeros((4,), dtype=foreign_f4)
+                with self.assertRaisesRegex(ValueError, "Input `a`.*non-native byte order"):
+                    sess.run([a_foreign, b_native])
+                with sess.io_binding() as io:
+                    with self.assertRaisesRegex(ValueError, "Input `a`.*non-native byte order"):
+                        io.bind_cpu_input("a", a_foreign)
+                    with self.assertRaisesRegex(
+                        ValueError, f"Output `{out_name}`.*non-native byte order"
+                    ):
+                        io.bind_output(out_name, out_foreign)
+
+    def test_iobinding_strict_zero_copy_and_run_non_contiguous(self) -> None:
+        with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess:
+            out_name = sess.get_outputs()[0].name
+            nc_mv = memoryview(array.array("f", [1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0]))[::2]
+            ro_mv = memoryview(bytearray(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0))).cast("f")
+            ro_mv = ro_mv.toreadonly()
+            raw_bytes = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+            b_arr = array.array("f", [10.0, 20.0, 30.0, 40.0])
+
+            try:
+                # One-shot InferenceSession.run still accepts non-contiguous and read-only inputs.
+                outs_nc = sess.run([nc_mv, b_arr])
+                self.assertEqual(list(outs_nc[0]), [11.0, 22.0, 33.0, 44.0])
+                outs_ro = sess.run([ro_mv, b_arr])
+                self.assertEqual(list(outs_ro[0]), [11.0, 22.0, 33.0, 44.0])
+
+                # IOBinding.bind_cpu_input rejects non-contiguous and read-only views.
+                with sess.io_binding() as io:
+                    with self.assertRaisesRegex(ValueError, "Input `a`.*C-contiguous"):
+                        io.bind_cpu_input("a", nc_mv)
+                    with self.assertRaisesRegex(ValueError, "Input `a`.*writable"):
+                        io.bind_cpu_input("a", ro_mv)
+                    with self.assertRaisesRegex(ValueError, "Input `a`.*writable"):
+                        io.bind_cpu_input("a", raw_bytes)
+
+                    # Writable C-contiguous memoryview binds zero-copy; in-place updates take effect
+                    # without rebinding.
+                    a_mv = memoryview(bytearray(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0))).cast("f")
+                    out_mv = memoryview(bytearray(16)).cast("f")
+                    try:
+                        io.bind_cpu_input("a", a_mv)
+                        io.bind_cpu_input("b", b_arr)
+                        io.bind_output(out_name, out_mv)
+                        sess.run_with_iobinding(io)
+                        self.assertEqual(list(out_mv), [11.0, 22.0, 33.0, 44.0])
+
+                        a_mv[1] = 20.0
+                        sess.run_with_iobinding(io)
+                        self.assertEqual(list(out_mv), [11.0, 40.0, 33.0, 44.0])
+                    finally:
+                        a_mv.release()
+                        out_mv.release()
+            finally:
+                nc_mv.release()
+                ro_mv.release()
+
+            # Mock NumPy strict zero-copy validation (runs even when NumPy is not installed).
+            class _MockFlags:
+                def __init__(self, *, c_contiguous: bool) -> None:
+                    self.c_contiguous = c_contiguous
+
+            class _MockDType:
+                name = "float32"
+                isnative = True
+                itemsize = 4
+
+            class _MockCtypes:
+                def __init__(self, data: int) -> None:
+                    self.data = data
+
+            class _MockNDArray:
+                def __init__(self, buf: bytearray, *, c_contiguous: bool) -> None:
+                    self._buf = buf
+                    self._c_view = (ctypes.c_char * len(buf)).from_buffer(buf)
+                    self.shape = (4,)
+                    self.dtype = _MockDType()
+                    self.nbytes = len(buf)
+                    self.flags = _MockFlags(c_contiguous=c_contiguous)
+                    self.ctypes = _MockCtypes(ctypes.addressof(self._c_view))
+
+            class _MockNumPy:
+                ndarray = _MockNDArray
+
+                @staticmethod
+                def ascontiguousarray(val: Any, dtype: Any = None) -> _MockNDArray:
+                    raise AssertionError("IOBinding.bind_cpu_input must not copy via NumPy")
+
+            nc_np = _MockNDArray(bytearray(16), c_contiguous=False)
+            c_np = _MockNDArray(
+                bytearray(struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)), c_contiguous=True
+            )
+            with mock.patch.object(sess, "_np_mod", _MockNumPy):
+                with sess.io_binding() as io:
+                    with self.assertRaisesRegex(
+                        ValueError, "Input `a`.*C-contiguous.*ascontiguousarray"
+                    ):
+                        io.bind_cpu_input("a", nc_np)
+                    with self.assertRaises(TypeError):
+                        io.bind_cpu_input("a", [1.0, 2.0, 3.0, 4.0])
+                    out_mv2 = memoryview(bytearray(16)).cast("f")
+                    try:
+                        io.bind_cpu_input("a", c_np)
+                        io.bind_cpu_input("b", b_arr)
+                        io.bind_output(out_name, out_mv2)
+                        sess.run_with_iobinding(io)
+                        self.assertEqual(list(out_mv2), [11.0, 22.0, 33.0, 44.0])
+
+                        c_np._buf[:] = struct.pack("<4f", 5.0, 6.0, 7.0, 8.0)
+                        sess.run_with_iobinding(io)
+                        self.assertEqual(list(out_mv2), [15.0, 26.0, 37.0, 48.0])
+                    finally:
+                        out_mv2.release()
+
+            if _NP is not None:
+                with sess.io_binding() as io:
+                    nc_real = _NP.arange(8, dtype=_NP.float32)[::2]
+                    with self.assertRaisesRegex(
+                        ValueError, "Input `a`.*C-contiguous.*ascontiguousarray"
+                    ):
+                        io.bind_cpu_input("a", nc_real)
+
+    def test_index_input_i64_promotion_run_and_iobinding(self) -> None:
+        from castforge import _release_keepalive
+
+        # 1. Direct _prepare_input_tensor promotion for 1-D INDEX TensorSpec (memoryview & NumPy).
+        class _MockFlags:
+            writeable = True
+            c_contiguous = True
+
+        class _MockDType:
+            name = "int64"
+            isnative = True
+            itemsize = 8
+
+        class _MockCtypes:
+            def __init__(self, data: int) -> None:
+                self.data = data
+
+        class _MockI64Array:
+            def __init__(self, values: list[int], shape: tuple[int, ...]) -> None:
+                self._buf = bytearray(struct.pack(f"={len(values)}q", *values))
+                self._c_view = (ctypes.c_char * len(self._buf)).from_buffer(self._buf)
+                self.shape = shape
+                self.dtype = _MockDType()
+                self.nbytes = len(self._buf)
+                self.flags = _MockFlags()
+                self.ctypes = _MockCtypes(ctypes.addressof(self._c_view))
+
+            def to_list(self) -> list[int]:
+                return list(struct.unpack(f"={len(self._buf) // 8}q", self._buf))
+
+        class _MockNumPy:
+            ndarray = _MockI64Array
+
+            @staticmethod
+            def ascontiguousarray(val: Any, dtype: Any = None) -> _MockI64Array:
+                if isinstance(val, _MockI64Array):
+                    return val
+                vals = list(val)
+                return _MockI64Array(vals, (len(vals),))
+
+        idx_1d_spec = TensorSpec("idx", (4,), "index", int(CastForgeDType.INDEX), 4, 32)
+        for strict in (False, True):
+            ka_mv: list[Any] = []
+            arr_q = array.array("q", [10, 20, 30, 40])
+            ct_mv = InferenceSession._prepare_input_tensor(
+                arr_q, idx_1d_spec, None, ka_mv, strict_zero_copy=strict
+            )
+            try:
+                self.assertEqual(ct_mv.dtype, int(CastForgeDType.INDEX))
+                self.assertEqual(ct_mv.byte_len, 32)
+                self.assertEqual(ct_mv.rank, 1)
+            finally:
+                _release_keepalive(ka_mv)
+
+            ka_np: list[Any] = []
+            mock_1d = _MockI64Array([10, 20, 30, 40], (4,))
+            ct_np = InferenceSession._prepare_input_tensor(
+                mock_1d, idx_1d_spec, _MockNumPy, ka_np, strict_zero_copy=strict
+            )
+            try:
+                self.assertEqual(ct_np.dtype, int(CastForgeDType.INDEX))
+                self.assertEqual(ct_np.byte_len, 32)
+                self.assertEqual(ct_np.rank, 1)
+            finally:
+                _release_keepalive(ka_np)
+
+        # 2. End-to-end execution through native validate_input_tensor_raw for scalar index MLIR.
+        idx_mlir = (
+            "module @idx_id {\n"
+            "  func.func @id_idx(%x: index) -> index {\n"
+            "    func.return %x : index\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.cf.create_session(idx_mlir, execution_mode="interpreter") as sess:
+            in_name = sess.get_inputs()[0].name
+            out_name = sess.get_outputs()[0].name
+
+            idx_arr = array.array("q", [42])
+            idx_mv = memoryview(idx_arr).cast("B").cast("q", shape=())
+            out_arr = array.array("q", [0])
+            out_mv = memoryview(out_arr).cast("B").cast("q", shape=())
+            try:
+                outs = sess.run([idx_mv])
+                self.assertEqual(outs[0].tolist(), 42)
+
+                with sess.io_binding() as io:
+                    io.bind_cpu_input(in_name, idx_mv)
+                    io.bind_output(out_name, out_mv)
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(out_arr[0], 42)
+
+                    idx_arr[0] = 99
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(out_arr[0], 99)
+            finally:
+                idx_mv.release()
+                out_mv.release()
+
+            # Mock NumPy scalar int64 in run() and IOBinding.bind_cpu_input().
+            np_in = _MockI64Array([77], ())
+            np_out = _MockI64Array([0], ())
+            with mock.patch.object(sess, "_np_mod", _MockNumPy):
+                outs_np = sess.run([np_in], output_format="dlpack")
+                with outs_np[0] as out_tensor:
+                    self.assertEqual(out_tensor.dtype, CastForgeDType.INDEX)
+                    self.assertEqual(ctypes.c_int64.from_address(out_tensor._data_ptr).value, 77)
+                with sess.io_binding() as io:
+                    io.bind_cpu_input(in_name, np_in)
+                    io.bind_output(out_name, np_out)
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(np_out.to_list(), [77])
+
+            # Real NumPy int64 array when NumPy is installed.
+            if _NP is not None:
+                real_in = _NP.array(123, dtype=_NP.int64)
+                real_out = _NP.zeros((), dtype=_NP.int64)
+                outs_real = sess.run([real_in])
+                self.assertEqual(int(outs_real[0]), 123)
+                with sess.io_binding() as io:
+                    io.bind_cpu_input(in_name, real_in)
+                    io.bind_output(out_name, real_out)
+                    sess.run_with_iobinding(io)
+                    self.assertEqual(int(real_out), 123)
+
 
 def _current_test_host_triple() -> str:
     import platform

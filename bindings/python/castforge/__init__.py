@@ -259,7 +259,29 @@ def _import_numpy() -> Any | None:
     return _NUMPY_CACHE
 
 
-def _dtype_from_format(fmt: str, itemsize: int) -> int | None:
+def _dtype_from_format(
+    fmt: str,
+    itemsize: int,
+    *,
+    role: str = "Tensor",
+    name: str | None = None,
+) -> int | None:
+    prefix = fmt[0] if fmt and fmt[0] in "@=<>!" else ""
+    if itemsize > 1:
+        if prefix == "<" and sys.byteorder != "little":
+            target = f"{role} `{name}`" if name is not None else role
+            raise ValueError(
+                f"{target} buffer has non-native little-endian format `{fmt}` on a "
+                f"{sys.byteorder}-endian host; convert the buffer to native byte order "
+                "before passing it to CastForge"
+            )
+        if prefix in (">", "!") and sys.byteorder != "big":
+            target = f"{role} `{name}`" if name is not None else role
+            raise ValueError(
+                f"{target} buffer has non-native big-endian format `{fmt}` on a "
+                f"{sys.byteorder}-endian host; convert the buffer to native byte order "
+                "before passing it to CastForge"
+            )
     code = fmt.lstrip("@=<>!")
     if code == "?":
         return int(CastForgeDType.I1)
@@ -2228,13 +2250,37 @@ class InferenceSession:
         spec: TensorSpec,
         np_mod: Any | None,
         keepalive: list[Any],
+        *,
+        strict_zero_copy: bool = False,
     ) -> _CTensor:
         if np_mod is not None and isinstance(value, np_mod.ndarray):
-            arr = np_mod.ascontiguousarray(value)
+            dtype_itemsize = getattr(value.dtype, "itemsize", None)
+            if (dtype_itemsize is None or dtype_itemsize > 1) and not getattr(
+                value.dtype, "isnative", True
+            ):
+                raise ValueError(
+                    f"Input `{spec.name}` NumPy array has non-native byte order "
+                    f"(`{value.dtype}`); convert it to native byte order first (e.g. "
+                    "`arr.astype(arr.dtype.newbyteorder('='), copy=False)` or "
+                    "`np.asarray(arr, dtype=arr.dtype.name)`)"
+                )
+            if strict_zero_copy:
+                if not value.flags.c_contiguous:
+                    raise ValueError(
+                        f"Input `{spec.name}` NumPy array must be C-contiguous for zero-copy "
+                        "IOBinding; convert it first with `np.ascontiguousarray(arr)`"
+                    )
+                arr = value
+            else:
+                arr = np_mod.ascontiguousarray(value)
             dtype_name = str(arr.dtype.name)
             dtype_code = _NP_NAME_TO_DTYPE.get(dtype_name)
             if dtype_code is None:
                 raise TypeError(f"Unsupported NumPy dtype `{dtype_name}` for CastForge tensor")
+            if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
+                CastForgeDType.INDEX
+            ):
+                dtype_code = int(CastForgeDType.INDEX)
             shape = tuple(int(d) for d in arr.shape)
             shape_arr = (ctypes.c_int64 * len(shape))(*shape)
             keepalive.append(arr)
@@ -2255,7 +2301,7 @@ class InferenceSession:
         try:
             mv = memoryview(value)
         except TypeError as exc:
-            if np_mod is not None:
+            if np_mod is not None and not strict_zero_copy:
                 np_name = _DTYPE_TO_NP_NAME.get(spec.dtype_code)
                 arr = np_mod.ascontiguousarray(
                     value, dtype=getattr(np_mod, np_name) if np_name else None
@@ -2269,7 +2315,30 @@ class InferenceSession:
 
         try:
             is_raw_bytes = isinstance(value, (bytes, bytearray))
+            if is_raw_bytes and spec.dtype_code != int(CastForgeDType.U8):
+                dtype_code = spec.dtype_code
+                shape = spec.shape
+            else:
+                inferred = _dtype_from_format(
+                    mv.format,
+                    mv.itemsize,
+                    role="Input",
+                    name=spec.name,
+                )
+                dtype_code = inferred if inferred is not None else spec.dtype_code
+                if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
+                    CastForgeDType.INDEX
+                ):
+                    dtype_code = int(CastForgeDType.INDEX)
+                shape = tuple(int(d) for d in mv.shape) if mv.shape is not None else ()
+
             if not mv.c_contiguous:
+                if strict_zero_copy:
+                    raise ValueError(
+                        f"Input `{spec.name}` buffer must be C-contiguous for zero-copy "
+                        "IOBinding; copy it into a contiguous buffer first (e.g. "
+                        "`bytearray(mv.tobytes())` or `np.ascontiguousarray(...)`)"
+                    )
                 raw_copy = mv.tobytes()
                 byte_len = len(raw_copy)
                 if byte_len > 0:
@@ -2278,6 +2347,13 @@ class InferenceSession:
                 else:
                     data_ptr = 0
             elif mv.readonly:
+                if strict_zero_copy:
+                    raise ValueError(
+                        f"Input `{spec.name}` buffer must be writable for zero-copy IOBinding "
+                        f"(got read-only {type(value).__name__}); pass a writable buffer such "
+                        "as `bytearray`, `array.array`, writable `memoryview`, or a "
+                        "C-contiguous NumPy ndarray"
+                    )
                 byte_len = int(mv.nbytes)
                 if byte_len > 0:
                     c_buf = (ctypes.c_char * byte_len).from_buffer_copy(mv)
@@ -2295,14 +2371,6 @@ class InferenceSession:
                     data_ptr = ctypes.addressof(c_buf)
                 else:
                     data_ptr = 0
-
-            if is_raw_bytes and spec.dtype_code != int(CastForgeDType.U8):
-                dtype_code = spec.dtype_code
-                shape = spec.shape
-            else:
-                inferred = _dtype_from_format(mv.format, mv.itemsize)
-                dtype_code = inferred if inferred is not None else spec.dtype_code
-                shape = tuple(int(d) for d in mv.shape) if mv.shape is not None else ()
         finally:
             mv.release()
 
@@ -2519,6 +2587,15 @@ class InferenceSession:
                 raise ValueError(f"Output `{spec.name}` NumPy array must be writeable")
             if not value.flags.c_contiguous:
                 raise ValueError(f"Output `{spec.name}` NumPy array must be C-contiguous")
+            dtype_itemsize = getattr(value.dtype, "itemsize", None)
+            if (dtype_itemsize is None or dtype_itemsize > 1) and not getattr(
+                value.dtype, "isnative", True
+            ):
+                raise ValueError(
+                    f"Output `{spec.name}` NumPy array has non-native byte order "
+                    f"(`{value.dtype}`); allocate a native byte-order buffer first (e.g. "
+                    "`dtype=arr.dtype.newbyteorder('=')` or `dtype=arr.dtype.name`)"
+                )
             dtype_name = str(value.dtype.name)
             dtype_code = _NP_NAME_TO_DTYPE.get(dtype_name)
             if dtype_code is None:
@@ -2597,7 +2674,12 @@ class InferenceSession:
                 dtype_code = spec.dtype_code
                 shape = spec.shape
             else:
-                inferred = _dtype_from_format(mv.format, mv.itemsize)
+                inferred = _dtype_from_format(
+                    mv.format,
+                    mv.itemsize,
+                    role="Output",
+                    name=spec.name,
+                )
                 dtype_code = inferred if inferred is not None else spec.dtype_code
                 if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
                     CastForgeDType.INDEX
@@ -2812,7 +2894,11 @@ class IOBinding:
         keepalive: list[Any] = [value]
         try:
             ctensor = InferenceSession._prepare_input_tensor(
-                value, spec, self._session._np_mod, keepalive
+                value,
+                spec,
+                self._session._np_mod,
+                keepalive,
+                strict_zero_copy=True,
             )
         except BaseException:
             _release_keepalive(keepalive)
