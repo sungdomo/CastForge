@@ -1089,3 +1089,269 @@ fn test_castforge_serve_rejects_whitespace_keys_and_reports_startup_auth_sources
     );
     assert!(!stderr_text.contains(cli_secret));
 }
+
+const MUL_MLIR: &str = r#"
+module {
+  func.func @mul_vec(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.multiply %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+
+const SUB_MLIR: &str = r#"
+module {
+  func.func @sub_vec(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.subtract %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+
+fn compile_mlir_artifact(dir: &Path, mlir: &str, lib_filename: &str) -> PathBuf {
+    fs::create_dir_all(dir).expect("create artifact dir");
+    let mlir_path = dir.join("model.mlir");
+    let so_path = dir.join(lib_filename);
+    fs::write(&mlir_path, mlir).expect("write mlir");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let out = Command::new(bin)
+        .args(["codegen", "-t", "lib", "-o"])
+        .arg(&so_path)
+        .arg(&mlir_path)
+        .output()
+        .expect("run castforge codegen -t lib");
+    assert!(
+        out.status.success(),
+        "codegen -t lib failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(so_path.is_file(), "expected compiled .so at {so_path:?}");
+    assert!(
+        sidecar_path_for_lib(&so_path).is_file(),
+        "expected sidecar .castforge.json"
+    );
+    so_path
+}
+
+#[test]
+fn test_castforge_serve_model_repository_multi_model_and_versions() {
+    let repo = fresh_temp_dir("repo_multi");
+    let _cleanup = DirCleanup(repo.clone());
+
+    // Model "arith" has version 1 (add) and version 2 (subtract)
+    compile_mlir_artifact(&repo.join("arith/1"), ADD_MLIR, "libarith.so");
+    compile_mlir_artifact(&repo.join("arith/2"), SUB_MLIR, "libarith.so");
+    // Model "mul_vec" has version 1 (multiply)
+    compile_mlir_artifact(&repo.join("mul_vec/1"), MUL_MLIR, "libmul_vec.so");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve --model-repository");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    assert!(
+        startup_line.contains("arith[v1,v2]") && startup_line.contains("mul_vec[v1]"),
+        "expected loaded models in startup banner, got: {startup_line}"
+    );
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // GET /v2 advertises model_repository alongside binary_data
+    let (st, v2) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, 200);
+    assert_eq!(v2["extensions"], json!(["binary_data", "model_repository"]));
+
+    // POST /v2/repository/index lists all loaded models and versions
+    let (st, index) = send_http(
+        addr,
+        b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        index,
+        json!([
+            {"name": "arith", "version": "1", "state": "READY"},
+            {"name": "arith", "version": "2", "state": "READY"},
+            {"name": "mul_vec", "version": "1", "state": "READY"}
+        ])
+    );
+
+    // GET /v2/models/arith dynamically lists both versions
+    let (st, meta) = send_http(
+        addr,
+        b"GET /v2/models/arith HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(meta["versions"], json!(["1", "2"]));
+
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": "a", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]},
+            {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+        ]
+    }))
+    .expect("serialize payload");
+
+    // Unversioned infer on arith routes to highest numeric version (2 -> subtract)
+    let (st, resp) = post_infer(addr, "arith", &payload);
+    assert_eq!(st, 200, "unexpected error: {resp}");
+    assert_eq!(resp["model_version"], "2");
+    assert_eq!(resp["outputs"][0]["data"], json!([9.0, 18.0, 27.0, 36.0]));
+
+    // Explicit version 1 routes to add
+    let req_v1 = format!(
+        "POST /v2/models/arith/versions/1/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st, resp) = send_http(addr, req_v1.as_bytes());
+    assert_eq!(st, 200, "unexpected error: {resp}");
+    assert_eq!(resp["model_version"], "1");
+    assert_eq!(resp["outputs"][0]["data"], json!([11.0, 22.0, 33.0, 44.0]));
+
+    // Distinct model mul_vec routes to multiply
+    let (st, resp) = post_infer(addr, "mul_vec", &payload);
+    assert_eq!(st, 200, "unexpected error: {resp}");
+    assert_eq!(resp["model_version"], "1");
+    assert_eq!(resp["outputs"][0]["data"], json!([10.0, 40.0, 90.0, 160.0]));
+
+    // Default control mode (none) rejects /unload with 400 Bad Request
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/mul_vec/unload HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 400);
+}
+
+#[test]
+fn test_castforge_serve_explicit_load_unload_auth_traversal_and_sha256() {
+    let repo = fresh_temp_dir("repo_explicit");
+    let _cleanup = DirCleanup(repo.clone());
+
+    compile_mlir_artifact(&repo.join("add_vec/1"), ADD_MLIR, "libadd_vec.so");
+
+    let api_key = "sk-repo-e2e-test";
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--model-control-mode",
+            "explicit",
+            "--api-key",
+            api_key,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve --model-repository --model-control-mode explicit");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // 1. Unauthenticated /v2/repository/* returns 401
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 401);
+
+    // 2. Path traversal returns 400 Bad Request
+    let traversal_req = format!(
+        "POST /v2/repository/models/..%2Fsecret/load HTTP/1.1\r\nHost: {addr}\r\n\
+         X-API-Key: {api_key}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let (st, _) = send_http(addr, traversal_req.as_bytes());
+    assert_eq!(st, 400);
+
+    // 3. Add a new model on disk after startup and dynamically load it
+    compile_mlir_artifact(&repo.join("sub_vec/1"), SUB_MLIR, "libsub_vec.so");
+    let load_req = format!(
+        "POST /v2/repository/models/sub_vec/load HTTP/1.1\r\nHost: {addr}\r\n\
+         X-API-Key: {api_key}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let (st, _) = send_http(addr, load_req.as_bytes());
+    assert_eq!(st, 200);
+
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": "a", "shape": [4], "datatype": "FP32", "data": [5.0, 6.0, 7.0, 8.0]},
+            {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+        ]
+    }))
+    .expect("serialize payload");
+    let infer_sub = format!(
+        "POST /v2/models/sub_vec/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         X-API-Key: {api_key}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st, resp) = send_http(addr, infer_sub.as_bytes());
+    assert_eq!(st, 200, "unexpected error: {resp}");
+    assert_eq!(resp["outputs"][0]["data"], json!([4.0, 4.0, 4.0, 4.0]));
+
+    // 4. Unload sub_vec and confirm subsequent inference returns 404
+    let unload_req = format!(
+        "POST /v2/repository/models/sub_vec/unload HTTP/1.1\r\nHost: {addr}\r\n\
+         X-API-Key: {api_key}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let (st, _) = send_http(addr, unload_req.as_bytes());
+    assert_eq!(st, 200);
+
+    let (st, _) = send_http(addr, infer_sub.as_bytes());
+    assert_eq!(st, 404);
+
+    // 5. Tampered .so fails SHA-256 verification on /load with 400 Bad Request
+    let tampered_so = compile_mlir_artifact(&repo.join("tampered/1"), MUL_MLIR, "libtampered.so");
+    let mut bytes = fs::read(&tampered_so).expect("read tampered so");
+    bytes.push(0xFF);
+    fs::write(&tampered_so, bytes).expect("overwrite tampered so");
+
+    let tampered_load = format!(
+        "POST /v2/repository/models/tampered/load HTTP/1.1\r\nHost: {addr}\r\n\
+         X-API-Key: {api_key}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let (st, body) = send_http(addr, tampered_load.as_bytes());
+    assert_eq!(st, 400, "expected SHA-256 tamper rejection, got: {body}");
+    let repo_str = repo.to_string_lossy();
+    assert!(
+        body["error"].as_str().is_some_and(
+            |m| m.contains("failed to load `tampered` version `1`") && !m.contains(&*repo_str)
+        ),
+        "expected sanitized load error without host path, got: {body}"
+    );
+}
