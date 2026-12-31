@@ -2049,6 +2049,227 @@ module @i64_id_mod {
             comp_outs = comp_sess.run([oob_in])
             self.assertEqual(comp_outs[0].tolist(), [16777216, 16777217])
 
+    def test_session_output_names_filtering_reordering_and_validation(self) -> None:
+        multi_mlir = (
+            "module @multi_out {\n"
+            "  func.func @f(%a: tensor<2xf32>, %b: tensor<2xf32>) "
+            "-> (tensor<2xf32>, tensor<2xf32>, tensor<2xf32>) {\n"
+            "    %s = stablehlo.add %a, %b : tensor<2xf32>\n"
+            "    %d = stablehlo.subtract %a, %b : tensor<2xf32>\n"
+            "    %p = stablehlo.multiply %a, %b : tensor<2xf32>\n"
+            "    func.return %s, %d, %p : tensor<2xf32>, tensor<2xf32>, tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        a_mv = memoryview(array.array("f", [5.0, 7.0]))
+        b_mv = memoryview(array.array("f", [2.0, 3.0]))
+
+        with InferenceSession(multi_mlir, client=self.cf) as sess:
+            out_specs = sess.get_outputs()
+            self.assertEqual(len(out_specs), 3)
+            name0, name1, name2 = (spec.name for spec in out_specs)
+
+            # Subset selection decodes only the requested output and cleans up the batch.
+            with mock.patch.object(
+                InferenceSession,
+                "_decode_output_tensor",
+                wraps=InferenceSession._decode_output_tensor,
+            ) as decode_spy:
+                subset = sess.run([a_mv, b_mv], output_names=[name1], return_tensors=True)
+                self.assertEqual(decode_spy.call_count, 1)
+            self.assertEqual(len(subset), 1)
+            sub_owner = subset[0]._owner
+            assert sub_owner is not None
+            orig_sub_free = sub_owner._lib.castforge_free_tensors
+            sub_free_calls = 0
+
+            class _SubCountingLib:
+                def castforge_free_tensors(self, ptr: Any, count: int) -> None:
+                    nonlocal sub_free_calls
+                    sub_free_calls += 1
+                    orig_sub_free(ptr, count)
+
+            sub_owner._lib = _SubCountingLib()
+            self.assertEqual(
+                list(struct.unpack("<2f", ctypes.string_at(subset[0]._data_ptr, 8))),
+                [3.0, 4.0],
+            )
+            self.assertEqual(sub_free_calls, 0)
+            subset[0].close()
+            self.assertEqual(sub_free_calls, 1)
+
+            # Reordering outputs.
+            reordered = sess.run([a_mv, b_mv], output_names=[name2, name0])
+            self.assertEqual(len(reordered), 2)
+            self.assertEqual(list(reordered[0]), [10.0, 21.0])
+            self.assertEqual(list(reordered[1]), [7.0, 10.0])
+
+            # %-stripped output name resolution when metadata names carry '%' prefixes.
+            prefixed_specs = (
+                TensorSpec("%sum", (2,), "f32", int(CastForgeDType.F32), 2, 8),
+                TensorSpec("%diff", (2,), "f32", int(CastForgeDType.F32), 2, 8),
+                TensorSpec("%prod", (2,), "f32", int(CastForgeDType.F32), 2, 8),
+            )
+            with mock.patch.object(sess, "_outputs", prefixed_specs):
+                stripped_outs = sess.run([a_mv, b_mv], output_names=["prod", "%sum"])
+                self.assertEqual(len(stripped_outs), 2)
+                self.assertEqual(list(stripped_outs[0]), [10.0, 21.0])
+                self.assertEqual(list(stripped_outs[1]), [7.0, 10.0])
+
+            # Repeated output names retain separate batch_owner refs per returned tensor.
+            repeated = sess.run([a_mv, b_mv], output_names=[name1, name1], return_tensors=True)
+            self.assertEqual(len(repeated), 2)
+            rep_owner = repeated[0]._owner
+            assert rep_owner is not None
+            self.assertIs(rep_owner, repeated[1]._owner)
+            orig_rep_free = rep_owner._lib.castforge_free_tensors
+            rep_free_calls = 0
+
+            class _RepCountingLib:
+                def castforge_free_tensors(self, ptr: Any, count: int) -> None:
+                    nonlocal rep_free_calls
+                    rep_free_calls += 1
+                    orig_rep_free(ptr, count)
+
+            rep_owner._lib = _RepCountingLib()
+            self.assertEqual(
+                list(struct.unpack("<2f", ctypes.string_at(repeated[0]._data_ptr, 8))),
+                [3.0, 4.0],
+            )
+            repeated[0].close()
+            self.assertEqual(rep_free_calls, 0)
+            self.assertEqual(
+                list(struct.unpack("<2f", ctypes.string_at(repeated[1]._data_ptr, 8))),
+                [3.0, 4.0],
+            )
+            repeated[1].close()
+            self.assertEqual(rep_free_calls, 1)
+
+            # Empty output_names=[] returns [] without decoding and frees native outputs.
+            orig_lib_free = sess._client._lib.castforge_free_tensors
+            empty_free_calls = 0
+
+            def _counting_free(ptr: Any, count: int) -> None:
+                nonlocal empty_free_calls
+                empty_free_calls += 1
+                orig_lib_free(ptr, count)
+
+            with (
+                mock.patch.object(
+                    InferenceSession,
+                    "_decode_output_tensor",
+                    wraps=InferenceSession._decode_output_tensor,
+                ) as decode_spy,
+                mock.patch.object(
+                    sess._client._lib,
+                    "castforge_free_tensors",
+                    side_effect=_counting_free,
+                ),
+            ):
+                empty_outs = sess.run([a_mv, b_mv], output_names=[])
+                self.assertEqual(empty_outs, [])
+                self.assertEqual(decode_spy.call_count, 0)
+                self.assertEqual(empty_free_calls, 1)
+
+            # Validation errors must reject before native execution.
+            with mock.patch.object(
+                sess._client._lib,
+                "castforge_session_run",
+                side_effect=AssertionError("native run should not be invoked"),
+            ):
+                with self.assertRaises(TypeError):
+                    sess.run([a_mv, b_mv], output_names=name0)
+                with self.assertRaises(TypeError):
+                    sess.run([a_mv, b_mv], output_names=name0.encode())  # type: ignore[arg-type]
+                with self.assertRaises(TypeError):
+                    sess.run([a_mv, b_mv], output_names=[123])  # type: ignore[list-item]
+                with self.assertRaisesRegex(ValueError, "Unknown output name"):
+                    sess.run([a_mv, b_mv], output_names=["does_not_exist"])
+
+            # Ambiguous stripped or exact output names raise ValueError before native execution.
+            ambig_specs = (
+                TensorSpec("%y", (2,), "f32", int(CastForgeDType.F32), 2, 8),
+                TensorSpec("%%y", (2,), "f32", int(CastForgeDType.F32), 2, 8),
+                TensorSpec("%dup", (2,), "f32", int(CastForgeDType.F32), 2, 8),
+                TensorSpec("%dup", (2,), "f32", int(CastForgeDType.F32), 2, 8),
+            )
+            with (
+                mock.patch.object(sess, "_outputs", ambig_specs),
+                mock.patch.object(
+                    sess._client._lib,
+                    "castforge_session_run",
+                    side_effect=AssertionError("native run should not be invoked"),
+                ),
+            ):
+                self.assertEqual(sess._resolve_output_indices(["%y", "%%y"]), [0, 1])
+                with self.assertRaisesRegex(ValueError, "Ambiguous output name"):
+                    sess.run([a_mv, b_mv], output_names=["y"])
+                with self.assertRaisesRegex(ValueError, "Ambiguous output name"):
+                    sess.run([a_mv, b_mv], output_names=["%dup"])
+
+    def test_session_dict_input_validation_extra_keys_and_alias_collisions(self) -> None:
+        a_mv = memoryview(array.array("f", [1.0, 2.0, 3.0, 4.0]))
+        b_mv = memoryview(array.array("f", [10.0, 20.0, 30.0, 40.0]))
+
+        with InferenceSession(ADD_MLIR, client=self.cf) as sess:
+            in_specs = sess.get_inputs()
+            self.assertEqual(len(in_specs), 2)
+            name_a, name_b = in_specs[0].name, in_specs[1].name
+
+            # Valid dict keys work.
+            res = sess.run({name_a: a_mv, name_b: b_mv})
+            self.assertEqual(list(res[0]), [11.0, 22.0, 33.0, 44.0])
+
+            # Validation errors must reject before native execution.
+            with mock.patch.object(
+                sess._client._lib,
+                "castforge_session_run",
+                side_effect=AssertionError("native run should not be invoked"),
+            ):
+                # Extra / unexpected dictionary key raises ValueError.
+                with self.assertRaisesRegex(ValueError, "Unexpected input key"):
+                    sess.run({name_a: a_mv, name_b: b_mv, "extra": a_mv})
+
+                # Missing required dictionary key still raises KeyError.
+                with self.assertRaises(KeyError):
+                    sess.run({name_a: a_mv})
+
+            # When input metadata uses '%' prefixes, exact and stripped keys both work,
+            # while supplying both "%x" and "x" raises ValueError instead of shadowing.
+            prefixed_in_specs = (
+                TensorSpec("%a", (4,), "f32", int(CastForgeDType.F32), 4, 16),
+                TensorSpec("%b", (4,), "f32", int(CastForgeDType.F32), 4, 16),
+            )
+            with mock.patch.object(sess, "_inputs", prefixed_in_specs):
+                res_exact = sess.run({"%a": a_mv, "%b": b_mv})
+                self.assertEqual(list(res_exact[0]), [11.0, 22.0, 33.0, 44.0])
+                res_stripped = sess.run({"a": a_mv, "b": b_mv})
+                self.assertEqual(list(res_stripped[0]), [11.0, 22.0, 33.0, 44.0])
+                with mock.patch.object(
+                    sess._client._lib,
+                    "castforge_session_run",
+                    side_effect=AssertionError("native run should not be invoked"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "Duplicate input keys"):
+                        sess.run({"%a": a_mv, "a": b_mv, "b": b_mv})
+                    with self.assertRaisesRegex(ValueError, "Unexpected input key"):
+                        sess.run({"%a": a_mv, "b": b_mv, "extra": a_mv})
+
+        # Zero-input model rejects unexpected dictionary keys with ValueError.
+        zero_in_mlir = (
+            "module @zero_in {\n"
+            "  func.func @const_only() -> tensor<2xf32> {\n"
+            "    %c = stablehlo.constant dense<[3.0, 4.0]> : tensor<2xf32>\n"
+            "    func.return %c : tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(zero_in_mlir, client=self.cf) as zero_sess:
+            self.assertEqual(list(zero_sess.run({})[0]), [3.0, 4.0])
+            self.assertEqual(list(zero_sess.run()[0]), [3.0, 4.0])
+            with self.assertRaisesRegex(ValueError, "Unexpected input key"):
+                zero_sess.run({"unexpected": a_mv})
+
 
 def _current_test_host_triple() -> str:
     import platform
