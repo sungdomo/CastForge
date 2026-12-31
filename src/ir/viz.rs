@@ -4921,6 +4921,20 @@ function formatEdgePillType(ty) {{
   return truncateSvgText(formatted, EDGE_LABEL_MAX_CHARS);
 }}
 
+function formatEdgeLabelAria(pillText, tipText, prodName, consName) {{
+  const label = String(pillText || '').trim();
+  const detail = String(tipText || '').trim();
+  if (!label) {{
+    return detail
+      ? `Edge ${{detail}} from ${{prodName}} to ${{consName}}`
+      : `Edge from ${{prodName}} to ${{consName}}`;
+  }}
+  if (detail && detail !== label) {{
+    return `${{label}}, edge ${{detail}} from ${{prodName}} to ${{consName}}`;
+  }}
+  return `${{label}}, edge from ${{prodName}} to ${{consName}}`;
+}}
+
 function selectEdge(edge, shouldScroll) {{
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
@@ -6270,7 +6284,7 @@ function renderEdgeOverlays() {{
         grp.setAttribute('aria-pressed', selectedEdgeKey === edgeKey ? 'true' : 'false');
         grp.setAttribute(
           'aria-label',
-          `Edge ${{tipText}} from ${{prodName}} to ${{consName}}`
+          formatEdgeLabelAria(pillText, tipText, prodName, consName)
         );
         grp.dataset.from = e.from;
         grp.dataset.to = e.to;
@@ -9183,6 +9197,8 @@ mod tests {
             "const EDGE_LABEL_MAX_CHARS = 24;",
             ".edge-label-overlay {",
             "function formatEdgePillType(ty)",
+            "function formatEdgeLabelAria(pillText, tipText, prodName, consName)",
+            "formatEdgeLabelAria(pillText, tipText, prodName, consName)",
             r#"rest.match(/^(\d+|\?|\*)x/)"#,
             "function selectEdge(edge, shouldScroll)",
             "function buildEdgeBezierGeometry(",
@@ -9200,6 +9216,10 @@ mod tests {
                 "rendered HTML missing edge-label/inspector invariant `{needle}`"
             );
         }
+        assert!(
+            !html.contains("`Edge ${tipText} from ${prodName} to ${consName}`"),
+            "g.edge-label aria-label must prefix visible pillText instead of omitting it"
+        );
         assert!(
             !html.contains("#475569"),
             "timeline HTML must not introduce low-contrast #475569"
