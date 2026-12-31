@@ -3470,6 +3470,20 @@ function formatEdgePillType(ty) {
   return truncateSvgText(formatted, EDGE_LABEL_MAX_CHARS);
 }
 
+function formatEdgeLabelAria(pillText, tipText, prodName, consName) {
+  const label = String(pillText || '').trim();
+  const detail = String(tipText || '').trim();
+  if (!label) {
+    return detail
+      ? `Edge ${detail} from ${prodName} to ${consName}`
+      : `Edge from ${prodName} to ${consName}`;
+  }
+  if (detail && detail !== label) {
+    return `${label}, edge ${detail} from ${prodName} to ${consName}`;
+  }
+  return `${label}, edge from ${prodName} to ${consName}`;
+}
+
 function selectEdge(edge, shouldScroll) {
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
@@ -4819,7 +4833,7 @@ function renderEdgeOverlays() {
         grp.setAttribute('aria-pressed', selectedEdgeKey === edgeKey ? 'true' : 'false');
         grp.setAttribute(
           'aria-label',
-          `Edge ${tipText} from ${prodName} to ${consName}`
+          formatEdgeLabelAria(pillText, tipText, prodName, consName)
         );
         grp.dataset.from = e.from;
         grp.dataset.to = e.to;
