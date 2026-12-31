@@ -656,7 +656,8 @@ pub struct NativeCompileOptions {
     pub ar: Option<String>,
     /// Optional target sysroot directory passed to the compiler as `--sysroot=<path>`.
     pub sysroot: Option<String>,
-    /// Optional linker name or path for shared libraries (passed as `-fuse-ld=<linker>`).
+    /// Optional linker name or executable path for shared libraries (names use `-fuse-ld=<name>`;
+    /// paths use `--ld-path=<path>` on Clang or a temporary `-B` directory on GCC).
     pub linker: Option<String>,
     /// Extra pass-through compiler flags placed before the generated C source file.
     pub cflags: Vec<String>,
@@ -681,6 +682,9 @@ pub(crate) struct NativeCompilePlan {
     pub ar: Option<String>,
     pub emit_format: NativeEmitFormat,
     pub target_triple: Option<String>,
+    pub sysroot_path: Option<String>,
+    pub linker_path: Option<String>,
+    pub gcc_linker_path: Option<String>,
 }
 
 fn normalize_arch_name(arch: &str) -> &str {
@@ -1146,6 +1150,8 @@ pub(crate) fn plan_native_compile(
         }
     }
 
+    let mut linker_path: Option<String> = None;
+    let mut gcc_linker_path: Option<String> = None;
     let (link_libs, ar) = match options.emit_format {
         NativeEmitFormat::Shared => {
             if options.ar.is_some() {
@@ -1162,12 +1168,15 @@ pub(crate) fn plan_native_compile(
                     bail!("Flag `--linker` must not be empty or whitespace-only");
                 }
                 let is_path = linker.contains('/') || linker.contains('\\');
-                let flag = if is_clang_driver(&cc) && is_path {
-                    format!("--ld-path={linker}")
+                if !is_path {
+                    push_unique(&mut cc_args, format!("-fuse-ld={linker}"));
+                } else if is_clang_driver(&cc) {
+                    linker_path = Some(linker.to_string());
+                    push_unique(&mut cc_args, format!("--ld-path={linker}"));
                 } else {
-                    format!("-fuse-ld={linker}")
-                };
-                push_unique(&mut cc_args, flag);
+                    linker_path = Some(linker.to_string());
+                    gcc_linker_path = Some(linker.to_string());
+                }
             }
             let mut libs = Vec::new();
             for flag in &options.ldflags {
@@ -1233,6 +1242,9 @@ pub(crate) fn plan_native_compile(
         ar,
         emit_format: options.emit_format,
         target_triple,
+        sysroot_path: explicit_sysroot.map(str::to_string),
+        linker_path,
+        gcc_linker_path,
     })
 }
 
@@ -1292,20 +1304,24 @@ fn native_artifact_cache_key(
     let cc_args = plan.cc_args.join("\0");
     let link_libs = plan.link_libs.join("\0");
     let ar = plan.ar.as_deref().unwrap_or("");
+    let mut extra_fields = vec![
+        ("session_abi_version", session_abi_version.as_str()),
+        ("emit_format", plan.emit_format.as_str()),
+        ("cc", &plan.cc),
+        ("cc_version", cc_version),
+        ("cc_args", &cc_args),
+        ("link_libs", &link_libs),
+        ("ar", ar),
+    ];
+    if let Some(gcc_linker_path) = plan.gcc_linker_path.as_deref() {
+        extra_fields.push(("gcc_linker_path", gcc_linker_path));
+    }
     crate::codegen::compute_artifact_cache_key_with_openmp(
         "native-c",
         module,
         config,
         openmp_enabled,
-        &[
-            ("session_abi_version", session_abi_version.as_str()),
-            ("emit_format", plan.emit_format.as_str()),
-            ("cc", &plan.cc),
-            ("cc_version", cc_version),
-            ("cc_args", &cc_args),
-            ("link_libs", &link_libs),
-            ("ar", ar),
-        ],
+        &extra_fields,
     )
 }
 
@@ -1314,6 +1330,127 @@ fn native_artifact_ext(emit_format: NativeEmitFormat) -> &'static str {
         NativeEmitFormat::Shared => "so",
         NativeEmitFormat::Object => "o",
         NativeEmitFormat::Static => "a",
+    }
+}
+
+fn validate_native_compile_plan(plan: &NativeCompilePlan) -> Result<()> {
+    if let Some(sysroot) = plan.sysroot_path.as_deref() {
+        let meta = match fs::metadata(sysroot) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                bail!(
+                    "Sysroot directory `--sysroot {sysroot}` does not exist. \
+                     Pass an existing target sysroot directory."
+                );
+            }
+            Err(err) => {
+                bail!("Failed to inspect `--sysroot {sysroot}`: {err}");
+            }
+        };
+        if !meta.is_dir() {
+            bail!(
+                "Sysroot path `--sysroot {sysroot}` is not a directory. \
+                 Pass an existing target sysroot directory."
+            );
+        }
+    }
+
+    if let Some(linker) = plan.linker_path.as_deref() {
+        #[cfg(not(unix))]
+        if let Some(gcc_linker) = plan.gcc_linker_path.as_deref() {
+            bail!(
+                "Path-based `--linker {gcc_linker}` is not supported for non-Clang compiler `{}` \
+                 on non-Unix platforms. Pass a linker name (e.g. `--linker lld`) or use \
+                 `--cc clang`.",
+                plan.cc
+            );
+        }
+        let meta = match fs::metadata(linker) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                bail!(
+                    "Linker path `--linker {linker}` does not exist. \
+                     Pass an existing linker executable path or a linker name \
+                     (e.g. `lld`, `mold`, `gold`, or `bfd`)."
+                );
+            }
+            Err(err) => {
+                bail!("Failed to inspect `--linker {linker}`: {err}");
+            }
+        };
+        if !meta.is_file() {
+            let kind_desc = if meta.is_dir() {
+                "a directory"
+            } else {
+                "not a regular file"
+            };
+            bail!(
+                "Linker path `--linker {linker}` is {kind_desc}, expected an executable file. \
+                 Pass a linker executable path or a linker name (e.g. `lld`, `mold`, `gold`, or \
+                 `bfd`)."
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                bail!(
+                    "Linker path `--linker {linker}` is not executable. \
+                     Mark the binary executable (`chmod +x`) or pass a different linker path or \
+                     name."
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn stage_gcc_linker_flag(
+    tmp_dir: &Path,
+    cc: &str,
+    gcc_linker_path: Option<&str>,
+) -> Result<Option<std::ffi::OsString>> {
+    let Some(linker_str) = gcc_linker_path else {
+        return Ok(None);
+    };
+    #[cfg(unix)]
+    {
+        let _ = cc;
+        let linker_path = Path::new(linker_str);
+        let resolved = if linker_path.is_absolute() {
+            linker_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .context("Failed to resolve current working directory for `--linker` path")?
+                .join(linker_path)
+        };
+        let linker_bin = tmp_dir.join("linker_bin");
+        fs::create_dir(&linker_bin).with_context(|| {
+            format!(
+                "Failed to create temporary linker staging directory `{}`",
+                linker_bin.display()
+            )
+        })?;
+        let staged_ld = linker_bin.join("ld");
+        std::os::unix::fs::symlink(&resolved, &staged_ld).with_context(|| {
+            format!(
+                "Failed to symlink staged linker `{}` -> `{}`",
+                staged_ld.display(),
+                resolved.display()
+            )
+        })?;
+        let mut flag = std::ffi::OsString::from("-B");
+        flag.push(&linker_bin);
+        Ok(Some(flag))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tmp_dir;
+        bail!(
+            "Path-based `--linker {linker_str}` is not supported for non-Clang compiler `{cc}` \
+             on non-Unix platforms. Pass a linker name (e.g. `--linker lld`) or use `--cc clang`."
+        );
     }
 }
 
@@ -1334,6 +1471,9 @@ fn compile_native_artifact_uncached(
     let src_path = tmp_dir.join("kernel.c");
     fs::write(&src_path, &c_src)?;
 
+    let gcc_linker_b_flag =
+        stage_gcc_linker_flag(&tmp_dir, &plan.cc, plan.gcc_linker_path.as_deref())?;
+
     let cc_out_path = match plan.emit_format {
         NativeEmitFormat::Shared => tmp_dir.join("libcastforge_kernel.so"),
         NativeEmitFormat::Object | NativeEmitFormat::Static => tmp_dir.join("castforge_kernel.o"),
@@ -1341,6 +1481,9 @@ fn compile_native_artifact_uncached(
 
     let run_cc = |use_omp: bool| -> Result<std::process::Output> {
         let mut cmd = Command::new(&plan.cc);
+        if let Some(ref b_flag) = gcc_linker_b_flag {
+            cmd.arg(b_flag);
+        }
         cmd.args(&plan.cc_args);
         if use_omp {
             cmd.arg("-fopenmp");
@@ -1417,6 +1560,7 @@ pub fn compile_native_artifact_detailed(
     options: &NativeCompileOptions,
 ) -> Result<CompiledNativeOutput> {
     let plan = plan_native_compile(config, options, std::env::consts::ARCH)?;
+    validate_native_compile_plan(&plan)?;
     let resolved_cache = if options.no_cache {
         None
     } else {
@@ -2939,6 +3083,477 @@ module {
         assert_ne!(
             actual, legacy_v2,
             "native artifact cache key must differ from legacy session ABI v2 key"
+        );
+    }
+
+    #[test]
+    fn test_plan_native_compile_gcc_linker_path_and_sysroot_fields() {
+        let cfg = TargetConfig::default();
+
+        // Default host cc (GCC) with path linker records gcc_linker_path and omits -fuse-ld=
+        let gcc_path_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                sysroot: Some(" /opt/sysroot ".to_string()),
+                linker: Some(" /usr/bin/ld ".to_string()),
+                emit_format: NativeEmitFormat::Shared,
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("gcc path linker plan");
+        assert_eq!(gcc_path_plan.sysroot_path.as_deref(), Some("/opt/sysroot"));
+        assert_eq!(gcc_path_plan.linker_path.as_deref(), Some("/usr/bin/ld"));
+        assert_eq!(
+            gcc_path_plan.gcc_linker_path.as_deref(),
+            Some("/usr/bin/ld")
+        );
+        assert!(
+            gcc_path_plan
+                .cc_args
+                .contains(&"--sysroot=/opt/sysroot".to_string())
+        );
+        assert!(
+            !gcc_path_plan
+                .cc_args
+                .iter()
+                .any(|a| a.starts_with("-fuse-ld=") || a.starts_with("--ld-path=")),
+            "GCC path linker must not emit -fuse-ld= or --ld-path=: {:?}",
+            gcc_path_plan.cc_args
+        );
+
+        // Prefixed cross-GCC with path linker also uses gcc_linker_path
+        let cross_gcc_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("aarch64-linux-gnu-gcc".to_string()),
+                linker: Some("/opt/cross/bin/aarch64-linux-gnu-ld".to_string()),
+                emit_format: NativeEmitFormat::Shared,
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("cross gcc path linker plan");
+        assert_eq!(
+            cross_gcc_plan.gcc_linker_path.as_deref(),
+            Some("/opt/cross/bin/aarch64-linux-gnu-ld")
+        );
+        assert!(
+            !cross_gcc_plan
+                .cc_args
+                .iter()
+                .any(|a| a.starts_with("-fuse-ld=") || a.starts_with("--ld-path="))
+        );
+
+        // Bare linker name on GCC emits -fuse-ld=<name> and leaves gcc_linker_path None
+        let gcc_name_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("gcc".to_string()),
+                linker: Some("mold".to_string()),
+                emit_format: NativeEmitFormat::Shared,
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("gcc name linker plan");
+        assert_eq!(gcc_name_plan.linker_path, None);
+        assert_eq!(gcc_name_plan.gcc_linker_path, None);
+        assert!(gcc_name_plan.cc_args.contains(&"-fuse-ld=mold".to_string()));
+
+        // Clang with path linker emits --ld-path=, records linker_path, leaves gcc_linker_path None
+        let clang_path_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("clang".to_string()),
+                linker: Some("/usr/bin/ld.lld".to_string()),
+                emit_format: NativeEmitFormat::Shared,
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("clang path linker plan");
+        assert_eq!(
+            clang_path_plan.linker_path.as_deref(),
+            Some("/usr/bin/ld.lld")
+        );
+        assert_eq!(clang_path_plan.gcc_linker_path, None);
+        assert!(
+            clang_path_plan
+                .cc_args
+                .contains(&"--ld-path=/usr/bin/ld.lld".to_string())
+        );
+
+        // Clang missing path linker fails upfront in validate_native_compile_plan
+        let clang_missing_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("clang".to_string()),
+                linker: Some("/nonexistent/ld.lld".to_string()),
+                emit_format: NativeEmitFormat::Shared,
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("clang missing linker plan");
+        let clang_err = validate_native_compile_plan(&clang_missing_plan)
+            .expect_err("missing clang linker path must fail upfront")
+            .to_string();
+        assert!(
+            clang_err.contains("does not exist") && clang_err.contains("/nonexistent/ld.lld"),
+            "unexpected clang linker validation error: {clang_err}"
+        );
+    }
+
+    #[test]
+    fn test_native_artifact_cache_key_partitions_on_gcc_linker_path() {
+        let src = r#"
+module {
+  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig::default();
+
+        let base_plan = plan_native_compile(&cfg, &NativeCompileOptions::default(), "x86_64")
+            .expect("base plan");
+        let ld_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                linker: Some("/usr/bin/ld".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("ld plan");
+        let ld_plan_again = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                linker: Some("/usr/bin/ld".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("ld plan again");
+        let bfd_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                linker: Some("/usr/bin/ld.bfd".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("bfd plan");
+
+        let k_base = native_artifact_cache_key(&module, &cfg, &base_plan, false, "gcc 13.3.0");
+        let k_ld = native_artifact_cache_key(&module, &cfg, &ld_plan, false, "gcc 13.3.0");
+        let k_ld_again =
+            native_artifact_cache_key(&module, &cfg, &ld_plan_again, false, "gcc 13.3.0");
+        let k_bfd = native_artifact_cache_key(&module, &cfg, &bfd_plan, false, "gcc 13.3.0");
+
+        assert_eq!(k_ld, k_ld_again, "same GCC linker path must stabilize key");
+        assert_ne!(k_base, k_ld, "GCC linker path must partition from default");
+        assert_ne!(
+            k_ld, k_bfd,
+            "different GCC linker paths must produce distinct cache keys"
+        );
+    }
+
+    #[test]
+    fn test_compile_native_artifact_detailed_validates_sysroot_and_gcc_linker_upfront() {
+        let src = r#"
+module {
+  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig {
+            parallel: false,
+            ..TargetConfig::default()
+        };
+        let tmp = create_secure_temp_dir("castforge_validate_paths").expect("temp dir");
+        let cache_dir = tmp.join("cache");
+        let regular_file = tmp.join("not_a_dir");
+        fs::write(&regular_file, b"hello").expect("write regular file");
+        let missing_sysroot = tmp.join("missing_sysroot");
+        let missing_linker = tmp.join("missing_ld");
+
+        // 1. Missing --sysroot fails before compiler invocation or disk cache lookup
+        let err_missing_sysroot = compile_native_artifact_detailed(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("/nonexistent/cc-should-not-run".to_string()),
+                sysroot: Some(missing_sysroot.to_string_lossy().into_owned()),
+                cache_dir: Some(cache_dir),
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect_err("missing sysroot must fail upfront");
+        let msg = err_missing_sysroot.to_string();
+        assert!(
+            msg.contains("--sysroot") && msg.contains("does not exist"),
+            "unexpected missing sysroot error: {msg}"
+        );
+
+        // 2. Regular file passed to --sysroot fails upfront
+        let err_file_sysroot = compile_native_artifact_detailed(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("/nonexistent/cc-should-not-run".to_string()),
+                sysroot: Some(regular_file.to_string_lossy().into_owned()),
+                no_cache: true,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect_err("file sysroot must fail upfront");
+        let msg = err_file_sysroot.to_string();
+        assert!(
+            msg.contains("--sysroot") && msg.contains("not a directory"),
+            "unexpected file sysroot error: {msg}"
+        );
+
+        // 3. Missing GCC --linker path fails upfront
+        let err_missing_linker = compile_native_artifact_detailed(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("/nonexistent/gcc-should-not-run".to_string()),
+                linker: Some(missing_linker.to_string_lossy().into_owned()),
+                no_cache: true,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect_err("missing gcc linker path must fail upfront");
+        let msg = err_missing_linker.to_string();
+        assert!(
+            msg.contains("--linker") && msg.contains("does not exist"),
+            "unexpected missing linker error: {msg}"
+        );
+
+        // 4. Directory passed as GCC --linker path fails upfront
+        let err_dir_linker = compile_native_artifact_detailed(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("/nonexistent/gcc-should-not-run".to_string()),
+                linker: Some(tmp.to_string_lossy().into_owned()),
+                no_cache: true,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect_err("directory gcc linker path must fail upfront");
+        let msg = err_dir_linker.to_string();
+        assert!(
+            msg.contains("--linker") && msg.contains("directory"),
+            "unexpected directory linker error: {msg}"
+        );
+
+        // 5. Non-executable file passed as GCC --linker path fails upfront on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = tmp.join("non_exec_ld");
+            fs::write(&non_exec, b"#!/bin/sh\nexit 0\n").expect("write non-exec file");
+            let mut perms = fs::metadata(&non_exec).expect("metadata").permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&non_exec, perms).expect("chmod 0644");
+
+            let err_non_exec = compile_native_artifact_detailed(
+                &module,
+                &cfg,
+                &NativeCompileOptions {
+                    cc: Some("/nonexistent/gcc-should-not-run".to_string()),
+                    linker: Some(non_exec.to_string_lossy().into_owned()),
+                    no_cache: true,
+                    ..NativeCompileOptions::default()
+                },
+            )
+            .expect_err("non-executable gcc linker path must fail upfront");
+            let msg = err_non_exec.to_string();
+            assert!(
+                msg.contains("--linker") && msg.contains("not executable"),
+                "unexpected non-exec linker error: {msg}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compile_native_artifact_stages_gcc_linker_via_b_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+module {
+  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig {
+            parallel: false,
+            ..TargetConfig::default()
+        };
+
+        let tmp = create_secure_temp_dir("castforge_gcc_b_stage").expect("temp dir");
+        let args_log = tmp.join("argv.txt");
+        let link_log = tmp.join("ld_target.txt");
+        let fake_ld = tmp.join("custom-ld");
+        fs::write(&fake_ld, b"#!/bin/sh\nexit 0\n").expect("write fake ld");
+        let mut ld_perms = fs::metadata(&fake_ld).expect("ld meta").permissions();
+        ld_perms.set_mode(0o755);
+        fs::set_permissions(&fake_ld, ld_perms).expect("chmod +x fake ld");
+
+        let fake_gcc = tmp.join("fake-gcc");
+        let script = format!(
+            "#!/bin/sh\n\
+             out=\"\"\n\
+             bdir=\"\"\n\
+             prev=\"\"\n\
+             : > \"{args}\"\n\
+             for arg in \"$@\"; do\n\
+               printf '%s\\n' \"$arg\" >> \"{args}\"\n\
+               case \"$arg\" in -B*) bdir=\"${{arg#-B}}\" ;; esac\n\
+               if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             if [ -L \"$bdir/ld\" ]; then\n\
+               readlink \"$bdir/ld\" > \"{link}\"\n\
+             fi\n\
+             printf 'FAKEELF' > \"$out\"\n",
+            args = args_log.display(),
+            link = link_log.display()
+        );
+        fs::write(&fake_gcc, script).expect("write fake gcc");
+        let mut gcc_perms = fs::metadata(&fake_gcc).expect("gcc meta").permissions();
+        gcc_perms.set_mode(0o755);
+        fs::set_permissions(&fake_gcc, gcc_perms).expect("chmod +x fake gcc");
+
+        // Absolute linker path
+        let compiled = compile_native_artifact_detailed(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some(fake_gcc.to_string_lossy().into_owned()),
+                linker: Some(fake_ld.to_string_lossy().into_owned()),
+                emit_format: NativeEmitFormat::Shared,
+                no_cache: true,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect("fake gcc compile with absolute linker path");
+        assert_eq!(compiled.bytes, b"FAKEELF");
+
+        let recorded = fs::read_to_string(&args_log).expect("read argv");
+        let argv: Vec<&str> = recorded.lines().collect();
+        let src_idx = argv
+            .iter()
+            .position(|a| a.ends_with("kernel.c"))
+            .expect("kernel.c in argv");
+        let b_idx = argv
+            .iter()
+            .position(|a| a.starts_with("-B"))
+            .expect("-B flag in argv");
+        assert!(b_idx < src_idx, "-B flag must precede kernel.c: {argv:?}");
+        assert!(
+            !argv.iter().any(|a| a.starts_with("-fuse-ld=")),
+            "GCC path linker must not emit -fuse-ld=: {argv:?}"
+        );
+        let staged_dir = argv[b_idx].trim_start_matches("-B");
+        assert!(
+            !Path::new(staged_dir).exists(),
+            "TempDirGuard must clean up staged linker directory `{staged_dir}`"
+        );
+        let ld_target = fs::read_to_string(&link_log).expect("read symlink target");
+        assert_eq!(ld_target.trim(), fake_ld.to_string_lossy());
+
+        // Relative linker path derived without mutating process CWD
+        let cwd = std::env::current_dir().expect("cwd");
+        let depth = cwd
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .count();
+        let mut rel_ld = std::path::PathBuf::new();
+        for _ in 0..depth {
+            rel_ld.push("..");
+        }
+        rel_ld.push(fake_ld.strip_prefix("/").expect("absolute fake_ld"));
+        assert!(!rel_ld.is_absolute());
+
+        let compiled_rel = compile_native_artifact_detailed(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some(fake_gcc.to_string_lossy().into_owned()),
+                linker: Some(rel_ld.to_string_lossy().into_owned()),
+                emit_format: NativeEmitFormat::Shared,
+                no_cache: true,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect("fake gcc compile with relative linker path");
+        assert_eq!(compiled_rel.bytes, b"FAKEELF");
+        let rel_target = fs::read_to_string(&link_log).expect("read relative symlink target");
+        let rel_target_path = Path::new(rel_target.trim());
+        assert!(
+            rel_target_path.is_absolute(),
+            "staged symlink target for relative --linker must be absolute: {}",
+            rel_target_path.display()
+        );
+        assert_eq!(
+            fs::canonicalize(rel_target_path).expect("canonical target"),
+            fs::canonicalize(&fake_ld).expect("canonical fake_ld")
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_compile_native_artifact_detailed_host_gcc_with_linker_path() {
+        let ld_path = Path::new("/usr/bin/ld");
+        if !ld_path.is_file() {
+            return;
+        }
+        let src = r#"
+module {
+  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig {
+            parallel: false,
+            ..TargetConfig::default()
+        };
+        let compiled = compile_native_artifact_detailed(
+            &module,
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("cc".to_string()),
+                linker: Some("/usr/bin/ld".to_string()),
+                emit_format: NativeEmitFormat::Shared,
+                no_cache: true,
+                ..NativeCompileOptions::default()
+            },
+        )
+        .expect("host cc should compile shared library with --linker /usr/bin/ld");
+        assert!(
+            compiled.bytes.starts_with(b"\x7fELF"),
+            "expected valid ELF shared library bytes"
         );
     }
 }
