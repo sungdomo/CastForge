@@ -1,15 +1,18 @@
 //! Opt-in `castforge serve` HTTP server runner backed by [`CastForgeSession`] and
 //! `castforge-serving`.
 
+use crate::codegen::sidecar_path_for_lib;
 use crate::ffi::{CastForgeDType, CastForgeSession};
 use anyhow::{Context, Result};
 use castforge_serving::{
     ApiKeyVerifier, CASTFORGE_PLATFORM, HttpServer, HttpServerConfig, InferenceBackend,
-    KServeDataType, ModelMetadataResponse, TensorMetadata,
+    KServeDataType, LoadedModelVersion, ModelControlMode, ModelLoader, ModelMetadataResponse,
+    ModelRegistry, ServingError, ServingResult, TensorMetadata, validate_decoded_model_name,
+    validate_version_dir_name,
 };
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -80,8 +83,19 @@ fn castforge_dtype_to_kserve(dtype: CastForgeDType) -> Result<KServeDataType> {
 }
 
 impl SessionInferenceBackend {
-    /// Builds a KServe v2 backend adapter from a precompiled [`CastForgeSession`].
+    /// Builds a KServe v2 backend adapter from a precompiled [`CastForgeSession`] using its
+    /// compiled function name and default version `"1"`.
     pub fn new(session: Arc<CastForgeSession>) -> Result<Self> {
+        let name = session.function_name().to_string();
+        Self::new_with_name_and_version(session, name, "1".to_string())
+    }
+
+    /// Builds a KServe v2 backend adapter with an explicit repository model name and version.
+    pub fn new_with_name_and_version(
+        session: Arc<CastForgeSession>,
+        model_name: String,
+        version: String,
+    ) -> Result<Self> {
         let input_specs = session.input_specs().map_err(|e| anyhow::anyhow!("{e}"))?;
         let output_specs = session.output_specs().map_err(|e| anyhow::anyhow!("{e}"))?;
         if output_specs.is_empty() {
@@ -108,13 +122,257 @@ impl SessionInferenceBackend {
             });
         }
         let metadata = ModelMetadataResponse {
-            name: session.function_name().to_string(),
-            versions: vec!["1".to_string()],
+            name: model_name,
+            versions: vec![version],
             platform: CASTFORGE_PLATFORM.to_string(),
             inputs,
             outputs,
         };
         Ok(Self { session, metadata })
+    }
+}
+
+/// Filesystem-backed [`ModelLoader`] discovering `<repo_root>/<model>/<version>/*.so` artifacts
+/// and verifying every `.castforge.json` sidecar via [`CastForgeSession::from_precompiled_lib`].
+pub struct FilesystemModelLoader {
+    repo_root: PathBuf,
+}
+
+impl FilesystemModelLoader {
+    /// Canonicalizes and validates `repo_root` as an existing directory.
+    pub fn new(repo_root: &Path) -> Result<Self> {
+        let canonical = std::fs::canonicalize(repo_root).with_context(|| {
+            format!(
+                "Failed to resolve model repository directory `{}`",
+                repo_root.display()
+            )
+        })?;
+        if !canonical.is_dir() {
+            anyhow::bail!(
+                "Model repository path `{}` is not a directory",
+                repo_root.display()
+            );
+        }
+        Ok(Self {
+            repo_root: canonical,
+        })
+    }
+
+    fn ensure_within_repo(&self, path: &Path) -> ServingResult<PathBuf> {
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            eprintln!(
+                "castforge-serve: failed to resolve repository path `{}`: {e}",
+                path.display()
+            );
+            ServingError::invalid_arg("failed to resolve model repository entry")
+        })?;
+        if !canonical.starts_with(&self.repo_root) {
+            eprintln!(
+                "castforge-serve: path `{}` escapes model repository root `{}`",
+                path.display(),
+                self.repo_root.display()
+            );
+            return Err(ServingError::invalid_arg(
+                "model entry escapes model repository root",
+            ));
+        }
+        Ok(canonical)
+    }
+
+    fn list_top_level_model_names(&self) -> ServingResult<Vec<String>> {
+        let entries = std::fs::read_dir(&self.repo_root).map_err(|e| {
+            eprintln!(
+                "castforge-serve: failed to read model repository `{}`: {e}",
+                self.repo_root.display()
+            );
+            ServingError::protocol("failed to read model repository directory")
+        })?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                eprintln!("castforge-serve: failed to read repository entry: {e}");
+                ServingError::protocol("failed to read repository entry")
+            })?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if validate_decoded_model_name(&name).is_err() {
+                continue;
+            }
+            let Ok(canonical) = self.ensure_within_repo(&entry.path()) else {
+                continue;
+            };
+            if canonical.is_dir() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn discover_model_versions(&self, model_name: &str) -> ServingResult<Vec<(String, PathBuf)>> {
+        let validated = validate_decoded_model_name(model_name)?;
+        let model_dir = self.repo_root.join(validated);
+        if !model_dir.exists() {
+            return Err(ServingError::not_found(format!(
+                "model `{validated}` not found in repository"
+            )));
+        }
+        let canonical_model_dir = self.ensure_within_repo(&model_dir)?;
+        if !canonical_model_dir.is_dir() {
+            return Err(ServingError::invalid_arg(format!(
+                "model path `{validated}` is not a directory"
+            )));
+        }
+
+        let entries = std::fs::read_dir(&canonical_model_dir).map_err(|e| {
+            eprintln!(
+                "castforge-serve: failed to read model directory `{}`: {e}",
+                canonical_model_dir.display()
+            );
+            ServingError::invalid_arg(format!("failed to read model directory `{validated}`"))
+        })?;
+
+        let mut versions = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                eprintln!("castforge-serve: failed to read version entry for `{validated}`: {e}");
+                ServingError::invalid_arg(format!(
+                    "failed to read version directory entry for `{validated}`"
+                ))
+            })?;
+            let Some(ver_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !validate_version_dir_name(&ver_name) {
+                continue;
+            }
+            let ver_dir = self.ensure_within_repo(&entry.path())?;
+            if !ver_dir.is_dir() {
+                continue;
+            }
+
+            let mut so_files = Vec::new();
+            let files = std::fs::read_dir(&ver_dir).map_err(|e| {
+                eprintln!(
+                    "castforge-serve: failed to read version directory `{}`: {e}",
+                    ver_dir.display()
+                );
+                ServingError::invalid_arg(format!(
+                    "failed to read version directory `{validated}/{ver_name}`"
+                ))
+            })?;
+            for f in files {
+                let f = f.map_err(|e| {
+                    eprintln!(
+                        "castforge-serve: failed to read artifact entry in `{}`: {e}",
+                        ver_dir.display()
+                    );
+                    ServingError::invalid_arg(format!(
+                        "failed to read artifact entry in `{validated}/{ver_name}`"
+                    ))
+                })?;
+                let path = f.path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("so") {
+                    let canonical_so = self.ensure_within_repo(&path)?;
+                    if canonical_so.is_file() {
+                        let sidecar = sidecar_path_for_lib(&canonical_so);
+                        if sidecar.exists() {
+                            let _ = self.ensure_within_repo(&sidecar)?;
+                        }
+                        so_files.push(canonical_so);
+                    }
+                }
+            }
+            if so_files.is_empty() {
+                return Err(ServingError::invalid_arg(format!(
+                    "version directory `{validated}/{ver_name}` contains no `.so` artifact"
+                )));
+            }
+            if so_files.len() > 1 {
+                return Err(ServingError::invalid_arg(format!(
+                    "version directory `{validated}/{ver_name}` contains multiple `.so` artifacts"
+                )));
+            }
+            versions.push((ver_name, so_files.remove(0)));
+        }
+
+        versions.sort_by(|(a, _), (b, _)| {
+            a.parse::<u64>()
+                .unwrap_or(0)
+                .cmp(&b.parse::<u64>().unwrap_or(0))
+        });
+        Ok(versions)
+    }
+}
+
+impl ModelLoader for FilesystemModelLoader {
+    fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+        let mut discovered = Vec::new();
+        for model_name in self.list_top_level_model_names()? {
+            let model_dir = self.repo_root.join(&model_name);
+            let Ok(canonical_model_dir) = self.ensure_within_repo(&model_dir) else {
+                continue;
+            };
+            let Ok(entries) = std::fs::read_dir(&canonical_model_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(ver_name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !validate_version_dir_name(&ver_name) {
+                    continue;
+                }
+                if let Ok(ver_dir) = self.ensure_within_repo(&entry.path())
+                    && ver_dir.is_dir()
+                {
+                    discovered.push((model_name.clone(), ver_name));
+                }
+            }
+        }
+        Ok(discovered)
+    }
+
+    fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+        let versions = self.discover_model_versions(model_name)?;
+        if versions.is_empty() {
+            return Err(ServingError::invalid_arg(format!(
+                "no valid version directories found for model `{model_name}`"
+            )));
+        }
+        let mut loaded = Vec::with_capacity(versions.len());
+        for (version, so_path) in versions {
+            let session = CastForgeSession::from_precompiled_lib(&so_path, None).map_err(|e| {
+                eprintln!(
+                    "castforge-serve: failed to load `{model_name}` version `{version}` from \
+                     `{}`: {e}",
+                    so_path.display()
+                );
+                ServingError::invalid_arg(format!(
+                    "failed to load `{model_name}` version `{version}`"
+                ))
+            })?;
+            let backend = SessionInferenceBackend::new_with_name_and_version(
+                Arc::new(session),
+                model_name.to_string(),
+                version.clone(),
+            )
+            .map_err(|e| {
+                eprintln!(
+                    "castforge-serve: failed to initialize backend for `{model_name}` version \
+                     `{version}`: {e}"
+                );
+                ServingError::invalid_arg(format!(
+                    "failed to initialize backend for `{model_name}` version `{version}`"
+                ))
+            })?;
+            loaded.push(LoadedModelVersion {
+                version,
+                backend: Arc::new(backend),
+            });
+        }
+        Ok(loaded)
     }
 }
 
@@ -134,10 +392,14 @@ pub const API_KEY_ENV_VAR: &str = "CASTFORGE_API_KEY";
 /// Configuration options passed from `castforge serve` CLI arguments.
 #[derive(Debug, Clone)]
 pub struct ServeOptions<'a> {
-    /// Path to the precompiled `.so` shared library artifact.
-    pub model: &'a Path,
-    /// Optional explicit path to the `.castforge.json` metadata sidecar.
+    /// Optional path to a single precompiled `.so` shared library artifact.
+    pub model: Option<&'a Path>,
+    /// Optional path to a multi-model repository directory (`<dir>/<model>/<version>/*.so`).
+    pub model_repository: Option<&'a Path>,
+    /// Optional explicit path to the `.castforge.json` metadata sidecar (single-model mode only).
     pub metadata: Option<&'a Path>,
+    /// Model repository lifecycle control mode (`none` or `explicit`).
+    pub model_control_mode: ModelControlMode,
     /// Bind host address (default `"127.0.0.1"`).
     pub host: &'a str,
     /// Bind TCP port (default `8080`).
@@ -152,7 +414,7 @@ pub struct ServeOptions<'a> {
     pub max_keep_alive_requests: usize,
     /// Optional `Access-Control-Allow-Origin` header value (`None` disables CORS).
     pub cors_allow_origin: Option<&'a str>,
-    /// Optional inline API keys accepted on protected `/v2/models/*` routes.
+    /// Optional inline API keys accepted on protected `/v2/models/*` and `/v2/repository/*` routes.
     pub api_keys: &'a [String],
     /// Optional path to a newline-delimited file of accepted API keys.
     pub api_key_file: Option<&'a Path>,
@@ -280,33 +542,76 @@ fn build_api_key_verifier(
     Ok(load_api_key_auth(cli_keys, api_key_file, env_api_key)?.map(|auth| auth.verifier))
 }
 
+fn format_auth_clause(auth: Option<&LoadedApiKeyAuth>) -> String {
+    match auth {
+        Some(loaded) => {
+            let key_count = loaded.verifier.key_count();
+            let key_word = if key_count == 1 { "key" } else { "keys" };
+            let source_list = loaded.sources.join(", ");
+            format!("auth: enabled; {key_count} {key_word} from {source_list}")
+        }
+        None => "auth: disabled".to_string(),
+    }
+}
+
 fn format_startup_banner(
     model_name: &str,
     addr: std::net::SocketAddr,
     worker_count: usize,
     auth: Option<&LoadedApiKeyAuth>,
 ) -> String {
-    match auth {
-        Some(loaded) => {
-            let key_count = loaded.verifier.key_count();
-            let key_word = if key_count == 1 { "key" } else { "keys" };
-            let source_list = loaded.sources.join(", ");
-            format!(
-                "CastForge serving model `{model_name}` on http://{addr} \
-                 (workers: {worker_count}, auth: enabled; {key_count} {key_word} from \
-                 {source_list})"
-            )
-        }
-        None => format!(
-            "CastForge serving model `{model_name}` on http://{addr} \
-             (workers: {worker_count}, auth: disabled)"
-        ),
-    }
+    let auth_clause = format_auth_clause(auth);
+    format!(
+        "CastForge serving model `{model_name}` on http://{addr} \
+         (workers: {worker_count}, {auth_clause})"
+    )
 }
 
-/// Loads a precompiled `.so` artifact with SHA-256 sidecar verification, binds the KServe v2 HTTP
-/// server, and serves requests until `SIGINT` or `SIGTERM` is received.
+fn format_repository_startup_banner(
+    loaded: &[(String, Vec<String>)],
+    addr: std::net::SocketAddr,
+    worker_count: usize,
+    control_mode: ModelControlMode,
+    auth: Option<&LoadedApiKeyAuth>,
+) -> String {
+    let auth_clause = format_auth_clause(auth);
+    let model_list = if loaded.is_empty() {
+        "none".to_string()
+    } else {
+        loaded
+            .iter()
+            .map(|(name, vers)| format!("{name}[v{}]", vers.join(",v")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "CastForge serving {} model(s) ({model_list}) on http://{addr} \
+         (workers: {worker_count}, control-mode: {}, {auth_clause})",
+        loaded.len(),
+        control_mode.as_str(),
+    )
+}
+
+/// Loads either a single precompiled `.so` artifact or a multi-model repository directory with
+/// SHA-256 sidecar verification, binds the KServe v2 HTTP server, and serves requests until
+/// `SIGINT` or `SIGTERM` is received.
 pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
+    match (opts.model, opts.model_repository) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("--model and --model-repository cannot be used together");
+        }
+        (None, None) => {
+            anyhow::bail!("either --model or --model-repository must be specified");
+        }
+        (None, Some(_)) if opts.metadata.is_some() => {
+            anyhow::bail!("--metadata cannot be used with --model-repository");
+        }
+        (Some(_), None) if opts.model_control_mode == ModelControlMode::Explicit => {
+            anyhow::bail!("--model-control-mode explicit requires --model-repository");
+        }
+        _ => {}
+    }
+
     let env_api_key = match std::env::var(API_KEY_ENV_VAR) {
         Ok(val) => Some(SecretString(val)),
         Err(std::env::VarError::NotPresent) => None,
@@ -331,22 +636,10 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         eprintln!(
             "Warning: binding CastForge HTTP server to non-loopback host `{}` without API key \
              authentication; set --api-key, --api-key-file, or {API_KEY_ENV_VAR} to protect \
-             /v2/models/* endpoints.",
+             /v2/models/* and /v2/repository/* endpoints.",
             opts.host
         );
     }
-
-    let session = CastForgeSession::from_precompiled_lib(opts.model, opts.metadata)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .with_context(|| {
-            format!(
-                "Failed to load precompiled model artifact `{}`",
-                opts.model.display()
-            )
-        })?;
-    let session = Arc::new(session);
-    let model_name = session.function_name().to_string();
-    let backend = Arc::new(SessionInferenceBackend::new(session)?);
 
     let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
     let keep_alive_timeout = (opts.keep_alive_timeout_secs > 0)
@@ -366,19 +659,76 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         config.max_queue_size = workers.saturating_mul(4).max(16);
         config.max_idle_connections = workers.saturating_mul(16).max(16);
     }
-
     let worker_count = config.workers;
-    let server = HttpServer::bind(config, backend)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("Failed to start CastForge HTTP inference server")?;
-    let addr = server.local_addr();
+
+    let (server, banner) = if let Some(repo_dir) = opts.model_repository {
+        let loader = Arc::new(FilesystemModelLoader::new(repo_dir)?);
+        let registry = Arc::new(ModelRegistry::with_repository(
+            opts.model_control_mode,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        ));
+        let model_names = loader
+            .list_top_level_model_names()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for name in model_names {
+            match loader.load_model(&name) {
+                Ok(versions) => {
+                    for loaded in versions {
+                        registry
+                            .register(&name, loaded.version, loaded.backend)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Warning: failed to load model `{name}` at startup: {err}");
+                    registry.record_unavailable(&name, err.message());
+                }
+            }
+        }
+        let summary = registry.loaded_summary();
+        let server = HttpServer::bind_registry(config, registry)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("Failed to start CastForge HTTP inference server")?;
+        let banner = format_repository_startup_banner(
+            &summary,
+            server.local_addr(),
+            worker_count,
+            opts.model_control_mode,
+            loaded_auth.as_ref(),
+        );
+        (server, banner)
+    } else {
+        let model_path = opts
+            .model
+            .ok_or_else(|| anyhow::anyhow!("missing --model path"))?;
+        let session = CastForgeSession::from_precompiled_lib(model_path, opts.metadata)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .with_context(|| {
+                format!(
+                    "Failed to load precompiled model artifact `{}`",
+                    model_path.display()
+                )
+            })?;
+        let session = Arc::new(session);
+        let model_name = session.function_name().to_string();
+        let backend = Arc::new(SessionInferenceBackend::new(session)?);
+        let server = HttpServer::bind(config, backend)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .context("Failed to start CastForge HTTP inference server")?;
+        let banner = format_startup_banner(
+            &model_name,
+            server.local_addr(),
+            worker_count,
+            loaded_auth.as_ref(),
+        );
+        (server, banner)
+    };
 
     #[cfg(unix)]
     unix_signals::install_shutdown_handlers();
     #[cfg(not(unix))]
     SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
 
-    let banner = format_startup_banner(&model_name, addr, worker_count, loaded_auth.as_ref());
     println!("{banner}");
     let _ = std::io::stdout().flush();
 

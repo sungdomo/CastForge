@@ -2581,9 +2581,19 @@ fn run_cli(cli: Cli) -> Result<()> {
         Commands::Serve(args) => {
             #[cfg(feature = "serving")]
             {
+                let model_control_mode = match args.model_control_mode {
+                    crate::cli::args::ModelControlModeArg::None => {
+                        castforge_serving::ModelControlMode::None
+                    }
+                    crate::cli::args::ModelControlModeArg::Explicit => {
+                        castforge_serving::ModelControlMode::Explicit
+                    }
+                };
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
-                    model: &args.model,
+                    model: args.model.as_deref(),
+                    model_repository: args.model_repository.as_deref(),
                     metadata: args.metadata.as_deref(),
+                    model_control_mode,
                     host: &args.host,
                     port: args.port,
                     workers: args.workers,

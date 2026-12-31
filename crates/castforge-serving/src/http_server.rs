@@ -3,11 +3,12 @@
 
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse,
-    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KServeDataType, LegacyHealthResponse,
-    ModelMetadataResponse, ServerMetadataResponse, StreamingInferenceRequest,
-    StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
-    validate_and_extract_streaming_inputs,
+    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY, KServeDataType,
+    LegacyHealthResponse, ModelMetadataResponse, RepositoryIndexRequest, ServerMetadataResponse,
+    StreamingInferenceRequest, StreamingInferenceResponse, StreamingResponseOutput,
+    StreamingTensorData, validate_and_extract_streaming_inputs,
 };
+use crate::registry::ModelRegistry;
 use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
@@ -236,14 +237,25 @@ pub struct HttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     config: HttpServerConfig,
-    backend: Arc<dyn InferenceBackend>,
+    registry: Arc<ModelRegistry>,
 }
 
 impl HttpServer {
-    /// Validates `config`, binds the TCP listener, and prepares the server to accept requests.
+    /// Validates `config`, binds the TCP listener, and prepares a single-model server to accept
+    /// requests.
     pub fn bind(
         config: HttpServerConfig,
         backend: Arc<dyn InferenceBackend>,
+    ) -> ServingResult<Self> {
+        let registry = Arc::new(ModelRegistry::from_single_backend(backend));
+        Self::bind_registry(config, registry)
+    }
+
+    /// Validates `config`, binds the TCP listener, and prepares a multi-model server backed by
+    /// `registry` to accept requests.
+    pub fn bind_registry(
+        config: HttpServerConfig,
+        registry: Arc<ModelRegistry>,
     ) -> ServingResult<Self> {
         config.validate()?;
         let bind_addr = format_bind_addr(&config.host, config.port);
@@ -259,7 +271,7 @@ impl HttpServer {
             listener,
             local_addr,
             config,
-            backend,
+            registry,
         })
     }
 
@@ -421,7 +433,7 @@ impl HttpServer {
                 let rx_clone = Arc::clone(&shared_rx);
                 let worker_queued_count = Arc::clone(&queued_count);
                 let worker_idle_tx = idle_tx.clone();
-                let backend = Arc::clone(&self.backend);
+                let registry = Arc::clone(&self.registry);
                 let ready_flag = Arc::clone(&ready);
                 let max_body_bytes = self.config.max_body_bytes;
                 let max_header_bytes = self.config.max_header_bytes;
@@ -448,7 +460,7 @@ impl HttpServer {
                             };
                             handle_connection(
                                 conn,
-                                backend.as_ref(),
+                                registry.as_ref(),
                                 &ready_flag,
                                 verifier.as_deref(),
                                 cors.as_deref(),
@@ -978,7 +990,7 @@ struct ReadTimeoutState {
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut conn: ActiveConnection,
-    backend: &dyn InferenceBackend,
+    registry: &ModelRegistry,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
@@ -1018,7 +1030,7 @@ fn handle_connection(
             Ok(req) => {
                 conn.requests_served += 1;
                 let resp =
-                    dispatch_request(&req, backend, ready, api_key_verifier, cors_allow_origin);
+                    dispatch_request(&req, registry, ready, api_key_verifier, cors_allow_origin);
                 let under_queue_pressure =
                     queued_count.load(Ordering::Acquire) >= queue_pressure_threshold;
                 let keep = keep_alive_enabled
@@ -1138,28 +1150,55 @@ fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
     }
 }
 
-fn validate_model_and_version(
-    metadata: &ModelMetadataResponse,
+enum RepositoryRoute<'a> {
+    Index,
+    Load { model: &'a str },
+    Unload { model: &'a str },
+}
+
+fn parse_repository_route(rest: &str) -> Option<RepositoryRoute<'_>> {
+    if rest == "index" {
+        return Some(RepositoryRoute::Index);
+    }
+    let mut parts = rest.split('/');
+    let first = parts.next()?;
+    let model = parts.next()?;
+    let action = parts.next()?;
+    if parts.next().is_some() || first != "models" || model.is_empty() {
+        return None;
+    }
+    match action {
+        "load" => Some(RepositoryRoute::Load { model }),
+        "unload" => Some(RepositoryRoute::Unload { model }),
+        _ => None,
+    }
+}
+
+fn missing_model_or_version_response(
+    registry: &ModelRegistry,
     model_name: &str,
     version: Option<&str>,
-) -> Result<(), HttpResponse> {
-    if model_name != metadata.name {
-        return Err(HttpResponse::error(
-            404,
-            "Not Found",
-            format!("model `{model_name}` not found"),
-        ));
-    }
+) -> HttpResponse {
     if let Some(ver) = version
-        && !metadata.versions.iter().any(|v| v == ver)
+        && registry.resolve(model_name, None).is_some()
     {
-        return Err(HttpResponse::error(
+        return HttpResponse::error(
             404,
             "Not Found",
             format!("version `{ver}` not found for model `{model_name}`"),
-        ));
+        );
     }
-    Ok(())
+    HttpResponse::error(404, "Not Found", format!("model `{model_name}` not found"))
+}
+
+fn resolve_model_and_version(
+    registry: &ModelRegistry,
+    model_name: &str,
+    version: Option<&str>,
+) -> Result<(String, Arc<dyn InferenceBackend>), HttpResponse> {
+    registry
+        .resolve(model_name, version)
+        .ok_or_else(|| missing_model_or_version_response(registry, model_name, version))
 }
 
 fn check_auth(
@@ -1181,14 +1220,13 @@ fn check_auth(
 
 fn dispatch_request(
     req: &ParsedRequest,
-    backend: &dyn InferenceBackend,
+    registry: &ModelRegistry,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
 ) -> HttpResponse {
     let path = req.path.as_str();
     let method = req.method.as_str();
-    let metadata = backend.metadata();
 
     if method == "OPTIONS" && cors_allow_origin.is_some() {
         return HttpResponse::cors_preflight();
@@ -1221,13 +1259,17 @@ fn dispatch_request(
         if method != "GET" {
             return HttpResponse::method_not_allowed("GET", "expected GET for /v2");
         }
+        let mut extensions = vec![KSERVE_EXT_BINARY_DATA.to_string()];
+        if registry.has_repository() {
+            extensions.push(KSERVE_EXT_MODEL_REPOSITORY.to_string());
+        }
         return HttpResponse::json(
             200,
             "OK",
             &ServerMetadataResponse {
                 name: CASTFORGE_PLATFORM.to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                extensions: vec![KSERVE_EXT_BINARY_DATA.to_string()],
+                extensions,
             },
         );
     }
@@ -1254,6 +1296,64 @@ fn dispatch_request(
         };
     }
 
+    if let Some(rest) = path.strip_prefix("/v2/repository/") {
+        if !registry.has_repository() {
+            return HttpResponse::error(404, "Not Found", format!("route `{path}` not found"));
+        }
+        if let Err(resp) = check_auth(req, api_key_verifier) {
+            return resp;
+        }
+        if let Some(route) = parse_repository_route(rest) {
+            return match route {
+                RepositoryRoute::Index => {
+                    if method != "POST" {
+                        return HttpResponse::method_not_allowed(
+                            "POST",
+                            "expected POST for /v2/repository/index",
+                        );
+                    }
+                    handle_repository_index(&req.body, registry)
+                }
+                RepositoryRoute::Load { model } => {
+                    if method != "POST" {
+                        return HttpResponse::method_not_allowed(
+                            "POST",
+                            "expected POST for /v2/repository/models/<model_name>/load",
+                        );
+                    }
+                    match registry.load_model(model) {
+                        Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
+                        Err(ServingError::NotFound(msg)) => {
+                            HttpResponse::error(404, "Not Found", msg)
+                        }
+                        Err(ServingError::InvalidState(msg)) => {
+                            HttpResponse::error(500, "Internal Server Error", msg)
+                        }
+                        Err(e) => HttpResponse::error(400, "Bad Request", e.message()),
+                    }
+                }
+                RepositoryRoute::Unload { model } => {
+                    if method != "POST" {
+                        return HttpResponse::method_not_allowed(
+                            "POST",
+                            "expected POST for /v2/repository/models/<model_name>/unload",
+                        );
+                    }
+                    match registry.unload_model(model) {
+                        Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
+                        Err(ServingError::NotFound(msg)) => {
+                            HttpResponse::error(404, "Not Found", msg)
+                        }
+                        Err(ServingError::InvalidState(msg)) => {
+                            HttpResponse::error(500, "Internal Server Error", msg)
+                        }
+                        Err(e) => HttpResponse::error(400, "Bad Request", e.message()),
+                    }
+                }
+            };
+        }
+    }
+
     if let Some(rest) = path.strip_prefix("/v2/models/") {
         if let Err(resp) = check_auth(req, api_key_verifier) {
             return resp;
@@ -1267,14 +1367,17 @@ fn dispatch_request(
                             "expected POST for /v2/models/<model_name>/infer",
                         );
                     }
-                    if let Err(resp) = validate_model_and_version(metadata, model, version) {
-                        return resp;
-                    }
+                    let (resolved_version, backend) =
+                        match resolve_model_and_version(registry, model, version) {
+                            Ok(resolved) => resolved,
+                            Err(resp) => return resp,
+                        };
                     handle_infer(
                         &req.body,
                         req.inference_header_content_length,
-                        backend,
-                        version,
+                        backend.as_ref(),
+                        Some(model),
+                        (!resolved_version.is_empty()).then_some(resolved_version.as_str()),
                     )
                 }
                 ModelRoute::Ready { model, version } => {
@@ -1284,7 +1387,7 @@ fn dispatch_request(
                             "expected GET for /v2/models/<model_name>/ready",
                         );
                     }
-                    if let Err(resp) = validate_model_and_version(metadata, model, version) {
+                    if let Err(resp) = resolve_model_and_version(registry, model, version) {
                         return resp;
                     }
                     if ready.load(Ordering::Acquire) {
@@ -1304,10 +1407,10 @@ fn dispatch_request(
                             "expected GET for /v2/models/<model_name>",
                         );
                     }
-                    if let Err(resp) = validate_model_and_version(metadata, model, version) {
-                        return resp;
-                    }
-                    HttpResponse::json(200, "OK", metadata)
+                    let Some(metadata) = registry.model_metadata(model, version) else {
+                        return missing_model_or_version_response(registry, model, version);
+                    };
+                    HttpResponse::json(200, "OK", &metadata)
                 }
             };
         }
@@ -1316,10 +1419,34 @@ fn dispatch_request(
     HttpResponse::error(404, "Not Found", format!("route `{path}` not found"))
 }
 
+fn handle_repository_index(body: &[u8], registry: &ModelRegistry) -> HttpResponse {
+    let ready_only = if body.iter().all(u8::is_ascii_whitespace) {
+        false
+    } else {
+        let req: RepositoryIndexRequest = match serde_json::from_slice(body) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    format!("invalid repository index JSON payload: {e}"),
+                );
+            }
+        };
+        req.ready.unwrap_or(false)
+    };
+
+    match registry.repository_index(ready_only) {
+        Ok(entries) => HttpResponse::json(200, "OK", &entries),
+        Err(e) => HttpResponse::error(500, "Internal Server Error", e.message()),
+    }
+}
+
 fn handle_infer(
     body: &[u8],
     inference_header_content_length: Option<usize>,
     backend: &dyn InferenceBackend,
+    resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
 ) -> HttpResponse {
     let (json_body, binary_payload) = match inference_header_content_length {
@@ -1462,7 +1589,7 @@ fn handle_infer(
     }
 
     let response = StreamingInferenceResponse {
-        model_name: &metadata.name,
+        model_name: resolved_model_name.unwrap_or(&metadata.name),
         model_version: requested_version.or_else(|| metadata.versions.first().map(String::as_str)),
         id: request_id.as_deref(),
         parameters: None,
@@ -1728,7 +1855,7 @@ fn read_http_request(
     };
 
     if !(method == "OPTIONS" && cors_enabled)
-        && path.starts_with("/v2/models/")
+        && (path.starts_with("/v2/models/") || path.starts_with("/v2/repository/"))
         && let Some(verifier) = api_key_verifier
     {
         match &auth {
@@ -3292,7 +3419,7 @@ mod tests {
             "outputs": [{"name": "does_not_exist"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&unknown_req, None, &backend, None);
+        let resp = handle_infer(&unknown_req, None, &backend, None, None);
         assert_eq!(resp.status, 400);
         assert_eq!(backend.infer_calls.load(Ordering::Acquire), 0);
         let body: Value = serde_json::from_slice(&resp.body).expect("json error");
@@ -3308,7 +3435,7 @@ mod tests {
             "outputs": [{"name": "doubled"}, {"name": "doubled"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&dup_req, None, &backend, None);
+        let resp = handle_infer(&dup_req, None, &backend, None, None);
         assert_eq!(resp.status, 400);
         assert_eq!(backend.infer_calls.load(Ordering::Acquire), 0);
         let body: Value = serde_json::from_slice(&resp.body).expect("json error");
@@ -3325,7 +3452,7 @@ mod tests {
             "outputs": [{"name": "doubled"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&filtered_req, None, &backend, None);
+        let resp = handle_infer(&filtered_req, None, &backend, None, None);
         assert_eq!(resp.status, 200);
         assert_eq!(backend.infer_calls.load(Ordering::Acquire), 1);
         let body: Value = serde_json::from_slice(&resp.body).expect("json ok");
@@ -3340,7 +3467,7 @@ mod tests {
             "outputs": [{"name": "scaled"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&nan_req, None, &backend, None);
+        let resp = handle_infer(&nan_req, None, &backend, None, None);
         assert_eq!(resp.status, 500);
         let body: Value = serde_json::from_slice(&resp.body).expect("valid json error");
         assert!(
@@ -4024,8 +4151,8 @@ mod tests {
              canonical: &[u8],
              reordered: &[u8],
              expected_substr: &str| {
-                let resp_a = handle_infer(canonical, None, backend, None);
-                let resp_b = handle_infer(reordered, None, backend, None);
+                let resp_a = handle_infer(canonical, None, backend, None, None);
+                let resp_b = handle_infer(reordered, None, backend, None, None);
                 assert_eq!(resp_a.status, 400);
                 assert_eq!(resp_b.status, 400);
                 let body_a: Value = serde_json::from_slice(&resp_a.body).expect("json error a");
@@ -4127,7 +4254,7 @@ mod tests {
             br#"{"inputs":[{"name":"x","datatype":"INT32","data":[1,2]}]}"#.as_slice(),
             br#"{"inputs":[{"name":"x","shape":[2],"data":[1,2]}]}"#.as_slice(),
         ] {
-            let resp = handle_infer(bad_json, None, &int_backend, None);
+            let resp = handle_infer(bad_json, None, &int_backend, None, None);
             assert_eq!(resp.status, 400);
             let body: Value = serde_json::from_slice(&resp.body).expect("json error");
             let err = body["error"].as_str().expect("error string");
@@ -4521,5 +4648,311 @@ mod tests {
                 "parked socket should receive clean EOF on shutdown"
             );
         }
+    }
+
+    struct TaggedScaleBackend {
+        meta: ModelMetadataResponse,
+        scale: f32,
+        delay: Option<Duration>,
+    }
+
+    impl TaggedScaleBackend {
+        fn new(name: &str, version: &str, scale: f32) -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: name.to_string(),
+                    versions: vec![version.to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![2],
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![2],
+                    }],
+                },
+                scale,
+                delay: None,
+            }
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = Some(delay);
+            self
+        }
+    }
+
+    impl InferenceBackend for TaggedScaleBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            if let Some(d) = self.delay {
+                thread::sleep(d);
+            }
+            let mut out = Vec::with_capacity(inputs[0].len());
+            for &chunk in inputs[0].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk) * self.scale;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Ok(vec![out])
+        }
+    }
+
+    struct InMemoryRepoLoader {
+        models: Mutex<std::collections::HashMap<String, Vec<(String, f32)>>>,
+    }
+
+    impl InMemoryRepoLoader {
+        fn new() -> Self {
+            Self {
+                models: Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn add(&self, name: &str, versions: Vec<(String, f32)>) {
+            self.models
+                .lock()
+                .expect("lock models")
+                .insert(name.to_string(), versions);
+        }
+    }
+
+    impl crate::registry::ModelLoader for InMemoryRepoLoader {
+        fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+            let guard = self.models.lock().expect("lock models");
+            let mut out = Vec::new();
+            for (name, versions) in guard.iter() {
+                for (ver, _) in versions {
+                    out.push((name.clone(), ver.clone()));
+                }
+            }
+            Ok(out)
+        }
+
+        fn load_model(
+            &self,
+            model_name: &str,
+        ) -> ServingResult<Vec<crate::registry::LoadedModelVersion>> {
+            let guard = self.models.lock().expect("lock models");
+            let Some(versions) = guard.get(model_name) else {
+                return Err(ServingError::invalid_arg(format!(
+                    "model `{model_name}` not found in repository"
+                )));
+            };
+            Ok(versions
+                .iter()
+                .map(|(ver, scale)| crate::registry::LoadedModelVersion {
+                    version: ver.clone(),
+                    backend: Arc::new(TaggedScaleBackend::new(model_name, ver, *scale)),
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn test_bind_registry_multi_model_versions_repository_endpoints_and_auth() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        loader.add(
+            "scaler",
+            vec![("1".to_string(), 2.0), ("10".to_string(), 10.0)],
+        );
+        loader.add("extra", vec![("1".to_string(), 5.0)]);
+
+        let registry = Arc::new(ModelRegistry::with_repository(
+            crate::registry::ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
+        ));
+        registry.load_model("scaler").expect("preload scaler");
+
+        let verifier = Arc::new(ApiKeyVerifier::new(["repo-secret-key"]).expect("build verifier"));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            api_key_verifier: Some(verifier),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, registry).expect("bind_registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. GET /v2 advertises both binary_data and model_repository
+        let (st, v2_meta) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 200);
+        assert_eq!(
+            v2_meta["extensions"],
+            json!([KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY])
+        );
+
+        // 2. /v2/repository/* without API key returns 401 Unauthorized
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/extra/load HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+
+        // 3. Path traversal returns 400 Bad Request
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/..%2Fsecret/load HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: repo-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 400);
+
+        // 4. POST /v2/repository/index returns READY + UNAVAILABLE, and honors {"ready": true}
+        let (st, idx_all) = send_raw_http(
+            addr,
+            b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: repo-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(idx_all.as_array().map(Vec::len), Some(3));
+
+        let ready_body = r#"{"ready":true}"#;
+        let ready_req = format!(
+            "POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\n\
+             X-API-Key: repo-secret-key\r\nContent-Length: {}\r\n\r\n{ready_body}",
+            ready_body.len()
+        );
+        let (st, idx_ready) = send_raw_http(addr, ready_req.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(idx_ready.as_array().map(Vec::len), Some(2));
+
+        // 5. GET /v2/models/scaler lists dynamic versions ["1", "10"]
+        let (st, meta) = send_raw_http(
+            addr,
+            b"GET /v2/models/scaler HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: repo-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(meta["versions"], json!(["1", "10"]));
+
+        // 6. Unversioned infer routes to highest numeric version ("10"); explicit "1" routes to 1
+        let infer_body =
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+        let req_latest = format!(
+            "POST /v2/models/scaler/infer HTTP/1.1\r\nHost: localhost\r\n\
+             X-API-Key: repo-secret-key\r\nContent-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, resp) = send_raw_http(addr, req_latest.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(resp["model_version"], "10");
+        assert_eq!(resp["outputs"][0]["data"], json!([10.0, 20.0]));
+
+        let req_v1 = format!(
+            "POST /v2/models/scaler/versions/1/infer HTTP/1.1\r\nHost: localhost\r\n\
+             X-API-Key: repo-secret-key\r\nContent-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, resp) = send_raw_http(addr, req_v1.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(resp["model_version"], "1");
+        assert_eq!(resp["outputs"][0]["data"], json!([2.0, 4.0]));
+
+        // 7. Dynamic load & unload of "extra"
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/extra/load HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: repo-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+
+        let req_extra = format!(
+            "POST /v2/models/extra/infer HTTP/1.1\r\nHost: localhost\r\n\
+             X-API-Key: repo-secret-key\r\nContent-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, resp) = send_raw_http(addr, req_extra.as_bytes());
+        assert_eq!(st, 200);
+        assert_eq!(resp["outputs"][0]["data"], json!([5.0, 10.0]));
+
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/extra/unload HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: repo-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+
+        let (st, _) = send_raw_http(addr, req_extra.as_bytes());
+        assert_eq!(st, 404);
+
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/extra/unload HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: repo-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_in_flight_inference_completes_during_concurrent_unload() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        let registry = Arc::new(ModelRegistry::with_repository(
+            crate::registry::ModelControlMode::Explicit,
+            loader,
+        ));
+        registry
+            .register(
+                "slow_model",
+                "1",
+                Arc::new(
+                    TaggedScaleBackend::new("slow_model", "1", 3.0)
+                        .with_delay(Duration::from_millis(80)),
+                ),
+            )
+            .expect("register slow_model");
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, registry).expect("bind_registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let infer_body =
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","data":[2.0,4.0]}]}"#;
+        let infer_req = format!(
+            "POST /v2/models/slow_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let infer_thread = thread::spawn(move || send_raw_http(addr, infer_req.as_bytes()));
+
+        thread::sleep(Duration::from_millis(20));
+        let (unload_st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/slow_model/unload HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(unload_st, 200);
+
+        let (infer_st, infer_resp) = infer_thread.join().expect("join infer");
+        assert_eq!(infer_st, 200);
+        assert_eq!(infer_resp["outputs"][0]["data"], json!([6.0, 12.0]));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
     }
 }

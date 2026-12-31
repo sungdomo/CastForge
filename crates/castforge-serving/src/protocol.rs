@@ -298,6 +298,38 @@ pub const CASTFORGE_PLATFORM: &str = "castforge";
 /// KServe v2 protocol extension name for raw binary tensor payloads.
 pub const KSERVE_EXT_BINARY_DATA: &str = "binary_data";
 
+/// KServe v2 protocol extension name for model repository management endpoints.
+pub const KSERVE_EXT_MODEL_REPOSITORY: &str = "model_repository";
+
+/// KServe v2 repository index state for a loaded model version ready to serve inference.
+pub const MODEL_STATE_READY: &str = "READY";
+
+/// KServe v2 repository index state for an unloaded or failed model version.
+pub const MODEL_STATE_UNAVAILABLE: &str = "UNAVAILABLE";
+
+/// KServe v2 repository index request body (`POST /v2/repository/index`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryIndexRequest {
+    /// When `Some(true)`, return only models currently in the `READY` state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<bool>,
+}
+
+/// Single entry in a KServe v2 repository index response (`POST /v2/repository/index`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryIndexEntry {
+    /// Registered or discovered model name.
+    pub name: String,
+    /// Model version string (when known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Model state (`"READY"` or `"UNAVAILABLE"`).
+    pub state: String,
+    /// Optional human-readable reason when a model is unavailable or failed to load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// KServe v2 server metadata response (`GET /v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerMetadataResponse {

@@ -1574,17 +1574,53 @@ pub enum Commands {
     DirectPass(Vec<String>),
 }
 
+/// Model control mode for `castforge serve --model-repository`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelControlModeArg {
+    /// Load models at startup and reject runtime load/unload endpoints.
+    #[default]
+    None,
+    /// Enable runtime `POST /v2/repository/models/<model>/load` and `/unload` endpoints.
+    Explicit,
+}
+
 /// CLI arguments for `castforge serve`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
     /// Path to the precompiled `.so` shared library artifact
-    #[arg(short = 'm', long = "model")]
-    pub model: PathBuf,
+    #[arg(
+        short = 'm',
+        long = "model",
+        required_unless_present = "model_repository",
+        conflicts_with = "model_repository"
+    )]
+    pub model: Option<PathBuf>,
+
+    /// Path to a multi-model repository directory (`<dir>/<model>/<version>/*.so`)
+    #[arg(
+        long = "model-repository",
+        value_name = "DIR",
+        required_unless_present = "model",
+        conflicts_with = "model"
+    )]
+    pub model_repository: Option<PathBuf>,
 
     /// Optional path to the `.castforge.json` metadata sidecar (defaults to
-    /// `<model>.castforge.json`)
-    #[arg(long = "metadata")]
+    /// `<model>.castforge.json`; only valid with `--model`)
+    #[arg(
+        long = "metadata",
+        requires = "model",
+        conflicts_with = "model_repository"
+    )]
     pub metadata: Option<PathBuf>,
+
+    /// Model repository lifecycle control mode (`none` or `explicit`)
+    #[arg(
+        long = "model-control-mode",
+        value_enum,
+        default_value_t = ModelControlModeArg::None
+    )]
+    pub model_control_mode: ModelControlModeArg,
 
     /// Host address to bind the HTTP listener on
     #[arg(long = "host", default_value = "127.0.0.1")]
@@ -1779,8 +1815,10 @@ mod tests {
             .expect("serve with required --model should parse");
         match parsed.command {
             Commands::Serve(args) => {
-                assert_eq!(args.model, PathBuf::from("model.so"));
+                assert_eq!(args.model, Some(PathBuf::from("model.so")));
+                assert_eq!(args.model_repository, None);
                 assert_eq!(args.metadata, None);
+                assert_eq!(args.model_control_mode, ModelControlModeArg::None);
                 assert_eq!(args.host, "127.0.0.1");
                 assert_eq!(args.port, 8080);
                 assert_eq!(args.workers, None);
@@ -1836,8 +1874,10 @@ mod tests {
         .expect("serve with explicit options should parse");
         match custom.command {
             Commands::Serve(args) => {
-                assert_eq!(args.model, PathBuf::from("m.so"));
+                assert_eq!(args.model, Some(PathBuf::from("m.so")));
+                assert_eq!(args.model_repository, None);
                 assert_eq!(args.metadata, Some(PathBuf::from("m.json")));
+                assert_eq!(args.model_control_mode, ModelControlModeArg::None);
                 assert_eq!(args.host, "0.0.0.0");
                 assert_eq!(args.port, 9090);
                 assert_eq!(args.workers, Some(4));
@@ -1888,6 +1928,55 @@ mod tests {
                 "m.so",
                 "--cors-allow-origin",
                 "   "
+            ])
+            .is_err()
+        );
+
+        // Model repository mode + explicit control mode
+        let repo = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model-repository",
+            "/srv/models",
+            "--model-control-mode",
+            "explicit",
+        ])
+        .expect("serve with --model-repository should parse");
+        match repo.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.model, None);
+                assert_eq!(args.model_repository, Some(PathBuf::from("/srv/models")));
+                assert_eq!(args.metadata, None);
+                assert_eq!(args.model_control_mode, ModelControlModeArg::Explicit);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        // Neither --model nor --model-repository -> error
+        assert!(Cli::try_parse_from(["castforge", "serve"]).is_err());
+
+        // Both --model and --model-repository -> error
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--model-repository",
+                "/srv/models"
+            ])
+            .is_err()
+        );
+
+        // --metadata with --model-repository -> error
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model-repository",
+                "/srv/models",
+                "--metadata",
+                "m.json"
             ])
             .is_err()
         );
