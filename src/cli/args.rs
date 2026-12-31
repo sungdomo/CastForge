@@ -1678,6 +1678,23 @@ pub struct ServeArgs {
         action = ArgAction::Set
     )]
     pub metrics: bool,
+
+    /// Maximum combined batch size for opt-in dynamic request batching (disabled when omitted)
+    #[arg(long = "max-batch-size", value_parser = parse_positive_usize_arg)]
+    pub max_batch_size: Option<usize>,
+
+    /// Maximum delay window in microseconds before dispatching a partial dynamic batch
+    #[arg(long = "max-batch-delay-us", requires = "max_batch_size")]
+    pub max_batch_delay_us: Option<u64>,
+
+    /// Preferred batch size that triggers immediate dispatch when reached (repeatable,
+    /// `1..=max-batch-size`)
+    #[arg(
+        long = "preferred-batch-size",
+        value_parser = parse_positive_usize_arg,
+        requires = "max_batch_size"
+    )]
+    pub preferred_batch_sizes: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -1962,6 +1979,30 @@ mod tests {
             _ => panic!("expected Commands::Serve"),
         }
 
+        let batched = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--max-batch-size",
+            "16",
+            "--max-batch-delay-us",
+            "2000",
+            "--preferred-batch-size",
+            "4",
+            "--preferred-batch-size",
+            "8",
+        ])
+        .expect("serve with dynamic batching flags should parse");
+        match batched.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.max_batch_size, Some(16));
+                assert_eq!(args.max_batch_delay_us, Some(2000));
+                assert_eq!(args.preferred_batch_sizes, vec![4, 8]);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
         // Neither --model nor --model-repository -> error
         assert!(Cli::try_parse_from(["castforge", "serve"]).is_err());
 
@@ -1978,6 +2019,19 @@ mod tests {
             .is_err()
         );
 
+        // Invalid batching CLI flag combinations must fail parsing.
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--max-batch-size",
+                "0"
+            ])
+            .is_err()
+        );
+
         // --metadata with --model-repository -> error
         assert!(
             Cli::try_parse_from([
@@ -1987,6 +2041,42 @@ mod tests {
                 "/srv/models",
                 "--metadata",
                 "m.json"
+            ])
+            .is_err()
+        );
+        // Invalid batching flag combinations
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--max-batch-delay-us",
+                "1000"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--preferred-batch-size",
+                "4"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--max-batch-size",
+                "8",
+                "--preferred-batch-size",
+                "0"
             ])
             .is_err()
         );

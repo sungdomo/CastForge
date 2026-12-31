@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod batcher;
 pub mod error;
 pub mod http_server;
 pub mod kv_codecs;

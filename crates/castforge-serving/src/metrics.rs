@@ -137,6 +137,8 @@ struct ModelMetrics {
     inference_success_total: AtomicU64,
     inference_client_error_total: AtomicU64,
     inference_server_error_total: AtomicU64,
+    inference_count_total: AtomicU64,
+    execution_count_total: AtomicU64,
     request_duration: LatencyHistogram,
     queue_duration: LatencyHistogram,
     compute_duration: LatencyHistogram,
@@ -154,8 +156,8 @@ impl ModelMetrics {
         ModelStatistics {
             name: model.to_string(),
             version: version.to_string(),
-            inference_count: success.count,
-            execution_count: success.count,
+            inference_count: self.inference_count_total.load(Ordering::Relaxed),
+            execution_count: self.execution_count_total.load(Ordering::Relaxed),
             inference_stats: InferenceStats {
                 success,
                 fail: self.stat_fail.snapshot(),
@@ -240,12 +242,46 @@ impl ServingMetrics {
         compute_output: Duration,
         total: Duration,
     ) {
+        self.record_inference_success_with_counts(
+            model,
+            version,
+            1,
+            1,
+            queue_wait,
+            compute_input,
+            compute_infer,
+            compute_output,
+            total,
+        );
+    }
+
+    /// Records a successful inference request with explicit KServe v2 `inference_count` and
+    /// `execution_count` increments (used by dynamic batching).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_inference_success_with_counts(
+        &self,
+        model: &str,
+        version: &str,
+        inference_count_delta: u64,
+        execution_count_delta: u64,
+        queue_wait: Duration,
+        compute_input: Duration,
+        compute_infer: Duration,
+        compute_output: Duration,
+        total: Duration,
+    ) {
         let Some(entry) = self.get_or_create_model(model, version) else {
             return;
         };
         entry
             .inference_success_total
             .fetch_add(1, Ordering::Relaxed);
+        entry
+            .inference_count_total
+            .fetch_add(inference_count_delta, Ordering::Relaxed);
+        entry
+            .execution_count_total
+            .fetch_add(execution_count_delta, Ordering::Relaxed);
         entry.request_duration.observe(total);
         entry.queue_duration.observe(queue_wait);
         entry.compute_duration.observe(compute_infer);

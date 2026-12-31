@@ -1,6 +1,10 @@
 //! Minimal pure-Rust HTTP/1.1 KServe Open Inference Protocol v2 server with a bounded worker
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
+use crate::batcher::{
+    BatchCoordinatorConfig, BatchCoordinatorShared, BatchSubmitError, BatchSubmitter,
+    run_batch_coordinator,
+};
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse,
@@ -8,13 +12,14 @@ use crate::protocol::{
     KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse, ModelMetadataResponse,
     RepositoryIndexRequest, ServerMetadataResponse, StreamingInferenceRequest,
     StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
-    validate_and_extract_streaming_inputs,
+    validate_and_extract_streaming_inputs_with_batching,
 };
 use crate::registry::ModelRegistry;
 use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -132,6 +137,92 @@ pub trait InferenceBackend: Send + Sync + 'static {
         }
         Ok(vec![out_bytes])
     }
+
+    /// Executes typed multi-output inference on concatenated little-endian raw byte buffers along
+    /// axis 0 for a combined dynamic batch of size `batch_size`.
+    ///
+    /// Backends that support native batched execution should override this method. The default
+    /// implementation delegates directly to [`Self::infer`] when `batch_size == 1`, and otherwise
+    /// splits each input evenly into `batch_size` single-item chunks, invokes [`Self::infer`] per
+    /// item, and concatenates each output tensor along axis 0.
+    fn infer_batch(&self, inputs: &[Vec<u8>], batch_size: usize) -> Result<Vec<Vec<u8>>, String> {
+        if batch_size == 0 {
+            return Err("infer_batch requires batch_size >= 1".to_string());
+        }
+        if batch_size == 1 {
+            return self.infer(inputs);
+        }
+        let meta = self.metadata();
+        if inputs.len() != meta.inputs.len() {
+            return Err(format!(
+                "default InferenceBackend::infer_batch expected {} input(s), got {}",
+                meta.inputs.len(),
+                inputs.len()
+            ));
+        }
+        let mut per_sample_input_bytes = Vec::with_capacity(inputs.len());
+        for (buf, spec) in inputs.iter().zip(meta.inputs.iter()) {
+            if !buf.len().is_multiple_of(batch_size) {
+                return Err(format!(
+                    "input `{}` buffer length {} is not divisible by batch_size {batch_size}",
+                    spec.name,
+                    buf.len()
+                ));
+            }
+            per_sample_input_bytes.push(buf.len() / batch_size);
+        }
+
+        let mut combined_outputs: Vec<Vec<u8>> = Vec::new();
+        let mut expected_lens: Vec<usize> = Vec::new();
+        for item_idx in 0..batch_size {
+            let mut single_inputs = Vec::with_capacity(inputs.len());
+            for (input_idx, buf) in inputs.iter().enumerate() {
+                let stride = per_sample_input_bytes[input_idx];
+                let start = item_idx.saturating_mul(stride);
+                let end = start.saturating_add(stride);
+                single_inputs.push(buf[start..end].to_vec());
+            }
+            let item_outputs = self.infer(&single_inputs)?;
+            if item_idx == 0 {
+                expected_lens = item_outputs.iter().map(Vec::len).collect();
+                combined_outputs = Vec::with_capacity(item_outputs.len());
+                for first in item_outputs {
+                    let cap = first
+                        .len()
+                        .checked_mul(batch_size)
+                        .ok_or_else(|| "combined batch output byte length overflow".to_string())?;
+                    let mut combined = Vec::with_capacity(cap);
+                    combined.extend_from_slice(&first);
+                    combined_outputs.push(combined);
+                }
+            } else {
+                if item_outputs.len() != combined_outputs.len() {
+                    return Err(format!(
+                        "backend returned inconsistent output count across batch items: expected \
+                         {}, got {}",
+                        combined_outputs.len(),
+                        item_outputs.len()
+                    ));
+                }
+                for (out_idx, (combined, part)) in combined_outputs
+                    .iter_mut()
+                    .zip(item_outputs.iter())
+                    .enumerate()
+                {
+                    if part.len() != expected_lens[out_idx] {
+                        return Err(format!(
+                            "backend returned inconsistent output byte length for output {out_idx} \
+                             at batch item {item_idx}: expected {}, got {}",
+                            expected_lens[out_idx],
+                            part.len()
+                        ));
+                    }
+                    combined.extend_from_slice(part);
+                }
+            }
+        }
+        Ok(combined_outputs)
+    }
 }
 
 /// Configuration for [`HttpServer`].
@@ -167,6 +258,17 @@ pub struct HttpServerConfig {
     /// Whether to expose Prometheus `GET /metrics` and KServe v2 `GET /v2/models/*/stats`
     /// endpoints (default: `true`).
     pub metrics_enabled: bool,
+    /// Optional maximum combined batch size for opt-in dynamic request batching (`None` disables
+    /// dynamic batching).
+    pub max_batch_size: Option<usize>,
+    /// Optional maximum queue delay window before dispatching a partial batch when dynamic
+    /// batching is enabled (`None` defaults to `Duration::ZERO` when `max_batch_size` is `Some`).
+    pub max_batch_delay: Option<Duration>,
+    /// Optional preferred batch sizes that trigger immediate dispatch when reached (`1..=max`).
+    pub preferred_batch_sizes: Vec<usize>,
+    /// Optional bounded queue capacity for pending dynamic-batch requests (`None` defaults to
+    /// `max_queue_size` when dynamic batching is enabled).
+    pub max_batch_queue_size: Option<usize>,
 }
 
 impl Default for HttpServerConfig {
@@ -191,6 +293,10 @@ impl Default for HttpServerConfig {
             cors_allow_origin: None,
             api_key_verifier: None,
             metrics_enabled: true,
+            max_batch_size: None,
+            max_batch_delay: None,
+            preferred_batch_sizes: Vec::new(),
+            max_batch_queue_size: None,
         }
     }
 }
@@ -234,7 +340,57 @@ impl HttpServerConfig {
                 "api_key_verifier must be enabled with at least one key when provided",
             ));
         }
+        match self.max_batch_size {
+            None => {
+                if self.max_batch_delay.is_some() {
+                    return Err(ServingError::invalid_arg(
+                        "max_batch_delay requires max_batch_size to be set",
+                    ));
+                }
+                if !self.preferred_batch_sizes.is_empty() {
+                    return Err(ServingError::invalid_arg(
+                        "preferred_batch_sizes requires max_batch_size to be set",
+                    ));
+                }
+                if self.max_batch_queue_size.is_some() {
+                    return Err(ServingError::invalid_arg(
+                        "max_batch_queue_size requires max_batch_size to be set",
+                    ));
+                }
+            }
+            Some(0) => {
+                return Err(ServingError::invalid_arg("max_batch_size must be >= 1"));
+            }
+            Some(max_batch) => {
+                for &pref in &self.preferred_batch_sizes {
+                    if pref == 0 || pref > max_batch {
+                        return Err(ServingError::invalid_arg(format!(
+                            "preferred_batch_size {pref} must be between 1 and max_batch_size \
+                             ({max_batch})"
+                        )));
+                    }
+                }
+                if self.max_batch_queue_size == Some(0) {
+                    return Err(ServingError::invalid_arg(
+                        "max_batch_queue_size must be >= 1",
+                    ));
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn batch_coordinator_config(&self) -> Option<BatchCoordinatorConfig> {
+        let max_batch_size = self.max_batch_size?;
+        let mut preferred_batch_sizes = self.preferred_batch_sizes.clone();
+        preferred_batch_sizes.sort_unstable();
+        preferred_batch_sizes.dedup();
+        Some(BatchCoordinatorConfig {
+            max_batch_size,
+            max_batch_delay: self.max_batch_delay.unwrap_or(Duration::ZERO),
+            preferred_batch_sizes,
+            max_queue_size: self.max_batch_queue_size.unwrap_or(self.max_queue_size),
+        })
     }
 }
 
@@ -264,6 +420,15 @@ impl HttpServer {
         registry: Arc<ModelRegistry>,
     ) -> ServingResult<Self> {
         config.validate()?;
+        if let Some(batch_cfg) = config.batch_coordinator_config() {
+            let Some(backend) = registry.single_backend() else {
+                return Err(ServingError::invalid_arg(
+                    "dynamic batching (max_batch_size) is only supported in single-model mode \
+                     and cannot be used with a multi-model repository",
+                ));
+            };
+            let _ = BatchCoordinatorShared::new(batch_cfg, backend.metadata())?;
+        }
         let bind_addr = format_bind_addr(&config.host, config.port);
         let listener = TcpListener::bind(&bind_addr).map_err(|e| {
             ServingError::protocol(format!(
@@ -396,12 +561,26 @@ impl HttpServer {
                 ServingError::resource_limit(format!("failed to spawn HTTP accept thread: {e}"))
             })?;
 
+        let batch_backend = self.registry.single_backend();
+        let batch_shared = match self.config.batch_coordinator_config() {
+            Some(batch_cfg) => {
+                let backend = batch_backend.as_ref().ok_or_else(|| {
+                    ServingError::invalid_arg(
+                        "dynamic batching (max_batch_size) is only supported in single-model mode",
+                    )
+                })?;
+                Some(BatchCoordinatorShared::new(batch_cfg, backend.metadata())?)
+            }
+            None => None,
+        };
+
         thread::scope(|scope| {
             struct ScopeShutdownGuard<'a> {
                 ready: &'a AtomicBool,
                 stop: &'a AtomicBool,
                 shared_tx: &'a Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
                 shared_overload_tx: &'a Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+                batch_shared: Option<&'a Arc<BatchCoordinatorShared>>,
             }
             impl Drop for ScopeShutdownGuard<'_> {
                 fn drop(&mut self) {
@@ -413,6 +592,9 @@ impl HttpServer {
                     if let Ok(mut guard) = self.shared_overload_tx.lock() {
                         guard.take();
                     }
+                    if let Some(batch) = self.batch_shared {
+                        batch.begin_drain();
+                    }
                 }
             }
             let _shutdown_guard = ScopeShutdownGuard {
@@ -420,7 +602,28 @@ impl HttpServer {
                 stop: &stop,
                 shared_tx: &shared_tx,
                 shared_overload_tx: &shared_overload_tx,
+                batch_shared: batch_shared.as_ref(),
             };
+
+            let setup_batch_submitter = batch_shared
+                .as_ref()
+                .map(BatchCoordinatorShared::new_submitter);
+            if let Some(ref batch) = batch_shared {
+                let batch_for_thread = Arc::clone(batch);
+                let batch_backend = batch_backend.as_ref().map(Arc::clone).ok_or_else(|| {
+                    ServingError::invalid_state("single backend missing for batch coordinator")
+                })?;
+                thread::Builder::new()
+                    .name("castforge-http-batch".to_string())
+                    .spawn_scoped(scope, move || {
+                        run_batch_coordinator(&batch_for_thread, batch_backend.as_ref());
+                    })
+                    .map_err(|e| {
+                        ServingError::resource_limit(format!(
+                            "failed to spawn HTTP batch coordinator thread: {e}"
+                        ))
+                    })?;
+            }
 
             let idle_stop = Arc::clone(&stop);
             let idle_tx_slot = Arc::clone(&shared_tx);
@@ -459,6 +662,9 @@ impl HttpServer {
                 let verifier = api_key_verifier.clone();
                 let cors = cors_allow_origin.clone();
                 let worker_metrics = metrics.clone();
+                let worker_batch_submitter = batch_shared
+                    .as_ref()
+                    .map(BatchCoordinatorShared::new_submitter);
 
                 thread::Builder::new()
                     .name(format!("castforge-http-{idx}"))
@@ -481,6 +687,7 @@ impl HttpServer {
                                 conn,
                                 queue_wait,
                                 registry.as_ref(),
+                                worker_batch_submitter.as_ref(),
                                 &ready_flag,
                                 verifier.as_deref(),
                                 cors.as_deref(),
@@ -504,6 +711,7 @@ impl HttpServer {
                         ))
                     })?;
             }
+            drop(setup_batch_submitter);
             drop(idle_tx);
 
             let overload_cors = cors_allow_origin.clone();
@@ -538,6 +746,9 @@ impl HttpServer {
             }
             if let Ok(mut guard) = shared_overload_tx.lock() {
                 let _ = guard.take();
+            }
+            if let Some(ref batch) = batch_shared {
+                batch.begin_drain();
             }
             wake_listener(self.local_addr, &accept_exited);
             let _ = accept_done_rx.recv_timeout(SHUTDOWN_ACCEPT_WAIT);
@@ -1035,6 +1246,7 @@ fn handle_connection(
     mut conn: ActiveConnection,
     queue_wait: Duration,
     registry: &ModelRegistry,
+    batch_submitter: Option<&BatchSubmitter>,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
@@ -1080,6 +1292,7 @@ fn handle_connection(
                 let resp = dispatch_request(
                     &req,
                     registry,
+                    batch_submitter,
                     ready,
                     api_key_verifier,
                     cors_allow_origin,
@@ -1287,9 +1500,11 @@ fn check_auth(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     req: &ParsedRequest,
     registry: &ModelRegistry,
+    batch_submitter: Option<&BatchSubmitter>,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
@@ -1472,10 +1687,11 @@ fn dispatch_request(
                             Ok(resolved) => resolved,
                             Err(resp) => return resp,
                         };
-                    handle_infer_with_metrics(
+                    handle_infer_with_batching(
                         &req.body,
                         req.inference_header_content_length,
                         backend.as_ref(),
+                        batch_submitter,
                         Some(model),
                         (!resolved_version.is_empty()).then_some(resolved_version.as_str()),
                         metrics,
@@ -1577,10 +1793,11 @@ fn handle_infer(
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
 ) -> HttpResponse {
-    handle_infer_with_metrics(
+    handle_infer_with_batching(
         body,
         inference_header_content_length,
         backend,
+        None,
         resolved_model_name,
         requested_version,
         None,
@@ -1588,10 +1805,12 @@ fn handle_infer(
     )
 }
 
-fn handle_infer_with_metrics(
+#[allow(clippy::too_many_arguments)]
+fn handle_infer_with_batching(
     body: &[u8],
     inference_header_content_length: Option<usize>,
     backend: &dyn InferenceBackend,
+    batch_submitter: Option<&BatchSubmitter>,
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
     metrics: Option<&ServingMetrics>,
@@ -1604,14 +1823,16 @@ fn handle_infer_with_metrics(
         .or_else(|| metadata.versions.first().map(String::as_str))
         .unwrap_or("");
     let record_fail = |is_server_error: bool,
+                       extra_wait: Duration,
                        compute_input: Option<Duration>,
                        compute_infer: Option<Duration>| {
         if let Some(m) = metrics {
+            let total_wait = queue_wait.saturating_add(extra_wait);
             m.record_inference_failure(
                 metric_model,
                 metric_version,
                 is_server_error,
-                queue_wait,
+                total_wait,
                 compute_input,
                 compute_infer,
                 queue_wait.saturating_add(infer_start.elapsed()),
@@ -1622,7 +1843,7 @@ fn handle_infer_with_metrics(
     let (json_body, binary_payload) = match inference_header_content_length {
         Some(header_len) => {
             if header_len > body.len() {
-                record_fail(false, None, None);
+                record_fail(false, Duration::ZERO, None, None);
                 return HttpResponse::error(
                     400,
                     "Bad Request",
@@ -1641,23 +1862,29 @@ fn handle_infer_with_metrics(
     let mut request: StreamingInferenceRequest<'_> = match serde_json::from_slice(json_body) {
         Ok(req) => req,
         Err(e) => {
-            record_fail(false, None, None);
+            record_fail(false, Duration::ZERO, None, None);
             return HttpResponse::error(400, "Bad Request", format!("invalid JSON payload: {e}"));
         }
     };
     let request_id = request.id.take();
-    let (ordered_inputs, selected_specs) =
-        match validate_and_extract_streaming_inputs(request, metadata, binary_payload) {
+    let max_batch_size = batch_submitter.map(BatchSubmitter::max_batch_size);
+    let (ordered_inputs, selected_specs, request_batch_size) =
+        match validate_and_extract_streaming_inputs_with_batching(
+            request,
+            metadata,
+            binary_payload,
+            max_batch_size,
+        ) {
             Ok(extracted) => extracted,
             Err(e) => {
-                record_fail(false, None, None);
+                record_fail(false, Duration::ZERO, None, None);
                 return HttpResponse::error(400, "Bad Request", e.message());
             }
         };
     let compute_input_dur = infer_start.elapsed();
 
     if metadata.outputs.is_empty() {
-        record_fail(true, Some(compute_input_dur), None);
+        record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
         return HttpResponse::error(
             500,
             "Internal Server Error",
@@ -1666,21 +1893,73 @@ fn handle_infer_with_metrics(
     }
 
     let compute_start = Instant::now();
-    let raw_outputs = match backend.infer(&ordered_inputs) {
-        Ok(out) => out,
-        Err(e) => {
-            record_fail(true, Some(compute_input_dur), Some(compute_start.elapsed()));
-            return HttpResponse::error(
-                500,
-                "Internal Server Error",
-                format!("inference execution failed: {e}"),
-            );
+    let (raw_outputs, batch_wait, execution_count_delta) = if let Some(submitter) = batch_submitter
+    {
+        match submitter.submit(ordered_inputs, request_batch_size) {
+            Ok(Ok(outcome)) => (
+                outcome.outputs,
+                outcome.batch_wait,
+                outcome.execution_count_delta,
+            ),
+            Ok(Err(e)) => {
+                record_fail(
+                    true,
+                    Duration::ZERO,
+                    Some(compute_input_dur),
+                    Some(compute_start.elapsed()),
+                );
+                return HttpResponse::error(500, "Internal Server Error", e);
+            }
+            Err(BatchSubmitError::QueueFull) => {
+                if let Some(m) = metrics {
+                    m.record_overload_rejection();
+                }
+                let mut resp = HttpResponse::error(
+                    503,
+                    "Service Unavailable",
+                    "dynamic batch queue is full; retry later",
+                );
+                resp.retry_after_secs = Some(1);
+                return resp;
+            }
+            Err(BatchSubmitError::ShuttingDown) => {
+                let mut resp = HttpResponse::error(
+                    503,
+                    "Service Unavailable",
+                    "server is shutting down; retry later",
+                );
+                resp.retry_after_secs = Some(1);
+                return resp;
+            }
+        }
+    } else {
+        match backend.infer(&ordered_inputs) {
+            Ok(out) => (out, Duration::ZERO, 1),
+            Err(e) => {
+                record_fail(
+                    true,
+                    Duration::ZERO,
+                    Some(compute_input_dur),
+                    Some(compute_start.elapsed()),
+                );
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!("inference execution failed: {e}"),
+                );
+            }
         }
     };
-    let compute_infer_dur = compute_start.elapsed();
+    let total_queue_wait = queue_wait.saturating_add(batch_wait);
+    let compute_infer_dur = compute_start.elapsed().saturating_sub(batch_wait);
 
     if raw_outputs.len() != metadata.outputs.len() {
-        record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
+        record_fail(
+            true,
+            batch_wait,
+            Some(compute_input_dur),
+            Some(compute_infer_dur),
+        );
         return HttpResponse::error(
             500,
             "Internal Server Error",
@@ -1704,20 +1983,64 @@ fn handle_infer_with_metrics(
         let dtype = match KServeDataType::parse(&out_spec.datatype) {
             Ok(d) => d,
             Err(e) => {
-                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
+                record_fail(
+                    true,
+                    batch_wait,
+                    Some(compute_input_dur),
+                    Some(compute_infer_dur),
+                );
                 return HttpResponse::error(500, "Internal Server Error", e.message());
             }
         };
-        let expected_elems = match out_spec.num_elements() {
-            Ok(n) => n,
-            Err(e) => {
-                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
-                return HttpResponse::error(500, "Internal Server Error", e.message());
-            }
+        let (expected_elems, output_shape) = if batch_submitter.is_some() {
+            let elems = match out_spec.num_elements_for_batch(request_batch_size) {
+                Ok(n) => n,
+                Err(e) => {
+                    record_fail(
+                        true,
+                        batch_wait,
+                        Some(compute_input_dur),
+                        Some(compute_infer_dur),
+                    );
+                    return HttpResponse::error(500, "Internal Server Error", e.message());
+                }
+            };
+            let shape = match out_spec.shape_for_batch(request_batch_size) {
+                Ok(s) => Cow::Owned(s),
+                Err(e) => {
+                    record_fail(
+                        true,
+                        batch_wait,
+                        Some(compute_input_dur),
+                        Some(compute_infer_dur),
+                    );
+                    return HttpResponse::error(500, "Internal Server Error", e.message());
+                }
+            };
+            (elems, shape)
+        } else {
+            let elems = match out_spec.num_elements() {
+                Ok(n) => n,
+                Err(e) => {
+                    record_fail(
+                        true,
+                        batch_wait,
+                        Some(compute_input_dur),
+                        Some(compute_infer_dur),
+                    );
+                    return HttpResponse::error(500, "Internal Server Error", e.message());
+                }
+            };
+            (elems, Cow::Borrowed(out_spec.shape.as_slice()))
         };
         if selected.binary {
             let Some(expected_bytes) = expected_elems.checked_mul(dtype.byte_size()) else {
-                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
+                record_fail(
+                    true,
+                    batch_wait,
+                    Some(compute_input_dur),
+                    Some(compute_infer_dur),
+                );
                 return HttpResponse::error(
                     500,
                     "Internal Server Error",
@@ -1728,7 +2051,12 @@ fn handle_infer_with_metrics(
                 );
             };
             if raw_bytes.len() != expected_bytes {
-                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
+                record_fail(
+                    true,
+                    batch_wait,
+                    Some(compute_input_dur),
+                    Some(compute_infer_dur),
+                );
                 return HttpResponse::error(
                     500,
                     "Internal Server Error",
@@ -1744,7 +2072,7 @@ fn handle_infer_with_metrics(
             params.insert("binary_data_size".to_string(), Value::from(raw_bytes.len()));
             outputs.push(StreamingResponseOutput {
                 name: &out_spec.name,
-                shape: &out_spec.shape,
+                shape: output_shape,
                 datatype: &out_spec.datatype,
                 parameters: Some(params),
                 data: None,
@@ -1756,14 +2084,19 @@ fn handle_infer_with_metrics(
                 match StreamingTensorData::new(dtype, raw_bytes, &out_spec.name, expected_elems) {
                     Ok(d) => d,
                     Err(e) => {
-                        record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
+                        record_fail(
+                            true,
+                            batch_wait,
+                            Some(compute_input_dur),
+                            Some(compute_infer_dur),
+                        );
                         return HttpResponse::error(500, "Internal Server Error", e.message());
                     }
                 };
             total_json_elems = total_json_elems.saturating_add(expected_elems);
             outputs.push(StreamingResponseOutput {
                 name: &out_spec.name,
-                shape: &out_spec.shape,
+                shape: output_shape,
                 datatype: &out_spec.datatype,
                 parameters: None,
                 data: Some(data),
@@ -1804,18 +2137,28 @@ fn handle_infer_with_metrics(
     let compute_output_dur = output_start.elapsed();
     if http_resp.status == 200 {
         if let Some(m) = metrics {
-            m.record_inference_success(
+            m.record_inference_success_with_counts(
                 metric_model,
                 metric_version,
-                queue_wait,
+                request_batch_size as u64,
+                execution_count_delta,
+                total_queue_wait,
                 compute_input_dur,
                 compute_infer_dur,
                 compute_output_dur,
-                queue_wait.saturating_add(infer_start.elapsed()),
+                total_queue_wait
+                    .saturating_add(compute_input_dur)
+                    .saturating_add(compute_infer_dur)
+                    .saturating_add(compute_output_dur),
             );
         }
     } else {
-        record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
+        record_fail(
+            true,
+            batch_wait,
+            Some(compute_input_dur),
+            Some(compute_infer_dur),
+        );
     }
     http_resp
 }
@@ -5534,5 +5877,751 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         server_handle.join().expect("join").expect("clean exit");
+    }
+
+    struct DynamicBatchTestBackend {
+        meta: ModelMetadataResponse,
+        batch_sizes: Mutex<Vec<usize>>,
+        fail_next: AtomicBool,
+        gate_entered: Option<Arc<AtomicBool>>,
+        gate_release: Option<Arc<AtomicBool>>,
+    }
+
+    impl DynamicBatchTestBackend {
+        fn new(leading_dim: i64) -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: "dyn_model".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![leading_dim, 2],
+                    }],
+                    outputs: vec![
+                        TensorMetadata {
+                            name: "y_double".to_string(),
+                            datatype: KSERVE_DATATYPE_FP32.to_string(),
+                            shape: vec![leading_dim, 2],
+                        },
+                        TensorMetadata {
+                            name: "y_plus_one".to_string(),
+                            datatype: KSERVE_DATATYPE_FP32.to_string(),
+                            shape: vec![leading_dim, 2],
+                        },
+                    ],
+                },
+                batch_sizes: Mutex::new(Vec::new()),
+                fail_next: AtomicBool::new(false),
+                gate_entered: None,
+                gate_release: None,
+            }
+        }
+
+        fn recorded_batch_sizes(&self) -> Vec<usize> {
+            self.batch_sizes.lock().expect("lock batch_sizes").clone()
+        }
+    }
+
+    impl InferenceBackend for DynamicBatchTestBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            self.infer_batch(inputs, 1)
+        }
+
+        fn infer_batch(
+            &self,
+            inputs: &[Vec<u8>],
+            batch_size: usize,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            if let (Some(entered), Some(release)) = (&self.gate_entered, &self.gate_release) {
+                entered.store(true, Ordering::Release);
+                while !release.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            self.batch_sizes
+                .lock()
+                .expect("lock batch_sizes")
+                .push(batch_size);
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err("injected batch failure".to_string());
+            }
+            let x = &inputs[0];
+            let mut out_double = Vec::with_capacity(x.len());
+            let mut out_plus = Vec::with_capacity(x.len());
+            for &chunk in x.as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                out_double.extend_from_slice(&(v * 2.0).to_le_bytes());
+                out_plus.extend_from_slice(&(v + 1.0).to_le_bytes());
+            }
+            Ok(vec![out_double, out_plus])
+        }
+    }
+
+    struct SingleOnlyBatchBackend {
+        meta: ModelMetadataResponse,
+        single_calls: AtomicUsize,
+    }
+
+    impl SingleOnlyBatchBackend {
+        fn new() -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: "single_fallback".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![1, 2],
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![1, 2],
+                    }],
+                },
+                single_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl InferenceBackend for SingleOnlyBatchBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            self.single_calls.fetch_add(1, Ordering::AcqRel);
+            let mut out = Vec::with_capacity(inputs[0].len());
+            for &chunk in inputs[0].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                out.extend_from_slice(&(v + 10.0).to_le_bytes());
+            }
+            Ok(vec![out])
+        }
+    }
+
+    struct RankZeroBackend {
+        meta: ModelMetadataResponse,
+    }
+
+    impl InferenceBackend for RankZeroBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            Ok(inputs.to_vec())
+        }
+    }
+
+    fn post_json_infer(addr: SocketAddr, model: &str, body: &str) -> (u16, String, Value) {
+        let req = format!(
+            "POST /v2/models/{model}/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n\
+             {body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        s.write_all(req.as_bytes()).expect("write");
+        let mut buf = Vec::new();
+        read_one_http_response(&mut s, &mut buf)
+    }
+
+    fn post_raw_infer(addr: SocketAddr, model: &str, body: &str) -> (u16, String, Vec<u8>) {
+        let req = format!(
+            "POST /v2/models/{model}/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n\
+             {body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        s.write_all(req.as_bytes()).expect("write");
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).expect("read response");
+        let sep = find_header_end(&raw).expect("header sep");
+        let head = std::str::from_utf8(&raw[..sep])
+            .expect("utf8 head")
+            .to_string();
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .expect("status code");
+        (status, head, raw[sep + 4..].to_vec())
+    }
+
+    #[test]
+    fn test_dynamic_batching_config_and_metadata_validation() {
+        let mut cfg = HttpServerConfig {
+            max_batch_size: Some(0),
+            ..HttpServerConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg = HttpServerConfig {
+            max_batch_delay: Some(Duration::from_micros(500)),
+            ..HttpServerConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg = HttpServerConfig {
+            preferred_batch_sizes: vec![2],
+            ..HttpServerConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg = HttpServerConfig {
+            max_batch_size: Some(4),
+            preferred_batch_sizes: vec![2, 5],
+            ..HttpServerConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        cfg = HttpServerConfig {
+            max_batch_size: Some(4),
+            max_batch_queue_size: Some(0),
+            ..HttpServerConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        let rank0 = Arc::new(RankZeroBackend {
+            meta: ModelMetadataResponse {
+                name: "scalar".to_string(),
+                versions: vec!["1".to_string()],
+                platform: CASTFORGE_PLATFORM.to_string(),
+                inputs: vec![TensorMetadata {
+                    name: "x".to_string(),
+                    datatype: KSERVE_DATATYPE_FP32.to_string(),
+                    shape: vec![],
+                }],
+                outputs: vec![TensorMetadata {
+                    name: "y".to_string(),
+                    datatype: KSERVE_DATATYPE_FP32.to_string(),
+                    shape: vec![],
+                }],
+            },
+        });
+        let bad_bind_cfg = HttpServerConfig {
+            port: 0,
+            max_batch_size: Some(4),
+            ..HttpServerConfig::default()
+        };
+        assert!(HttpServer::bind(bad_bind_cfg, rank0).is_err());
+    }
+
+    #[test]
+    fn test_dynamic_batching_coalesces_concurrent_requests_json_and_binary() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 4,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(300)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut clients = Vec::new();
+        for idx in 0..4usize {
+            let b = Arc::clone(&barrier);
+            clients.push(thread::spawn(move || {
+                let v0 = (idx as f32) + 1.0;
+                let v1 = (idx as f32) + 10.0;
+                let binary_mode = idx % 2 == 1;
+                let body = if binary_mode {
+                    format!(
+                        r#"{{"id":"req-{idx}","parameters":{{"binary_data_output":true}},
+                           "inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                           "data":[{v0},{v1}]}}],
+                           "outputs":[{{"name":"y_plus_one"}}]}}"#
+                    )
+                } else {
+                    format!(
+                        r#"{{"id":"req-{idx}",
+                           "inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                           "data":[{v0},{v1}]}}],
+                           "outputs":[{{"name":"y_double"}}]}}"#
+                    )
+                };
+                b.wait();
+                post_raw_infer(addr, "dyn_model", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (status, head, payload) = client.join().expect("join client");
+            assert_eq!(status, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 10.0;
+            if idx % 2 == 1 {
+                let header_len: usize = header_value(&head, "Inference-Header-Content-Length")
+                    .expect("binary header len")
+                    .parse()
+                    .expect("parse header len");
+                let json_hdr: Value =
+                    serde_json::from_slice(&payload[..header_len]).expect("parse bin json hdr");
+                assert_eq!(json_hdr["id"], format!("req-{idx}"));
+                assert_eq!(json_hdr["outputs"].as_array().expect("outputs").len(), 1);
+                assert_eq!(json_hdr["outputs"][0]["name"], "y_plus_one");
+                assert_eq!(json_hdr["outputs"][0]["shape"], json!([1, 2]));
+                let bin = &payload[header_len..];
+                assert_eq!(bin.len(), 8);
+                let out0 = f32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]);
+                let out1 = f32::from_le_bytes([bin[4], bin[5], bin[6], bin[7]]);
+                assert_eq!([out0, out1], [v0 + 1.0, v1 + 1.0]);
+            } else {
+                let parsed: Value = serde_json::from_slice(&payload).expect("parse json resp");
+                assert_eq!(parsed["id"], format!("req-{idx}"));
+                assert_eq!(parsed["outputs"].as_array().expect("outputs").len(), 1);
+                assert_eq!(parsed["outputs"][0]["name"], "y_double");
+                assert_eq!(parsed["outputs"][0]["shape"], json!([1, 2]));
+                assert_eq!(parsed["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+            }
+        }
+
+        assert_eq!(backend.recorded_batch_sizes(), vec![4]);
+        let (st, stats_json) = send_raw_http(
+            addr,
+            b"GET /v2/models/dyn_model/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(stats_json["model_stats"][0]["inference_count"], 4);
+        assert_eq!(stats_json["model_stats"][0]["execution_count"], 1);
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_preferred_size_and_low_load_delay_flush() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 4,
+            max_batch_size: Some(8),
+            max_batch_delay: Some(Duration::from_millis(250)),
+            preferred_batch_sizes: vec![2],
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Preferred batch size 2 dispatches immediately without waiting 250ms.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let start = Instant::now();
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"id":"pref-{idx}","inputs":[{{"name":"x","shape":[1,2],
+                       "datatype":"FP32","data":[{},{}]}}],"outputs":[{{"name":"y_double"}}]}}"#,
+                    idx + 1,
+                    idx + 2
+                );
+                b.wait();
+                post_json_infer(addr, "dyn_model", &body)
+            }));
+        }
+        for h in handles {
+            let (st, _, resp) = h.join().expect("join");
+            assert_eq!(st, 200);
+            assert_eq!(resp["outputs"][0]["shape"], json!([1, 2]));
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "preferred batch size should dispatch before 250ms delay, took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(backend.recorded_batch_sizes(), vec![2]);
+
+        // Single request under low load flushes after max_batch_delay and returns [1, 2].
+        let single_body = r#"{"id":"solo","inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+            "data":[3.0,4.0]}],"outputs":[{"name":"y_double"}]}"#;
+        let (st, _, resp) = post_json_infer(addr, "dyn_model", single_body);
+        assert_eq!(st, 200);
+        assert_eq!(resp["id"], "solo");
+        assert_eq!(resp["outputs"][0]["shape"], json!([1, 2]));
+        assert_eq!(resp["outputs"][0]["data"], json!([6.0, 8.0]));
+        assert_eq!(backend.recorded_batch_sizes(), vec![2, 1]);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_mixed_sizes_and_invalid_request_isolation() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 4,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(250)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Invalid requests return 400 immediately without blocking valid requests.
+        let oversized = r#"{"inputs":[{"name":"x","shape":[5,2],"datatype":"FP32",
+            "data":[1,2,3,4,5,6,7,8,9,10]}]}"#;
+        let (st_big, _, err_big) = post_json_infer(addr, "dyn_model", oversized);
+        assert_eq!(st_big, 400);
+        assert!(
+            err_big["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("max_batch_size"))
+        );
+
+        let bad_tail = r#"{"inputs":[{"name":"x","shape":[1,3],"datatype":"FP32",
+            "data":[1,2,3]}]}"#;
+        let (st_tail, _, _) = post_json_infer(addr, "dyn_model", bad_tail);
+        assert_eq!(st_tail, 400);
+
+        // Batch 1 + Batch 3 coalesce into combined batch 4 and slice back cleanly.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let h1 = thread::spawn(move || {
+            let body = r#"{"id":"b1","inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+                "data":[2.0,3.0]}],"outputs":[{"name":"y_double"}]}"#;
+            b1.wait();
+            post_json_infer(addr, "dyn_model", body)
+        });
+        let b3 = Arc::clone(&barrier);
+        let h3 = thread::spawn(move || {
+            let body = r#"{"id":"b3","inputs":[{"name":"x","shape":[3,2],"datatype":"FP32",
+                "data":[4.0,5.0,6.0,7.0,8.0,9.0]}],"outputs":[{"name":"y_double"}]}"#;
+            b3.wait();
+            post_json_infer(addr, "dyn_model", body)
+        });
+
+        let (st1, _, resp1) = h1.join().expect("join b1");
+        let (st3, _, resp3) = h3.join().expect("join b3");
+        assert_eq!(st1, 200);
+        assert_eq!(st3, 200);
+        assert_eq!(resp1["outputs"][0]["shape"], json!([1, 2]));
+        assert_eq!(resp1["outputs"][0]["data"], json!([4.0, 6.0]));
+        assert_eq!(resp3["outputs"][0]["shape"], json!([3, 2]));
+        assert_eq!(
+            resp3["outputs"][0]["data"],
+            json!([8.0, 10.0, 12.0, 14.0, 16.0, 18.0])
+        );
+        assert_eq!(backend.recorded_batch_sizes(), vec![4]);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_queue_overload_returns_503_with_retry_after() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut backend_inner = DynamicBatchTestBackend::new(-1);
+        backend_inner.gate_entered = Some(Arc::clone(&entered));
+        backend_inner.gate_release = Some(Arc::clone(&release));
+        let backend = Arc::new(backend_inner);
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 4,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::ZERO),
+            max_batch_queue_size: Some(1),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[1.0,2.0]}],
+            "outputs":[{"name":"y_double"}]}"#;
+        // Req 1 enters backend and blocks on gate.
+        let h1 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(entered.load(Ordering::Acquire));
+
+        // Req 2 occupies the single slot in the coordinator queue (max_batch_queue_size = 1).
+        let h2 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+
+        // Req 3 overflows the bounded batch queue and immediately receives 503 + Retry-After.
+        let (st3, head3, err3) = post_json_infer(addr, "dyn_model", body);
+        assert_eq!(st3, 503);
+        assert_eq!(header_value(&head3, "Retry-After"), Some("1"));
+        assert!(
+            err3["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("batch queue is full"))
+        );
+
+        release.store(true, Ordering::Release);
+        assert_eq!(h1.join().expect("join h1").0, 200);
+        assert_eq!(h2.join().expect("join h2").0, 200);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_backend_error_returns_500_without_stalling_coordinator() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        backend.fail_next.store(true, Ordering::Release);
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(200)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut failed_clients = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            failed_clients.push(thread::spawn(move || {
+                let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+                    "data":[1.0,2.0]}]}"#;
+                b.wait();
+                post_json_infer(addr, "dyn_model", body)
+            }));
+        }
+        for c in failed_clients {
+            let (st, _, resp) = c.join().expect("join failed");
+            assert_eq!(st, 500);
+            assert!(
+                resp["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("injected batch failure"))
+            );
+        }
+
+        // Subsequent request must still succeed.
+        let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[5.0,6.0]}],
+            "outputs":[{"name":"y_double"}]}"#;
+        let (st_ok, _, resp_ok) = post_json_infer(addr, "dyn_model", body);
+        assert_eq!(st_ok, 200);
+        assert_eq!(resp_ok["outputs"][0]["data"], json!([10.0, 12.0]));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_graceful_shutdown_flushes_pending_batch() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(8),
+            max_batch_delay: Some(Duration::from_secs(5)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let c1 = thread::spawn(move || {
+            let body = r#"{"id":"s1","inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+                "data":[1.0,2.0]}],"outputs":[{"name":"y_double"}]}"#;
+            post_json_infer(addr, "dyn_model", body)
+        });
+        let c2 = thread::spawn(move || {
+            let body = r#"{"id":"s2","inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+                "data":[3.0,4.0]}],"outputs":[{"name":"y_double"}]}"#;
+            post_json_infer(addr, "dyn_model", body)
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        let shutdown_start = Instant::now();
+        shutdown.store(true, Ordering::Release);
+
+        let (st1, _, resp1) = c1.join().expect("join c1");
+        let (st2, _, resp2) = c2.join().expect("join c2");
+        handle.join().expect("join server").expect("clean exit");
+
+        assert_eq!(st1, 200);
+        assert_eq!(st2, 200);
+        assert_eq!(resp1["outputs"][0]["data"], json!([2.0, 4.0]));
+        assert_eq!(resp2["outputs"][0]["data"], json!([6.0, 8.0]));
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(1),
+            "shutdown should flush pending batch immediately, took {:?}",
+            shutdown_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_default_infer_batch_fallback_for_single_batch_backend() {
+        let backend = Arc::new(SingleOnlyBatchBackend::new());
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(200)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let h1 = thread::spawn(move || {
+            let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+                "data":[1.0,2.0]}]}"#;
+            b1.wait();
+            post_json_infer(addr, "single_fallback", body)
+        });
+        let b2 = Arc::clone(&barrier);
+        let h2 = thread::spawn(move || {
+            let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+                "data":[3.0,4.0]}]}"#;
+            b2.wait();
+            post_json_infer(addr, "single_fallback", body)
+        });
+
+        let (st1, _, resp1) = h1.join().expect("join h1");
+        let (st2, _, resp2) = h2.join().expect("join h2");
+        assert_eq!(st1, 200);
+        assert_eq!(st2, 200);
+        assert_eq!(resp1["outputs"][0]["data"], json!([11.0, 12.0]));
+        assert_eq!(resp2["outputs"][0]["data"], json!([13.0, 14.0]));
+        assert_eq!(backend.single_calls.load(Ordering::Acquire), 2);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_bind_registry_rejects_dynamic_batching_for_multi_model_mode() {
+        let registry = Arc::new(ModelRegistry::new());
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            ..HttpServerConfig::default()
+        };
+        let let_err = HttpServer::bind_registry(config, registry);
+        let Err(err) = let_err else {
+            panic!("expected bind_registry to reject max_batch_size");
+        };
+        assert!(
+            err.message().contains("single-model mode"),
+            "unexpected error: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn test_dynamic_batching_coalesces_binary_inputs() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(300)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut clients = Vec::new();
+        for idx in 0..2usize {
+            let b = Arc::clone(&barrier);
+            clients.push(thread::spawn(move || {
+                let v0 = (idx as f32) + 3.0;
+                let v1 = (idx as f32) + 7.0;
+                let json_hdr = format!(
+                    r#"{{"id":"bin-{idx}","inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32","#
+                ) + r#""parameters":{"binary_data_size":8}}],"outputs":[{"name":"y_double"}]}"#;
+                let mut req_body = json_hdr.as_bytes().to_vec();
+                req_body.extend_from_slice(&v0.to_le_bytes());
+                req_body.extend_from_slice(&v1.to_le_bytes());
+                let raw_req = [
+                    format!(
+                        "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+                         Content-Type: application/octet-stream\r\n\
+                         Inference-Header-Content-Length: {}\r\n\
+                         Content-Length: {}\r\n\r\n",
+                        json_hdr.len(),
+                        req_body.len()
+                    )
+                    .into_bytes(),
+                    req_body,
+                ]
+                .concat();
+                b.wait();
+                send_raw_http(addr, &raw_req)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (status, parsed) = client.join().expect("join client");
+            assert_eq!(status, 200);
+            let v0 = (idx as f32) + 3.0;
+            let v1 = (idx as f32) + 7.0;
+            assert_eq!(parsed["id"], format!("bin-{idx}"));
+            assert_eq!(parsed["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        assert_eq!(backend.recorded_batch_sizes(), vec![2]);
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
     }
 }

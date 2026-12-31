@@ -420,6 +420,66 @@ pub struct ServeOptions<'a> {
     pub api_key_file: Option<&'a Path>,
     /// Whether to expose Prometheus `/metrics` and KServe v2 `/v2/models/*/stats` endpoints.
     pub metrics_enabled: bool,
+    /// Optional maximum combined batch size for opt-in dynamic batching (`None` disables batching).
+    pub max_batch_size: Option<usize>,
+    /// Optional maximum queue delay in microseconds before dispatching a partial batch.
+    pub max_batch_delay_us: Option<u64>,
+    /// Optional preferred batch sizes that trigger immediate dispatch when reached.
+    pub preferred_batch_sizes: &'a [usize],
+}
+
+fn validate_session_dynamic_batching(metadata: &ModelMetadataResponse) -> Result<()> {
+    for (kind, specs) in [("input", &metadata.inputs), ("output", &metadata.outputs)] {
+        for spec in specs {
+            let Some(&leading) = spec.shape.first() else {
+                anyhow::bail!(
+                    "dynamic batching requires rank >= 1, but {kind} tensor `{}` has rank 0",
+                    spec.name
+                );
+            };
+            if leading != 1 {
+                anyhow::bail!(
+                    "dynamic batching with precompiled static artifact `{}` requires leading \
+                     batch dimension 1, but {kind} tensor `{}` has shape {:?}",
+                    metadata.name,
+                    spec.name,
+                    spec.shape
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_http_server_config(
+    opts: &ServeOptions<'_>,
+    api_key_verifier: Option<Arc<ApiKeyVerifier>>,
+) -> Result<HttpServerConfig> {
+    let keep_alive_timeout = (opts.keep_alive_timeout_secs > 0)
+        .then(|| Duration::from_secs(opts.keep_alive_timeout_secs));
+    let mut config = HttpServerConfig {
+        host: opts.host.to_string(),
+        port: opts.port,
+        max_body_bytes: opts.max_body_bytes,
+        keep_alive_timeout,
+        max_keep_alive_requests: opts.max_keep_alive_requests,
+        cors_allow_origin: opts.cors_allow_origin.map(str::to_owned),
+        api_key_verifier,
+        metrics_enabled: opts.metrics_enabled,
+        max_batch_size: opts.max_batch_size,
+        max_batch_delay: opts.max_batch_delay_us.map(Duration::from_micros),
+        preferred_batch_sizes: opts.preferred_batch_sizes.to_vec(),
+        ..HttpServerConfig::default()
+    };
+    if let Some(workers) = opts.workers {
+        config.workers = workers;
+        config.max_queue_size = workers.saturating_mul(4).max(16);
+        config.max_idle_connections = workers.saturating_mul(16).max(16);
+    }
+    config
+        .validate()
+        .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+    Ok(config)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -651,25 +711,26 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     }
 
     let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
-    let keep_alive_timeout = (opts.keep_alive_timeout_secs > 0)
-        .then(|| Duration::from_secs(opts.keep_alive_timeout_secs));
-    let mut config = HttpServerConfig {
-        host: opts.host.to_string(),
-        port: opts.port,
-        max_body_bytes: opts.max_body_bytes,
-        keep_alive_timeout,
-        max_keep_alive_requests: opts.max_keep_alive_requests,
-        cors_allow_origin: opts.cors_allow_origin.map(str::to_owned),
-        api_key_verifier,
-        metrics_enabled: opts.metrics_enabled,
-        ..HttpServerConfig::default()
-    };
-    if let Some(workers) = opts.workers {
-        config.workers = workers;
-        config.max_queue_size = workers.saturating_mul(4).max(16);
-        config.max_idle_connections = workers.saturating_mul(16).max(16);
-    }
+    let config = build_http_server_config(opts, api_key_verifier)?;
     let worker_count = config.workers;
+    if opts.model_repository.is_some() && config.max_batch_size.is_some() {
+        anyhow::bail!(
+            "--max-batch-size is not supported with --model-repository; use single-model --model \
+             mode for dynamic batching"
+        );
+    }
+    if let Some(max_batch) = config.max_batch_size {
+        if max_batch > worker_count {
+            eprintln!(
+                "Warning: --max-batch-size ({max_batch}) exceeds --workers ({worker_count}); \
+                 at most {worker_count} concurrent requests can queue simultaneously."
+            );
+        }
+        eprintln!(
+            "Notice: precompiled SessionInferenceBackend executes dynamic batches sequentially \
+             per item (default infer_batch)."
+        );
+    }
 
     let (server, banner) = if let Some(repo_dir) = opts.model_repository {
         let loader = Arc::new(FilesystemModelLoader::new(repo_dir)?);
@@ -722,6 +783,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         let session = Arc::new(session);
         let model_name = session.function_name().to_string();
         let backend = Arc::new(SessionInferenceBackend::new(session)?);
+        if config.max_batch_size.is_some() {
+            validate_session_dynamic_batching(backend.metadata())?;
+        }
         let server = HttpServer::bind(config, backend)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("Failed to start CastForge HTTP inference server")?;
@@ -920,5 +984,94 @@ mod tests {
         );
         assert!(!multi_banner.contains("sk-cli-1"));
         assert!(!multi_banner.contains("sk-env-secret"));
+    }
+
+    #[test]
+    fn test_build_http_server_config_batching_validation_and_session_check() {
+        let model_path = Path::new("dummy.so");
+        let base_opts = ServeOptions {
+            model: Some(model_path),
+            model_repository: None,
+            model_control_mode: ModelControlMode::None,
+            metadata: None,
+            host: "127.0.0.1",
+            port: 0,
+            workers: Some(2),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: true,
+            max_batch_size: Some(8),
+            max_batch_delay_us: Some(2000),
+            preferred_batch_sizes: &[2, 4],
+        };
+        let repo_batch_opts = ServeOptions {
+            model: None,
+            model_repository: Some(Path::new(".")),
+            ..base_opts.clone()
+        };
+        let repo_err = run_serve(&repo_batch_opts).expect_err("repo + max-batch-size must fail");
+        assert!(
+            repo_err.to_string().contains("--max-batch-size"),
+            "unexpected error: {repo_err}"
+        );
+        let cfg = build_http_server_config(&base_opts, None).expect("valid batching config");
+        assert_eq!(cfg.max_batch_size, Some(8));
+        assert_eq!(cfg.max_batch_delay, Some(Duration::from_micros(2000)));
+        assert_eq!(cfg.preferred_batch_sizes, vec![2, 4]);
+
+        let bad_pref = ServeOptions {
+            preferred_batch_sizes: &[16],
+            ..base_opts.clone()
+        };
+        assert!(build_http_server_config(&bad_pref, None).is_err());
+
+        let delay_without_max = ServeOptions {
+            max_batch_size: None,
+            max_batch_delay_us: Some(1000),
+            preferred_batch_sizes: &[],
+            ..base_opts
+        };
+        assert!(build_http_server_config(&delay_without_max, None).is_err());
+
+        let ok_meta = ModelMetadataResponse {
+            name: "batch1".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1, 4],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1, 4],
+            }],
+        };
+        validate_session_dynamic_batching(&ok_meta).expect("leading dim 1 is compatible");
+
+        let static_batch4 = ModelMetadataResponse {
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![4, 4],
+            }],
+            ..ok_meta.clone()
+        };
+        assert!(validate_session_dynamic_batching(&static_batch4).is_err());
+
+        let rank0 = ModelMetadataResponse {
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![],
+            }],
+            ..ok_meta
+        };
+        assert!(validate_session_dynamic_batching(&rank0).is_err());
     }
 }

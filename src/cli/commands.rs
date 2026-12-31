@@ -2604,6 +2604,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                     api_keys: &args.api_keys,
                     api_key_file: args.api_key_file.as_deref(),
                     metrics_enabled: args.metrics,
+                    max_batch_size: args.max_batch_size,
+                    max_batch_delay_us: args.max_batch_delay_us,
+                    preferred_batch_sizes: &args.preferred_batch_sizes,
                 })?;
             }
             #[cfg(not(feature = "serving"))]
