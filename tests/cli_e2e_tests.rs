@@ -4373,6 +4373,10 @@ fn test_cli_declarative_constraints_and_pre_dispatch_validation() {
         ),
         ("--target-cpu", vec!["--target-cpu", "skylake"]),
         ("--target-features", vec!["--target-features", "+avx2"]),
+        ("--sysroot", vec!["--sysroot", "/opt/arm64-sysroot"]),
+        ("--linker", vec!["--linker", "lld"]),
+        ("--cflag", vec!["--cflag", "--gcc-toolchain=/opt/gcc-arm"]),
+        ("--ldflag", vec!["--ldflag", "-Wl,-rpath,$ORIGIN"]),
     ] {
         let mut args = vec!["codegen", "-t", "c", missing_path];
         args.extend(extra);
@@ -4402,6 +4406,58 @@ fn test_cli_declarative_constraints_and_pre_dispatch_validation() {
         assert!(
             stderr.contains("--ar") && stderr.contains("--emit-format static"),
             "expected --ar / --emit-format static error, got: {stderr}"
+        );
+    }
+
+    // 2b. codegen -t lib rejects --linker and --ldflag with --emit-format object or static
+    for (flag, extra) in [
+        (
+            "--linker",
+            vec!["--emit-format", "object", "--linker", "lld"],
+        ),
+        (
+            "--linker",
+            vec!["--emit-format", "static", "--linker", "lld"],
+        ),
+        (
+            "--ldflag",
+            vec!["--emit-format", "object", "--ldflag", "-L/opt/libs"],
+        ),
+        (
+            "--ldflag",
+            vec!["--emit-format", "static", "--ldflag", "-L/opt/libs"],
+        ),
+    ] {
+        let mut args = vec!["codegen", "-t", "lib", missing_path];
+        args.extend(extra.clone());
+        let out = run_cli(&args, None);
+        assert!(
+            !out.status.success(),
+            "codegen -t lib with {extra:?} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag) && stderr.contains("--emit-format shared"),
+            "expected {flag} / --emit-format shared error, got: {stderr}"
+        );
+    }
+
+    // 2c. codegen -t lib rejects empty/whitespace-only --sysroot and --linker before I/O
+    for (flag, val) in [
+        ("--sysroot", ""),
+        ("--sysroot", "   "),
+        ("--linker", ""),
+        ("--linker", "   "),
+    ] {
+        let out = run_cli(&["codegen", "-t", "lib", missing_path, flag, val], None);
+        assert!(
+            !out.status.success(),
+            "codegen -t lib with {flag} {val:?} must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(flag) && stderr.contains("empty"),
+            "expected empty {flag} error, got: {stderr}"
         );
     }
 

@@ -117,6 +117,21 @@ pub(crate) fn parse_simd_isa_strict(s: &str) -> Result<SimdIsa> {
     SimdIsa::try_parse(s)
 }
 
+fn parse_chain_flag_list(raw: Option<String>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    if raw.contains(';') {
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        raw.split_whitespace().map(str::to_string).collect()
+    }
+}
+
 /// Parses a `|`- or `,`-delimited translator chain specification into a validated
 /// [`TranslatorChain`], returning `(chain, initial_input_kind, final_output_kind)`.
 pub fn build_translator_chain(
@@ -403,6 +418,10 @@ pub fn build_translator_chain_with_input(
                 let target_features = p.string_opt(&["target_features", "features"]);
                 let cc = p.string_opt(&["cc", "compiler"]);
                 let ar = p.string_opt(&["ar", "archiver"]);
+                let sysroot = p.string_opt(&["sysroot"]);
+                let linker = p.string_opt(&["linker"]);
+                let cflags_raw = p.string_opt(&["cflags", "cflag"]);
+                let ldflags_raw = p.string_opt(&["ldflags", "ldflag"]);
                 let emit_format = p
                     .parse_opt(&["emit_format", "format"], NativeEmitFormat::try_parse)?
                     .unwrap_or_default();
@@ -414,6 +433,32 @@ pub fn build_translator_chain_with_input(
                         emit_format.as_str()
                     );
                 }
+                if let Some(ref raw) = sysroot
+                    && raw.trim().is_empty()
+                {
+                    anyhow::bail!("Option `sysroot` must not be empty or whitespace-only");
+                }
+                if linker.is_some() && emit_format != NativeEmitFormat::Shared {
+                    anyhow::bail!(
+                        "Option `linker` applies only to `emit_format=shared` \
+                         (got `emit_format={}`)",
+                        emit_format.as_str()
+                    );
+                }
+                if let Some(ref raw) = linker
+                    && raw.trim().is_empty()
+                {
+                    anyhow::bail!("Option `linker` must not be empty or whitespace-only");
+                }
+                if ldflags_raw.is_some() && emit_format != NativeEmitFormat::Shared {
+                    anyhow::bail!(
+                        "Option `ldflags` applies only to `emit_format=shared` \
+                         (got `emit_format={}`)",
+                        emit_format.as_str()
+                    );
+                }
+                let cflags = parse_chain_flag_list(cflags_raw);
+                let ldflags = parse_chain_flag_list(ldflags_raw);
                 let options = NativeCompileOptions {
                     arch,
                     target_triple,
@@ -421,6 +466,10 @@ pub fn build_translator_chain_with_input(
                     target_features,
                     cc,
                     ar,
+                    sysroot,
+                    linker,
+                    cflags,
+                    ldflags,
                     emit_format,
                     cache_dir: None,
                 };
@@ -1350,6 +1399,92 @@ mod tests {
         assert!(
             build_translator_chain(&reg, "compile-lib(emit_format=object,ar=llvm-ar)").is_err()
         );
+    }
+
+    #[test]
+    fn test_compile_lib_and_shared_lib_sysroot_linker_and_passthrough_flags() {
+        let reg = PassRegistry::with_builtin_passes();
+
+        for stage in ["compile-lib", "shared-lib"] {
+            let spec = format!(
+                "{stage}(cc=clang,target_triple=aarch64-unknown-linux-gnu,\
+                 sysroot=/opt/arm64-sysroot,linker=lld,\
+                 cflags=\"--gcc-toolchain=/opt/gcc-arm -fno-omit-frame-pointer\",\
+                 ldflags=\"-Wl,-rpath,$ORIGIN;-L/opt/libs\")"
+            );
+            let (chain, first_in, last_out) =
+                build_translator_chain(&reg, &spec).expect("stage cross flags parse cleanly");
+            assert_eq!(first_in, "text");
+            assert_eq!(last_out, "bytes");
+            assert_eq!(chain.describe_stages().len(), 2);
+
+            // Reject linker and ldflags for emit_format=object and emit_format=static
+            for fmt in ["object", "static"] {
+                let err_linker =
+                    build_translator_chain(&reg, &format!("{stage}(emit_format={fmt},linker=lld)"))
+                        .err()
+                        .expect("linker must fail for non-shared emit_format");
+                let msg_linker = err_linker.to_string();
+                assert!(
+                    msg_linker.contains("linker") && msg_linker.contains("emit_format=shared"),
+                    "unexpected linker error for {stage} ({fmt}): {msg_linker}"
+                );
+
+                let err_ldflags = build_translator_chain(
+                    &reg,
+                    &format!("{stage}(emit_format={fmt},ldflags=\"-L/opt/libs\")"),
+                )
+                .err()
+                .expect("ldflags must fail for non-shared emit_format");
+                let msg_ldflags = err_ldflags.to_string();
+                assert!(
+                    msg_ldflags.contains("ldflags") && msg_ldflags.contains("emit_format=shared"),
+                    "unexpected ldflags error for {stage} ({fmt}): {msg_ldflags}"
+                );
+
+                // sysroot and cflags are allowed for object and static formats
+                build_translator_chain(
+                    &reg,
+                    &format!(
+                        "{stage}(emit_format={fmt},sysroot=/opt/arm64-sysroot,\
+                         cflags=\"--gcc-toolchain=/opt/gcc-arm\")"
+                    ),
+                )
+                .expect("sysroot and cflags should be accepted for object and static");
+            }
+
+            // Reject empty/whitespace-only sysroot and linker
+            for bad in ["\"\"", "\"   \""] {
+                let err_sysroot = build_translator_chain(&reg, &format!("{stage}(sysroot={bad})"))
+                    .err()
+                    .expect("empty sysroot must fail");
+                assert!(
+                    err_sysroot.to_string().contains("sysroot"),
+                    "unexpected sysroot error: {err_sysroot}"
+                );
+
+                let err_linker = build_translator_chain(&reg, &format!("{stage}(linker={bad})"))
+                    .err()
+                    .expect("empty linker must fail");
+                assert!(
+                    err_linker.to_string().contains("linker"),
+                    "unexpected linker error: {err_linker}"
+                );
+            }
+        }
+
+        // Verify flag-list helper splits both semicolon- and whitespace-delimited flags cleanly
+        assert_eq!(
+            parse_chain_flag_list(Some(
+                "--gcc-toolchain=/opt/gcc-arm -fno-omit-frame-pointer".to_string()
+            )),
+            vec!["--gcc-toolchain=/opt/gcc-arm", "-fno-omit-frame-pointer"]
+        );
+        assert_eq!(
+            parse_chain_flag_list(Some(" -Wl,-rpath,$ORIGIN ; ; -L/opt/libs ".to_string())),
+            vec!["-Wl,-rpath,$ORIGIN", "-L/opt/libs"]
+        );
+        assert!(parse_chain_flag_list(Some("   ".to_string())).is_empty());
     }
 
     #[test]

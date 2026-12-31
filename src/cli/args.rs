@@ -620,6 +620,22 @@ pub struct CodegenArgs {
     #[arg(long = "ar")]
     pub ar: Option<String>,
 
+    /// Target sysroot directory for `-t lib` cross-compilation (passed as `--sysroot=<path>`)
+    #[arg(long = "sysroot", value_name = "PATH")]
+    pub sysroot: Option<String>,
+
+    /// Linker name or path for `-t lib` shared libraries (passed as `-fuse-ld=<linker>`)
+    #[arg(long = "linker", value_name = "NAME_OR_PATH")]
+    pub linker: Option<String>,
+
+    /// Extra compiler flag for `-t lib` (repeatable; placed before the generated C source)
+    #[arg(long = "cflag", value_name = "ARG", allow_hyphen_values = true)]
+    pub cflag: Vec<String>,
+
+    /// Extra linker flag for `-t lib` shared libraries (repeatable; placed after the C source)
+    #[arg(long = "ldflag", value_name = "ARG", allow_hyphen_values = true)]
+    pub ldflag: Vec<String>,
+
     /// Native binary format for `-t lib`: shared, object, or static (default: shared)
     #[arg(long = "emit-format")]
     pub emit_format: Option<String>,
@@ -1838,5 +1854,84 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_codegen_sysroot_linker_and_passthrough_flags_parse() {
+        let parsed = Cli::try_parse_from([
+            "castforge",
+            "codegen",
+            "model.mlir",
+            "-t",
+            "lib",
+            "--cc",
+            "clang",
+            "--target-triple",
+            "aarch64-unknown-linux-gnu",
+            "--sysroot",
+            "/opt/arm64-sysroot",
+            "--linker",
+            "lld",
+            "--cflag",
+            "--gcc-toolchain=/opt/gcc-arm",
+            "--cflag",
+            "-fno-omit-frame-pointer",
+            "--ldflag",
+            "-Wl,-rpath,$ORIGIN",
+            "--ldflag",
+            "-L/opt/libs",
+            "-o",
+            "libmodel.so",
+        ])
+        .expect("codegen with sysroot, linker, repeated cflag and ldflag should parse");
+
+        match parsed.command {
+            Commands::Codegen(args) => {
+                assert_eq!(args.target, "lib");
+                assert_eq!(args.cc.as_deref(), Some("clang"));
+                assert_eq!(
+                    args.target_triple.as_deref(),
+                    Some("aarch64-unknown-linux-gnu")
+                );
+                assert_eq!(args.sysroot.as_deref(), Some("/opt/arm64-sysroot"));
+                assert_eq!(args.linker.as_deref(), Some("lld"));
+                assert_eq!(
+                    args.cflag,
+                    vec![
+                        "--gcc-toolchain=/opt/gcc-arm".to_string(),
+                        "-fno-omit-frame-pointer".to_string(),
+                    ]
+                );
+                assert_eq!(
+                    args.ldflag,
+                    vec!["-Wl,-rpath,$ORIGIN".to_string(), "-L/opt/libs".to_string()]
+                );
+                assert_eq!(args.output, Some(PathBuf::from("libmodel.so")));
+            }
+            _ => panic!("expected Commands::Codegen"),
+        }
+
+        // Verify `=` syntax with hyphen-prefixed flag values as well
+        let eq_parsed = Cli::try_parse_from([
+            "castforge",
+            "codegen",
+            "model.mlir",
+            "-t",
+            "lib",
+            "--sysroot=/opt/sysroot",
+            "--linker=/usr/bin/ld.lld",
+            "--cflag=-DFOO=1",
+            "--ldflag=-Wl,-rpath,/usr/lib",
+        ])
+        .expect("codegen with equals syntax should parse");
+        match eq_parsed.command {
+            Commands::Codegen(args) => {
+                assert_eq!(args.sysroot.as_deref(), Some("/opt/sysroot"));
+                assert_eq!(args.linker.as_deref(), Some("/usr/bin/ld.lld"));
+                assert_eq!(args.cflag, vec!["-DFOO=1".to_string()]);
+                assert_eq!(args.ldflag, vec!["-Wl,-rpath,/usr/lib".to_string()]);
+            }
+            _ => panic!("expected Commands::Codegen"),
+        }
     }
 }

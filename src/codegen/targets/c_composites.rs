@@ -654,6 +654,14 @@ pub struct NativeCompileOptions {
     pub cc: Option<String>,
     /// Optional archiver executable override for `--emit-format static`.
     pub ar: Option<String>,
+    /// Optional target sysroot directory passed to the compiler as `--sysroot=<path>`.
+    pub sysroot: Option<String>,
+    /// Optional linker name or path for shared libraries (passed as `-fuse-ld=<linker>`).
+    pub linker: Option<String>,
+    /// Extra pass-through compiler flags placed before the generated C source file.
+    pub cflags: Vec<String>,
+    /// Extra pass-through linker flags placed after the generated C source file (shared libs).
+    pub ldflags: Vec<String>,
     /// Output binary format (`shared`, `object`, or `static`).
     pub emit_format: NativeEmitFormat,
     /// Optional persistent disk cache directory (falls back to `CASTFORGE_CACHE_DIR`).
@@ -940,6 +948,16 @@ pub(crate) fn plan_native_compile(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let explicit_sysroot = match options.sysroot.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("Flag `--sysroot` must not be empty or whitespace-only");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let profile = explicit_arch.and_then(|a| target_catalog().find_arch_profile(a));
     if let Some(p) = profile
@@ -1054,6 +1072,10 @@ pub(crate) fn plan_native_compile(
         push_unique(&mut cc_args, format!("--target={triple}"));
     }
 
+    if let Some(sysroot) = explicit_sysroot {
+        push_unique(&mut cc_args, format!("--sysroot={sysroot}"));
+    }
+
     let has_explicit_target = explicit_arch.is_some()
         || explicit_triple.is_some()
         || explicit_cpu.is_some()
@@ -1130,7 +1152,27 @@ pub(crate) fn plan_native_compile(
             }
             push_unique(&mut cc_args, "-shared".to_string());
             push_unique(&mut cc_args, "-fPIC".to_string());
-            (vec!["-lm".to_string()], None)
+            if let Some(raw_linker) = options.linker.as_deref() {
+                let linker = raw_linker.trim();
+                if linker.is_empty() {
+                    bail!("Flag `--linker` must not be empty or whitespace-only");
+                }
+                let is_path = linker.contains('/') || linker.contains('\\');
+                let flag = if is_clang_driver(&cc) && is_path {
+                    format!("--ld-path={linker}")
+                } else {
+                    format!("-fuse-ld={linker}")
+                };
+                push_unique(&mut cc_args, flag);
+            }
+            let mut libs = Vec::new();
+            for flag in &options.ldflags {
+                if !flag.trim().is_empty() {
+                    libs.push(flag.clone());
+                }
+            }
+            libs.push("-lm".to_string());
+            (libs, None)
         }
         NativeEmitFormat::Object => {
             if options.ar.is_some() {
@@ -1139,16 +1181,46 @@ pub(crate) fn plan_native_compile(
                      (got `--emit-format object`)"
                 );
             }
+            if options.linker.is_some() {
+                bail!(
+                    "Flag `--linker` applies only to `--emit-format shared` \
+                     (got `--emit-format object`)"
+                );
+            }
+            if !options.ldflags.is_empty() {
+                bail!(
+                    "Flag `--ldflag` applies only to `--emit-format shared` \
+                     (got `--emit-format object`)"
+                );
+            }
             push_unique(&mut cc_args, "-c".to_string());
             push_unique(&mut cc_args, "-fPIC".to_string());
             (Vec::new(), None)
         }
         NativeEmitFormat::Static => {
+            if options.linker.is_some() {
+                bail!(
+                    "Flag `--linker` applies only to `--emit-format shared` \
+                     (got `--emit-format static`)"
+                );
+            }
+            if !options.ldflags.is_empty() {
+                bail!(
+                    "Flag `--ldflag` applies only to `--emit-format shared` \
+                     (got `--emit-format static`)"
+                );
+            }
             push_unique(&mut cc_args, "-c".to_string());
             push_unique(&mut cc_args, "-fPIC".to_string());
             (Vec::new(), Some(resolve_archiver(options, &cc)))
         }
     };
+
+    for flag in &options.cflags {
+        if !flag.trim().is_empty() {
+            cc_args.push(flag.clone());
+        }
+    }
 
     Ok(NativeCompilePlan {
         cc,
@@ -1811,6 +1883,7 @@ mod tests {
             ar: None,
             emit_format: NativeEmitFormat::Object,
             cache_dir: None,
+            ..NativeCompileOptions::default()
         };
         let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("clang aarch64 plan");
         assert_eq!(plan.cc, "clang");
@@ -2372,5 +2445,347 @@ module {
         let k1_again = native_artifact_cache_key(&module, &cfg, &plan, false, "gcc 12.2.0");
         assert_eq!(k1, k1_again);
         assert_ne!(k1, k2, "compiler version change must invalidate cache key");
+    }
+
+    #[test]
+    fn test_plan_native_compile_sysroot_linker_and_passthrough_flags() {
+        let cfg = TargetConfig::default();
+        let opts = NativeCompileOptions {
+            cc: Some("clang".to_string()),
+            target_triple: Some("aarch64-unknown-linux-gnu".to_string()),
+            sysroot: Some(" /opt/arm64-sysroot ".to_string()),
+            linker: Some(" lld ".to_string()),
+            cflags: vec![
+                "--gcc-toolchain=/opt/gcc-arm".to_string(),
+                "   ".to_string(),
+                "-DFOO=\" bar \"".to_string(),
+                "-isystem".to_string(),
+                "/opt/inc1".to_string(),
+                "-isystem".to_string(),
+                "/opt/inc2".to_string(),
+            ],
+            ldflags: vec![
+                "-Wl,-rpath,$ORIGIN".to_string(),
+                "".to_string(),
+                "-L/opt/libs".to_string(),
+            ],
+            emit_format: NativeEmitFormat::Shared,
+            ..NativeCompileOptions::default()
+        };
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("cross shared plan");
+        assert!(
+            plan.cc_args
+                .contains(&"--sysroot=/opt/arm64-sysroot".to_string())
+        );
+        assert!(plan.cc_args.contains(&"-fuse-ld=lld".to_string()));
+        assert!(
+            plan.cc_args
+                .contains(&"--gcc-toolchain=/opt/gcc-arm".to_string())
+        );
+        assert!(plan.cc_args.contains(&"-DFOO=\" bar \"".to_string()));
+        // Clang path linkers must emit --ld-path= instead of deprecated -fuse-ld=.
+        let clang_path_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                cc: Some("clang".to_string()),
+                linker: Some("/usr/bin/ld.lld".to_string()),
+                emit_format: NativeEmitFormat::Shared,
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("clang path linker plan");
+        assert!(
+            clang_path_plan
+                .cc_args
+                .contains(&"--ld-path=/usr/bin/ld.lld".to_string())
+        );
+        assert!(
+            !clang_path_plan
+                .cc_args
+                .iter()
+                .any(|a| a.starts_with("-fuse-ld="))
+        );
+        // Repeated cflags (e.g. -isystem) must be preserved in order without deduplication
+        let isystem_count = plan
+            .cc_args
+            .iter()
+            .filter(|a| a.as_str() == "-isystem")
+            .count();
+        assert_eq!(
+            isystem_count, 2,
+            "expected both -isystem flags: {:?}",
+            plan.cc_args
+        );
+        assert!(
+            !plan.cc_args.iter().any(|a| a.trim().is_empty()),
+            "whitespace-only cflags must be filtered: {:?}",
+            plan.cc_args
+        );
+        assert_eq!(
+            plan.link_libs,
+            vec![
+                "-Wl,-rpath,$ORIGIN".to_string(),
+                "-L/opt/libs".to_string(),
+                "-lm".to_string(),
+            ]
+        );
+
+        // Object and static formats accept sysroot and cflags, and omit -fuse-ld / link_libs
+        for fmt in [NativeEmitFormat::Object, NativeEmitFormat::Static] {
+            let ok_opts = NativeCompileOptions {
+                cc: Some("clang".to_string()),
+                sysroot: Some("/opt/arm64-sysroot".to_string()),
+                cflags: vec!["-fno-omit-frame-pointer".to_string()],
+                emit_format: fmt,
+                ..NativeCompileOptions::default()
+            };
+            let ok_plan = plan_native_compile(&cfg, &ok_opts, "x86_64")
+                .expect("sysroot and cflags accepted for object/static");
+            assert!(
+                ok_plan
+                    .cc_args
+                    .contains(&"--sysroot=/opt/arm64-sysroot".to_string())
+            );
+            assert!(
+                ok_plan
+                    .cc_args
+                    .contains(&"-fno-omit-frame-pointer".to_string())
+            );
+            assert!(!ok_plan.cc_args.iter().any(|a| a.starts_with("-fuse-ld=")));
+            assert!(ok_plan.link_libs.is_empty());
+
+            // Reject linker for object and static
+            let bad_linker = NativeCompileOptions {
+                linker: Some("lld".to_string()),
+                emit_format: fmt,
+                ..NativeCompileOptions::default()
+            };
+            let err_linker = plan_native_compile(&cfg, &bad_linker, "x86_64")
+                .expect_err("--linker must be rejected for non-shared emit format");
+            assert!(
+                err_linker.to_string().contains("--linker")
+                    && err_linker.to_string().contains("--emit-format shared"),
+                "unexpected linker error: {err_linker}"
+            );
+
+            // Reject ldflags for object and static
+            let bad_ldflags = NativeCompileOptions {
+                ldflags: vec!["-L/opt/libs".to_string()],
+                emit_format: fmt,
+                ..NativeCompileOptions::default()
+            };
+            let err_ldflags = plan_native_compile(&cfg, &bad_ldflags, "x86_64")
+                .expect_err("--ldflag must be rejected for non-shared emit format");
+            assert!(
+                err_ldflags.to_string().contains("--ldflag")
+                    && err_ldflags.to_string().contains("--emit-format shared"),
+                "unexpected ldflag error: {err_ldflags}"
+            );
+        }
+
+        // Reject empty or whitespace-only sysroot and linker
+        for bad in ["", "   "] {
+            let err_sysroot = plan_native_compile(
+                &cfg,
+                &NativeCompileOptions {
+                    sysroot: Some(bad.to_string()),
+                    ..NativeCompileOptions::default()
+                },
+                "x86_64",
+            )
+            .expect_err("empty sysroot must fail");
+            assert!(err_sysroot.to_string().contains("--sysroot"));
+
+            let err_linker = plan_native_compile(
+                &cfg,
+                &NativeCompileOptions {
+                    linker: Some(bad.to_string()),
+                    ..NativeCompileOptions::default()
+                },
+                "x86_64",
+            )
+            .expect_err("empty linker must fail");
+            assert!(err_linker.to_string().contains("--linker"));
+        }
+    }
+
+    #[test]
+    fn test_native_artifact_cache_key_partitions_on_cross_flags() {
+        let src = r#"
+module {
+  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig::default();
+
+        let base_plan = plan_native_compile(&cfg, &NativeCompileOptions::default(), "x86_64")
+            .expect("base plan");
+        let base_key = native_artifact_cache_key(&module, &cfg, &base_plan, false, "clang 18.0");
+
+        // Whitespace-only cflags/ldflags produce the exact same default cache key
+        let ws_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                cflags: vec!["  ".to_string()],
+                ldflags: vec!["".to_string()],
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("whitespace-only plan");
+        let ws_key = native_artifact_cache_key(&module, &cfg, &ws_plan, false, "clang 18.0");
+        assert_eq!(
+            base_key, ws_key,
+            "empty/whitespace flags must preserve default cache key"
+        );
+
+        let sysroot_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                sysroot: Some("/opt/sysroot-a".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("sysroot plan");
+        let sysroot_key =
+            native_artifact_cache_key(&module, &cfg, &sysroot_plan, false, "clang 18.0");
+        assert_ne!(base_key, sysroot_key, "sysroot must partition cache key");
+
+        let linker_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                linker: Some("lld".to_string()),
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("linker plan");
+        let linker_key =
+            native_artifact_cache_key(&module, &cfg, &linker_plan, false, "clang 18.0");
+        assert_ne!(base_key, linker_key, "linker must partition cache key");
+
+        let cflag_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                cflags: vec!["-fno-omit-frame-pointer".to_string()],
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("cflag plan");
+        let cflag_key = native_artifact_cache_key(&module, &cfg, &cflag_plan, false, "clang 18.0");
+        assert_ne!(base_key, cflag_key, "cflag must partition cache key");
+
+        let ldflag_plan = plan_native_compile(
+            &cfg,
+            &NativeCompileOptions {
+                ldflags: vec!["-Wl,-rpath,$ORIGIN".to_string()],
+                ..NativeCompileOptions::default()
+            },
+            "x86_64",
+        )
+        .expect("ldflag plan");
+        let ldflag_key =
+            native_artifact_cache_key(&module, &cfg, &ldflag_plan, false, "clang 18.0");
+        assert_ne!(base_key, ldflag_key, "ldflag must partition cache key");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compile_native_artifact_uncached_places_cflags_before_and_ldflags_after_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let src = r#"
+module {
+  func.func @add(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig {
+            parallel: false,
+            ..TargetConfig::default()
+        };
+
+        let tmp = create_secure_temp_dir("castforge_cc_order").expect("temp dir");
+        let args_log = tmp.join("argv.txt");
+        let fake_cc = tmp.join("fake-clang");
+        let script = format!(
+            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do\n\
+             printf '%s\\n' \"$arg\" >> \"{}\"\n\
+             if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n\
+             prev=\"$arg\"\ndone\nprintf 'FAKEELF' > \"$out\"\n",
+            args_log.display()
+        );
+        fs::write(&fake_cc, script).expect("write fake cc");
+        let mut perms = fs::metadata(&fake_cc).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_cc, perms).expect("chmod +x");
+
+        let opts = NativeCompileOptions {
+            cc: Some(fake_cc.to_string_lossy().into_owned()),
+            sysroot: Some("/opt/arm64-sysroot".to_string()),
+            linker: Some("lld".to_string()),
+            cflags: vec!["--gcc-toolchain=/opt/gcc-arm".to_string()],
+            ldflags: vec!["-Wl,-rpath,$ORIGIN".to_string(), "-L/opt/libs".to_string()],
+            emit_format: NativeEmitFormat::Shared,
+            ..NativeCompileOptions::default()
+        };
+        let plan = plan_native_compile(&cfg, &opts, "x86_64").expect("plan");
+        let compiled =
+            compile_native_artifact_uncached(&module, &cfg, &plan).expect("fake compile");
+        assert_eq!(compiled.bytes, b"FAKEELF");
+
+        let recorded = fs::read_to_string(&args_log).expect("read recorded argv");
+        let argv: Vec<&str> = recorded.lines().collect();
+        let src_idx = argv
+            .iter()
+            .position(|a| a.ends_with("kernel.c"))
+            .expect("kernel.c in argv");
+        let sysroot_idx = argv
+            .iter()
+            .position(|a| *a == "--sysroot=/opt/arm64-sysroot")
+            .expect("--sysroot in argv");
+        let linker_idx = argv
+            .iter()
+            .position(|a| *a == "-fuse-ld=lld")
+            .expect("-fuse-ld in argv");
+        let cflag_idx = argv
+            .iter()
+            .position(|a| *a == "--gcc-toolchain=/opt/gcc-arm")
+            .expect("cflag in argv");
+        let rpath_idx = argv
+            .iter()
+            .position(|a| *a == "-Wl,-rpath,$ORIGIN")
+            .expect("rpath ldflag in argv");
+        let libdir_idx = argv
+            .iter()
+            .position(|a| *a == "-L/opt/libs")
+            .expect("libdir ldflag in argv");
+
+        assert!(
+            sysroot_idx < src_idx,
+            "sysroot must precede kernel.c: {argv:?}"
+        );
+        assert!(
+            linker_idx < src_idx,
+            "linker must precede kernel.c: {argv:?}"
+        );
+        assert!(cflag_idx < src_idx, "cflag must precede kernel.c: {argv:?}");
+        assert!(rpath_idx > src_idx, "ldflag must follow kernel.c: {argv:?}");
+        assert!(
+            libdir_idx > src_idx,
+            "ldflag must follow kernel.c: {argv:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

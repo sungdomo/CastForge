@@ -961,6 +961,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                 target_features,
                 cc,
                 ar,
+                sysroot,
+                linker,
+                cflag,
+                ldflag,
                 emit_format,
                 no_sidecar,
                 free_dim_override,
@@ -981,6 +985,30 @@ fn run_cli(cli: Cli) -> Result<()> {
                         parsed_format.as_str()
                     );
                 }
+                if let Some(ref raw) = sysroot
+                    && raw.trim().is_empty()
+                {
+                    anyhow::bail!("Flag `--sysroot` must not be empty or whitespace-only");
+                }
+                if linker.is_some() && parsed_format != NativeEmitFormat::Shared {
+                    anyhow::bail!(
+                        "Flag `--linker` applies only to `--emit-format shared` \
+                         (got `--emit-format {}`)",
+                        parsed_format.as_str()
+                    );
+                }
+                if let Some(ref raw) = linker
+                    && raw.trim().is_empty()
+                {
+                    anyhow::bail!("Flag `--linker` must not be empty or whitespace-only");
+                }
+                if !ldflag.is_empty() && parsed_format != NativeEmitFormat::Shared {
+                    anyhow::bail!(
+                        "Flag `--ldflag` applies only to `--emit-format shared` \
+                         (got `--emit-format {}`)",
+                        parsed_format.as_str()
+                    );
+                }
                 Some(parsed_format)
             } else {
                 let native_flags = [
@@ -989,6 +1017,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                     ("--target-features", target_features.is_some()),
                     ("--cc", cc.is_some()),
                     ("--ar", ar.is_some()),
+                    ("--sysroot", sysroot.is_some()),
+                    ("--linker", linker.is_some()),
+                    ("--cflag", !cflag.is_empty()),
+                    ("--ldflag", !ldflag.is_empty()),
                     ("--emit-format", emit_format.is_some()),
                     ("--no-sidecar", no_sidecar),
                 ];
@@ -1162,6 +1194,10 @@ fn run_cli(cli: Cli) -> Result<()> {
                         target_features,
                         cc,
                         ar,
+                        sysroot,
+                        linker,
+                        cflags: cflag,
+                        ldflags: ldflag,
                         emit_format: parsed_format,
                         cache_dir: None,
                     };
