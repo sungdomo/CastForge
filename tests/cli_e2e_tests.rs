@@ -9935,3 +9935,354 @@ fn test_cli_export_sharded_safetensors_and_validation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_sharded_export_reporting_stale_cleanup_and_save_weights_index() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let dir = unique_tmp_path("sharded_report_cleanup_save_weights", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut src_store = TensorStore::new();
+    let w0 = vec![1.0_f32, 2.0, 3.0, 4.0];
+    let w1 = vec![5.0_f32, 6.0, 7.0, 8.0];
+    let w2 = vec![9.0_f32, 10.0, 11.0, 12.0];
+    let w3 = vec![13.0_f32, 14.0, 15.0, 16.0];
+    for (name, vals) in [
+        ("layer.0.weight", &w0),
+        ("layer.1.weight", &w1),
+        ("layer.2.weight", &w2),
+        ("layer.3.weight", &w3),
+    ] {
+        src_store.insert(TensorEntry::from_f32(
+            name,
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vals.clone(),
+        ));
+    }
+    let src_st = dir.join("source.safetensors");
+    src_store
+        .save_safetensors_file(&src_st)
+        .expect("write source safetensors");
+    let src_s = src_st.to_str().expect("src utf8");
+
+    // Unrelated file in export dir must remain untouched across all re-exports.
+    let export_dir = dir.join("export_out");
+    fs::create_dir_all(&export_dir).expect("create export dir");
+    let unrelated = export_dir.join("keep_me.safetensors");
+    fs::write(&unrelated, b"unrelated").expect("write unrelated");
+
+    // 1. Export with `-o model.safetensors --max-shard-size 16B` -> redirects to 4 shards + index.
+    let single_target = export_dir.join("model.safetensors");
+    let index_target = export_dir.join("model.safetensors.index.json");
+    let single_s = single_target.to_str().expect("single utf8");
+    let index_s = index_target.to_str().expect("index utf8");
+
+    let r4 = run_cli(
+        &["export", src_s, "-o", single_s, "--max-shard-size", "16B"],
+        None,
+    );
+    assert!(
+        r4.status.success(),
+        "4-shard export failed: {}",
+        String::from_utf8_lossy(&r4.stderr)
+    );
+    assert!(r4.stdout.is_empty(), "export stdout must stay empty");
+    let r4_err = String::from_utf8_lossy(&r4.stderr);
+    assert!(
+        r4_err.contains("[castforge:export]")
+            && r4_err.contains("4 shard(s)")
+            && r4_err.contains("4 tensor(s)")
+            && r4_err.contains("64 bytes")
+            && r4_err.contains("model.safetensors.index.json")
+            && r4_err.contains("redirected from")
+            && r4_err
+                .contains("model-00001-of-00004.safetensors..model-00004-of-00004.safetensors"),
+        "expected sharded export summary with redirection, got:\n{r4_err}"
+    );
+    for i in 1..=4 {
+        assert!(
+            export_dir
+                .join(format!("model-{i:05}-of-00004.safetensors"))
+                .is_file()
+        );
+    }
+
+    // 2. Re-export from 4 shards to 2 shards: removes all 4 stale shards and reports them.
+    let r2 = run_cli(
+        &["export", src_s, "-o", index_s, "--max-shard-size", "32B"],
+        None,
+    );
+    assert!(
+        r2.status.success(),
+        "2-shard re-export failed: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+    let r2_err = String::from_utf8_lossy(&r2.stderr);
+    assert!(
+        r2_err.contains("[castforge:export]")
+            && r2_err.contains("2 shard(s)")
+            && r2_err.contains("Removed 4 stale sibling file(s)")
+            && r2_err.contains("model-00001-of-00004.safetensors"),
+        "expected stale shard removal report, got:\n{r2_err}"
+    );
+    for i in 1..=4 {
+        assert!(
+            !export_dir
+                .join(format!("model-{i:05}-of-00004.safetensors"))
+                .exists()
+        );
+    }
+    assert!(
+        export_dir
+            .join("model-00001-of-00002.safetensors")
+            .is_file()
+    );
+    assert!(
+        export_dir
+            .join("model-00002-of-00002.safetensors")
+            .is_file()
+    );
+
+    // 3. Re-export as single-file fallback: removes index manifest and 2 prior shards.
+    let r1 = run_cli(
+        &["export", src_s, "-o", single_s, "--max-shard-size", "1KB"],
+        None,
+    );
+    assert!(
+        r1.status.success(),
+        "single-file re-export failed: {}",
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    let r1_err = String::from_utf8_lossy(&r1.stderr);
+    assert!(
+        r1_err.contains("Wrote single SafeTensors file")
+            && r1_err.contains("Removed 3 stale sibling file(s)"),
+        "expected single-file fallback and stale cleanup report, got:\n{r1_err}"
+    );
+    assert!(single_target.is_file());
+    assert!(!index_target.exists());
+    assert!(!export_dir.join("model-00001-of-00002.safetensors").exists());
+    assert!(unrelated.is_file());
+
+    // 4. Test `--save-weights <dir>/weights.safetensors.index.json` across import, export, opt,
+    //    and direct-pass mode.
+    let mlir_path = dir.join("model.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+    let imp_idx = dir.join("imp_weights.safetensors.index.json");
+    let imp_idx_s = imp_idx.to_str().expect("imp_idx utf8");
+    let imp_res = run_cli(
+        &["import", src_s, "--save-weights", imp_idx_s, "-o", mlir_s],
+        None,
+    );
+    assert!(
+        imp_res.status.success(),
+        "import --save-weights index failed: {}",
+        String::from_utf8_lossy(&imp_res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&imp_res.stderr).contains("[castforge:weights]"),
+        "expected [castforge:weights] summary on import"
+    );
+
+    let exp_bc = dir.join("exported.mlirbc");
+    let exp_idx = dir.join("exp_weights.safetensors.index.json");
+    let exp_res = run_cli(
+        &[
+            "export",
+            mlir_s,
+            "-w",
+            imp_idx_s,
+            "--save-weights",
+            exp_idx.to_str().expect("exp_idx utf8"),
+            "-o",
+            exp_bc.to_str().expect("exp_bc utf8"),
+        ],
+        None,
+    );
+    assert!(
+        exp_res.status.success(),
+        "export --save-weights index failed: {}",
+        String::from_utf8_lossy(&exp_res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&exp_res.stderr).contains("[castforge:weights]"),
+        "expected [castforge:weights] summary on export"
+    );
+
+    let opt_idx = dir.join("opt_weights.safetensors.index.json");
+    let opt_res = run_cli(
+        &[
+            "opt",
+            mlir_s,
+            "-w",
+            imp_idx_s,
+            "-p",
+            "dce",
+            "--save-weights",
+            opt_idx.to_str().expect("opt_idx utf8"),
+        ],
+        None,
+    );
+    assert!(
+        opt_res.status.success(),
+        "opt --save-weights index failed: {}",
+        String::from_utf8_lossy(&opt_res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&opt_res.stderr).contains("[castforge:weights]"),
+        "expected [castforge:weights] summary on opt"
+    );
+
+    let dp_idx = dir.join("dp_weights.safetensors.index.json");
+    let dp_res = run_cli(
+        &[
+            "dce",
+            mlir_s,
+            "-w",
+            imp_idx_s,
+            "--save-weights",
+            dp_idx.to_str().expect("dp_idx utf8"),
+        ],
+        None,
+    );
+    assert!(
+        dp_res.status.success(),
+        "direct-pass --save-weights index failed: {}",
+        String::from_utf8_lossy(&dp_res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dp_res.stderr).contains("[castforge:weights]"),
+        "expected [castforge:weights] summary on direct-pass"
+    );
+
+    // Every `.safetensors.index.json` written by `--save-weights` must be valid JSON and
+    // round-trip through TensorStore::load_safetensors_path.
+    for idx in [&imp_idx, &exp_idx, &opt_idx, &dp_idx] {
+        let text = fs::read_to_string(idx).expect("read index json");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid index json");
+        assert_eq!(parsed["metadata"]["total_size"].as_u64(), Some(64));
+        let mut loaded = TensorStore::new();
+        assert_eq!(
+            loaded
+                .load_safetensors_path(idx)
+                .expect("round-trip sharded save-weights"),
+            4
+        );
+        assert_eq!(
+            loaded
+                .get("layer.0.weight")
+                .expect("layer.0.weight")
+                .to_f32_vec()
+                .expect("f32"),
+            w0
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_export_in_place_save_weights_preserves_lazy_shards_during_export() {
+    use castforge_ir::{DType, Dim, SafetensorsShardOptions, TensorEntry, TensorStore, TensorType};
+
+    let dir = unique_tmp_path("export_inplace_save_weights", "dir");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let mlir_path = dir.join("model.mlir");
+    fs::write(
+        &mlir_path,
+        r#"module {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    return %x : tensor<4xf32>
+  }
+}
+"#,
+    )
+    .expect("write mlir");
+
+    let mut store = TensorStore::new();
+    let w0 = vec![1.0f32, 2.0, 3.0, 4.0];
+    let w1 = vec![5.0f32, 6.0, 7.0, 8.0];
+    let w2 = vec![9.0f32, 10.0, 11.0, 12.0];
+    let w3 = vec![13.0f32, 14.0, 15.0, 16.0];
+    for (name, vals) in [
+        ("layer.0.weight", &w0),
+        ("layer.1.weight", &w1),
+        ("layer.2.weight", &w2),
+        ("layer.3.weight", &w3),
+    ] {
+        store.insert(TensorEntry::from_f32(
+            name,
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vals.clone(),
+        ));
+    }
+
+    let idx_path = dir.join("ckpt.safetensors.index.json");
+    let save_report = store
+        .save_safetensors_sharded(&idx_path, SafetensorsShardOptions { max_shard_size: 16 })
+        .expect("write multi-shard checkpoint");
+    assert_eq!(save_report.shard_files.len(), 4);
+
+    let out_st = dir.join("out.safetensors");
+    let res = run_cli(
+        &[
+            "export",
+            mlir_path.to_str().expect("mlir utf8"),
+            "-w",
+            idx_path.to_str().expect("idx utf8"),
+            "--save-weights",
+            idx_path.to_str().expect("idx utf8"),
+            "--format",
+            "safetensors",
+            "-o",
+            out_st.to_str().expect("out utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res.status.success(),
+        "in-place export -w <idx> --save-weights <idx> failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_st.is_file());
+    assert!(idx_path.is_file());
+
+    let mut exported = TensorStore::new();
+    assert_eq!(
+        exported
+            .load_safetensors_path(&out_st)
+            .expect("reload exported safetensors"),
+        4
+    );
+    for (name, expected) in [
+        ("layer.0.weight", &w0),
+        ("layer.1.weight", &w1),
+        ("layer.2.weight", &w2),
+        ("layer.3.weight", &w3),
+    ] {
+        assert_eq!(
+            exported.get(name).expect(name).to_f32_vec().expect("f32"),
+            *expected
+        );
+    }
+
+    let mut reloaded = TensorStore::new();
+    assert_eq!(
+        reloaded
+            .load_safetensors_path(&idx_path)
+            .expect("reload updated checkpoint"),
+        4
+    );
+    assert_eq!(
+        reloaded
+            .get("layer.0.weight")
+            .expect("layer.0.weight")
+            .to_f32_vec()
+            .expect("f32"),
+        w0
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

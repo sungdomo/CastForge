@@ -49,14 +49,14 @@ use crate::ir::{
     DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, GgmlType, GgufExportOptions, GgufExportPreset,
     GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor, MAX_BYTECODE_VERSION,
     MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions, OpId, Payload,
-    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsShardOptions, TensorStore,
-    TensorType, collect_module_tensors, detect_export_format, detect_import_format,
-    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file,
-    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
-    load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file, load_safetensors_typed_file,
-    parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
-    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
+    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
+    SafetensorsShardOptions, TensorStore, TensorType, collect_module_tensors, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_report,
+    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    is_mlir_bytecode, load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file,
+    load_safetensors_typed_file, parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir,
+    print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -1966,7 +1966,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             }
             let saved_weights = save_weights.is_some();
             if let Some(sw_path) = save_weights {
-                module.tensor_store.save_safetensors_file(&sw_path)?;
+                save_weights_to_path(&module.tensor_store, &sw_path, true)?;
             }
             let print_opts = PrintOptions {
                 emit_resources: effective_resource_policy(emit_resources.into(), saved_weights),
@@ -2084,12 +2084,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
-            if let Some(sw_path) = save_weights {
-                module
-                    .tensor_store
-                    .save_safetensors_file(&sw_path)
-                    .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
-            }
             match normalized_fmt.as_str() {
                 "mlirbc" => {
                     let bc_opts = BytecodeWriteOptions {
@@ -2126,7 +2120,8 @@ fn run_cli(cli: Cli) -> Result<()> {
                             max_shard_size: max_shard_size
                                 .unwrap_or(DEFAULT_SAFETENSORS_MAX_SHARD_SIZE),
                         };
-                        store.save_safetensors_sharded(&output, opts)?;
+                        let report = store.save_safetensors_sharded(&output, opts)?;
+                        report_safetensors_save("[castforge:export]", &output, &report, true);
                     } else {
                         store.save_safetensors_file(&output)?;
                     }
@@ -2145,6 +2140,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                     "Unknown export format `{other}` \
                      (expected: mlirbc, onnx, onnx-json, gguf, or safetensors)"
                 ),
+            }
+            if let Some(sw_path) = save_weights {
+                save_weights_to_path(&module.tensor_store, &sw_path, true)?;
             }
         }
 
@@ -2775,7 +2773,7 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(
         out,
-        "      --save-weights <PATH>  Output `.safetensors` file to save weights"
+        "      --save-weights <PATH>  Output `.safetensors` or `.safetensors.index.json` path"
     );
     let _ = writeln!(
         out,
@@ -3201,10 +3199,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     }
     let saved_weights = save_weights_path.is_some();
     if let Some(sw_path) = save_weights_path {
-        module
-            .tensor_store
-            .save_safetensors_file(&sw_path)
-            .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
+        save_weights_to_path(&module.tensor_store, &sw_path, !quiet)?;
     }
     emit_module_output(
         "direct-pass",
@@ -5433,17 +5428,7 @@ fn execute_opt_module(
     }
 
     if let Some(sw_path) = cfg.save_weights {
-        module
-            .tensor_store
-            .save_safetensors_file(sw_path)
-            .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
-        if cfg.show_stats {
-            eprintln!(
-                "[castforge:weights] Saved {} tensors to {}",
-                module.tensor_store.len(),
-                sw_path.display()
-            );
-        }
+        save_weights_to_path(&module.tensor_store, sw_path, cfg.show_stats)?;
     }
 
     if cfg.emit_bytecode {
@@ -5886,6 +5871,142 @@ fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
     if let Some(msg) = format_gguf_export_summary(report) {
         eprintln!("{msg}");
     }
+}
+
+fn format_payload_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else {
+        format!("{} ({bytes} bytes)", format_byte_size(bytes))
+    }
+}
+
+fn format_shard_range(shard_files: &[PathBuf]) -> Option<String> {
+    let first = shard_files.first()?;
+    let first_name = first
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| first.display().to_string());
+    if shard_files.len() == 1 {
+        return Some(first_name);
+    }
+    let last = shard_files.last()?;
+    let last_name = last
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| last.display().to_string());
+    Some(format!("{first_name}..{last_name}"))
+}
+
+fn format_safetensors_save_summary(
+    prefix: &str,
+    requested_path: &Path,
+    report: &SafetensorsSaveReport,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let size_str = format_payload_size(report.total_size);
+    if let Some(index_path) = &report.index_file {
+        let redirected = index_path != requested_path;
+        let shard_count = report.shard_files.len();
+        if redirected {
+            let pattern = format_shard_range(&report.shard_files)
+                .map(|r| format!("; shards: {r}"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "{prefix} Wrote {shard_count} shard(s) ({} tensor(s), {size_str}) to {} \
+                 (redirected from {}{pattern})",
+                report.tensor_count,
+                index_path.display(),
+                requested_path.display(),
+            ));
+        } else {
+            lines.push(format!(
+                "{prefix} Wrote {shard_count} shard(s) ({} tensor(s), {size_str}) to {}",
+                report.tensor_count,
+                index_path.display(),
+            ));
+        }
+    } else {
+        let target = report
+            .shard_files
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or(requested_path);
+        lines.push(format!(
+            "{prefix} Wrote single SafeTensors file {} ({} tensor(s), {size_str})",
+            target.display(),
+            report.tensor_count,
+        ));
+    }
+
+    if !report.removed_stale_files.is_empty() {
+        let removed_list: Vec<String> = report
+            .removed_stale_files
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        lines.push(format!(
+            "{prefix} Removed {} stale sibling file(s): {}",
+            removed_list.len(),
+            removed_list.join(", "),
+        ));
+    }
+    lines
+}
+
+fn format_stale_removal_warnings(report: &SafetensorsSaveReport) -> Vec<String> {
+    report
+        .stale_removal_errors
+        .iter()
+        .map(|(path, err)| {
+            format!(
+                "[castforge:warn] Failed to remove stale SafeTensors file {}: {err}",
+                path.display()
+            )
+        })
+        .collect()
+}
+
+fn report_safetensors_save(
+    prefix: &str,
+    requested_path: &Path,
+    report: &SafetensorsSaveReport,
+    log_summary: bool,
+) {
+    if log_summary {
+        for line in format_safetensors_save_summary(prefix, requested_path, report) {
+            eprintln!("{line}");
+        }
+    }
+    for warn in format_stale_removal_warnings(report) {
+        eprintln!("{warn}");
+    }
+}
+
+fn save_weights_to_path(store: &TensorStore, sw_path: &Path, log_summary: bool) -> Result<()> {
+    if TensorStore::is_safetensors_index_path(sw_path) {
+        let opts = SafetensorsShardOptions {
+            max_shard_size: DEFAULT_SAFETENSORS_MAX_SHARD_SIZE,
+        };
+        let report = store
+            .save_safetensors_sharded(sw_path, opts)
+            .with_context(|| format!("Failed to save sharded weights {}", sw_path.display()))?;
+        report_safetensors_save("[castforge:weights]", sw_path, &report, log_summary);
+    } else {
+        store
+            .save_safetensors_file(sw_path)
+            .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
+        if log_summary {
+            eprintln!(
+                "[castforge:weights] Saved {} tensors to {}",
+                store.len(),
+                sw_path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 struct RunExecConfig<'a> {
@@ -7278,5 +7399,137 @@ mod tests {
         assert!(!msg.contains("blk.10.norm.weight"));
         assert!(msg.contains("+3 more"));
         assert!(msg.contains("left unquantized: [output.weight (F32)]"));
+    }
+
+    #[test]
+    fn format_safetensors_save_summary_handles_sharded_redirected_single_and_stale() {
+        use super::{format_safetensors_save_summary, format_stale_removal_warnings};
+        use crate::ir::SafetensorsSaveReport;
+
+        let idx_path = PathBuf::from("out/model.safetensors.index.json");
+        let req_single = PathBuf::from("out/model.safetensors");
+        let sharded_report = SafetensorsSaveReport {
+            shard_files: vec![
+                PathBuf::from("out/model-00001-of-00002.safetensors"),
+                PathBuf::from("out/model-00002-of-00002.safetensors"),
+            ],
+            index_file: Some(idx_path.clone()),
+            total_size: 2048,
+            tensor_count: 4,
+            removed_stale_files: vec![req_single.clone()],
+            stale_removal_errors: vec![(
+                PathBuf::from("out/model-00001-of-00004.safetensors"),
+                "permission denied".to_string(),
+            )],
+        };
+
+        // Redirected from `-o out/model.safetensors`
+        let redirected_lines =
+            format_safetensors_save_summary("[castforge:export]", &req_single, &sharded_report);
+        assert_eq!(redirected_lines.len(), 2);
+        assert!(redirected_lines[0].starts_with("[castforge:export] Wrote 2 shard(s)"));
+        assert!(redirected_lines[0].contains("4 tensor(s)"));
+        assert!(redirected_lines[0].contains("2.0 KiB (2048 bytes)"));
+        assert!(redirected_lines[0].contains("out/model.safetensors.index.json"));
+        assert!(redirected_lines[0].contains("redirected from out/model.safetensors"));
+        assert!(
+            redirected_lines[0]
+                .contains("model-00001-of-00002.safetensors..model-00002-of-00002.safetensors")
+        );
+        assert!(redirected_lines[1].contains("Removed 1 stale sibling file(s)"));
+        assert!(redirected_lines[1].contains("out/model.safetensors"));
+
+        // Direct index path (no redirection)
+        let direct_lines =
+            format_safetensors_save_summary("[castforge:weights]", &idx_path, &sharded_report);
+        assert!(direct_lines[0].starts_with("[castforge:weights] Wrote 2 shard(s)"));
+        assert!(!direct_lines[0].contains("redirected"));
+
+        // Single-file fallback
+        let single_report = SafetensorsSaveReport {
+            shard_files: vec![req_single.clone()],
+            index_file: None,
+            total_size: 96,
+            tensor_count: 3,
+            removed_stale_files: Vec::new(),
+            stale_removal_errors: Vec::new(),
+        };
+        let single_lines =
+            format_safetensors_save_summary("[castforge:export]", &req_single, &single_report);
+        assert_eq!(single_lines.len(), 1);
+        assert!(single_lines[0].contains("Wrote single SafeTensors file out/model.safetensors"));
+        assert!(single_lines[0].contains("3 tensor(s), 96 bytes"));
+
+        // Stale removal warnings
+        let warns = format_stale_removal_warnings(&sharded_report);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].starts_with("[castforge:warn]"));
+        assert!(warns[0].contains("out/model-00001-of-00004.safetensors"));
+        assert!(warns[0].contains("permission denied"));
+    }
+
+    #[test]
+    fn save_weights_to_path_dispatches_single_and_sharded_index() {
+        use super::save_weights_to_path;
+        use crate::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_save_weights_helper_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "w0",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+
+        // 1. Single `.safetensors` path
+        let single = dir.join("weights.safetensors");
+        save_weights_to_path(&store, &single, false).expect("save single weights");
+        assert!(single.is_file());
+        let mut loaded_single = TensorStore::new();
+        assert_eq!(
+            loaded_single
+                .load_safetensors_path(&single)
+                .expect("load single"),
+            1
+        );
+
+        // 2. Sharded `.safetensors.index.json` path writes valid JSON manifest + shard
+        let sharded = dir.join("sharded.safetensors.index.json");
+        save_weights_to_path(&store, &sharded, false).expect("save sharded weights");
+        assert!(sharded.is_file());
+        assert!(dir.join("sharded-00001-of-00001.safetensors").is_file());
+        let manifest: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&sharded).expect("read manifest"))
+                .expect("valid json manifest");
+        assert_eq!(
+            manifest["weight_map"]["w0"].as_str(),
+            Some("sharded-00001-of-00001.safetensors")
+        );
+        let mut loaded_sharded = TensorStore::new();
+        assert_eq!(
+            loaded_sharded
+                .load_safetensors_path(&sharded)
+                .expect("load sharded"),
+            1
+        );
+        assert_eq!(
+            loaded_sharded
+                .get("w0")
+                .expect("w0")
+                .to_f32_vec()
+                .expect("f32"),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
