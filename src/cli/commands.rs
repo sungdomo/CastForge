@@ -17,10 +17,11 @@ use crate::cli::chain::{
 use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
 use crate::cli::{
-    InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
-    diagnostics_from_shape_errors, diagnostics_from_verify_error, load_any_module,
-    load_mlir_module, parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset,
-    read_input_bytes, source_label, split_input_chunks, verify_chunk_diagnostics,
+    InputChunk, ObservedDiagnostic, atomic_write_bytes, diagnostic_from_parse_error,
+    diagnostics_from_anyhow_error, diagnostics_from_shape_errors, diagnostics_from_verify_error,
+    load_any_module, load_mlir_module, parse_mlir_bytes_with_diagnostics,
+    parse_mlir_with_diagnostics_at_offset, read_input_bytes, source_label, split_input_chunks,
+    verify_chunk_diagnostics, write_text_output,
 };
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
@@ -2646,22 +2647,31 @@ fn run_pipeline_with_bisect_func(
 }
 
 /// Prints usage, pass metadata, documented pass options, and direct-pass flags for a valid pass.
-fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) {
+fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()> {
+    use std::fmt::Write as _;
+
     let cat = registry.catalog_entry(pass_name);
     let desc = cat
         .map(|c| c.description.as_str())
         .or_else(|| registry.description(pass_name))
         .unwrap_or("Direct IR transformation pass");
-    println!("castforge {pass_name} — {desc}");
+    let mut out = String::new();
+    let _ = writeln!(out, "castforge {pass_name} — {desc}");
     if let Some(entry) = cat {
-        println!("Family: {} | Tier: {}", entry.family, entry.tier);
+        let _ = writeln!(out, "Family: {} | Tier: {}", entry.family, entry.tier);
     }
-    println!();
-    println!("Usage:");
-    println!("  castforge {pass_name} [key=val ...] [INPUT] [OPTIONS]");
-    println!("  castforge \"{pass_name}(key=val,...)\" [INPUT] [OPTIONS]");
-    println!();
-    println!("Pass Options (key=val):");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Usage:");
+    let _ = writeln!(
+        out,
+        "  castforge {pass_name} [key=val ...] [INPUT] [OPTIONS]"
+    );
+    let _ = writeln!(
+        out,
+        "  castforge \"{pass_name}(key=val,...)\" [INPUT] [OPTIONS]"
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Pass Options (key=val):");
     if let Some(entry) = cat
         && !entry.options.is_empty()
     {
@@ -2671,36 +2681,78 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) {
             } else {
                 opt.default.as_str()
             };
-            println!("  {}=<val> (default: {}) — {}", opt.name, def, opt.desc);
+            let _ = writeln!(
+                out,
+                "  {}=<val> (default: {}) — {}",
+                opt.name, def, opt.desc
+            );
         }
     } else {
-        println!("  (none)");
+        let _ = writeln!(out, "  (none)");
     }
     if let Some(entry) = cat
         && !entry.child_passes.is_empty()
     {
-        println!();
-        println!("Child Passes: {}", entry.child_passes.join(", "));
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Child Passes: {}", entry.child_passes.join(", "));
     }
-    println!();
-    println!("Direct-Pass Flags:");
-    println!("  -o, --output <PATH>        Output MLIR file path (defaults to stdout)");
-    println!("  -w, --weights <PATH>       Input `.safetensors` file to load into TensorStore");
-    println!("      --save-weights <PATH>  Output `.safetensors` file to save weights");
-    println!("      --generic              Emit canonical MLIR Generic Form");
-    println!("      --locations            Emit source location annotations (`loc(...)`)");
-    println!("      --emit-resources <P>   `dialect_resources` policy: auto, always, or never");
-    println!(
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Direct-Pass Flags:");
+    let _ = writeln!(
+        out,
+        "  -o, --output <PATH>        Output MLIR file path (defaults to stdout)"
+    );
+    let _ = writeln!(
+        out,
+        "  -w, --weights <PATH>       Input `.safetensors` file to load into TensorStore"
+    );
+    let _ = writeln!(
+        out,
+        "      --save-weights <PATH>  Output `.safetensors` file to save weights"
+    );
+    let _ = writeln!(
+        out,
+        "      --generic              Emit canonical MLIR Generic Form"
+    );
+    let _ = writeln!(
+        out,
+        "      --locations            Emit source location annotations (`loc(...)`)"
+    );
+    let _ = writeln!(
+        out,
+        "      --emit-resources <P>   `dialect_resources` policy: auto, always, or never"
+    );
+    let _ = writeln!(
+        out,
         "      --max-inline-resource-bytes <N>  Max inline resource bytes in `auto` mode \
          (default: {DEFAULT_MAX_INLINE_RESOURCE_BYTES})"
     );
-    println!("      --verify-shapes        Verify StableHLO shape & type inference rules");
-    println!("      --verify-numerics      Verify numerical equivalence before vs. after pass");
-    println!("      --bisect               Bisect pipeline to pinpoint numerical drift");
-    println!("      --tolerance <FLOAT>    Max abs diff for numeric check (default: 1e-4)");
-    println!("      --stats[=true|false]   Print pass statistics to stderr");
-    println!("  -q, --quiet                Suppress pass statistics logging to stderr");
-    println!("  -h, --help                 Print help for this pass");
+    let _ = writeln!(
+        out,
+        "      --verify-shapes        Verify StableHLO shape & type inference rules"
+    );
+    let _ = writeln!(
+        out,
+        "      --verify-numerics      Verify numerical equivalence before vs. after pass"
+    );
+    let _ = writeln!(
+        out,
+        "      --bisect               Bisect pipeline to pinpoint numerical drift"
+    );
+    let _ = writeln!(
+        out,
+        "      --tolerance <FLOAT>    Max abs diff for numeric check (default: 1e-4)"
+    );
+    let _ = writeln!(
+        out,
+        "      --stats[=true|false]   Print pass statistics to stderr"
+    );
+    let _ = writeln!(
+        out,
+        "  -q, --quiet                Suppress pass statistics logging to stderr"
+    );
+    let _ = writeln!(out, "  -h, --help                 Print help for this pass");
+    write_text_output(None, &out)
 }
 
 /// Executes a pass invoked directly as a top-level subcommand
@@ -2764,8 +2816,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let base_name = base_name.as_str();
 
     if args[1..].iter().any(|a| a == "-h" || a == "--help") {
-        print_direct_pass_help(registry, base_name);
-        return Ok(());
+        return print_direct_pass_help(registry, base_name);
     }
 
     let mut input_path: Option<PathBuf> = None;
@@ -5089,81 +5140,11 @@ fn resolve_schedule_from_records_or_autotune_with_warn<W: Write>(
     );
 }
 
-fn open_exclusive_temp(path: &Path) -> std::io::Result<fs::File> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-}
-
-fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
-    const MAX_TMP_ATTEMPTS: usize = 64;
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("output");
-
-    let (tmp_path, mut file) = (|| -> std::io::Result<(PathBuf, fs::File)> {
-        for _ in 0..MAX_TMP_ATTEMPTS {
-            let mut rand_bytes = [0u8; 16];
-            getrandom::fill(&mut rand_bytes)
-                .map_err(|err| std::io::Error::other(err.to_string()))?;
-            let rand_id = u128::from_ne_bytes(rand_bytes);
-            let candidate = parent.join(format!(".{fname}.castforge_tmp.{rand_id:032x}"));
-            match open_exclusive_temp(&candidate) {
-                Ok(file) => return Ok((candidate, file)),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to create unique temporary file",
-        ))
-    })()
-    .with_context(|| format!("Failed to write {}", path.display()))?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res.with_context(|| format!("Failed to write {}", path.display()))
-}
-
 fn generate_shell_completion_script(shell: clap_complete::Shell) -> Result<String> {
     let mut cmd = Cli::command();
     let mut buf = Vec::new();
     clap_complete::generate(shell, &mut cmd, "castforge", &mut buf);
     String::from_utf8(buf).context("Generated shell completion script was not valid UTF-8")
-}
-
-fn write_text_output(output: Option<&PathBuf>, content: &str) -> Result<()> {
-    if let Some(out_path) = output {
-        atomic_write_bytes(out_path, content.as_bytes())?;
-    } else {
-        let mut stdout = std::io::stdout().lock();
-        if let Err(err) = stdout.write_all(content.as_bytes())
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(err).context("Failed to write to stdout");
-        }
-    }
-    Ok(())
 }
 
 fn format_profile_comparison(before: &ModuleCostReport, after: &ModuleCostReport) -> String {
@@ -5480,11 +5461,13 @@ fn parse_byte_size_arg(raw: &str) -> Result<u64> {
 }
 
 fn run_cache_command(args: CacheArgs) -> Result<()> {
+    use std::fmt::Write as _;
+
     let resolved = resolve_cache_dir(args.cache_dir.as_deref());
     match args.command {
         CacheCommand::Status { verify } => {
             let Some(dir) = resolved else {
-                if args.json {
+                let text = if args.json {
                     let payload = serde_json::json!({
                         "configured": false,
                         "cache_dir": null,
@@ -5496,35 +5479,45 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
                         "orphan_sidecars": 0,
                         "orphan_temp_files": 0,
                     });
-                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    format!("{}\n", serde_json::to_string_pretty(&payload)?)
                 } else {
-                    println!(
+                    format!(
                         "Persistent disk cache is disabled ({CACHE_DIR_ENV} is not set and \
-                         --cache-dir was not provided)"
-                    );
-                }
-                return Ok(());
+                         --cache-dir was not provided)\n"
+                    )
+                };
+                return write_text_output(None, &text);
             };
             let report = DiskArtifactCache::new(&dir).inspect_with_verify(verify)?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+            let text = if args.json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
             } else if !report.exists {
-                println!("Cache directory: {} (does not exist yet)", dir.display());
-                println!("Entries: 0 | Total bytes: 0");
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "Cache directory: {} (does not exist yet)",
+                    dir.display()
+                );
+                let _ = writeln!(out, "Entries: 0 | Total bytes: 0");
+                out
             } else {
-                println!("Cache directory: {}", report.cache_dir.display());
-                println!(
+                let mut out = String::new();
+                let _ = writeln!(out, "Cache directory: {}", report.cache_dir.display());
+                let _ = writeln!(
+                    out,
                     "Valid entries: {} | Total bytes: {} (sidecars: {} bytes)",
                     report.entry_count, report.total_bytes, report.sidecar_bytes
                 );
                 if report.problem_count() > 0 {
-                    println!(
+                    let _ = writeln!(
+                        out,
                         "Problems: {} corrupt entries, {} orphan sidecars, {} orphan temp files",
                         report.corrupt_entries, report.orphan_sidecars, report.orphan_temp_files
                     );
                 }
-            }
-            Ok(())
+                out
+            };
+            write_text_output(None, &text)
         }
         CacheCommand::Clear => {
             let Some(dir) = resolved else {
@@ -5534,18 +5527,18 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
                 );
             };
             let cleaned = DiskArtifactCache::new(&dir).clear()?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&cleaned)?);
+            let text = if args.json {
+                format!("{}\n", serde_json::to_string_pretty(&cleaned)?)
             } else {
-                println!(
-                    "Cleared cache `{}`: removed {} entries ({} files, {} bytes freed)",
+                format!(
+                    "Cleared cache `{}`: removed {} entries ({} files, {} bytes freed)\n",
                     dir.display(),
                     cleaned.removed_entries,
                     cleaned.removed_files,
                     cleaned.freed_bytes
-                );
-            }
-            Ok(())
+                )
+            };
+            write_text_output(None, &text)
         }
         CacheCommand::Prune { max_age, max_bytes } => {
             let Some(dir) = resolved else {
@@ -5557,18 +5550,18 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
             let parsed_age = max_age.as_deref().map(parse_duration_arg).transpose()?;
             let parsed_bytes = max_bytes.as_deref().map(parse_byte_size_arg).transpose()?;
             let cleaned = DiskArtifactCache::new(&dir).prune(parsed_age, parsed_bytes)?;
-            if args.json {
-                println!("{}", serde_json::to_string_pretty(&cleaned)?);
+            let text = if args.json {
+                format!("{}\n", serde_json::to_string_pretty(&cleaned)?)
             } else {
-                println!(
-                    "Pruned cache `{}`: removed {} entries ({} files, {} bytes freed)",
+                format!(
+                    "Pruned cache `{}`: removed {} entries ({} files, {} bytes freed)\n",
                     dir.display(),
                     cleaned.removed_entries,
                     cleaned.removed_files,
                     cleaned.freed_bytes
-                );
-            }
-            Ok(())
+                )
+            };
+            write_text_output(None, &text)
         }
     }
 }
@@ -6222,9 +6215,9 @@ fn write_binary_output(output: Option<&PathBuf>, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, LoadedInputTensor, atomic_write_bytes, open_exclusive_temp, resolve_tolerances,
-        validate_eval_inputs,
+        Cli, LoadedInputTensor, atomic_write_bytes, resolve_tolerances, validate_eval_inputs,
     };
+    use crate::cli::open_exclusive_temp;
     use crate::ir::parse_mlir;
     use clap::{CommandFactory, Parser};
     use std::fs;

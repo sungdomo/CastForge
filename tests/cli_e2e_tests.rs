@@ -9583,3 +9583,71 @@ fn test_cli_gguf_option_validation_and_fallback_reporting() {
     let _ = fs::remove_file(&out_head);
     let _ = fs::remove_file(&st_path);
 }
+
+fn assert_closed_pipe_clean_exit(args: &[&str]) {
+    use std::io::Read;
+
+    // 1. Drop stdout immediately to guarantee BrokenPipe when the child writes.
+    let mut immediate = Command::new(bin_path())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn castforge {args:?}: {e}"));
+    drop(immediate.stdout.take());
+    let immediate_out = immediate.wait_with_output().expect("wait for castforge");
+    let immediate_stderr = String::from_utf8_lossy(&immediate_out.stderr);
+    assert!(
+        immediate_out.status.success(),
+        "immediate closed pipe for {args:?} must exit 0, status={}, stderr:\n{immediate_stderr}",
+        immediate_out.status
+    );
+    assert!(
+        !immediate_stderr.contains("panicked") && immediate_stderr.is_empty(),
+        "immediate closed pipe for {args:?} must not panic or emit stderr:\n{immediate_stderr}"
+    );
+
+    // 2. Read a short prefix from stdout and close the pipe early (simulating `| head`).
+    let mut prefix_child = Command::new(bin_path())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn castforge {args:?}: {e}"));
+    let mut prefix = [0u8; 16];
+    let n = prefix_child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .read(&mut prefix)
+        .expect("read stdout prefix");
+    assert!(
+        n > 0,
+        "expected non-empty stdout prefix for {args:?} before closing pipe"
+    );
+    let prefix_out = prefix_child.wait_with_output().expect("wait for castforge");
+    let prefix_stderr = String::from_utf8_lossy(&prefix_out.stderr);
+    assert!(
+        prefix_out.status.success(),
+        "early-closed pipe for {args:?} must exit 0, status={}, stderr:\n{prefix_stderr}",
+        prefix_out.status
+    );
+    assert!(
+        !prefix_stderr.contains("panicked") && prefix_stderr.is_empty(),
+        "early-closed pipe for {args:?} must not panic or emit stderr:\n{prefix_stderr}"
+    );
+}
+
+#[test]
+fn test_cli_inspect_list_cache_and_direct_pass_help_broken_pipe_clean_exit() {
+    let llama = repo_file("examples/llama_block.mlir");
+    let llama_s = llama.to_str().expect("llama path utf8");
+
+    assert_closed_pipe_clean_exit(&["list-targets"]);
+    assert_closed_pipe_clean_exit(&["list-targets", "--json"]);
+    assert_closed_pipe_clean_exit(&["inspect", llama_s]);
+    assert_closed_pipe_clean_exit(&["inspect", llama_s, "--json"]);
+    assert_closed_pipe_clean_exit(&["cache", "status"]);
+    assert_closed_pipe_clean_exit(&["cache", "status", "--json"]);
+    assert_closed_pipe_clean_exit(&["fuse-norm", "--help"]);
+}

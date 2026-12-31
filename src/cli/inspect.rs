@@ -1,7 +1,7 @@
 //! Model, IR, weight (`TensorStore`), and hardware target inspection (`castforge inspect` &
 //! `castforge list-targets`).
 
-use crate::cli::load_mlir_module;
+use crate::cli::{load_mlir_module, write_text_output};
 pub use crate::codegen::config::{
     ArchProfileSpec, TargetBackendInfo, TargetCatalog, TranslatorStageInfo, target_catalog,
 };
@@ -21,7 +21,6 @@ use crate::passes::{PassManager, PassRegistry};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_ARTIFACT_SIDECAR_BYTES: u64 = 1024 * 1024;
@@ -346,13 +345,7 @@ fn emit_artifact_inspection_report(
         out
     };
 
-    if let Some(out_path) = output {
-        fs::write(out_path, text)
-            .with_context(|| format!("Failed to write {}", out_path.display()))?;
-    } else {
-        print!("{text}");
-    }
-    Ok(())
+    write_text_output(output, &text)
 }
 
 /// Inspects an input model (`.mlir`, `.gguf`, `.onnx.json`, `config.json`, `.safetensors`,
@@ -504,13 +497,7 @@ fn emit_inspection_report(
         out
     };
 
-    if let Some(out_path) = output {
-        fs::write(out_path, text)
-            .with_context(|| format!("Failed to write {}", out_path.display()))?;
-    } else {
-        print!("{text}");
-    }
-    Ok(())
+    write_text_output(output, &text)
 }
 
 pub(crate) fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
@@ -651,13 +638,7 @@ pub fn run_list_targets(filter: Option<&str>, json: bool, output: Option<&PathBu
         out
     };
 
-    if let Some(out_path) = output {
-        fs::write(out_path, text)
-            .with_context(|| format!("Failed to write {}", out_path.display()))?;
-    } else {
-        print!("{text}");
-    }
-    Ok(())
+    write_text_output(output, &text)
 }
 
 /// Lists live host `wgpu` GPU and software adapters with canonical URIs and compute limits.
@@ -709,13 +690,7 @@ pub fn run_list_devices(filter: Option<&str>, json: bool, output: Option<&PathBu
         out
     };
 
-    if let Some(out_path) = output {
-        fs::write(out_path, text)
-            .with_context(|| format!("Failed to write {}", out_path.display()))?;
-    } else {
-        print!("{text}");
-    }
-    Ok(())
+    write_text_output(output, &text)
 }
 
 #[cfg(test)]
@@ -723,6 +698,7 @@ mod tests {
     use super::*;
     use crate::codegen::sha256_hex;
     use crate::ir::{DType, Dim, TensorBacking, TensorEntry, TensorType};
+    use std::fs;
 
     #[test]
     fn run_inspect_single_safetensors_is_lazy_and_accurate() {
