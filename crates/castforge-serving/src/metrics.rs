@@ -170,14 +170,14 @@ impl ModelMetrics {
     }
 }
 
-/// RAII guard that increments `active_requests` on creation and decrements it on drop.
-pub(crate) struct ActiveRequestGuard<'a> {
-    active_requests: &'a AtomicUsize,
+/// Owned RAII guard that increments `active_requests` on creation and decrements it on drop.
+pub(crate) struct ActiveRequestGuard {
+    metrics: Arc<ServingMetrics>,
 }
 
-impl Drop for ActiveRequestGuard<'_> {
+impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
-        self.active_requests.fetch_sub(1, Ordering::AcqRel);
+        self.metrics.active_requests.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -217,10 +217,10 @@ impl ServingMetrics {
     }
 
     /// Marks a request as active until the returned guard is dropped.
-    pub(crate) fn enter_active_request(&self) -> ActiveRequestGuard<'_> {
+    pub(crate) fn enter_active_request(self: &Arc<Self>) -> ActiveRequestGuard {
         self.active_requests.fetch_add(1, Ordering::AcqRel);
         ActiveRequestGuard {
-            active_requests: &self.active_requests,
+            metrics: Arc::clone(self),
         }
     }
 
@@ -506,7 +506,7 @@ mod tests {
     #[test]
     fn test_metrics_counters_gauges_histograms_and_kserve_stats() {
         let queued = Arc::new(AtomicUsize::new(3));
-        let metrics = ServingMetrics::new(Arc::clone(&queued));
+        let metrics = Arc::new(ServingMetrics::new(Arc::clone(&queued)));
 
         {
             let _guard = metrics.enter_active_request();

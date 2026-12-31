@@ -33,36 +33,54 @@ pub(crate) enum BatchSubmitError {
 pub(crate) struct BatchSuccess {
     pub outputs: Vec<Vec<u8>>,
     pub batch_wait: Duration,
+    pub compute_infer: Duration,
     /// `1` for the single leader item in a coalesced batch, `0` for followers so aggregate
     /// `execution_count` increments by exactly `1` per `infer_batch` invocation.
     pub execution_count_delta: u64,
 }
 
-type BatchReply = Result<BatchSuccess, String>;
+/// Failed batched execution outcome delivered to an individual caller.
+#[derive(Debug)]
+pub(crate) struct BatchFailure {
+    pub message: String,
+    pub batch_wait: Duration,
+    pub compute_infer: Duration,
+    /// `true` when the item was drained because the coordinator closed during shutdown.
+    pub shutting_down: bool,
+}
 
-struct PendingBatchItem {
+pub(crate) type BatchReply = Result<BatchSuccess, BatchFailure>;
+
+/// Completed item handed from the batch coordinator to the response delivery worker.
+#[derive(Debug)]
+pub(crate) struct CompletedBatchItem<C> {
+    pub context: C,
+    pub reply: BatchReply,
+}
+
+struct PendingBatchItem<C> {
     inputs: Vec<Vec<u8>>,
     batch_size: usize,
     enqueued_at: Instant,
-    reply_tx: mpsc::SyncSender<BatchReply>,
+    context: C,
 }
 
-struct BatchQueueState {
-    queue: VecDeque<PendingBatchItem>,
+struct BatchQueueState<C> {
+    queue: VecDeque<PendingBatchItem<C>>,
     draining: bool,
     closed: bool,
     active_submitters: usize,
 }
 
 /// Shared coordinator queue state synchronized via a mutex and condition variable.
-pub(crate) struct BatchCoordinatorShared {
+pub(crate) struct BatchCoordinatorShared<C> {
     config: BatchCoordinatorConfig,
     per_sample_output_bytes: Vec<usize>,
-    state: Mutex<BatchQueueState>,
+    state: Mutex<BatchQueueState<C>>,
     cv: Condvar,
 }
 
-impl BatchCoordinatorShared {
+impl<C> BatchCoordinatorShared<C> {
     /// Validates `metadata` against `config` and constructs shared coordinator state.
     pub(crate) fn new(
         config: BatchCoordinatorConfig,
@@ -94,8 +112,18 @@ impl BatchCoordinatorShared {
         }))
     }
 
+    /// Returns the configured bounded queue capacity.
+    pub(crate) fn max_queue_size(&self) -> usize {
+        self.config.max_queue_size
+    }
+
+    /// Returns the configured maximum combined batch size.
+    pub(crate) fn max_batch_size(&self) -> usize {
+        self.config.max_batch_size
+    }
+
     /// Creates a new [`BatchSubmitter`] handle, incrementing the active submitter count.
-    pub(crate) fn new_submitter(self: &Arc<Self>) -> BatchSubmitter {
+    pub(crate) fn new_submitter(self: &Arc<Self>) -> BatchSubmitter<C> {
         let mut guard = self
             .state
             .lock()
@@ -123,49 +151,49 @@ impl BatchCoordinatorShared {
 ///
 /// Dropping all [`BatchSubmitter`] handles signals the coordinator that no further requests can
 /// arrive, allowing it to exit once all queued items have been flushed.
-pub(crate) struct BatchSubmitter {
-    shared: Arc<BatchCoordinatorShared>,
+pub(crate) struct BatchSubmitter<C> {
+    shared: Arc<BatchCoordinatorShared<C>>,
 }
 
-impl BatchSubmitter {
+impl<C> BatchSubmitter<C> {
     /// Returns the configured maximum combined batch size.
     pub(crate) fn max_batch_size(&self) -> usize {
         self.shared.config.max_batch_size
     }
 
-    /// Enqueues a validated request and blocks until the coordinator returns its sliced output
-    /// tensors or an error.
-    pub(crate) fn submit(
+    /// Enqueues a validated request without blocking the calling worker thread.
+    ///
+    /// On [`BatchSubmitError::QueueFull`] or [`BatchSubmitError::ShuttingDown`], ownership of
+    /// `context` is returned to the caller so it can immediately write a `503` response.
+    pub(crate) fn try_submit(
         &self,
         inputs: Vec<Vec<u8>>,
         batch_size: usize,
-    ) -> Result<BatchReply, BatchSubmitError> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel::<BatchReply>(1);
-        {
-            let mut guard = self
-                .shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.closed {
-                return Err(BatchSubmitError::ShuttingDown);
-            }
-            if guard.queue.len() >= self.shared.config.max_queue_size {
-                return Err(BatchSubmitError::QueueFull);
-            }
-            guard.queue.push_back(PendingBatchItem {
-                inputs,
-                batch_size,
-                enqueued_at: Instant::now(),
-                reply_tx,
-            });
-            self.shared.cv.notify_one();
+        context: C,
+    ) -> Result<(), (BatchSubmitError, C)> {
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.closed {
+            return Err((BatchSubmitError::ShuttingDown, context));
         }
-        reply_rx.recv().map_err(|_| BatchSubmitError::ShuttingDown)
+        if guard.queue.len() >= self.shared.config.max_queue_size {
+            return Err((BatchSubmitError::QueueFull, context));
+        }
+        guard.queue.push_back(PendingBatchItem {
+            inputs,
+            batch_size,
+            enqueued_at: Instant::now(),
+            context,
+        });
+        self.shared.cv.notify_one();
+        Ok(())
     }
 }
 
-impl Drop for BatchSubmitter {
+impl<C> Drop for BatchSubmitter<C> {
     fn drop(&mut self) {
         let mut guard = self
             .shared
@@ -179,33 +207,49 @@ impl Drop for BatchSubmitter {
     }
 }
 
-struct CoordinatorCloseGuard<'a> {
-    shared: &'a BatchCoordinatorShared,
+struct CoordinatorCloseGuard<'a, C> {
+    shared: &'a BatchCoordinatorShared<C>,
+    reply_tx: &'a mpsc::SyncSender<CompletedBatchItem<C>>,
 }
 
-impl Drop for CoordinatorCloseGuard<'_> {
+impl<C> Drop for CoordinatorCloseGuard<'_, C> {
     fn drop(&mut self) {
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.closed = true;
-        while let Some(item) = guard.queue.pop_front() {
-            let _ = item
-                .reply_tx
-                .send(Err("dynamic batch coordinator shutting down".to_string()));
+        let remaining: Vec<PendingBatchItem<C>> = {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+            guard.queue.drain(..).collect()
+        };
+        let closed_at = Instant::now();
+        for item in remaining {
+            let batch_wait = closed_at.saturating_duration_since(item.enqueued_at);
+            let _ = self.reply_tx.send(CompletedBatchItem {
+                context: item.context,
+                reply: Err(BatchFailure {
+                    message: "server is shutting down; retry later".to_string(),
+                    batch_wait,
+                    compute_infer: Duration::ZERO,
+                    shutting_down: true,
+                }),
+            });
         }
     }
 }
 
 /// Runs the dynamic batching coordinator loop until all submitters have dropped and the queue is
 /// drained.
-pub(crate) fn run_batch_coordinator(
-    shared: &BatchCoordinatorShared,
+pub(crate) fn run_batch_coordinator<C>(
+    shared: &BatchCoordinatorShared<C>,
     backend: &dyn InferenceBackend,
+    reply_tx: mpsc::SyncSender<CompletedBatchItem<C>>,
 ) {
-    let _close_guard = CoordinatorCloseGuard { shared };
+    let _close_guard = CoordinatorCloseGuard {
+        shared,
+        reply_tx: &reply_tx,
+    };
     let max_batch_size = shared.config.max_batch_size;
     let max_batch_delay = shared.config.max_batch_delay;
     let preferred = &shared.config.preferred_batch_sizes;
@@ -273,12 +317,13 @@ pub(crate) fn run_batch_coordinator(
             num_outputs,
             &shared.per_sample_output_bytes,
             metadata,
+            &reply_tx,
         );
     }
 }
 
-fn compute_runnable_prefix(
-    queue: &VecDeque<PendingBatchItem>,
+fn compute_runnable_prefix<C>(
+    queue: &VecDeque<PendingBatchItem<C>>,
     max_batch_size: usize,
 ) -> (usize, usize) {
     let mut prefix_len = 0usize;
@@ -297,9 +342,24 @@ fn compute_runnable_prefix(
     (prefix_len, total_batch)
 }
 
-fn send_batch_error(batch: Vec<PendingBatchItem>, msg: &str) {
+fn send_batch_error<C>(
+    batch: Vec<PendingBatchItem<C>>,
+    msg: &str,
+    dispatch_time: Instant,
+    compute_infer: Duration,
+    reply_tx: &mpsc::SyncSender<CompletedBatchItem<C>>,
+) {
     for item in batch {
-        let _ = item.reply_tx.send(Err(msg.to_string()));
+        let batch_wait = dispatch_time.saturating_duration_since(item.enqueued_at);
+        let _ = reply_tx.send(CompletedBatchItem {
+            context: item.context,
+            reply: Err(BatchFailure {
+                message: msg.to_string(),
+                batch_wait,
+                compute_infer,
+                shutting_down: false,
+            }),
+        });
     }
 }
 
@@ -313,145 +373,244 @@ fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn execute_and_deliver_batch(
-    mut batch: Vec<PendingBatchItem>,
+fn validate_batch_outputs(
+    outputs: &[Vec<u8>],
+    batch_size: usize,
+    num_outputs: usize,
+    per_sample_output_bytes: &[usize],
+    metadata: &ModelMetadataResponse,
+) -> Result<(), String> {
+    if outputs.len() != num_outputs {
+        return Err(format!(
+            "backend returned {} output(s), expected {num_outputs}",
+            outputs.len()
+        ));
+    }
+    for (out_idx, raw_bytes) in outputs.iter().enumerate() {
+        let Some(expected_bytes) = per_sample_output_bytes[out_idx].checked_mul(batch_size) else {
+            return Err(format!(
+                "output `{}` byte length overflow for batch size {batch_size}",
+                metadata.outputs[out_idx].name
+            ));
+        };
+        if raw_bytes.len() != expected_bytes {
+            return Err(format!(
+                "output `{}` byte length mismatch: expected {expected_bytes} byte(s), got {}",
+                metadata.outputs[out_idx].name,
+                raw_bytes.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn execute_single_item<C>(
+    item: PendingBatchItem<C>,
+    backend: &dyn InferenceBackend,
+    num_outputs: usize,
+    per_sample_output_bytes: &[usize],
+    metadata: &ModelMetadataResponse,
+    dispatch_time: Instant,
+    reply_tx: &mpsc::SyncSender<CompletedBatchItem<C>>,
+) {
+    let batch_wait = dispatch_time.saturating_duration_since(item.enqueued_at);
+    let infer_start = Instant::now();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        backend.infer_batch(&item.inputs, item.batch_size)
+    }));
+    let compute_infer = infer_start.elapsed();
+    let reply = match result {
+        Ok(Ok(outputs)) => match validate_batch_outputs(
+            &outputs,
+            item.batch_size,
+            num_outputs,
+            per_sample_output_bytes,
+            metadata,
+        ) {
+            Ok(()) => Ok(BatchSuccess {
+                outputs,
+                batch_wait,
+                compute_infer,
+                execution_count_delta: 1,
+            }),
+            Err(message) => Err(BatchFailure {
+                message,
+                batch_wait,
+                compute_infer,
+                shutting_down: false,
+            }),
+        },
+        Ok(Err(err)) => Err(BatchFailure {
+            message: format!("inference execution failed: {err}"),
+            batch_wait,
+            compute_infer,
+            shutting_down: false,
+        }),
+        Err(payload) => Err(BatchFailure {
+            message: format!(
+                "inference execution panicked: {}",
+                panic_payload_message(payload)
+            ),
+            batch_wait,
+            compute_infer,
+            shutting_down: false,
+        }),
+    };
+    let _ = reply_tx.send(CompletedBatchItem {
+        context: item.context,
+        reply,
+    });
+}
+
+fn execute_and_deliver_batch<C>(
+    batch: Vec<PendingBatchItem<C>>,
     backend: &dyn InferenceBackend,
     num_inputs: usize,
     num_outputs: usize,
     per_sample_output_bytes: &[usize],
     metadata: &ModelMetadataResponse,
+    reply_tx: &mpsc::SyncSender<CompletedBatchItem<C>>,
 ) {
     let dispatch_time = Instant::now();
+
+    if batch.len() == 1 || !backend.supports_native_batching() {
+        for item in batch {
+            execute_single_item(
+                item,
+                backend,
+                num_outputs,
+                per_sample_output_bytes,
+                metadata,
+                Instant::now(),
+                reply_tx,
+            );
+        }
+        return;
+    }
+
     let mut total_batch_size = 0usize;
     for item in &batch {
         let Some(next) = total_batch_size.checked_add(item.batch_size) else {
-            send_batch_error(batch, "combined batch size overflow");
+            send_batch_error(
+                batch,
+                "combined batch size overflow",
+                dispatch_time,
+                Duration::ZERO,
+                reply_tx,
+            );
             return;
         };
         total_batch_size = next;
     }
 
-    let combined_result = if batch.len() == 1 {
-        catch_unwind(AssertUnwindSafe(|| {
-            backend.infer_batch(&batch[0].inputs, total_batch_size)
-        }))
-    } else {
-        let mut combined_inputs = Vec::with_capacity(num_inputs);
-        for input_idx in 0..num_inputs {
-            let mut total_bytes = 0usize;
-            for item in &batch {
-                let Some(next) = total_bytes.checked_add(item.inputs[input_idx].len()) else {
-                    send_batch_error(batch, "combined input buffer byte length overflow");
-                    return;
-                };
-                total_bytes = next;
-            }
-            let mut buf = Vec::with_capacity(total_bytes);
-            for item in &batch {
-                buf.extend_from_slice(&item.inputs[input_idx]);
-            }
-            combined_inputs.push(buf);
+    let mut combined_inputs = Vec::with_capacity(num_inputs);
+    for input_idx in 0..num_inputs {
+        let mut total_bytes = 0usize;
+        for item in &batch {
+            let Some(next) = total_bytes.checked_add(item.inputs[input_idx].len()) else {
+                send_batch_error(
+                    batch,
+                    "combined input buffer byte length overflow",
+                    dispatch_time,
+                    Duration::ZERO,
+                    reply_tx,
+                );
+                return;
+            };
+            total_bytes = next;
         }
-        catch_unwind(AssertUnwindSafe(|| {
-            backend.infer_batch(&combined_inputs, total_batch_size)
-        }))
-    };
+        let mut buf = Vec::with_capacity(total_bytes);
+        for item in &batch {
+            buf.extend_from_slice(&item.inputs[input_idx]);
+        }
+        combined_inputs.push(buf);
+    }
 
-    let combined_outputs = match combined_result {
-        Ok(Ok(outputs)) => outputs,
-        Ok(Err(err)) => {
-            let msg = format!("inference execution failed: {err}");
-            send_batch_error(batch, &msg);
-            return;
-        }
-        Err(payload) => {
-            let msg = format!(
-                "inference execution panicked: {}",
-                panic_payload_message(payload)
+    let infer_start = Instant::now();
+    let combined_result = catch_unwind(AssertUnwindSafe(|| {
+        backend.infer_batch(&combined_inputs, total_batch_size)
+    }));
+    let compute_infer = infer_start.elapsed();
+
+    let Ok(Ok(combined_outputs)) = combined_result else {
+        // Isolate per-item errors and panics so valid callers in the coalesced batch still
+        // succeed while only failing items return HTTP 500.
+        for item in batch {
+            execute_single_item(
+                item,
+                backend,
+                num_outputs,
+                per_sample_output_bytes,
+                metadata,
+                Instant::now(),
+                reply_tx,
             );
-            send_batch_error(batch, &msg);
-            return;
         }
-    };
-
-    if combined_outputs.len() != num_outputs {
-        let msg = format!(
-            "backend returned {} output(s), expected {num_outputs}",
-            combined_outputs.len()
-        );
-        send_batch_error(batch, &msg);
         return;
-    }
+    };
 
-    for (out_idx, raw_bytes) in combined_outputs.iter().enumerate() {
-        let Some(expected_bytes) = per_sample_output_bytes[out_idx].checked_mul(total_batch_size)
-        else {
-            let msg = format!(
-                "output `{}` byte length overflow for batch size {total_batch_size}",
-                metadata.outputs[out_idx].name
-            );
-            send_batch_error(batch, &msg);
-            return;
-        };
-        if raw_bytes.len() != expected_bytes {
-            let msg = format!(
-                "output `{}` byte length mismatch: expected {expected_bytes} byte(s), got {}",
-                metadata.outputs[out_idx].name,
-                raw_bytes.len()
-            );
-            send_batch_error(batch, &msg);
-            return;
-        }
-    }
-
-    if batch.len() == 1 {
-        if let Some(item) = batch.pop() {
-            let batch_wait = dispatch_time.saturating_duration_since(item.enqueued_at);
-            let _ = item.reply_tx.send(Ok(BatchSuccess {
-                outputs: combined_outputs,
-                batch_wait,
-                execution_count_delta: 1,
-            }));
-        }
+    if let Err(msg) = validate_batch_outputs(
+        &combined_outputs,
+        total_batch_size,
+        num_outputs,
+        per_sample_output_bytes,
+        metadata,
+    ) {
+        send_batch_error(batch, &msg, dispatch_time, compute_infer, reply_tx);
         return;
     }
 
     let mut sample_offset = 0usize;
     for (item_idx, item) in batch.into_iter().enumerate() {
+        let batch_wait = dispatch_time.saturating_duration_since(item.enqueued_at);
         let Some(next_offset) = sample_offset.checked_add(item.batch_size) else {
-            let _ = item
-                .reply_tx
-                .send(Err("batch sample offset overflow".to_string()));
-            return;
+            let _ = reply_tx.send(CompletedBatchItem {
+                context: item.context,
+                reply: Err(BatchFailure {
+                    message: "batch sample offset overflow".to_string(),
+                    batch_wait,
+                    compute_infer,
+                    shutting_down: false,
+                }),
+            });
+            continue;
         };
         let mut item_outputs = Vec::with_capacity(num_outputs);
+        let mut slice_error: Option<&'static str> = None;
         for (out_idx, combined) in combined_outputs.iter().enumerate() {
             let stride = per_sample_output_bytes[out_idx];
             let (Some(start), Some(end)) = (
                 sample_offset.checked_mul(stride),
                 next_offset.checked_mul(stride),
             ) else {
-                let _ = item
-                    .reply_tx
-                    .send(Err("batch output slice offset overflow".to_string()));
-                return;
+                slice_error = Some("batch output slice offset overflow");
+                break;
             };
             let Some(slice) = combined.get(start..end) else {
-                let _ = item
-                    .reply_tx
-                    .send(Err("batch output slice out of bounds".to_string()));
-                return;
+                slice_error = Some("batch output slice out of bounds");
+                break;
             };
             item_outputs.push(slice.to_vec());
         }
-        let batch_wait = dispatch_time.saturating_duration_since(item.enqueued_at);
-        let execution_count_delta = u64::from(item_idx == 0);
         sample_offset = next_offset;
-        let _ = item.reply_tx.send(Ok(BatchSuccess {
-            outputs: item_outputs,
-            batch_wait,
-            execution_count_delta,
-        }));
+        let reply = match slice_error {
+            Some(msg) => Err(BatchFailure {
+                message: msg.to_string(),
+                batch_wait,
+                compute_infer,
+                shutting_down: false,
+            }),
+            None => Ok(BatchSuccess {
+                outputs: item_outputs,
+                batch_wait,
+                compute_infer,
+                execution_count_delta: u64::from(item_idx == 0),
+            }),
+        };
+        let _ = reply_tx.send(CompletedBatchItem {
+            context: item.context,
+            reply,
+        });
     }
 }
 
@@ -459,7 +618,33 @@ fn execute_and_deliver_batch(
 mod tests {
     use super::*;
     use crate::protocol::{CASTFORGE_PLATFORM, KSERVE_DATATYPE_FP32, TensorMetadata};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+
+    fn test_metadata(name: &str) -> ModelMetadataResponse {
+        ModelMetadataResponse {
+            name: name.to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: KSERVE_DATATYPE_FP32.to_string(),
+                shape: vec![-1, 2],
+            }],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: KSERVE_DATATYPE_FP32.to_string(),
+                shape: vec![-1, 2],
+            }],
+        }
+    }
+
+    fn encode_f32_pair(a: f32, b: f32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&a.to_le_bytes());
+        out.extend_from_slice(&b.to_le_bytes());
+        out
+    }
 
     struct PanicBackend {
         metadata: ModelMetadataResponse,
@@ -475,62 +660,287 @@ mod tests {
         }
     }
 
+    struct SelectiveNativeBatchBackend {
+        metadata: ModelMetadataResponse,
+        panic_on_poison: bool,
+    }
+
+    impl InferenceBackend for SelectiveNativeBatchBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.metadata
+        }
+
+        fn supports_native_batching(&self) -> bool {
+            true
+        }
+
+        fn infer_batch(
+            &self,
+            inputs: &[Vec<u8>],
+            _batch_size: usize,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            let mut out = Vec::with_capacity(inputs[0].len());
+            for &chunk in inputs[0].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                if v < 0.0 {
+                    if self.panic_on_poison {
+                        panic!("poison input panicked");
+                    }
+                    return Err("poison input rejected".to_string());
+                }
+                out.extend_from_slice(&(v * 2.0).to_le_bytes());
+            }
+            Ok(vec![out])
+        }
+    }
+
+    struct SelectiveSequentialBackend {
+        metadata: ModelMetadataResponse,
+        calls: AtomicUsize,
+    }
+
+    impl InferenceBackend for SelectiveSequentialBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.metadata
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let mut out = Vec::with_capacity(inputs[0].len());
+            for &chunk in inputs[0].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                if v < 0.0 {
+                    return Err("sequential poison rejected".to_string());
+                }
+                out.extend_from_slice(&(v + 5.0).to_le_bytes());
+            }
+            Ok(vec![out])
+        }
+    }
+
     #[test]
     fn test_batch_coordinator_recovers_from_backend_panic() {
-        let metadata = ModelMetadataResponse {
-            name: "panic_model".to_string(),
-            versions: vec!["1".to_string()],
-            platform: CASTFORGE_PLATFORM.to_string(),
-            inputs: vec![TensorMetadata {
-                name: "x".to_string(),
-                datatype: KSERVE_DATATYPE_FP32.to_string(),
-                shape: vec![-1, 2],
-            }],
-            outputs: vec![TensorMetadata {
-                name: "y".to_string(),
-                datatype: KSERVE_DATATYPE_FP32.to_string(),
-                shape: vec![-1, 2],
-            }],
-        };
+        let metadata = test_metadata("panic_model");
         let cfg = BatchCoordinatorConfig {
             max_batch_size: 4,
             max_batch_delay: Duration::ZERO,
             preferred_batch_sizes: Vec::new(),
             max_queue_size: 4,
         };
-        let shared = BatchCoordinatorShared::new(cfg, &metadata).expect("shared");
+        let shared = BatchCoordinatorShared::<u32>::new(cfg, &metadata).expect("shared");
         let submitter = shared.new_submitter();
         let backend = Arc::new(PanicBackend { metadata });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(4);
         let shared_thread = Arc::clone(&shared);
         let handle = thread::spawn(move || {
-            run_batch_coordinator(&shared_thread, backend.as_ref());
+            run_batch_coordinator(&shared_thread, backend.as_ref(), reply_tx);
         });
 
-        let err1 = submitter
-            .submit(vec![vec![0u8; 8]], 1)
-            .expect("not shutting down")
-            .expect_err("panic should return Err");
-        assert!(err1.contains("panicked"), "unexpected error: {err1}");
+        submitter
+            .try_submit(vec![vec![0u8; 8]], 1, 1)
+            .expect("submit 1");
+        let done1 = reply_rx.recv().expect("reply 1");
+        assert_eq!(done1.context, 1);
+        let err1 = done1.reply.expect_err("panic should return Err");
+        assert!(!err1.shutting_down);
+        assert!(err1.message.contains("panicked"), "unexpected: {err1:?}");
         assert!(
-            err1.contains("boom inside backend"),
-            "unexpected error: {err1}"
+            err1.message.contains("boom inside backend"),
+            "unexpected: {err1:?}"
         );
 
         // Coordinator stays alive for subsequent requests.
-        let err2 = submitter
-            .submit(vec![vec![0u8; 8]], 1)
-            .expect("coordinator still alive")
-            .expect_err("panic should return Err");
-        assert!(err2.contains("panicked"), "unexpected error: {err2}");
+        submitter
+            .try_submit(vec![vec![0u8; 8]], 1, 2)
+            .expect("submit 2");
+        let done2 = reply_rx.recv().expect("reply 2");
+        assert_eq!(done2.context, 2);
+        let err2 = done2.reply.expect_err("panic should return Err");
+        assert!(err2.message.contains("panicked"), "unexpected: {err2:?}");
 
         drop(submitter);
         handle.join().expect("clean coordinator exit");
 
         // Post-close submitter sees ShuttingDown cleanly without deadlocking.
         let late = shared.new_submitter();
-        assert_eq!(
-            late.submit(vec![vec![0u8; 8]], 1).err(),
-            Some(BatchSubmitError::ShuttingDown)
+        let err = late
+            .try_submit(vec![vec![0u8; 8]], 1, 3)
+            .expect_err("closed coordinator must reject");
+        assert_eq!(err, (BatchSubmitError::ShuttingDown, 3));
+    }
+
+    #[test]
+    fn test_native_batch_isolates_error_and_panic_items() {
+        for panic_on_poison in [false, true] {
+            let metadata = test_metadata("selective_native");
+            let cfg = BatchCoordinatorConfig {
+                max_batch_size: 2,
+                max_batch_delay: Duration::from_millis(200),
+                preferred_batch_sizes: Vec::new(),
+                max_queue_size: 4,
+            };
+            let shared = BatchCoordinatorShared::<&'static str>::new(cfg, &metadata).expect("cfg");
+            let submitter = shared.new_submitter();
+            let backend = Arc::new(SelectiveNativeBatchBackend {
+                metadata,
+                panic_on_poison,
+            });
+            let (reply_tx, reply_rx) = mpsc::sync_channel(4);
+            let shared_thread = Arc::clone(&shared);
+            let handle = thread::spawn(move || {
+                run_batch_coordinator(&shared_thread, backend.as_ref(), reply_tx);
+            });
+
+            submitter
+                .try_submit(vec![encode_f32_pair(2.0, 3.0)], 1, "valid")
+                .expect("submit valid");
+            submitter
+                .try_submit(vec![encode_f32_pair(-1.0, 4.0)], 1, "poison")
+                .expect("submit poison");
+
+            let r1 = reply_rx.recv().expect("reply 1");
+            let r2 = reply_rx.recv().expect("reply 2");
+            let mut results = [r1, r2];
+            results.sort_by_key(|r| r.context);
+
+            let poison = &results[0];
+            assert_eq!(poison.context, "poison");
+            let failure = poison.reply.as_ref().expect_err("poison must fail");
+            assert!(!failure.shutting_down);
+            if panic_on_poison {
+                assert!(failure.message.contains("poison input panicked"));
+            } else {
+                assert!(failure.message.contains("poison input rejected"));
+            }
+
+            let valid = &results[1];
+            assert_eq!(valid.context, "valid");
+            let ok = valid.reply.as_ref().expect("valid item must succeed");
+            assert_eq!(ok.outputs, vec![encode_f32_pair(4.0, 6.0)]);
+            assert_eq!(ok.execution_count_delta, 1);
+
+            drop(submitter);
+            handle.join().expect("clean exit");
+        }
+    }
+
+    #[test]
+    fn test_sequential_backend_preserves_valid_items_without_rerun() {
+        let metadata = test_metadata("selective_seq");
+        let cfg = BatchCoordinatorConfig {
+            max_batch_size: 2,
+            max_batch_delay: Duration::from_millis(200),
+            preferred_batch_sizes: Vec::new(),
+            max_queue_size: 4,
+        };
+        let shared = BatchCoordinatorShared::<&'static str>::new(cfg, &metadata).expect("cfg");
+        let submitter = shared.new_submitter();
+        let backend = Arc::new(SelectiveSequentialBackend {
+            metadata,
+            calls: AtomicUsize::new(0),
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(4);
+        let shared_thread = Arc::clone(&shared);
+        let backend_thread = Arc::clone(&backend);
+        let handle = thread::spawn(move || {
+            run_batch_coordinator(&shared_thread, backend_thread.as_ref(), reply_tx);
+        });
+
+        submitter
+            .try_submit(vec![encode_f32_pair(1.0, 2.0)], 1, "valid")
+            .expect("submit valid");
+        submitter
+            .try_submit(vec![encode_f32_pair(-5.0, 2.0)], 1, "poison")
+            .expect("submit poison");
+
+        let r1 = reply_rx.recv().expect("reply 1");
+        let r2 = reply_rx.recv().expect("reply 2");
+        assert_eq!(r1.context, "valid");
+        let ok = r1.reply.expect("valid must succeed");
+        assert_eq!(ok.outputs, vec![encode_f32_pair(6.0, 7.0)]);
+
+        assert_eq!(r2.context, "poison");
+        let err = r2.reply.expect_err("poison must fail");
+        assert!(err.message.contains("sequential poison rejected"));
+
+        // Each item was executed exactly once; valid item was never discarded or re-run.
+        assert_eq!(backend.calls.load(Ordering::Acquire), 2);
+
+        drop(submitter);
+        handle.join().expect("clean exit");
+    }
+
+    #[test]
+    fn test_batch_failure_records_batch_wait_duration() {
+        let metadata = test_metadata("wait_fail");
+        let cfg = BatchCoordinatorConfig {
+            max_batch_size: 4,
+            max_batch_delay: Duration::from_millis(60),
+            preferred_batch_sizes: Vec::new(),
+            max_queue_size: 4,
+        };
+        let shared = BatchCoordinatorShared::<u32>::new(cfg, &metadata).expect("cfg");
+        let submitter = shared.new_submitter();
+        let backend = Arc::new(SelectiveNativeBatchBackend {
+            metadata,
+            panic_on_poison: false,
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(4);
+        let shared_thread = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_batch_coordinator(&shared_thread, backend.as_ref(), reply_tx);
+        });
+
+        submitter
+            .try_submit(vec![encode_f32_pair(-1.0, 1.0)], 1, 1)
+            .expect("submit");
+        let done = reply_rx.recv().expect("reply");
+        let err = done.reply.expect_err("must fail");
+        assert!(
+            err.batch_wait >= Duration::from_millis(40),
+            "expected batch_wait >= 40ms, got {:?}",
+            err.batch_wait
         );
+
+        drop(submitter);
+        handle.join().expect("clean exit");
+    }
+
+    #[test]
+    fn test_compute_infer_excludes_response_channel_delay() {
+        let metadata = test_metadata("compute_infer_timing");
+        let cfg = BatchCoordinatorConfig {
+            max_batch_size: 2,
+            max_batch_delay: Duration::from_millis(5),
+            preferred_batch_sizes: Vec::new(),
+            max_queue_size: 4,
+        };
+        let shared = BatchCoordinatorShared::<u32>::new(cfg, &metadata).expect("cfg");
+        let submitter = shared.new_submitter();
+        let backend = Arc::new(SelectiveSequentialBackend {
+            metadata,
+            calls: AtomicUsize::new(0),
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(4);
+        let shared_thread = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_batch_coordinator(&shared_thread, backend.as_ref(), reply_tx);
+        });
+
+        submitter
+            .try_submit(vec![encode_f32_pair(1.0, 2.0)], 1, 1)
+            .expect("submit");
+        // Simulate a slow response writer stalling before dequeuing the completed item.
+        thread::sleep(Duration::from_millis(80));
+        let done = reply_rx.recv().expect("reply");
+        let ok = done.reply.expect("must succeed");
+        assert!(
+            ok.compute_infer < Duration::from_millis(50),
+            "compute_infer must measure backend execution only, got {:?}",
+            ok.compute_infer
+        );
+
+        drop(submitter);
+        handle.join().expect("clean exit");
     }
 }
