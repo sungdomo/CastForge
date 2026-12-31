@@ -301,6 +301,9 @@ pub const KSERVE_EXT_BINARY_DATA: &str = "binary_data";
 /// KServe v2 protocol extension name for model repository management endpoints.
 pub const KSERVE_EXT_MODEL_REPOSITORY: &str = "model_repository";
 
+/// KServe v2 protocol extension name for model inference statistics.
+pub const KSERVE_EXT_STATISTICS: &str = "statistics";
+
 /// KServe v2 repository index state for a loaded model version ready to serve inference.
 pub const MODEL_STATE_READY: &str = "READY";
 
@@ -426,6 +429,54 @@ pub struct ModelMetadataResponse {
     pub inputs: Vec<TensorMetadata>,
     /// Ordered output tensor descriptors.
     pub outputs: Vec<TensorMetadata>,
+}
+
+/// Event count and cumulative duration in nanoseconds for a KServe v2 statistics stage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatDuration {
+    /// Number of recorded events for this stage.
+    pub count: u64,
+    /// Cumulative elapsed duration in nanoseconds across all recorded events.
+    pub ns: u64,
+}
+
+/// Per-stage inference timing breakdown in a KServe v2 [`ModelStatistics`] entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceStats {
+    /// Successful inference requests and their cumulative end-to-end duration.
+    pub success: StatDuration,
+    /// Failed inference requests and their cumulative end-to-end duration.
+    pub fail: StatDuration,
+    /// Inference requests queued for worker execution and cumulative queue wait duration.
+    pub queue: StatDuration,
+    /// Input parsing and validation count and cumulative duration.
+    pub compute_input: StatDuration,
+    /// Model inference execution count and cumulative duration.
+    pub compute_infer: StatDuration,
+    /// Output encoding and serialization count and cumulative duration.
+    pub compute_output: StatDuration,
+}
+
+/// Single model entry inside a KServe v2 [`ModelStatisticsResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatistics {
+    /// Served model name.
+    pub name: String,
+    /// Served model version string (empty if unversioned).
+    pub version: String,
+    /// Total number of completed inferences.
+    pub inference_count: u64,
+    /// Total number of model executions.
+    pub execution_count: u64,
+    /// Per-stage inference counters and cumulative nanosecond durations.
+    pub inference_stats: InferenceStats,
+}
+
+/// KServe v2 model statistics response (`GET /v2/models/<name>[/versions/<ver>]/stats`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelStatisticsResponse {
+    /// Statistics entries for the requested model(s).
+    pub model_stats: Vec<ModelStatistics>,
 }
 
 /// Input tensor entry inside a KServe v2 [`InferenceRequest`].
@@ -2094,6 +2145,52 @@ mod tests {
         let decoded: ServerMetadataResponse =
             serde_json::from_value(encoded).expect("deserialize server metadata");
         assert_eq!(decoded, meta);
+    }
+
+    #[test]
+    fn test_model_statistics_response_serialization() {
+        let stats = ModelStatisticsResponse {
+            model_stats: vec![ModelStatistics {
+                name: "add_vec".to_string(),
+                version: "1".to_string(),
+                inference_count: 3,
+                execution_count: 3,
+                inference_stats: InferenceStats {
+                    success: StatDuration { count: 3, ns: 900 },
+                    fail: StatDuration { count: 1, ns: 120 },
+                    queue: StatDuration { count: 4, ns: 80 },
+                    compute_input: StatDuration { count: 3, ns: 150 },
+                    compute_infer: StatDuration { count: 3, ns: 500 },
+                    compute_output: StatDuration { count: 3, ns: 170 },
+                },
+            }],
+        };
+        let encoded = serde_json::to_value(&stats).expect("serialize model statistics");
+        assert_eq!(
+            encoded,
+            json!({
+                "model_stats": [
+                    {
+                        "name": "add_vec",
+                        "version": "1",
+                        "inference_count": 3,
+                        "execution_count": 3,
+                        "inference_stats": {
+                            "success": { "count": 3, "ns": 900 },
+                            "fail": { "count": 1, "ns": 120 },
+                            "queue": { "count": 4, "ns": 80 },
+                            "compute_input": { "count": 3, "ns": 150 },
+                            "compute_infer": { "count": 3, "ns": 500 },
+                            "compute_output": { "count": 3, "ns": 170 }
+                        }
+                    }
+                ]
+            })
+        );
+        let decoded: ModelStatisticsResponse =
+            serde_json::from_value(encoded).expect("deserialize model statistics");
+        assert_eq!(decoded, stats);
+        assert_eq!(KSERVE_EXT_STATISTICS, "statistics");
     }
 
     #[test]

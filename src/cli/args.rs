@@ -1668,6 +1668,16 @@ pub struct ServeArgs {
     /// Path to a newline-delimited file of accepted API keys for `/v2/models/*` routes
     #[arg(long = "api-key-file", value_name = "PATH")]
     pub api_key_file: Option<PathBuf>,
+
+    /// Expose Prometheus `/metrics` and KServe v2 model statistics (`--metrics=false` to disable)
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub metrics: bool,
 }
 
 #[cfg(test)]
@@ -2058,6 +2068,32 @@ mod tests {
                 assert_eq!(args.ldflag, vec!["-Wl,-rpath,/usr/lib".to_string()]);
             }
             _ => panic!("expected Commands::Codegen"),
+        }
+    }
+
+    #[test]
+    fn test_serve_metrics_flag_defaults_and_overrides() {
+        let default_cli =
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so"]).expect("default serve");
+        match default_cli.command {
+            Commands::Serve(args) => assert!(args.metrics),
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let explicit_true =
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so", "--metrics"])
+                .expect("serve --metrics");
+        match explicit_true.command {
+            Commands::Serve(args) => assert!(args.metrics),
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let explicit_false =
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so", "--metrics=false"])
+                .expect("serve --metrics=false");
+        match explicit_false.command {
+            Commands::Serve(args) => assert!(!args.metrics),
+            _ => panic!("expected Commands::Serve"),
         }
     }
 }

@@ -418,6 +418,8 @@ pub struct ServeOptions<'a> {
     pub api_keys: &'a [String],
     /// Optional path to a newline-delimited file of accepted API keys.
     pub api_key_file: Option<&'a Path>,
+    /// Whether to expose Prometheus `/metrics` and KServe v2 `/v2/models/*/stats` endpoints.
+    pub metrics_enabled: bool,
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -640,6 +642,13 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             opts.host
         );
     }
+    if opts.metrics_enabled && !is_loopback_host(opts.host) {
+        eprintln!(
+            "Notice: Prometheus /metrics is exposed without authentication on non-loopback host \
+             `{}`; restrict access via firewall/reverse proxy or pass --metrics=false.",
+            opts.host
+        );
+    }
 
     let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
     let keep_alive_timeout = (opts.keep_alive_timeout_secs > 0)
@@ -652,6 +661,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         max_keep_alive_requests: opts.max_keep_alive_requests,
         cors_allow_origin: opts.cors_allow_origin.map(str::to_owned),
         api_key_verifier,
+        metrics_enabled: opts.metrics_enabled,
         ..HttpServerConfig::default()
     };
     if let Some(workers) = opts.workers {

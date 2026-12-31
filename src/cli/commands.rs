@@ -2603,6 +2603,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     cors_allow_origin: args.cors_allow_origin.as_deref(),
                     api_keys: &args.api_keys,
                     api_key_file: args.api_key_file.as_deref(),
+                    metrics_enabled: args.metrics,
                 })?;
             }
             #[cfg(not(feature = "serving"))]

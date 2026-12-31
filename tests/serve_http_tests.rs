@@ -645,10 +645,10 @@ fn test_castforge_serve_binary_data_extension_e2e() {
     let addr = parse_bound_addr(&startup_line);
     let _guard = ChildGuard(Some(child));
 
-    // 1. GET /v2 advertises `"binary_data"` extension
+    // 1. GET /v2 advertises `"binary_data"` and `"statistics"` extensions
     let (st, v2_meta) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(st, 200);
-    assert_eq!(v2_meta["extensions"], json!(["binary_data"]));
+    assert_eq!(v2_meta["extensions"], json!(["binary_data", "statistics"]));
 
     // Fetch model metadata to get exact input/output tensor names
     let (st, model_meta) = send_http(
@@ -1176,10 +1176,13 @@ fn test_castforge_serve_model_repository_multi_model_and_versions() {
     let addr = parse_bound_addr(&startup_line);
     let _guard = ChildGuard(Some(child));
 
-    // GET /v2 advertises model_repository alongside binary_data
+    // GET /v2 advertises binary_data, statistics, and model_repository
     let (st, v2) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(st, 200);
-    assert_eq!(v2["extensions"], json!(["binary_data", "model_repository"]));
+    assert_eq!(
+        v2["extensions"],
+        json!(["binary_data", "statistics", "model_repository"])
+    );
 
     // POST /v2/repository/index lists all loaded models and versions
     let (st, index) = send_http(
@@ -1234,6 +1237,14 @@ fn test_castforge_serve_model_repository_multi_model_and_versions() {
     assert_eq!(st, 200, "unexpected error: {resp}");
     assert_eq!(resp["model_version"], "1");
     assert_eq!(resp["outputs"][0]["data"], json!([10.0, 40.0, 90.0, 160.0]));
+
+    // GET /v2/models/stats aggregates all recorded (model, version) entries
+    let (st, all_stats) = send_http(
+        addr,
+        b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(all_stats["model_stats"].as_array().map(Vec::len), Some(3));
 
     // Default control mode (none) rejects /unload with 400 Bad Request
     let (st, _) = send_http(
@@ -1354,4 +1365,166 @@ fn test_castforge_serve_explicit_load_unload_auth_traversal_and_sha256() {
         ),
         "expected sanitized load error without host path, got: {body}"
     );
+}
+
+fn send_http_text(addr: SocketAddr, raw_request: &[u8]) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect to castforge serve");
+    stream.write_all(raw_request).expect("write HTTP request");
+    stream.flush().expect("flush HTTP request");
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).expect("read HTTP response");
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header separator");
+    let head = std::str::from_utf8(&buf[..sep])
+        .expect("UTF-8 HTTP response headers")
+        .to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("HTTP status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("HTTP status code")
+        .parse()
+        .expect("parse HTTP status code");
+    let body = std::str::from_utf8(&buf[sep + 4..])
+        .expect("UTF-8 HTTP response body")
+        .to_string();
+    (status, head, body)
+}
+
+#[test]
+fn test_castforge_serve_e2e_metrics_and_kserve_stats_toggle() {
+    let dir = fresh_temp_dir("metrics_e2e");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_add_artifact(&dir);
+    let so_str = so_path.to_str().expect("utf8 path");
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. Default flags: metrics and KServe v2 statistics are enabled.
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            so_str,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve with default metrics");
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let guard = ChildGuard(Some(child));
+
+    let (st, v2_meta) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, 200);
+    assert_eq!(v2_meta["extensions"], json!(["binary_data", "statistics"]));
+
+    let (st, model_meta) = send_http(
+        addr,
+        b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let in0 = model_meta["inputs"][0]["name"]
+        .as_str()
+        .expect("input 0 name");
+    let in1 = model_meta["inputs"][1]["name"]
+        .as_str()
+        .expect("input 1 name");
+
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": in0, "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+            {"name": in1, "shape": [4], "datatype": "FP32", "data": [0.5, 1.5, 2.5, 3.5]}
+        ]
+    }))
+    .expect("serialize payload");
+    let (st, _) = post_infer(addr, "add_vec", &payload);
+    assert_eq!(st, 200);
+
+    let (st, head, metrics_text) = send_http_text(
+        addr,
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
+        "unexpected Content-Type headers:\n{head}"
+    );
+    assert!(
+        metrics_text.contains(
+            "castforge_inference_requests_total{\
+             model=\"add_vec\",version=\"1\",status=\"success\"} 1\n"
+        ),
+        "unexpected metrics:\n{metrics_text}"
+    );
+
+    let (st, stats_json) = send_http(
+        addr,
+        b"GET /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(stats_json["model_stats"][0]["name"], "add_vec");
+    assert_eq!(stats_json["model_stats"][0]["inference_count"], 1);
+    assert_eq!(stats_json["model_stats"][0]["execution_count"], 1);
+
+    drop(guard);
+
+    // 2. --metrics=false disables /metrics, /v2/models/*/stats, and the statistics extension.
+    let mut child_off = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            so_str,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+            "--metrics=false",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve with --metrics=false");
+    let stdout_off = child_off.stdout.take().expect("capture stdout");
+    let mut reader_off = BufReader::new(stdout_off);
+    let mut startup_off = String::new();
+    reader_off
+        .read_line(&mut startup_off)
+        .expect("read startup line");
+    let addr_off = parse_bound_addr(&startup_off);
+    let _guard_off = ChildGuard(Some(child_off));
+
+    let (st, v2_off) = send_http(addr_off, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(st, 200);
+    assert_eq!(v2_off["extensions"], json!(["binary_data"]));
+
+    let (st, _) = send_http(
+        addr_off,
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 404);
+
+    let (st, _) = send_http(
+        addr_off,
+        b"GET /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 404);
 }

@@ -1,12 +1,14 @@
 //! Minimal pure-Rust HTTP/1.1 KServe Open Inference Protocol v2 server with a bounded worker
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
+use crate::metrics::{PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse,
-    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY, KServeDataType,
-    LegacyHealthResponse, ModelMetadataResponse, RepositoryIndexRequest, ServerMetadataResponse,
-    StreamingInferenceRequest, StreamingInferenceResponse, StreamingResponseOutput,
-    StreamingTensorData, validate_and_extract_streaming_inputs,
+    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY,
+    KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse, ModelMetadataResponse,
+    RepositoryIndexRequest, ServerMetadataResponse, StreamingInferenceRequest,
+    StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
+    validate_and_extract_streaming_inputs,
 };
 use crate::registry::ModelRegistry;
 use crate::security::ApiKeyVerifier;
@@ -162,6 +164,9 @@ pub struct HttpServerConfig {
     pub cors_allow_origin: Option<String>,
     /// Optional constant-time API key verifier protecting `/v2/models/*` routes.
     pub api_key_verifier: Option<Arc<ApiKeyVerifier>>,
+    /// Whether to expose Prometheus `GET /metrics` and KServe v2 `GET /v2/models/*/stats`
+    /// endpoints (default: `true`).
+    pub metrics_enabled: bool,
 }
 
 impl Default for HttpServerConfig {
@@ -185,6 +190,7 @@ impl Default for HttpServerConfig {
                 .max(16),
             cors_allow_origin: None,
             api_key_verifier: None,
+            metrics_enabled: true,
         }
     }
 }
@@ -300,6 +306,10 @@ impl HttpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let accept_exited = Arc::new(AtomicBool::new(false));
         let queued_count = Arc::new(AtomicUsize::new(0));
+        let metrics = self
+            .config
+            .metrics_enabled
+            .then(|| Arc::new(ServingMetrics::new(Arc::clone(&queued_count))));
         let queue_pressure_threshold = (self.config.max_queue_size / 2).max(1);
         let max_idle_connections = self.config.max_idle_connections;
         let overload_queue_size = self.config.max_queue_size.clamp(16, 256);
@@ -331,6 +341,7 @@ impl HttpServer {
         let accept_tx_slot = Arc::clone(&shared_tx);
         let accept_queued_count = Arc::clone(&queued_count);
         let accept_overload_slot = Arc::clone(&shared_overload_tx);
+        let accept_metrics = metrics.clone();
 
         let _accept_handle = thread::Builder::new()
             .name("castforge-http-accept".to_string())
@@ -352,7 +363,11 @@ impl HttpServer {
                             ) {
                                 Ok(()) => {}
                                 Err(TrySendError::Full(rejected)) => {
-                                    route_to_overload(&accept_overload_slot, rejected.stream);
+                                    route_to_overload(
+                                        &accept_overload_slot,
+                                        rejected.stream,
+                                        accept_metrics.as_deref(),
+                                    );
                                 }
                                 Err(TrySendError::Disconnected(_)) => break,
                             }
@@ -411,6 +426,7 @@ impl HttpServer {
             let idle_tx_slot = Arc::clone(&shared_tx);
             let idle_queued_count = Arc::clone(&queued_count);
             let idle_overload_slot = Arc::clone(&shared_overload_tx);
+            let idle_metrics = metrics.clone();
             thread::Builder::new()
                 .name("castforge-http-idle".to_string())
                 .spawn_scoped(scope, move || {
@@ -420,6 +436,7 @@ impl HttpServer {
                         &idle_tx_slot,
                         &idle_queued_count,
                         &idle_overload_slot,
+                        idle_metrics.as_deref(),
                         max_idle_connections,
                     );
                 })
@@ -441,29 +458,33 @@ impl HttpServer {
                 let write_timeout = self.config.write_timeout;
                 let verifier = api_key_verifier.clone();
                 let cors = cors_allow_origin.clone();
+                let worker_metrics = metrics.clone();
 
                 thread::Builder::new()
                     .name(format!("castforge-http-{idx}"))
                     .spawn_scoped(scope, move || {
                         loop {
-                            let conn = {
+                            let (conn, queue_wait) = {
                                 let Ok(guard) = rx_clone.lock() else {
                                     break;
                                 };
                                 match guard.recv() {
                                     Ok(c) => {
                                         worker_queued_count.fetch_sub(1, Ordering::AcqRel);
-                                        c
+                                        let wait = c.enqueued_at.elapsed();
+                                        (c, wait)
                                     }
                                     Err(_) => break,
                                 }
                             };
                             handle_connection(
                                 conn,
+                                queue_wait,
                                 registry.as_ref(),
                                 &ready_flag,
                                 verifier.as_deref(),
                                 cors.as_deref(),
+                                worker_metrics.as_deref(),
                                 max_body_bytes,
                                 max_header_bytes,
                                 read_timeout,
@@ -573,7 +594,11 @@ fn try_enqueue_work(
 fn route_to_overload(
     overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
     stream: TcpStream,
+    metrics: Option<&ServingMetrics>,
 ) {
+    if let Some(m) = metrics {
+        m.record_overload_rejection();
+    }
     if let Ok(guard) = overload_slot.lock()
         && let Some(overload_sender) = guard.as_ref()
     {
@@ -615,6 +640,7 @@ fn run_idle_parker(
     tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
     queued_count: &AtomicUsize,
     overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+    metrics: Option<&ServingMetrics>,
     max_idle_connections: usize,
 ) {
     let mut parked: VecDeque<ParkedConnection> = VecDeque::new();
@@ -676,11 +702,12 @@ fn run_idle_parker(
                         stream: conn.stream,
                         conn_buf,
                         requests_served: conn.requests_served,
+                        enqueued_at: Instant::now(),
                     };
                     match try_enqueue_work(tx_slot, queued_count, active) {
                         Ok(()) => {}
                         Err(TrySendError::Full(rejected)) => {
-                            route_to_overload(overload_slot, rejected.stream);
+                            route_to_overload(overload_slot, rejected.stream, metrics);
                         }
                         Err(TrySendError::Disconnected(rejected)) => {
                             let _ = rejected.stream.shutdown(Shutdown::Write);
@@ -857,6 +884,20 @@ impl HttpResponse {
         }
     }
 
+    fn text(status: u16, reason: &'static str, content_type: &'static str, body: String) -> Self {
+        Self {
+            status,
+            reason,
+            content_type,
+            allow: None,
+            retry_after_secs: None,
+            inference_header_content_length: None,
+            www_authenticate: None,
+            is_preflight: false,
+            body: body.into_bytes(),
+        }
+    }
+
     fn cors_preflight() -> Self {
         Self {
             status: 204,
@@ -958,6 +999,7 @@ struct ActiveConnection {
     stream: TcpStream,
     conn_buf: ConnBuf,
     requests_served: usize,
+    enqueued_at: Instant,
 }
 
 impl ActiveConnection {
@@ -966,6 +1008,7 @@ impl ActiveConnection {
             stream,
             conn_buf: ConnBuf::new(),
             requests_served: 0,
+            enqueued_at: Instant::now(),
         }
     }
 }
@@ -990,10 +1033,12 @@ struct ReadTimeoutState {
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut conn: ActiveConnection,
+    queue_wait: Duration,
     registry: &ModelRegistry,
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
+    metrics: Option<&ServingMetrics>,
     max_body_bytes: usize,
     max_header_bytes: usize,
     read_timeout: Duration,
@@ -1015,6 +1060,7 @@ fn handle_connection(
         .map(|t| read_timeout.min(t))
         .unwrap_or(Duration::ZERO);
     let mut timeout_state = ReadTimeoutState::default();
+    let mut pending_queue_wait = queue_wait;
 
     loop {
         let (response, keep_alive) = match read_http_request(
@@ -1029,8 +1075,17 @@ fn handle_connection(
         ) {
             Ok(req) => {
                 conn.requests_served += 1;
-                let resp =
-                    dispatch_request(&req, registry, ready, api_key_verifier, cors_allow_origin);
+                let req_queue_wait = std::mem::replace(&mut pending_queue_wait, Duration::ZERO);
+                let _active_guard = metrics.map(ServingMetrics::enter_active_request);
+                let resp = dispatch_request(
+                    &req,
+                    registry,
+                    ready,
+                    api_key_verifier,
+                    cors_allow_origin,
+                    metrics,
+                    req_queue_wait,
+                );
                 let under_queue_pressure =
                     queued_count.load(Ordering::Acquire) >= queue_pressure_threshold;
                 let keep = keep_alive_enabled
@@ -1111,6 +1166,10 @@ enum ModelRoute<'a> {
         model: &'a str,
         version: Option<&'a str>,
     },
+    Stats {
+        model: &'a str,
+        version: Option<&'a str>,
+    },
 }
 
 fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
@@ -1128,6 +1187,10 @@ fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
             model,
             version: None,
         }),
+        [model, "stats"] if !model.is_empty() => Some(ModelRoute::Stats {
+            model,
+            version: None,
+        }),
         [model, "versions", ver] if !model.is_empty() && !ver.is_empty() => {
             Some(ModelRoute::Metadata {
                 model,
@@ -1142,6 +1205,12 @@ fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
         }
         [model, "versions", ver, "infer"] if !model.is_empty() && !ver.is_empty() => {
             Some(ModelRoute::Infer {
+                model,
+                version: Some(ver),
+            })
+        }
+        [model, "versions", ver, "stats"] if !model.is_empty() && !ver.is_empty() => {
+            Some(ModelRoute::Stats {
                 model,
                 version: Some(ver),
             })
@@ -1224,12 +1293,28 @@ fn dispatch_request(
     ready: &AtomicBool,
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
+    metrics: Option<&ServingMetrics>,
+    queue_wait: Duration,
 ) -> HttpResponse {
     let path = req.path.as_str();
     let method = req.method.as_str();
 
     if method == "OPTIONS" && cors_allow_origin.is_some() {
         return HttpResponse::cors_preflight();
+    }
+
+    if path == "/metrics"
+        && let Some(metrics) = metrics
+    {
+        if method != "GET" {
+            return HttpResponse::method_not_allowed("GET", "expected GET for /metrics");
+        }
+        return HttpResponse::text(
+            200,
+            "OK",
+            PROMETHEUS_CONTENT_TYPE,
+            metrics.render_prometheus(),
+        );
     }
 
     if path == "/health" {
@@ -1260,6 +1345,9 @@ fn dispatch_request(
             return HttpResponse::method_not_allowed("GET", "expected GET for /v2");
         }
         let mut extensions = vec![KSERVE_EXT_BINARY_DATA.to_string()];
+        if metrics.is_some() {
+            extensions.push(KSERVE_EXT_STATISTICS.to_string());
+        }
         if registry.has_repository() {
             extensions.push(KSERVE_EXT_MODEL_REPOSITORY.to_string());
         }
@@ -1358,6 +1446,18 @@ fn dispatch_request(
         if let Err(resp) = check_auth(req, api_key_verifier) {
             return resp;
         }
+        if rest == "stats" && registry.resolve("stats", None).is_none() {
+            let Some(metrics) = metrics else {
+                return HttpResponse::error(404, "Not Found", format!("route `{path}` not found"));
+            };
+            if method != "GET" {
+                return HttpResponse::method_not_allowed(
+                    "GET",
+                    "expected GET for /v2/models/stats",
+                );
+            }
+            return HttpResponse::json(200, "OK", &metrics.kserve_all_models_stats());
+        }
         if let Some(route) = parse_model_route(rest) {
             return match route {
                 ModelRoute::Infer { model, version } => {
@@ -1372,12 +1472,39 @@ fn dispatch_request(
                             Ok(resolved) => resolved,
                             Err(resp) => return resp,
                         };
-                    handle_infer(
+                    handle_infer_with_metrics(
                         &req.body,
                         req.inference_header_content_length,
                         backend.as_ref(),
                         Some(model),
                         (!resolved_version.is_empty()).then_some(resolved_version.as_str()),
+                        metrics,
+                        queue_wait,
+                    )
+                }
+                ModelRoute::Stats { model, version } => {
+                    let Some(metrics) = metrics else {
+                        return HttpResponse::error(
+                            404,
+                            "Not Found",
+                            format!("route `{path}` not found"),
+                        );
+                    };
+                    if method != "GET" {
+                        return HttpResponse::method_not_allowed(
+                            "GET",
+                            "expected GET for /v2/models/<model_name>/stats",
+                        );
+                    }
+                    let (resolved_version, _) =
+                        match resolve_model_and_version(registry, model, version) {
+                            Ok(resolved) => resolved,
+                            Err(resp) => return resp,
+                        };
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &metrics.kserve_model_stats(model, Some(&resolved_version)),
                     )
                 }
                 ModelRoute::Ready { model, version } => {
@@ -1442,6 +1569,7 @@ fn handle_repository_index(body: &[u8], registry: &ModelRegistry) -> HttpRespons
     }
 }
 
+#[cfg(test)]
 fn handle_infer(
     body: &[u8],
     inference_header_content_length: Option<usize>,
@@ -1449,9 +1577,52 @@ fn handle_infer(
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
 ) -> HttpResponse {
+    handle_infer_with_metrics(
+        body,
+        inference_header_content_length,
+        backend,
+        resolved_model_name,
+        requested_version,
+        None,
+        Duration::ZERO,
+    )
+}
+
+fn handle_infer_with_metrics(
+    body: &[u8],
+    inference_header_content_length: Option<usize>,
+    backend: &dyn InferenceBackend,
+    resolved_model_name: Option<&str>,
+    requested_version: Option<&str>,
+    metrics: Option<&ServingMetrics>,
+    queue_wait: Duration,
+) -> HttpResponse {
+    let infer_start = Instant::now();
+    let metadata = backend.metadata();
+    let metric_model = resolved_model_name.unwrap_or(&metadata.name);
+    let metric_version = requested_version
+        .or_else(|| metadata.versions.first().map(String::as_str))
+        .unwrap_or("");
+    let record_fail = |is_server_error: bool,
+                       compute_input: Option<Duration>,
+                       compute_infer: Option<Duration>| {
+        if let Some(m) = metrics {
+            m.record_inference_failure(
+                metric_model,
+                metric_version,
+                is_server_error,
+                queue_wait,
+                compute_input,
+                compute_infer,
+                queue_wait.saturating_add(infer_start.elapsed()),
+            );
+        }
+    };
+
     let (json_body, binary_payload) = match inference_header_content_length {
         Some(header_len) => {
             if header_len > body.len() {
+                record_fail(false, None, None);
                 return HttpResponse::error(
                     400,
                     "Bad Request",
@@ -1470,21 +1641,23 @@ fn handle_infer(
     let mut request: StreamingInferenceRequest<'_> = match serde_json::from_slice(json_body) {
         Ok(req) => req,
         Err(e) => {
+            record_fail(false, None, None);
             return HttpResponse::error(400, "Bad Request", format!("invalid JSON payload: {e}"));
         }
     };
-
-    let metadata = backend.metadata();
     let request_id = request.id.take();
     let (ordered_inputs, selected_specs) =
         match validate_and_extract_streaming_inputs(request, metadata, binary_payload) {
             Ok(extracted) => extracted,
             Err(e) => {
+                record_fail(false, None, None);
                 return HttpResponse::error(400, "Bad Request", e.message());
             }
         };
+    let compute_input_dur = infer_start.elapsed();
 
     if metadata.outputs.is_empty() {
+        record_fail(true, Some(compute_input_dur), None);
         return HttpResponse::error(
             500,
             "Internal Server Error",
@@ -1492,9 +1665,11 @@ fn handle_infer(
         );
     }
 
+    let compute_start = Instant::now();
     let raw_outputs = match backend.infer(&ordered_inputs) {
         Ok(out) => out,
         Err(e) => {
+            record_fail(true, Some(compute_input_dur), Some(compute_start.elapsed()));
             return HttpResponse::error(
                 500,
                 "Internal Server Error",
@@ -1502,8 +1677,10 @@ fn handle_infer(
             );
         }
     };
+    let compute_infer_dur = compute_start.elapsed();
 
     if raw_outputs.len() != metadata.outputs.len() {
+        record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
         return HttpResponse::error(
             500,
             "Internal Server Error",
@@ -1515,6 +1692,7 @@ fn handle_infer(
         );
     }
 
+    let output_start = Instant::now();
     let mut outputs = Vec::with_capacity(selected_specs.len());
     let mut response_binary = Vec::new();
     let mut has_binary_output = false;
@@ -1526,17 +1704,20 @@ fn handle_infer(
         let dtype = match KServeDataType::parse(&out_spec.datatype) {
             Ok(d) => d,
             Err(e) => {
+                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
                 return HttpResponse::error(500, "Internal Server Error", e.message());
             }
         };
         let expected_elems = match out_spec.num_elements() {
             Ok(n) => n,
             Err(e) => {
+                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
                 return HttpResponse::error(500, "Internal Server Error", e.message());
             }
         };
         if selected.binary {
             let Some(expected_bytes) = expected_elems.checked_mul(dtype.byte_size()) else {
+                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
                 return HttpResponse::error(
                     500,
                     "Internal Server Error",
@@ -1547,6 +1728,7 @@ fn handle_infer(
                 );
             };
             if raw_bytes.len() != expected_bytes {
+                record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
                 return HttpResponse::error(
                     500,
                     "Internal Server Error",
@@ -1574,6 +1756,7 @@ fn handle_infer(
                 match StreamingTensorData::new(dtype, raw_bytes, &out_spec.name, expected_elems) {
                     Ok(d) => d,
                     Err(e) => {
+                        record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
                         return HttpResponse::error(500, "Internal Server Error", e.message());
                     }
                 };
@@ -1595,7 +1778,7 @@ fn handle_infer(
         parameters: None,
         outputs,
     };
-    if has_binary_output {
+    let http_resp = if has_binary_output {
         HttpResponse::binary_inference(200, "OK", &response, &response_binary)
     } else {
         let estimated_cap = total_json_elems
@@ -1617,7 +1800,24 @@ fn handle_infer(
             },
             Err(e) => HttpResponse::error(500, "Internal Server Error", e.to_string()),
         }
+    };
+    let compute_output_dur = output_start.elapsed();
+    if http_resp.status == 200 {
+        if let Some(m) = metrics {
+            m.record_inference_success(
+                metric_model,
+                metric_version,
+                queue_wait,
+                compute_input_dur,
+                compute_infer_dur,
+                compute_output_dur,
+                queue_wait.saturating_add(infer_start.elapsed()),
+            );
+        }
+    } else {
+        record_fail(true, Some(compute_input_dur), Some(compute_infer_dur));
     }
+    http_resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2635,7 +2835,7 @@ mod tests {
             json!({
                 "name": "castforge",
                 "version": env!("CARGO_PKG_VERSION"),
-                "extensions": [KSERVE_EXT_BINARY_DATA]
+                "extensions": [KSERVE_EXT_BINARY_DATA, KSERVE_EXT_STATISTICS]
             })
         );
 
@@ -4754,6 +4954,199 @@ mod tests {
         }
     }
 
+    fn send_raw_http_text(addr: SocketAddr, raw_request: &[u8]) -> (u16, String, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        stream.write_all(raw_request).expect("write");
+        stream.flush().expect("flush");
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).expect("read response");
+        let sep = find_header_end(&buf).expect("header separator");
+        let head = std::str::from_utf8(&buf[..sep])
+            .expect("utf8 head")
+            .to_string();
+        let status: u16 = head
+            .lines()
+            .next()
+            .expect("status line")
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("parse status");
+        let body = std::str::from_utf8(&buf[sep + 4..])
+            .expect("utf8 body")
+            .to_string();
+        (status, head, body)
+    }
+
+    struct ToggleFailBackend {
+        metadata: ModelMetadataResponse,
+        fail_next: AtomicBool,
+    }
+
+    impl ToggleFailBackend {
+        fn new() -> Self {
+            let mut inner = AddBackend::new();
+            inner.metadata.versions = vec!["1".to_string(), "2".to_string()];
+            Self {
+                metadata: inner.metadata,
+                fail_next: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl InferenceBackend for ToggleFailBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.metadata
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            if self.fail_next.swap(false, Ordering::AcqRel) {
+                return Err("synthetic backend error".to_string());
+            }
+            AddBackend::new().infer(inputs)
+        }
+    }
+
+    #[test]
+    fn test_prometheus_metrics_and_kserve_v2_stats_endpoints() {
+        let backend = Arc::new(ToggleFailBackend::new());
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Non-GET on /metrics and /v2/models/<name>/stats returns 405 with Allow: GET.
+        let (st, head, _) = send_raw_http_with_headers(
+            addr,
+            b"POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 405);
+        assert_eq!(header_value(&head, "Allow"), Some("GET"));
+
+        let (st, head, _) = send_raw_http_with_headers(
+            addr,
+            b"POST /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 405);
+        assert_eq!(header_value(&head, "Allow"), Some("GET"));
+
+        // 2. Unknown model and unknown version on stats return 404.
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/missing_model/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/99/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+
+        // 3. Execute 1 successful inference, 1 client error (400), and 1 server error (500).
+        let ok_payload = serde_json::to_string(&json!({
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
+            ]
+        }))
+        .expect("serialize ok payload");
+        let ok_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{ok_payload}",
+            ok_payload.len()
+        );
+        let (st, _) = send_raw_http(addr, ok_req.as_bytes());
+        assert_eq!(st, 200);
+
+        let bad_req = "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+                       Content-Length: 2\r\n\r\n{}";
+        let (st, _) = send_raw_http(addr, bad_req.as_bytes());
+        assert_eq!(st, 400);
+
+        backend.fail_next.store(true, Ordering::Release);
+        let (st, _) = send_raw_http(addr, ok_req.as_bytes());
+        assert_eq!(st, 500);
+
+        // 4. Verify Prometheus /metrics exposition format and counter/histogram values.
+        let (st, head, text) = send_raw_http_text(
+            addr,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            header_value(&head, "Content-Type"),
+            Some(PROMETHEUS_CONTENT_TYPE)
+        );
+        assert!(text.contains(
+            "castforge_inference_requests_total{model=\"add_vec\",version=\"1\",\
+             status=\"success\"} 1\n"
+        ));
+        assert!(text.contains(
+            "castforge_inference_requests_total{model=\"add_vec\",version=\"1\",\
+             status=\"client_error\"} 1\n"
+        ));
+        assert!(text.contains(
+            "castforge_inference_requests_total{model=\"add_vec\",version=\"1\",\
+             status=\"server_error\"} 1\n"
+        ));
+        assert!(text.contains("castforge_overload_rejections_total 0\n"));
+        assert!(text.contains("castforge_connections_queued 0\n"));
+        assert!(text.contains(
+            "castforge_inference_request_duration_seconds_count{\
+             model=\"add_vec\",version=\"1\"} 3\n"
+        ));
+        assert!(text.contains(
+            "castforge_inference_queue_duration_seconds_count{\
+             model=\"add_vec\",version=\"1\"} 3\n"
+        ));
+        assert!(text.contains(
+            "castforge_inference_compute_duration_seconds_count{\
+             model=\"add_vec\",version=\"1\"} 2\n"
+        ));
+
+        // 5. Verify KServe v2 unversioned and versioned stats endpoints.
+        let (st, stats_body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let entry = &stats_body["model_stats"][0];
+        assert_eq!(entry["name"], "add_vec");
+        assert_eq!(entry["version"], "1");
+        assert_eq!(entry["inference_count"], 1);
+        assert_eq!(entry["execution_count"], 1);
+        assert_eq!(entry["inference_stats"]["success"]["count"], 1);
+        assert_eq!(entry["inference_stats"]["fail"]["count"], 2);
+        assert_eq!(entry["inference_stats"]["queue"]["count"], 3);
+        assert_eq!(entry["inference_stats"]["compute_input"]["count"], 2);
+        assert_eq!(entry["inference_stats"]["compute_infer"]["count"], 2);
+        assert_eq!(entry["inference_stats"]["compute_output"]["count"], 1);
+
+        let (st, v2_stats) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/2/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(v2_stats["model_stats"][0]["version"], "2");
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
     #[test]
     fn test_bind_registry_multi_model_versions_repository_endpoints_and_auth() {
         let loader = Arc::new(InMemoryRepoLoader::new());
@@ -4783,12 +5176,16 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        // 1. GET /v2 advertises both binary_data and model_repository
+        // 1. GET /v2 advertises binary_data, statistics, and model_repository
         let (st, v2_meta) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(st, 200);
         assert_eq!(
             v2_meta["extensions"],
-            json!([KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY])
+            json!([
+                KSERVE_EXT_BINARY_DATA,
+                KSERVE_EXT_STATISTICS,
+                KSERVE_EXT_MODEL_REPOSITORY
+            ])
         );
 
         // 2. /v2/repository/* without API key returns 401 Unauthorized
@@ -4880,6 +5277,15 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(resp["outputs"][0]["data"], json!([5.0, 10.0]));
 
+        // Multi-model aggregate /v2/models/stats reports all 3 resolved (model, version) entries.
+        let (st, all_stats) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: repo-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(all_stats["model_stats"].as_array().map(Vec::len), Some(3));
+
         let (st, _) = send_raw_http(
             addr,
             b"POST /v2/repository/models/extra/unload HTTP/1.1\r\nHost: localhost\r\n\
@@ -4894,6 +5300,85 @@ mod tests {
             addr,
             b"POST /v2/repository/models/extra/unload HTTP/1.1\r\nHost: localhost\r\n\
               X-API-Key: repo-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_metrics_unauthenticated_while_model_stats_enforces_api_key() {
+        let verifier = Arc::new(ApiKeyVerifier::new(["sk-metrics-secret"]).expect("keys"));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            api_key_verifier: Some(verifier),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // GET /metrics works without API key.
+        let (st, head, text) = send_raw_http_text(
+            addr,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            header_value(&head, "Content-Type"),
+            Some(PROMETHEUS_CONTENT_TYPE)
+        );
+        assert!(!text.contains("sk-metrics-secret"));
+
+        // GET /v2/models/add_vec/stats requires API key.
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\n\
+              Authorization: Bearer sk-metrics-secret\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body["model_stats"][0]["name"], "add_vec");
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_metrics_disabled_hides_metrics_stats_and_statistics_extension() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            metrics_enabled: false,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let (st, body) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 200);
+        assert_eq!(body["extensions"], json!([KSERVE_EXT_BINARY_DATA]));
+
+        let (st, _) = send_raw_http(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 404);
+
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
         );
         assert_eq!(st, 404);
 
@@ -4954,5 +5439,100 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_overload_rejection_increments_prometheus_counter() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+
+        struct BlockingBackend {
+            metadata: ModelMetadataResponse,
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl InferenceBackend for BlockingBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                &self.metadata
+            }
+            fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+                self.entered.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                AddBackend::new().infer(inputs)
+            }
+        }
+
+        let backend = Arc::new(BlockingBackend {
+            metadata: AddBackend::new().metadata,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            max_queue_size: 1,
+            keep_alive_timeout: None,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, backend).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let server_handle = thread::spawn(move || server.serve(stop));
+
+        let payload = serde_json::to_string(&json!({
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 1.0, 1.0, 1.0]}
+            ]
+        }))
+        .expect("serialize");
+        let infer_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let h1 = thread::spawn(move || send_raw_http(addr, infer_req.as_bytes()));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(entered.load(Ordering::Acquire));
+
+        // Occupy the single queue slot.
+        let h2 = thread::spawn(move || {
+            send_raw_http(
+                addr,
+                b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+        });
+        thread::sleep(Duration::from_millis(20));
+
+        // 3rd connection overflows the queue -> 503.
+        let (st3, _) = send_raw_http(
+            addr,
+            b"GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st3, 503);
+
+        release.store(true, Ordering::Release);
+        assert_eq!(h1.join().expect("join h1").0, 200);
+        assert_eq!(h2.join().expect("join h2").0, 200);
+
+        let (st, _, text) = send_raw_http_text(
+            addr,
+            b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert!(
+            text.contains("castforge_overload_rejections_total 1\n"),
+            "expected overload rejection counter to be 1, got:\n{text}"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        server_handle.join().expect("join").expect("clean exit");
     }
 }
