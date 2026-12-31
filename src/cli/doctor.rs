@@ -482,6 +482,16 @@ fn probe_cache_dir(cache_dir: Option<&Path>) -> DoctorCheck {
 
     match fs::symlink_metadata(path) {
         Ok(meta) => {
+            if !meta.file_type().is_symlink() && !meta.is_dir() {
+                return DoctorCheck {
+                    name: "cache-dir".to_string(),
+                    status: DoctorStatus::Missing,
+                    detail: format!("{} exists but is not a directory", path.display()),
+                    hint: Some(format!(
+                        "Point `{CACHE_DIR_ENV}` to a writable directory path"
+                    )),
+                };
+            }
             if let Err(err) = DiskArtifactCache::new(path).validate_existing_root_dir_if_present() {
                 return DoctorCheck {
                     name: "cache-dir".to_string(),
@@ -491,16 +501,6 @@ fn probe_cache_dir(cache_dir: Option<&Path>) -> DoctorCheck {
                         "Ensure `{}` is a real directory owned by you with mode 0700 \
                          (`chmod 700`)",
                         path.display()
-                    )),
-                };
-            }
-            if !meta.is_dir() {
-                return DoctorCheck {
-                    name: "cache-dir".to_string(),
-                    status: DoctorStatus::Missing,
-                    detail: format!("{} exists but is not a directory", path.display()),
-                    hint: Some(format!(
-                        "Point `{CACHE_DIR_ENV}` to a writable directory path"
                     )),
                 };
             }
@@ -781,6 +781,11 @@ mod tests {
     fn test_probe_cache_dir_writable_and_not_dir() {
         let dir = unique_tmp_dir("writable");
         fs::create_dir_all(&dir).expect("create writable dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        }
         let ok = probe_cache_dir(Some(&dir));
         assert_eq!(ok.status, DoctorStatus::Ok);
         assert!(ok.hint.is_none());
