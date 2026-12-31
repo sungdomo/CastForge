@@ -1460,6 +1460,144 @@ impl<W: std::io::Write + ?Sized> std::io::Write for SafetensorsCountingWriter<'_
     }
 }
 
+/// Default maximum payload byte size per SafeTensors shard (`5 GB`, matching HuggingFace).
+pub const DEFAULT_SAFETENSORS_MAX_SHARD_SIZE: u64 = 5_000_000_000;
+
+/// Configuration for streaming sharded SafeTensors export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetensorsShardOptions {
+    /// Maximum tensor payload bytes per shard before starting a new shard.
+    ///
+    /// A single tensor larger than `max_shard_size` is placed in its own dedicated shard file.
+    /// Defaults to [`DEFAULT_SAFETENSORS_MAX_SHARD_SIZE`] (`5 GB`).
+    pub max_shard_size: u64,
+}
+
+impl Default for SafetensorsShardOptions {
+    fn default() -> Self {
+        Self {
+            max_shard_size: DEFAULT_SAFETENSORS_MAX_SHARD_SIZE,
+        }
+    }
+}
+
+/// Summary of files written by [`TensorStore::save_safetensors_sharded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetensorsSaveReport {
+    /// Paths of all `.safetensors` files written (1 file for single-file fallback, or `N`
+    /// numbered shard files when sharded).
+    pub shard_files: Vec<PathBuf>,
+    /// Path of the `*.safetensors.index.json` manifest when sharded, or `None` when a single
+    /// `.safetensors` file was written without sharding.
+    pub index_file: Option<PathBuf>,
+    /// Total serialized tensor payload bytes across all written shards (`metadata.total_size`).
+    pub total_size: u64,
+    /// Number of non-symbolic tensors written.
+    pub tensor_count: usize,
+}
+
+/// Parses a shard size specification as a positive byte count.
+///
+/// Accepts plain integer byte counts (e.g. `1048576`) as well as case-insensitive decimal
+/// (`B`, `K`/`KB`, `M`/`MB`, `G`/`GB`, `T`/`TB`) and binary (`KiB`, `MiB`, `GiB`, `TiB`) units,
+/// including fractional values such as `1.5GB` or `0.5GiB`.
+pub fn parse_safetensors_shard_size(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Invalid shard size: value must not be empty (examples: `5GB`, `2GiB`, `500MB`, `1024`)"
+                .to_string(),
+        );
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return Err(format!(
+            "Invalid shard size `{raw}`: expected a positive byte count or unit \
+             (examples: `5GB`, `2GiB`, `500MB`, `1024`)"
+        ));
+    }
+
+    let unit_start = trimmed
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(trimmed.len());
+    let num_part = trimmed[..unit_start].trim();
+    let unit_part = trimmed[unit_start..].trim();
+
+    if num_part.is_empty() {
+        return Err(format!(
+            "Invalid shard size `{raw}`: missing numeric value \
+             (examples: `5GB`, `2GiB`, `500MB`, `1024`)"
+        ));
+    }
+
+    let multiplier: u64 = match unit_part.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "kib" => 1_024,
+        "m" | "mb" => 1_000_000,
+        "mib" => 1_024 * 1_024,
+        "g" | "gb" => 1_000_000_000,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "t" | "tb" => 1_000_000_000_000,
+        "tib" => 1_024 * 1_024 * 1_024 * 1_024,
+        other => {
+            return Err(format!(
+                "Invalid shard size unit `{other}` in `{raw}`: supported units are \
+                 B, KB, KiB, MB, MiB, GB, GiB, TB, TiB"
+            ));
+        }
+    };
+
+    let bytes = if num_part.contains('.') {
+        let dot_count = num_part.bytes().filter(|&b| b == b'.').count();
+        if dot_count > 1 || !num_part.bytes().any(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "Invalid shard size `{raw}`: malformed decimal number `{num_part}`"
+            ));
+        }
+        let val: f64 = num_part.parse().map_err(|_| {
+            format!("Invalid shard size `{raw}`: malformed decimal number `{num_part}`")
+        })?;
+        if !val.is_finite() || val <= 0.0 {
+            return Err(format!(
+                "Invalid shard size `{raw}`: size must be greater than zero"
+            ));
+        }
+        let scaled = val * (multiplier as f64);
+        if !scaled.is_finite() || scaled >= (u64::MAX as f64) {
+            return Err(format!(
+                "Invalid shard size `{raw}`: byte count overflows u64"
+            ));
+        }
+        scaled.floor() as u64
+    } else {
+        let val: u64 = num_part.parse().map_err(|_| {
+            format!(
+                "Invalid shard size `{raw}`: expected a positive integer or decimal \
+                 (examples: `5GB`, `2GiB`, `500MB`, `1024`)"
+            )
+        })?;
+        val.checked_mul(multiplier)
+            .ok_or_else(|| format!("Invalid shard size `{raw}`: byte count overflows u64"))?
+    };
+
+    if bytes == 0 {
+        return Err(format!(
+            "Invalid shard size `{raw}`: size must be at least 1 byte"
+        ));
+    }
+    Ok(bytes)
+}
+
+struct PlannedSafetensorsEntry<'a> {
+    name: &'a str,
+    entry: &'a TensorEntry,
+    dtype_str: &'static str,
+    shape: Vec<usize>,
+    byte_len: usize,
+    scale: Option<f32>,
+    zero_point: Option<i64>,
+}
+
 struct SafetensorsTensorPlan<'a> {
     name: &'a str,
     entry: &'a TensorEntry,
@@ -1470,6 +1608,67 @@ struct SafetensorsLayoutPlan<'a> {
     header_json: Vec<u8>,
     total_bytes: usize,
     tensors: Vec<SafetensorsTensorPlan<'a>>,
+}
+
+fn build_safetensors_layout_plan<'a>(
+    entries: Vec<PlannedSafetensorsEntry<'a>>,
+) -> Result<SafetensorsLayoutPlan<'a>, std::io::Error> {
+    use std::io;
+    let mut headers: IndexMap<String, SafeTensorEntryHeader> =
+        IndexMap::with_capacity(entries.len());
+    let mut tensors: Vec<SafetensorsTensorPlan<'a>> = Vec::with_capacity(entries.len());
+    let mut current_offset = 0usize;
+
+    for planned in entries {
+        let start = current_offset;
+        let end = start.checked_add(planned.byte_len).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "SafeTensors data offset overflow at tensor `{}`",
+                    planned.name
+                ),
+            )
+        })?;
+        headers.insert(
+            planned.name.to_string(),
+            SafeTensorEntryHeader {
+                dtype: planned.dtype_str.to_string(),
+                shape: planned.shape,
+                data_offsets: [start, end],
+                scale: planned.scale,
+                zero_point: planned.zero_point,
+            },
+        );
+        tensors.push(SafetensorsTensorPlan {
+            name: planned.name,
+            entry: planned.entry,
+            expected_bytes: planned.byte_len,
+        });
+        current_offset = end;
+    }
+
+    let mut header_json =
+        serde_json::to_vec(&headers).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    while !header_json.len().is_multiple_of(8) {
+        header_json.push(b' ');
+    }
+
+    let total_bytes = 8usize
+        .checked_add(header_json.len())
+        .and_then(|v| v.checked_add(current_offset))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SafeTensors total byte size overflow",
+            )
+        })?;
+
+    Ok(SafetensorsLayoutPlan {
+        header_json,
+        total_bytes,
+        tensors,
+    })
 }
 
 fn write_f32_slice_as_dtype<W: std::io::Write>(
@@ -2059,172 +2258,205 @@ impl TensorStore {
         self.try_resolve_i8_attr(attr, expected_len).ok().flatten()
     }
 
-    fn plan_safetensors_layout(&self) -> Result<SafetensorsLayoutPlan<'_>, std::io::Error> {
+    fn plan_safetensors_entry<'a>(
+        &self,
+        name: &'a str,
+        entry: &'a TensorEntry,
+        accumulated_bytes: usize,
+    ) -> Result<Option<PlannedSafetensorsEntry<'a>>, std::io::Error> {
         use std::io;
-        let mut headers: IndexMap<String, SafeTensorEntryHeader> =
-            IndexMap::with_capacity(self.entries.len());
-        let mut tensors: Vec<SafetensorsTensorPlan<'_>> = Vec::with_capacity(self.entries.len());
-        let mut current_offset = 0usize;
+        let shape: Vec<usize> = entry
+            .ty
+            .shape
+            .iter()
+            .map(|d| match d {
+                Dim::Static(n) if *n >= 0 => *n as usize,
+                _ => 1,
+            })
+            .collect();
+
+        let (dtype_str, byte_len, scale, zero_point) = match &entry.backing {
+            TensorBacking::F32Data(vals) => {
+                let (dtype_str, elem_bytes) = match entry.ty.dtype {
+                    DType::F16 => ("F16", 2usize),
+                    DType::BF16 => ("BF16", 2usize),
+                    _ => ("F32", 4usize),
+                };
+                let byte_len = vals.len().checked_mul(elem_bytes).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Tensor `{name}` byte size overflow"),
+                    )
+                })?;
+                (dtype_str, byte_len, None, None)
+            }
+            TensorBacking::QuantizedI8 {
+                data,
+                scale,
+                zero_point,
+            } => ("I8", data.len(), Some(*scale), Some(*zero_point)),
+            TensorBacking::InMemory(raw) => {
+                let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
+                let (scale, zero_point) = match &entry.ty.dtype {
+                    DType::QuantUniform {
+                        scale, zero_point, ..
+                    } => (scale.parse::<f32>().ok(), Some(*zero_point)),
+                    _ => (None, None),
+                };
+                (dtype_str, raw.len(), scale, zero_point)
+            }
+            TensorBacking::ExternalFile { length, .. } => {
+                let byte_len = usize::try_from(*length).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("External tensor `{name}` byte length {length} overflows usize"),
+                    )
+                })?;
+                let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
+                let (scale, zero_point) = match &entry.ty.dtype {
+                    DType::QuantUniform {
+                        scale, zero_point, ..
+                    } => (scale.parse::<f32>().ok(), Some(*zero_point)),
+                    _ => (None, None),
+                };
+                (dtype_str, byte_len, scale, zero_point)
+            }
+            TensorBacking::SplatF32(_) => {
+                let count = shape
+                    .iter()
+                    .copied()
+                    .try_fold(1usize, usize::checked_mul)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Splat tensor `{name}` shape overflows element count"),
+                        )
+                    })?;
+                let (dtype_str, elem_bytes) = match entry.ty.dtype {
+                    DType::F16 => ("F16", 2usize),
+                    DType::BF16 => ("BF16", 2usize),
+                    _ => ("F32", 4usize),
+                };
+                let needed_bytes = count.checked_mul(elem_bytes).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Splat tensor `{name}` byte size overflow"),
+                    )
+                })?;
+                if count > MAX_INLINE_DENSE_ELEMENTS
+                    || accumulated_bytes.saturating_add(needed_bytes) > self.max_bytes
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        format!(
+                            "Splat tensor `{name}` ({needed_bytes} bytes) exceeds \
+                             TensorStore serialization budget ({} bytes)",
+                            self.max_bytes
+                        ),
+                    ));
+                }
+                (dtype_str, needed_bytes, None, None)
+            }
+            TensorBacking::QuantizedBlocks { .. } => {
+                let num_elems = entry
+                    .ty
+                    .num_elements()
+                    .map(|n| n as usize)
+                    .unwrap_or(1)
+                    .max(1);
+                let byte_len = num_elems.checked_mul(4).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Quantized tensor `{name}` decoded byte size overflow"),
+                    )
+                })?;
+                ("F32", byte_len, None, None)
+            }
+            TensorBacking::Symbolic => return Ok(None),
+        };
+
+        Ok(Some(PlannedSafetensorsEntry {
+            name,
+            entry,
+            dtype_str,
+            shape,
+            byte_len,
+            scale,
+            zero_point,
+        }))
+    }
+
+    fn plan_safetensors_layout(&self) -> Result<SafetensorsLayoutPlan<'_>, std::io::Error> {
+        let mut planned = Vec::with_capacity(self.entries.len());
+        let mut accumulated = 0usize;
+        for (name, entry) in self.entries.as_ref() {
+            if let Some(item) = self.plan_safetensors_entry(name, entry, accumulated)? {
+                accumulated = accumulated.saturating_add(item.byte_len);
+                planned.push(item);
+            }
+        }
+        build_safetensors_layout_plan(planned)
+    }
+
+    fn plan_safetensors_shards(
+        &self,
+        max_shard_size: u64,
+    ) -> Result<(Vec<SafetensorsLayoutPlan<'_>>, u64, usize), std::io::Error> {
+        use std::io;
+        if max_shard_size == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SafeTensors max_shard_size must be at least 1 byte",
+            ));
+        }
+
+        let mut shard_groups: Vec<Vec<PlannedSafetensorsEntry<'_>>> = Vec::new();
+        let mut current_group: Vec<PlannedSafetensorsEntry<'_>> = Vec::new();
+        let mut current_shard_bytes = 0u64;
+        let mut total_size = 0u64;
+        let mut accumulated = 0usize;
+        let mut tensor_count = 0usize;
 
         for (name, entry) in self.entries.as_ref() {
-            let shape: Vec<usize> = entry
-                .ty
-                .shape
-                .iter()
-                .map(|d| match d {
-                    Dim::Static(n) if *n > 0 => *n as usize,
-                    _ => 1,
-                })
-                .collect();
-
-            let (dtype_str, byte_len, scale, zero_point) = match &entry.backing {
-                TensorBacking::F32Data(vals) => {
-                    let (dtype_str, elem_bytes) = match entry.ty.dtype {
-                        DType::F16 => ("F16", 2usize),
-                        DType::BF16 => ("BF16", 2usize),
-                        _ => ("F32", 4usize),
-                    };
-                    let byte_len = vals.len().checked_mul(elem_bytes).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("Tensor `{name}` byte size overflow"),
-                        )
-                    })?;
-                    (dtype_str, byte_len, None, None)
-                }
-                TensorBacking::QuantizedI8 {
-                    data,
-                    scale,
-                    zero_point,
-                } => ("I8", data.len(), Some(*scale), Some(*zero_point)),
-                TensorBacking::InMemory(raw) => {
-                    let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
-                    let (scale, zero_point) = match &entry.ty.dtype {
-                        DType::QuantUniform {
-                            scale, zero_point, ..
-                        } => (scale.parse::<f32>().ok(), Some(*zero_point)),
-                        _ => (None, None),
-                    };
-                    (dtype_str, raw.len(), scale, zero_point)
-                }
-                TensorBacking::ExternalFile { length, .. } => {
-                    let byte_len = usize::try_from(*length).map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "External tensor `{name}` byte length {length} overflows usize"
-                            ),
-                        )
-                    })?;
-                    let dtype_str = dtype_to_safetensors_str(&entry.ty.dtype);
-                    let (scale, zero_point) = match &entry.ty.dtype {
-                        DType::QuantUniform {
-                            scale, zero_point, ..
-                        } => (scale.parse::<f32>().ok(), Some(*zero_point)),
-                        _ => (None, None),
-                    };
-                    (dtype_str, byte_len, scale, zero_point)
-                }
-                TensorBacking::SplatF32(_) => {
-                    let count = shape
-                        .iter()
-                        .copied()
-                        .try_fold(1usize, usize::checked_mul)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!("Splat tensor `{name}` shape overflows element count"),
-                            )
-                        })?;
-                    let (dtype_str, elem_bytes) = match entry.ty.dtype {
-                        DType::F16 => ("F16", 2usize),
-                        DType::BF16 => ("BF16", 2usize),
-                        _ => ("F32", 4usize),
-                    };
-                    let needed_bytes = count.checked_mul(elem_bytes).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("Splat tensor `{name}` byte size overflow"),
-                        )
-                    })?;
-                    if count > MAX_INLINE_DENSE_ELEMENTS
-                        || current_offset.saturating_add(needed_bytes) > self.max_bytes
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            format!(
-                                "Splat tensor `{name}` ({needed_bytes} bytes) exceeds \
-                                 TensorStore serialization budget ({} bytes)",
-                                self.max_bytes
-                            ),
-                        ));
-                    }
-                    (dtype_str, needed_bytes, None, None)
-                }
-                TensorBacking::QuantizedBlocks { .. } => {
-                    let num_elems = entry
-                        .ty
-                        .num_elements()
-                        .map(|n| n as usize)
-                        .unwrap_or(1)
-                        .max(1);
-                    let byte_len = num_elems.checked_mul(4).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("Quantized tensor `{name}` decoded byte size overflow"),
-                        )
-                    })?;
-                    ("F32", byte_len, None, None)
-                }
-                TensorBacking::Symbolic => continue,
+            let Some(item) = self.plan_safetensors_entry(name, entry, accumulated)? else {
+                continue;
             };
-
-            let start = current_offset;
-            let end = start.checked_add(byte_len).ok_or_else(|| {
+            let item_bytes = item.byte_len as u64;
+            accumulated = accumulated.saturating_add(item.byte_len);
+            total_size = total_size.checked_add(item_bytes).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("SafeTensors data offset overflow at tensor `{name}`"),
+                    "SafeTensors total tensor payload size overflows u64",
                 )
             })?;
-            headers.insert(
-                name.clone(),
-                SafeTensorEntryHeader {
-                    dtype: dtype_str.to_string(),
-                    shape,
-                    data_offsets: [start, end],
-                    scale,
-                    zero_point,
-                },
-            );
-            tensors.push(SafetensorsTensorPlan {
-                name: name.as_str(),
-                entry,
-                expected_bytes: byte_len,
-            });
-            current_offset = end;
+            tensor_count += 1;
+
+            if item_bytes > max_shard_size {
+                if !current_group.is_empty() {
+                    shard_groups.push(std::mem::take(&mut current_group));
+                    current_shard_bytes = 0;
+                }
+                shard_groups.push(vec![item]);
+            } else {
+                if !current_group.is_empty()
+                    && current_shard_bytes.saturating_add(item_bytes) > max_shard_size
+                {
+                    shard_groups.push(std::mem::take(&mut current_group));
+                    current_shard_bytes = 0;
+                }
+                current_shard_bytes = current_shard_bytes.saturating_add(item_bytes);
+                current_group.push(item);
+            }
+        }
+        if !current_group.is_empty() {
+            shard_groups.push(current_group);
         }
 
-        let mut header_json = serde_json::to_vec(&headers)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        while !header_json.len().is_multiple_of(8) {
-            header_json.push(b' ');
+        let mut plans = Vec::with_capacity(shard_groups.len());
+        for group in shard_groups {
+            plans.push(build_safetensors_layout_plan(group)?);
         }
-
-        let total_bytes = 8usize
-            .checked_add(header_json.len())
-            .and_then(|v| v.checked_add(current_offset))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SafeTensors total byte size overflow",
-                )
-            })?;
-
-        Ok(SafetensorsLayoutPlan {
-            header_json,
-            total_bytes,
-            tensors,
-        })
+        Ok((plans, total_size, tensor_count))
     }
 
     fn write_safetensors_plan<W: std::io::Write>(
@@ -2547,6 +2779,129 @@ impl TensorStore {
         guard.commit(path_ref)
     }
 
+    /// Save this `TensorStore` to disk as either a single `.safetensors` file or a sharded
+    /// HuggingFace SafeTensors checkpoint (`<stem>-00001-of-NNNNN.safetensors` plus
+    /// `<stem>.safetensors.index.json`).
+    ///
+    /// When `path` is an index manifest path (`*.safetensors.index.json`), numbered shard file(s)
+    /// and the index manifest are always written. Otherwise, when all non-symbolic tensors fit in
+    /// one shard under `options.max_shard_size`, a single `.safetensors` file is written directly
+    /// to `path` without unnecessary sharding; when tensors exceed `options.max_shard_size`,
+    /// numbered shard files and a sibling `<stem>.safetensors.index.json` manifest are written.
+    ///
+    /// All shard files are streamed through sibling temporary files and committed before the index
+    /// manifest is committed, keeping peak RAM bounded for lazy `TensorBacking::ExternalFile`
+    /// weights and ensuring a failed write never leaves a manifest pointing to missing shards.
+    pub fn save_safetensors_sharded(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        options: SafetensorsShardOptions,
+    ) -> Result<SafetensorsSaveReport, std::io::Error> {
+        use std::io::{self, Write};
+        let path_ref = path.as_ref();
+        let is_index_output = Self::is_safetensors_index_path(path_ref);
+        let (shard_plans, total_size, tensor_count) =
+            self.plan_safetensors_shards(options.max_shard_size)?;
+
+        if !is_index_output && shard_plans.len() <= 1 {
+            let single_plan = match shard_plans.into_iter().next() {
+                Some(plan) => plan,
+                None => build_safetensors_layout_plan(Vec::new())?,
+            };
+            let (tmp_file, mut guard) = SiblingTempFile::create(path_ref)?;
+            let mut writer = io::BufWriter::with_capacity(64 * 1024, tmp_file);
+            Self::write_safetensors_plan(&single_plan, &mut writer)?;
+            writer.flush()?;
+            let inner_file = writer
+                .into_inner()
+                .map_err(io::IntoInnerError::into_error)?;
+            drop(inner_file);
+            guard.commit(path_ref)?;
+            return Ok(SafetensorsSaveReport {
+                shard_files: vec![path_ref.to_path_buf()],
+                index_file: None,
+                total_size,
+                tensor_count,
+            });
+        }
+
+        if is_index_output && shard_plans.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot write sharded SafeTensors index with 0 non-symbolic tensors",
+            ));
+        }
+
+        let (index_path, shard_entries) =
+            derive_safetensors_shard_paths(path_ref, shard_plans.len())?;
+
+        let mut weight_map: IndexMap<String, String> = IndexMap::with_capacity(tensor_count);
+        let mut staged_shards: Vec<(PathBuf, SiblingTempFile, bool)> =
+            Vec::with_capacity(shard_plans.len());
+        let mut shard_files: Vec<PathBuf> = Vec::with_capacity(shard_plans.len());
+
+        for (plan, (shard_name, shard_path)) in shard_plans.iter().zip(shard_entries) {
+            for item in &plan.tensors {
+                weight_map.insert(item.name.to_string(), shard_name.clone());
+            }
+            let existed_before = shard_path.exists();
+            let (tmp_file, guard) = SiblingTempFile::create(&shard_path)?;
+            let mut writer = io::BufWriter::with_capacity(64 * 1024, tmp_file);
+            Self::write_safetensors_plan(plan, &mut writer)?;
+            writer.flush()?;
+            let inner_file = writer
+                .into_inner()
+                .map_err(io::IntoInnerError::into_error)?;
+            drop(inner_file);
+            shard_files.push(shard_path.clone());
+            staged_shards.push((shard_path, guard, existed_before));
+        }
+
+        let manifest = SafeTensorsIndexFile {
+            metadata: Some(SafeTensorsIndexMetadata {
+                total_size: Some(total_size),
+            }),
+            weight_map,
+        };
+        let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        manifest_bytes.push(b'\n');
+
+        // Stage the index manifest before committing any shard files so serialization,
+        // disk-full, or permission errors leave no destination files behind.
+        let (mut index_tmp, mut index_guard) = SiblingTempFile::create(&index_path)?;
+        index_tmp.write_all(&manifest_bytes)?;
+        index_tmp.flush()?;
+        drop(index_tmp);
+
+        let mut newly_committed: Vec<PathBuf> = Vec::new();
+        for (shard_path, mut guard, existed_before) in staged_shards {
+            if let Err(err) = guard.commit(&shard_path) {
+                for p in newly_committed {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+            if !existed_before {
+                newly_committed.push(shard_path);
+            }
+        }
+
+        if let Err(err) = index_guard.commit(&index_path) {
+            for p in newly_committed {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(err);
+        }
+
+        Ok(SafetensorsSaveReport {
+            shard_files,
+            index_file: Some(index_path),
+            total_size,
+            tensor_count,
+        })
+    }
+
     /// Load a `.safetensors` file from disk into this `TensorStore`.
     pub fn load_safetensors_file(
         &mut self,
@@ -2785,9 +3140,96 @@ impl TensorStore {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SafeTensorsIndexMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_size: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct SafeTensorsIndexFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<SafeTensorsIndexMetadata>,
     weight_map: IndexMap<String, String>,
+}
+
+fn derive_safetensors_shard_paths(
+    output_path: &std::path::Path,
+    num_shards: usize,
+) -> std::io::Result<(PathBuf, Vec<(String, PathBuf)>)> {
+    use std::io;
+    if output_path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "SafeTensors output path `{}` is an existing directory",
+                output_path.display()
+            ),
+        ));
+    }
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "SafeTensors output path `{}` must end with a valid file name",
+                    output_path.display()
+                ),
+            )
+        })?
+        .to_str()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "SafeTensors output file name in `{}` must be valid UTF-8",
+                    output_path.display()
+                ),
+            )
+        })?;
+    let parent = output_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let lower = file_name.to_ascii_lowercase();
+
+    let (stem, index_path) = if lower.ends_with(".safetensors.index.json") {
+        let raw_stem = &file_name[..file_name.len() - ".safetensors.index.json".len()];
+        let stem = if raw_stem.is_empty() {
+            "model"
+        } else {
+            raw_stem
+        };
+        (stem.to_string(), output_path.to_path_buf())
+    } else {
+        let raw_stem = if lower.ends_with(".safetensors") {
+            &file_name[..file_name.len() - ".safetensors".len()]
+        } else if lower.ends_with(".st") {
+            &file_name[..file_name.len() - ".st".len()]
+        } else {
+            file_name
+        };
+        let stem = if raw_stem.is_empty() {
+            "model"
+        } else {
+            raw_stem
+        };
+        let index_name = format!("{stem}.safetensors.index.json");
+        let index_path = match parent {
+            Some(dir) => dir.join(index_name),
+            None => PathBuf::from(index_name),
+        };
+        (stem.to_string(), index_path)
+    };
+
+    let mut shards = Vec::with_capacity(num_shards);
+    for idx in 0..num_shards {
+        let shard_name = format!("{stem}-{:05}-of-{:05}.safetensors", idx + 1, num_shards);
+        let shard_path = match parent {
+            Some(dir) => dir.join(&shard_name),
+            None => PathBuf::from(&shard_name),
+        };
+        shards.push((shard_name, shard_path));
+    }
+    Ok((index_path, shards))
 }
 
 pub(crate) fn resolve_relative_file_in_dir(
@@ -6563,5 +7005,330 @@ mod tests {
         assert_eq!(loaded[4].bytes, f16_bytes);
         assert_eq!(loaded[5].dtype, DType::BF16);
         assert_eq!(loaded[5].bytes, bf16_bytes);
+    }
+
+    #[test]
+    fn test_parse_safetensors_shard_size_units_and_errors() {
+        assert_eq!(parse_safetensors_shard_size("1024").expect("bytes"), 1024);
+        assert_eq!(parse_safetensors_shard_size("1024B").expect("B"), 1024);
+        assert_eq!(parse_safetensors_shard_size("5KB").expect("KB"), 5_000);
+        assert_eq!(parse_safetensors_shard_size("5KiB").expect("KiB"), 5_120);
+        assert_eq!(
+            parse_safetensors_shard_size("500MB").expect("MB"),
+            500_000_000
+        );
+        assert_eq!(
+            parse_safetensors_shard_size("2MiB").expect("MiB"),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_safetensors_shard_size("5GB").expect("GB"),
+            5_000_000_000
+        );
+        assert_eq!(
+            parse_safetensors_shard_size("2GiB").expect("GiB"),
+            2 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_safetensors_shard_size("1.5GB").expect("1.5GB"),
+            1_500_000_000
+        );
+        assert_eq!(
+            parse_safetensors_shard_size(" 2 gb ").expect("whitespace"),
+            2_000_000_000
+        );
+        assert_eq!(
+            parse_safetensors_shard_size("1TB").expect("TB"),
+            1_000_000_000_000
+        );
+        assert_eq!(
+            parse_safetensors_shard_size("1TiB").expect("TiB"),
+            1_099_511_627_776
+        );
+
+        assert!(parse_safetensors_shard_size("").is_err());
+        assert!(parse_safetensors_shard_size("0").is_err());
+        assert!(parse_safetensors_shard_size("0GB").is_err());
+        assert!(parse_safetensors_shard_size("-5GB").is_err());
+        assert!(parse_safetensors_shard_size("5XB").is_err());
+        assert!(parse_safetensors_shard_size("GB").is_err());
+        assert!(parse_safetensors_shard_size("1.2.3GB").is_err());
+    }
+
+    #[test]
+    fn test_save_safetensors_sharded_multi_shard_and_roundtrip() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_sharded_multi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = TensorStore::new();
+        // Each f32 tensor is 16 bytes (4 floats).
+        store.insert(TensorEntry::from_f32(
+            "layer.0.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        store.insert(TensorEntry::from_f32(
+            "layer.1.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+            vec![5.0, 6.0, 7.0, 8.0],
+        ));
+        store.insert(TensorEntry {
+            name: "symbolic.skip".to_string(),
+            ty: TensorType::new(vec![Dim::Static(4)], DType::F32),
+            backing: TensorBacking::Symbolic,
+        });
+        store.insert(TensorEntry::from_f32(
+            "layer.2.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(2)], DType::F32),
+            vec![9.0, 10.0, 11.0, 12.0],
+        ));
+
+        let index_path = dir.join("model.safetensors.index.json");
+        let report = store
+            .save_safetensors_sharded(&index_path, SafetensorsShardOptions { max_shard_size: 32 })
+            .expect("save sharded safetensors");
+
+        assert_eq!(report.shard_files.len(), 2);
+        assert_eq!(
+            report.shard_files[0],
+            dir.join("model-00001-of-00002.safetensors")
+        );
+        assert_eq!(
+            report.shard_files[1],
+            dir.join("model-00002-of-00002.safetensors")
+        );
+        assert_eq!(report.index_file.as_deref(), Some(index_path.as_path()));
+        assert_eq!(report.total_size, 48);
+        assert_eq!(report.tensor_count, 3);
+
+        let manifest_text = std::fs::read_to_string(&index_path).expect("read manifest");
+        let manifest_json: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("parse manifest json");
+        assert_eq!(manifest_json["metadata"]["total_size"].as_u64(), Some(48));
+        assert_eq!(
+            manifest_json["weight_map"]["layer.0.weight"].as_str(),
+            Some("model-00001-of-00002.safetensors")
+        );
+        assert_eq!(
+            manifest_json["weight_map"]["layer.1.weight"].as_str(),
+            Some("model-00001-of-00002.safetensors")
+        );
+        assert_eq!(
+            manifest_json["weight_map"]["layer.2.weight"].as_str(),
+            Some("model-00002-of-00002.safetensors")
+        );
+        assert!(manifest_json["weight_map"].get("symbolic.skip").is_none());
+
+        let mut loaded = TensorStore::new();
+        let count = loaded
+            .load_safetensors_path(&index_path)
+            .expect("lazy load sharded index");
+        assert_eq!(count, 3);
+        assert_eq!(
+            loaded
+                .get("layer.0.weight")
+                .expect("layer 0")
+                .to_f32_vec()
+                .expect("f32 0"),
+            vec![1.0, 2.0, 3.0, 4.0]
+        );
+        assert_eq!(
+            loaded
+                .get("layer.1.weight")
+                .expect("layer 1")
+                .to_f32_vec()
+                .expect("f32 1"),
+            vec![5.0, 6.0, 7.0, 8.0]
+        );
+        assert_eq!(
+            loaded
+                .get("layer.2.weight")
+                .expect("layer 2")
+                .to_f32_vec()
+                .expect("f32 2"),
+            vec![9.0, 10.0, 11.0, 12.0]
+        );
+
+        // Verify lazy ExternalFile streaming + in-place re-sharding with smaller shard limit.
+        let reshard_report = loaded
+            .save_safetensors_sharded(&index_path, SafetensorsShardOptions { max_shard_size: 16 })
+            .expect("in-place lazy reshard");
+        assert_eq!(reshard_report.shard_files.len(), 3);
+        assert_eq!(reshard_report.total_size, 48);
+
+        let mut reloaded = TensorStore::new();
+        assert_eq!(
+            reloaded
+                .load_safetensors_index_lazy_file(&index_path)
+                .expect("reload resharded"),
+            3
+        );
+        assert_eq!(
+            reloaded
+                .get("layer.2.weight")
+                .expect("layer 2")
+                .to_f32_vec()
+                .expect("f32 2"),
+            vec![9.0, 10.0, 11.0, 12.0]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_save_safetensors_sharded_single_file_fallback_and_oversized_tensor() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_sharded_edge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "small_a",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        store.insert(TensorEntry::from_f32(
+            "oversized_embed",
+            TensorType::new(vec![Dim::Static(16)], DType::F32),
+            (0..16).map(|i| i as f32).collect(),
+        ));
+        store.insert(TensorEntry::from_f32(
+            "small_b",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![5.0, 6.0, 7.0, 8.0],
+        ));
+
+        // 1. Single-file fallback when total (96 bytes) fits in max_shard_size for `.safetensors`.
+        let single_path = dir.join("small.safetensors");
+        let single_report = store
+            .save_safetensors_sharded(
+                &single_path,
+                SafetensorsShardOptions {
+                    max_shard_size: 256,
+                },
+            )
+            .expect("single file fallback");
+        assert_eq!(single_report.shard_files, vec![single_path.clone()]);
+        assert!(single_report.index_file.is_none());
+        assert!(single_path.exists());
+        assert!(!dir.join("small.safetensors.index.json").exists());
+
+        // 2. Oversized single tensor (64 bytes > 32 bytes) gets its own dedicated shard.
+        let split_path = dir.join("oversized.safetensors");
+        let split_report = store
+            .save_safetensors_sharded(&split_path, SafetensorsShardOptions { max_shard_size: 32 })
+            .expect("oversized tensor sharding");
+        assert_eq!(split_report.shard_files.len(), 3);
+        let expected_index = dir.join("oversized.safetensors.index.json");
+        assert_eq!(split_report.index_file.as_ref(), Some(&expected_index));
+        assert_eq!(split_report.total_size, 96);
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&expected_index).expect("read oversized manifest"),
+        )
+        .expect("parse oversized manifest");
+        assert_eq!(
+            manifest["weight_map"]["small_a"].as_str(),
+            Some("oversized-00001-of-00003.safetensors")
+        );
+        assert_eq!(
+            manifest["weight_map"]["oversized_embed"].as_str(),
+            Some("oversized-00002-of-00003.safetensors")
+        );
+        assert_eq!(
+            manifest["weight_map"]["small_b"].as_str(),
+            Some("oversized-00003-of-00003.safetensors")
+        );
+
+        let mut loaded = TensorStore::new();
+        assert_eq!(
+            loaded
+                .load_safetensors_path(&expected_index)
+                .expect("load oversized index"),
+            3
+        );
+        assert_eq!(
+            loaded
+                .get("oversized_embed")
+                .expect("embed")
+                .to_f32_vec()
+                .expect("embed f32"),
+            (0..16).map(|i| i as f32).collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safetensors_sharded_edge_cases_and_overflow_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_st_shard_edge_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. Empty and symbolic-only stores must reject `.safetensors.index.json` output.
+        let empty = TensorStore::new();
+        let idx_path = dir.join("empty.safetensors.index.json");
+        let err = empty
+            .save_safetensors_sharded(&idx_path, SafetensorsSaveOptions::default())
+            .expect_err("empty store must reject index.json export");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(!idx_path.exists());
+
+        // 2. Invalid / directory output paths must fail instead of falling back to CWD.
+        for bad_path in [
+            PathBuf::from("/"),
+            PathBuf::from("."),
+            PathBuf::from(".."),
+            dir.clone(),
+        ] {
+            let err = derive_safetensors_shard_paths(&bad_path, 2)
+                .expect_err("invalid output path must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        // 3. Fractional shard size at 2^64 must reject overflow instead of saturating.
+        for overflow in ["18446744073709551616.0", "16777216.0TiB"] {
+            let err = parse_safetensors_shard_size(overflow)
+                .expect_err("2^64 fractional shard size must overflow");
+            assert!(
+                err.contains("overflow"),
+                "unexpected error for {overflow}: {err}"
+            );
+        }
+
+        // 4. Zero-element shaped tensor roundtrips accurately.
+        let mut zero_store = TensorStore::new();
+        zero_store.insert(TensorEntry::from_f32(
+            "empty_mat",
+            vec![Dim::Static(0), Dim::Static(4)],
+            Vec::new(),
+        ));
+        let zero_path = dir.join("zero_elem.safetensors");
+        zero_store
+            .save_safetensors_file(&zero_path)
+            .expect("save zero-element tensor");
+        let mut reloaded = TensorStore::new();
+        assert_eq!(
+            reloaded
+                .load_safetensors_path(&zero_path)
+                .expect("reload zero-element tensor"),
+            1
+        );
+        let entry = reloaded.get("empty_mat").expect("empty_mat present");
+        assert_eq!(entry.ty.shape, vec![Dim::Static(0), Dim::Static(4)]);
+        assert_eq!(
+            entry.to_f32_vec().expect("empty f32 vec"),
+            Vec::<f32>::new()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

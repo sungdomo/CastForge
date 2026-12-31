@@ -45,10 +45,11 @@ use crate::ir::viz::{
     render_module, render_shared_timeline_html,
 };
 use crate::ir::{
-    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES, Dim,
-    GgmlType, GgufExportOptions, GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition,
-    LoadedTypedTensor, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason,
-    OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport,
+    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
+    DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, GgmlType, GgufExportOptions, GgufExportPreset,
+    GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor, MAX_BYTECODE_VERSION,
+    MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions, OpId, Payload,
+    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsShardOptions, TensorStore,
     TensorType, collect_module_tensors, detect_export_format, detect_import_format,
     export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
     export_onnx_file, format_shape_verify_errors, import_gguf_file,
@@ -2006,6 +2007,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 gguf_pure,
                 gguf_leave_output_tensor,
                 gguf_output_tensor_type,
+                max_shard_size,
             } = *args;
             let fmt = match format {
                 Some(f) => f,
@@ -2044,6 +2046,13 @@ fn run_cli(cli: Cli) -> Result<()> {
             if bytecode_version.is_some() && normalized_fmt != "mlirbc" {
                 anyhow::bail!(
                     "`--bytecode-version` is only supported when exporting to `mlirbc` format \
+                     (resolved format: `{normalized_fmt}`)"
+                );
+            }
+            if max_shard_size.is_some() && !matches!(normalized_fmt.as_str(), "safetensors" | "st")
+            {
+                anyhow::bail!(
+                    "`--max-shard-size` is only supported when exporting to `safetensors` format \
                      (resolved format: `{normalized_fmt}`)"
                 );
             }
@@ -2113,7 +2122,15 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
                 "safetensors" | "st" => {
                     let store = collect_module_tensors(&module);
-                    store.save_safetensors_file(&output)?;
+                    if TensorStore::is_safetensors_index_path(&output) || max_shard_size.is_some() {
+                        let opts = SafetensorsShardOptions {
+                            max_shard_size: max_shard_size
+                                .unwrap_or(DEFAULT_SAFETENSORS_MAX_SHARD_SIZE),
+                        };
+                        store.save_safetensors_sharded(&output, opts)?;
+                    } else {
+                        store.save_safetensors_file(&output)?;
+                    }
                 }
                 "onnx" | "onnx-bytes" => {
                     let opts = OnnxExportOptions {
