@@ -552,20 +552,14 @@ fn run_cli(cli: Cli) -> Result<()> {
                         output_split_marker,
                     },
             } = *args;
-            if let Some(n) = threads {
-                let valid = validate_thread_count(n)?;
-                if artifact.is_some() {
-                    anyhow::bail!(
-                        "`--threads {valid}` is not supported with `castforge run --artifact`: \
-                         OpenMP thread counts are baked into precompiled artifacts at compile \
-                         time. Recompile with `castforge codegen -t lib --threads {valid}` or \
-                         use `castforge bench --threads {valid}` in JIT mode."
-                    );
-                }
+            let validated_threads = threads.map(validate_thread_count).transpose()?;
+            if artifact.is_none()
+                && let Some(valid) = validated_threads
+            {
                 anyhow::bail!(
                     "`--threads {valid}` is not supported with `castforge run`: the reference \
-                     interpreter is single-threaded and OpenMP thread counts are baked at \
-                     compile time. Use `castforge codegen --threads {valid}` or \
+                     interpreter is single-threaded. Use `castforge run --artifact <lib> \
+                     --threads {valid}`, `castforge codegen --threads {valid}`, or \
                      `castforge bench --threads {valid}` in JIT mode."
                 );
             }
@@ -607,9 +601,12 @@ fn run_cli(cli: Cli) -> Result<()> {
                          --split-input-file, --profile-ops, or --trace-out"
                     );
                 }
-                let session =
-                    crate::ffi::CastForgeSession::from_precompiled_lib(artifact_path, None)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let session = crate::ffi::CastForgeSession::from_precompiled_lib_with_threads(
+                    artifact_path,
+                    None,
+                    validated_threads,
+                )
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let resolved_inputs =
                     resolve_aot_inputs(&session, raw_inputs.as_deref(), &input_files)?;
                 let out_tensors = session
@@ -1391,20 +1388,13 @@ fn run_cli(cli: Cli) -> Result<()> {
                          Omit `-t/--target`, or remove `--artifact` to benchmark in JIT mode."
                     );
                 }
-                if let Some(n) = threads {
-                    let valid = validate_thread_count(n)?;
-                    anyhow::bail!(
-                        "`--threads {valid}` is not supported with `castforge bench --artifact`: \
-                         OpenMP thread counts are baked into precompiled artifacts at compile \
-                         time. Recompile with `castforge codegen -t lib --threads {valid}` or \
-                         use `castforge bench --threads {valid}` in JIT mode."
-                    );
-                }
+                let validated_threads = threads.map(validate_thread_count).transpose()?;
                 let loaded_baseline = baseline.as_deref().map(load_bench_baseline).transpose()?;
                 let bench = benchmark_precompiled_artifact(
                     artifact_path,
                     raw_inputs.as_deref(),
                     &input_files,
+                    validated_threads,
                     warmup,
                     iters,
                     min_time,
@@ -4617,6 +4607,7 @@ fn benchmark_precompiled_artifact(
     artifact_path: &Path,
     raw_inputs: Option<&str>,
     input_files: &[PathBuf],
+    threads: Option<usize>,
     warmup: usize,
     iters: usize,
     min_time: Option<f64>,
@@ -4624,8 +4615,12 @@ fn benchmark_precompiled_artifact(
     atol: f32,
     rtol: f32,
 ) -> Result<JitBenchmarkResult> {
-    let session = crate::ffi::CastForgeSession::from_precompiled_lib(artifact_path, None)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let session = crate::ffi::CastForgeSession::from_precompiled_lib_with_threads(
+        artifact_path,
+        None,
+        threads,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     let resolved_inputs = resolve_aot_inputs(&session, raw_inputs, input_files)?;
     let mut workspace = session
         .create_compiled_workspace()

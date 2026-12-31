@@ -1281,9 +1281,6 @@ pub(crate) fn format_openmp_fallback_warning(
     )
 }
 
-/// Compiled session entry ABI version included in native disk-cache keys.
-pub(crate) const COMPILED_SESSION_ABI_VERSION: &str = "2";
-
 fn native_artifact_cache_key(
     module: &Module,
     config: &TargetConfig,
@@ -1291,6 +1288,7 @@ fn native_artifact_cache_key(
     openmp_enabled: bool,
     cc_version: &str,
 ) -> String {
+    let session_abi_version = crate::codegen::ARTIFACT_SESSION_ABI_VERSION.to_string();
     let cc_args = plan.cc_args.join("\0");
     let link_libs = plan.link_libs.join("\0");
     let ar = plan.ar.as_deref().unwrap_or("");
@@ -1300,7 +1298,7 @@ fn native_artifact_cache_key(
         config,
         openmp_enabled,
         &[
-            ("session_abi_version", COMPILED_SESSION_ABI_VERSION),
+            ("session_abi_version", session_abi_version.as_str()),
             ("emit_format", plan.emit_format.as_str()),
             ("cc", &plan.cc),
             ("cc_version", cc_version),
@@ -2828,6 +2826,65 @@ module {
         assert_ne!(
             k_none, k_fallback,
             "openmp_enabled=false fallback key must remain distinct from openmp_enabled=true"
+        );
+    }
+
+    #[test]
+    fn test_native_artifact_cache_key_uses_artifact_session_abi_version() {
+        let src = r#"
+module {
+  func.func @add4(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+        let module = crate::ir::parse_mlir(src).expect("parse module");
+        let cfg = TargetConfig::default().with_parallel(true);
+        let plan = plan_native_compile(&cfg, &NativeCompileOptions::default(), "x86_64")
+            .expect("native compile plan");
+        let cc_version = "gcc 13.3.0";
+        let cc_args = plan.cc_args.join("\0");
+        let link_libs = plan.link_libs.join("\0");
+        let ar = plan.ar.as_deref().unwrap_or("");
+
+        let actual = native_artifact_cache_key(&module, &cfg, &plan, true, cc_version);
+        let current_abi = crate::codegen::ARTIFACT_SESSION_ABI_VERSION.to_string();
+        let expected_current = crate::codegen::compute_artifact_cache_key_with_openmp(
+            "native-c",
+            &module,
+            &cfg,
+            true,
+            &[
+                ("session_abi_version", current_abi.as_str()),
+                ("emit_format", plan.emit_format.as_str()),
+                ("cc", &plan.cc),
+                ("cc_version", cc_version),
+                ("cc_args", &cc_args),
+                ("link_libs", &link_libs),
+                ("ar", ar),
+            ],
+        );
+        let legacy_v2 = crate::codegen::compute_artifact_cache_key_with_openmp(
+            "native-c",
+            &module,
+            &cfg,
+            true,
+            &[
+                ("session_abi_version", "2"),
+                ("emit_format", plan.emit_format.as_str()),
+                ("cc", &plan.cc),
+                ("cc_version", cc_version),
+                ("cc_args", &cc_args),
+                ("link_libs", &link_libs),
+                ("ar", ar),
+            ],
+        );
+
+        assert_eq!(actual, expected_current);
+        assert_ne!(
+            actual, legacy_v2,
+            "native artifact cache key must differ from legacy session ABI v2 key"
         );
     }
 }

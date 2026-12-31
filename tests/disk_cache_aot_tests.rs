@@ -1604,37 +1604,72 @@ fn test_cli_run_and_bench_artifact_reject_unsupported_flags_and_report_unavailab
         "unexpected run --threads error: {run_thr_err}"
     );
 
-    // 2. `castforge run --artifact foo.so --threads 4` fails fast.
+    let sidecar_meta: ArtifactMetadata = serde_json::from_str(
+        &fs::read_to_string(sidecar_path_for_lib(&so_path)).expect("read sidecar"),
+    )
+    .expect("parse sidecar");
+
+    // 2. `castforge run --artifact foo.so --threads 4` succeeds on ABI v3 OpenMP artifacts,
+    //    or reports the non-OpenMP guidance when the host compiler lacks OpenMP.
     let run_art_thr = Command::new(bin)
         .args(["run", "--artifact"])
         .arg(&so_path)
-        .args(["--threads", "4"])
+        .args([
+            "--threads",
+            "4",
+            "--inputs",
+            "1,2,3,4;10,20,30,40",
+            "--json",
+        ])
         .output()
         .expect("run --artifact --threads 4");
-    assert!(!run_art_thr.status.success());
-    let run_art_thr_err = String::from_utf8_lossy(&run_art_thr.stderr);
-    assert!(
-        run_art_thr_err.contains("--threads 4")
-            && run_art_thr_err.contains("codegen -t lib --threads 4")
-            && run_art_thr_err.contains("bench --threads 4"),
-        "unexpected run --artifact --threads error: {run_art_thr_err}"
-    );
+    if sidecar_meta.openmp_enabled {
+        assert!(
+            run_art_thr.status.success(),
+            "run --artifact --threads 4 failed: {}",
+            String::from_utf8_lossy(&run_art_thr.stderr)
+        );
+        let run_json: serde_json::Value =
+            serde_json::from_slice(&run_art_thr.stdout).expect("parse run --json output");
+        assert_eq!(
+            run_json["outputs"][0]["values"],
+            serde_json::json!([11.0, 22.0, 33.0, 44.0])
+        );
+    } else {
+        assert!(!run_art_thr.status.success());
+        let run_art_thr_err = String::from_utf8_lossy(&run_art_thr.stderr);
+        assert!(
+            run_art_thr_err.contains("openmp_enabled: false"),
+            "unexpected non-OpenMP run --artifact --threads error: {run_art_thr_err}"
+        );
+    }
 
-    // 3. `castforge bench --artifact foo.so --threads 4` fails fast.
+    // 3. `castforge bench --artifact foo.so --threads 4` succeeds on ABI v3 OpenMP artifacts
+    //    and records `intra_op_num_threads = 4`, or reports non-OpenMP guidance.
     let bench_art_thr = Command::new(bin)
-        .args(["bench", "--artifact"])
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
         .arg(&so_path)
-        .args(["--threads", "4"])
+        .args(["--threads", "4", "--json"])
         .output()
         .expect("bench --artifact --threads 4");
-    assert!(!bench_art_thr.status.success());
-    let bench_art_thr_err = String::from_utf8_lossy(&bench_art_thr.stderr);
-    assert!(
-        bench_art_thr_err.contains("--threads 4")
-            && bench_art_thr_err.contains("codegen -t lib --threads 4")
-            && bench_art_thr_err.contains("bench --threads 4"),
-        "unexpected bench --artifact --threads error: {bench_art_thr_err}"
-    );
+    if sidecar_meta.openmp_enabled {
+        assert!(
+            bench_art_thr.status.success(),
+            "bench --artifact --threads 4 failed: {}",
+            String::from_utf8_lossy(&bench_art_thr.stderr)
+        );
+        let bench_json: serde_json::Value =
+            serde_json::from_slice(&bench_art_thr.stdout).expect("parse bench --json output");
+        assert_eq!(bench_json["openmp_enabled"], true);
+        assert_eq!(bench_json["intra_op_num_threads"], 4);
+    } else {
+        assert!(!bench_art_thr.status.success());
+        let bench_art_thr_err = String::from_utf8_lossy(&bench_art_thr.stderr);
+        assert!(
+            bench_art_thr_err.contains("openmp_enabled: false"),
+            "unexpected non-OpenMP bench --artifact --threads error: {bench_art_thr_err}"
+        );
+    }
 
     // 4. `castforge bench --artifact foo.so -t c` fails fast.
     let bench_art_tgt = Command::new(bin)
@@ -4178,4 +4213,204 @@ void add4__cf_session_entry(const void *const *ins, void *const *outs) {
         err.contains("session ABI v2") && err.contains("session ABI v3"),
         "unexpected v2 override error: {err}"
     );
+}
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn test_cli_run_and_bench_artifact_threads_non_openmp_and_abi_v2_and_help() {
+    use castforge::codegen::sha256_hex;
+    use castforge::ffi::build_artifact_metadata;
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let dir = fresh_temp_dir("cli_artifact_threads");
+    let _cleanup = DirCleanup(dir.clone());
+
+    // 1. Verify `castforge run --help` and `castforge bench --help` document `--threads` for
+    //    ABI v3 `--artifact` libraries.
+    let run_help = Command::new(bin)
+        .args(["run", "--help"])
+        .output()
+        .expect("run --help");
+    assert!(run_help.status.success());
+    let run_help_text = String::from_utf8_lossy(&run_help.stdout);
+    assert!(
+        run_help_text.contains("--threads")
+            && run_help_text.contains("ABI v3")
+            && run_help_text.contains("--artifact"),
+        "run --help should document --threads for ABI v3 --artifact:\n{run_help_text}"
+    );
+
+    let bench_help = Command::new(bin)
+        .args(["bench", "--help"])
+        .output()
+        .expect("bench --help");
+    assert!(bench_help.status.success());
+    let bench_help_text = String::from_utf8_lossy(&bench_help.stdout);
+    assert!(
+        bench_help_text.contains("--threads")
+            && bench_help_text.contains("ABI v3")
+            && bench_help_text.contains("--artifact"),
+        "bench --help should document --threads for ABI v3 --artifact:\n{bench_help_text}"
+    );
+
+    // 2. Non-OpenMP artifact (`--threads 1` at codegen time):
+    //    `--threads 1` succeeds; `--threads 4` fails with `openmp_enabled: false` guidance.
+    let mlir_path = dir.join("add.mlir");
+    let single_so = dir.join("add_single.so");
+    fs::write(&mlir_path, ADD_MLIR).expect("write mlir");
+
+    let cg_single = Command::new(bin)
+        .args(["codegen", "-t", "lib", "--threads", "1", "-o"])
+        .arg(&single_so)
+        .arg(&mlir_path)
+        .output()
+        .expect("codegen -t lib --threads 1");
+    assert!(
+        cg_single.status.success(),
+        "codegen single-threaded lib failed: {}",
+        String::from_utf8_lossy(&cg_single.stderr)
+    );
+
+    let run_single_1 = Command::new(bin)
+        .args(["run", "--artifact"])
+        .arg(&single_so)
+        .args([
+            "--threads",
+            "1",
+            "--inputs",
+            "1,2,3,4;10,20,30,40",
+            "--json",
+        ])
+        .output()
+        .expect("run non-OpenMP --threads 1");
+    assert!(
+        run_single_1.status.success(),
+        "run non-OpenMP --threads 1 failed: {}",
+        String::from_utf8_lossy(&run_single_1.stderr)
+    );
+
+    let bench_single_1 = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
+        .arg(&single_so)
+        .args(["--threads", "1", "--json"])
+        .output()
+        .expect("bench non-OpenMP --threads 1");
+    assert!(
+        bench_single_1.status.success(),
+        "bench non-OpenMP --threads 1 failed: {}",
+        String::from_utf8_lossy(&bench_single_1.stderr)
+    );
+    let bench_single_json: serde_json::Value =
+        serde_json::from_slice(&bench_single_1.stdout).expect("parse bench single json");
+    assert_eq!(bench_single_json["openmp_enabled"], false);
+    assert_eq!(bench_single_json["intra_op_num_threads"], 1);
+
+    for subcmd in ["run", "bench"] {
+        let mut cmd = Command::new(bin);
+        cmd.arg(subcmd);
+        if subcmd == "bench" {
+            cmd.args(["--warmup", "1", "--iters", "2"]);
+        }
+        let out = cmd
+            .arg("--artifact")
+            .arg(&single_so)
+            .args(["--threads", "4"])
+            .output()
+            .expect("non-OpenMP --threads 4");
+        assert!(
+            !out.status.success(),
+            "{subcmd} --artifact --threads 4 must fail on non-OpenMP artifact"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("openmp_enabled: false") && stderr.contains("rebuild with OpenMP"),
+            "unexpected non-OpenMP {subcmd} error: {stderr}"
+        );
+    }
+
+    // 3. Genuine session ABI v2 artifact: succeeds without `--threads`, fails with ABI v2 -> v3
+    //    rebuild guidance when `--threads 2` is passed to `run` or `bench`.
+    let module = parse_mlir(ADD_MLIR).expect("parse ADD_MLIR");
+    let v2_c = dir.join("add_v2.c");
+    let v2_so = dir.join("libadd_v2.so");
+    let c_src = r#"
+void add_vec__cf_session_entry(const void *const *ins, void *const *outs) {
+    const float *a = (const float *)ins[0];
+    const float *b = (const float *)ins[1];
+    float *o = (float *)outs[0];
+    for (int i = 0; i < 4; ++i) o[i] = a[i] + b[i];
+}
+"#;
+    fs::write(&v2_c, c_src).expect("write v2 c");
+    let cc_out = Command::new("cc")
+        .args(["-std=c99", "-O2", "-shared", "-fPIC", "-o"])
+        .arg(&v2_so)
+        .arg(&v2_c)
+        .output()
+        .expect("compile v2 so");
+    assert!(
+        cc_out.status.success(),
+        "v2 cc failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let v2_bytes = fs::read(&v2_so).expect("read v2 so");
+    let mut v2_meta =
+        build_artifact_metadata(&module, Some("add_vec"), None).expect("build v2 meta");
+    v2_meta.session_abi_version = 2;
+    v2_meta.lib_sha256 = sha256_hex(&v2_bytes);
+    v2_meta.openmp_enabled = true;
+    v2_meta.intra_op_num_threads = None;
+    fs::write(
+        sidecar_path_for_lib(&v2_so),
+        serde_json::to_string_pretty(&v2_meta).expect("serialize v2 meta"),
+    )
+    .expect("write v2 sidecar");
+
+    let run_v2_ok = Command::new(bin)
+        .args(["run", "--artifact"])
+        .arg(&v2_so)
+        .args(["--inputs", "1,2,3,4;10,20,30,40", "--json"])
+        .output()
+        .expect("run v2 without --threads");
+    assert!(
+        run_v2_ok.status.success(),
+        "run v2 without --threads failed: {}",
+        String::from_utf8_lossy(&run_v2_ok.stderr)
+    );
+
+    let bench_v2_ok = Command::new(bin)
+        .args(["bench", "--warmup", "1", "--iters", "2", "--artifact"])
+        .arg(&v2_so)
+        .output()
+        .expect("bench v2 without --threads");
+    assert!(
+        bench_v2_ok.status.success(),
+        "bench v2 without --threads failed: {}",
+        String::from_utf8_lossy(&bench_v2_ok.stderr)
+    );
+
+    for subcmd in ["run", "bench"] {
+        let mut cmd = Command::new(bin);
+        cmd.arg(subcmd);
+        if subcmd == "bench" {
+            cmd.args(["--warmup", "1", "--iters", "2"]);
+        }
+        let out = cmd
+            .arg("--artifact")
+            .arg(&v2_so)
+            .args(["--threads", "2"])
+            .output()
+            .expect("v2 --threads 2");
+        assert!(
+            !out.status.success(),
+            "{subcmd} --artifact --threads 2 must fail on ABI v2 artifact"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("session ABI v2")
+                && stderr.contains("session ABI v3")
+                && stderr.contains("castforge codegen -t lib"),
+            "unexpected ABI v2 {subcmd} error: {stderr}"
+        );
+    }
 }
