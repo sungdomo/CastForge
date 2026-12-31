@@ -1917,9 +1917,9 @@
                 id="graphSearchInput"
                 class="graph-search-input"
                 type="search"
-                placeholder="Find ops, SSA, or types (/ or Ctrl+F)"
+                placeholder="Find ops, SSA, or types (Ctrl+F)"
                 aria-label="Find or filter graph nodes"
-                aria-keyshortcuts="/ Control+F Meta+F"
+                aria-keyshortcuts="Control+F Meta+F"
               />
             </div>
             <span
@@ -6012,11 +6012,6 @@ window.addEventListener('keydown', e => {
     && !e.altKey
     && String(e.key || '').toLowerCase() === 'f'
   ) {
-    e.preventDefault();
-    focusGraphSearch();
-    return;
-  }
-  if (e.key === '/' && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault();
     focusGraphSearch();
     return;
