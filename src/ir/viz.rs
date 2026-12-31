@@ -3368,9 +3368,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 id="graphSearchInput"
                 class="graph-search-input"
                 type="search"
-                placeholder="Find ops, SSA, or types (/ or Ctrl+F)"
+                placeholder="Find ops, SSA, or types (Ctrl+F)"
                 aria-label="Find or filter graph nodes"
-                aria-keyshortcuts="/ Control+F Meta+F"
+                aria-keyshortcuts="Control+F Meta+F"
               />
             </div>
             <span
@@ -7467,11 +7467,6 @@ window.addEventListener('keydown', e => {{
     focusGraphSearch();
     return;
   }}
-  if (e.key === '/' && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey) {{
-    e.preventDefault();
-    focusGraphSearch();
-    return;
-  }}
   if (
     e.key === 'Escape'
     && !inTextInput
@@ -8533,8 +8528,8 @@ mod tests {
 
         for needle in [
             r#"id="graphSearchInput""#,
-            r#"aria-keyshortcuts="/ Control+F Meta+F""#,
-            r#"placeholder="Find ops, SSA, or types (/ or Ctrl+F)""#,
+            r#"aria-keyshortcuts="Control+F Meta+F""#,
+            r#"placeholder="Find ops, SSA, or types (Ctrl+F)""#,
             r#"id="searchPrevBtn""#,
             r#"id="searchNextBtn""#,
             r#"id="searchFilterOnlyBtn""#,
@@ -8552,7 +8547,6 @@ mod tests {
             "function stepSearchMatch(delta)",
             "if (card) ensureCardInViewport(card);",
             "String(e.key || '').toLowerCase() === 'f'",
-            "if (e.key === '/' && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey)",
             "stepSearchMatch(e.shiftKey ? -1 : 1);",
             "if (e.key === 'Escape')",
         ] {
@@ -8561,6 +8555,11 @@ mod tests {
                 "rendered HTML missing graph find/navigation invariant `{needle}`"
             );
         }
+
+        assert!(
+            !html.contains("e.key === '/'"),
+            "rendered HTML must not bind single-key '/' search shortcut (WCAG 2.1.4)"
+        );
     }
 
     #[test]
