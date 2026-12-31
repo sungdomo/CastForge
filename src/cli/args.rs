@@ -257,7 +257,8 @@ pub struct OptArgs {
     #[arg(short = 'w', long = "weights")]
     pub weights: Option<PathBuf>,
 
-    /// Optional output `.safetensors` file to save TensorStore weights after passes
+    /// Optional output `.safetensors` or `.safetensors.index.json` path to save TensorStore weights
+    /// after passes
     #[arg(long = "save-weights")]
     pub save_weights: Option<PathBuf>,
 
@@ -999,7 +1000,7 @@ pub struct ExportArgs {
     #[arg(short = 'w', long = "weights")]
     pub weights: Option<PathBuf>,
 
-    /// Optional output `.safetensors` file to save TensorStore weights
+    /// Optional output `.safetensors` or `.safetensors.index.json` path to save TensorStore weights
     #[arg(long = "save-weights")]
     pub save_weights: Option<PathBuf>,
 
@@ -1409,7 +1410,8 @@ pub enum Commands {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
 
-        /// Optional output `.safetensors` file to save imported TensorStore weights
+        /// Optional output `.safetensors` or `.safetensors.index.json` path to save imported
+        /// TensorStore weights
         #[arg(long = "save-weights")]
         save_weights: Option<PathBuf>,
 

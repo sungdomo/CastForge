@@ -1494,6 +1494,10 @@ pub struct SafetensorsSaveReport {
     pub total_size: u64,
     /// Number of non-symbolic tensors written.
     pub tensor_count: usize,
+    /// Stale sibling SafeTensors checkpoint files removed after committing the new output.
+    pub removed_stale_files: Vec<PathBuf>,
+    /// Stale sibling files that could not be removed after commit, paired with the error message.
+    pub stale_removal_errors: Vec<(PathBuf, String)>,
 }
 
 /// Parses a shard size specification as a positive byte count.
@@ -2817,11 +2821,29 @@ impl TensorStore {
                 .map_err(io::IntoInnerError::into_error)?;
             drop(inner_file);
             guard.commit(path_ref)?;
+            let mut committed_names = std::collections::HashSet::with_capacity(1);
+            if let Some(name) = path_ref.file_name().and_then(|n| n.to_str()) {
+                committed_names.insert(name.to_string());
+            }
+            let (removed_stale_files, stale_removal_errors) =
+                match derive_safetensors_raw_stem_and_parent(path_ref) {
+                    Ok((parent, raw_stem)) if !raw_stem.is_empty() => {
+                        cleanup_stale_safetensors_siblings(
+                            parent,
+                            raw_stem,
+                            &committed_names,
+                            false,
+                        )
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
             return Ok(SafetensorsSaveReport {
                 shard_files: vec![path_ref.to_path_buf()],
                 index_file: None,
                 total_size,
                 tensor_count,
+                removed_stale_files,
+                stale_removal_errors,
             });
         }
 
@@ -2832,6 +2854,7 @@ impl TensorStore {
             ));
         }
 
+        let (parent_dir, stem) = derive_safetensors_stem_and_parent(path_ref)?;
         let (index_path, shard_entries) =
             derive_safetensors_shard_paths(path_ref, shard_plans.len())?;
 
@@ -2839,8 +2862,14 @@ impl TensorStore {
         let mut staged_shards: Vec<(PathBuf, SiblingTempFile, bool)> =
             Vec::with_capacity(shard_plans.len());
         let mut shard_files: Vec<PathBuf> = Vec::with_capacity(shard_plans.len());
+        let mut committed_names: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(shard_plans.len() + 1);
+        if let Some(idx_name) = index_path.file_name().and_then(|n| n.to_str()) {
+            committed_names.insert(idx_name.to_string());
+        }
 
         for (plan, (shard_name, shard_path)) in shard_plans.iter().zip(shard_entries) {
+            committed_names.insert(shard_name.clone());
             for item in &plan.tensors {
                 weight_map.insert(item.name.to_string(), shard_name.clone());
             }
@@ -2894,11 +2923,16 @@ impl TensorStore {
             return Err(err);
         }
 
+        let (removed_stale_files, stale_removal_errors) =
+            cleanup_stale_safetensors_siblings(parent_dir, &stem, &committed_names, true);
+
         Ok(SafetensorsSaveReport {
             shard_files,
             index_file: Some(index_path),
             total_size,
             tensor_count,
+            removed_stale_files,
+            stale_removal_errors,
         })
     }
 
@@ -3153,10 +3187,9 @@ struct SafeTensorsIndexFile {
     weight_map: IndexMap<String, String>,
 }
 
-fn derive_safetensors_shard_paths(
+fn derive_safetensors_raw_stem_and_parent(
     output_path: &std::path::Path,
-    num_shards: usize,
-) -> std::io::Result<(PathBuf, Vec<(String, PathBuf)>)> {
+) -> std::io::Result<(Option<&std::path::Path>, &str)> {
     use std::io;
     if output_path.is_dir() {
         return Err(io::Error::new(
@@ -3190,34 +3223,119 @@ fn derive_safetensors_shard_paths(
         })?;
     let parent = output_path.parent().filter(|p| !p.as_os_str().is_empty());
     let lower = file_name.to_ascii_lowercase();
-
-    let (stem, index_path) = if lower.ends_with(".safetensors.index.json") {
-        let raw_stem = &file_name[..file_name.len() - ".safetensors.index.json".len()];
-        let stem = if raw_stem.is_empty() {
-            "model"
-        } else {
-            raw_stem
-        };
-        (stem.to_string(), output_path.to_path_buf())
+    let raw_stem = if lower.ends_with(".safetensors.index.json") {
+        &file_name[..file_name.len() - ".safetensors.index.json".len()]
+    } else if lower.ends_with(".safetensors") {
+        &file_name[..file_name.len() - ".safetensors".len()]
+    } else if lower.ends_with(".st") {
+        &file_name[..file_name.len() - ".st".len()]
     } else {
-        let raw_stem = if lower.ends_with(".safetensors") {
-            &file_name[..file_name.len() - ".safetensors".len()]
-        } else if lower.ends_with(".st") {
-            &file_name[..file_name.len() - ".st".len()]
-        } else {
-            file_name
+        file_name
+    };
+    Ok((parent, raw_stem))
+}
+
+fn derive_safetensors_stem_and_parent(
+    output_path: &std::path::Path,
+) -> std::io::Result<(Option<&std::path::Path>, String)> {
+    let (parent, raw_stem) = derive_safetensors_raw_stem_and_parent(output_path)?;
+    let stem = if raw_stem.is_empty() {
+        "model"
+    } else {
+        raw_stem
+    };
+    Ok((parent, stem.to_string()))
+}
+
+fn is_matching_safetensors_shard_filename(file_name: &str, stem: &str) -> bool {
+    let Some(rest) = file_name.strip_prefix(stem) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix('-') else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(".safetensors") else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    bytes.len() == 14
+        && bytes[0..5].iter().all(u8::is_ascii_digit)
+        && &bytes[5..9] == b"-of-"
+        && bytes[9..14].iter().all(u8::is_ascii_digit)
+}
+
+fn cleanup_stale_safetensors_siblings(
+    parent: Option<&std::path::Path>,
+    stem: &str,
+    committed_filenames: &std::collections::HashSet<String>,
+    is_sharded: bool,
+) -> (Vec<PathBuf>, Vec<(PathBuf, String)>) {
+    let scan_dir = parent.unwrap_or_else(|| std::path::Path::new("."));
+    let entries = match std::fs::read_dir(scan_dir) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return (Vec::new(), vec![(scan_dir.to_path_buf(), err.to_string())]);
+        }
+    };
+
+    let single_name = format!("{stem}.safetensors");
+    let index_name = format!("{stem}.safetensors.index.json");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
         };
-        let stem = if raw_stem.is_empty() {
-            "model"
-        } else {
-            raw_stem
+        if ft.is_dir() {
+            continue;
+        }
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            continue;
         };
+        if committed_filenames.contains(name) {
+            continue;
+        }
+        let is_stale = if is_sharded {
+            name == single_name || is_matching_safetensors_shard_filename(name, stem)
+        } else {
+            name == index_name || is_matching_safetensors_shard_filename(name, stem)
+        };
+        if is_stale {
+            let path = match parent {
+                Some(dir) => dir.join(name),
+                None => PathBuf::from(name),
+            };
+            candidates.push(path);
+        }
+    }
+
+    candidates.sort();
+    let mut removed = Vec::new();
+    let mut errors = Vec::new();
+    for path in candidates {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed.push(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => errors.push((path, err.to_string())),
+        }
+    }
+    (removed, errors)
+}
+
+fn derive_safetensors_shard_paths(
+    output_path: &std::path::Path,
+    num_shards: usize,
+) -> std::io::Result<(PathBuf, Vec<(String, PathBuf)>)> {
+    let (parent, stem) = derive_safetensors_stem_and_parent(output_path)?;
+    let index_path = if TensorStore::is_safetensors_index_path(output_path) {
+        output_path.to_path_buf()
+    } else {
         let index_name = format!("{stem}.safetensors.index.json");
-        let index_path = match parent {
+        match parent {
             Some(dir) => dir.join(index_name),
             None => PathBuf::from(index_name),
-        };
-        (stem.to_string(), index_path)
+        }
     };
 
     let mut shards = Vec::with_capacity(num_shards);
@@ -7327,6 +7445,200 @@ mod tests {
         assert_eq!(
             entry.to_f32_vec().expect("empty f32 vec"),
             Vec::<f32>::new()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_matching_safetensors_shard_filename_strict() {
+        assert!(is_matching_safetensors_shard_filename(
+            "model-00001-of-00004.safetensors",
+            "model"
+        ));
+        assert!(is_matching_safetensors_shard_filename(
+            "my-llm.v1-00012-of-00099.safetensors",
+            "my-llm.v1"
+        ));
+        // Reject wrong digit counts, non-digits, wrong casing, extra suffixes, and other stems.
+        for bad in [
+            "model.safetensors",
+            "model-0001-of-00004.safetensors",
+            "model-000001-of-00004.safetensors",
+            "model-00001-of-0004.safetensors",
+            "model-abcde-of-00004.safetensors",
+            "model-00001-OF-00004.safetensors",
+            "model-00001-of-00004.safetensors.bak",
+            "model-v2-00001-of-00004.safetensors",
+            "other-00001-of-00004.safetensors",
+        ] {
+            assert!(
+                !is_matching_safetensors_shard_filename(bad, "model"),
+                "expected `{bad}` not to match stem `model`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_save_safetensors_sharded_cleans_stale_siblings_and_preserves_unrelated() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_st_stale_cleanup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut store = TensorStore::new();
+        for idx in 0..4 {
+            store.insert(TensorEntry::from_f32(
+                format!("layer.{idx}.weight"),
+                TensorType::new(vec![Dim::Static(4)], DType::F32),
+                vec![idx as f32; 4],
+            ));
+        }
+
+        // Unrelated files in the same directory must never be touched.
+        let unrelated_a = dir.join("other.safetensors");
+        let unrelated_b = dir.join("model-v2-00001-of-00002.safetensors");
+        let unrelated_c = dir.join("model-00001-of-00004.safetensors.bak");
+        let unrelated_d = dir.join("notes.txt");
+        for p in [&unrelated_a, &unrelated_b, &unrelated_c, &unrelated_d] {
+            std::fs::write(p, b"keep").expect("write unrelated file");
+        }
+
+        // 1. Write 4 shards first (16 bytes each).
+        let index_path = dir.join("model.safetensors.index.json");
+        let r4 = store
+            .save_safetensors_sharded(&index_path, SafetensorsShardOptions { max_shard_size: 16 })
+            .expect("save 4 shards");
+        assert_eq!(r4.shard_files.len(), 4);
+        assert!(r4.removed_stale_files.is_empty());
+        assert!(r4.stale_removal_errors.is_empty());
+
+        // 2. Re-export as 2 shards (32 bytes each): all 4 prior shards must be removed.
+        let r2 = store
+            .save_safetensors_sharded(&index_path, SafetensorsShardOptions { max_shard_size: 32 })
+            .expect("re-export as 2 shards");
+        assert_eq!(r2.shard_files.len(), 2);
+        assert_eq!(
+            r2.removed_stale_files,
+            vec![
+                dir.join("model-00001-of-00004.safetensors"),
+                dir.join("model-00002-of-00004.safetensors"),
+                dir.join("model-00003-of-00004.safetensors"),
+                dir.join("model-00004-of-00004.safetensors"),
+            ]
+        );
+        assert!(r2.stale_removal_errors.is_empty());
+        for i in 1..=4 {
+            assert!(
+                !dir.join(format!("model-{i:05}-of-00004.safetensors"))
+                    .exists()
+            );
+        }
+        assert!(dir.join("model-00001-of-00002.safetensors").is_file());
+        assert!(dir.join("model-00002-of-00002.safetensors").is_file());
+        assert!(index_path.is_file());
+
+        // 3. Re-export as single-file fallback: index manifest and 2 prior shards must be removed.
+        let single_path = dir.join("model.safetensors");
+        let r1 = store
+            .save_safetensors_sharded(
+                &single_path,
+                SafetensorsShardOptions {
+                    max_shard_size: 1024,
+                },
+            )
+            .expect("fallback to single file");
+        assert_eq!(r1.shard_files, vec![single_path.clone()]);
+        assert!(r1.index_file.is_none());
+        assert_eq!(
+            r1.removed_stale_files,
+            vec![
+                dir.join("model-00001-of-00002.safetensors"),
+                dir.join("model-00002-of-00002.safetensors"),
+                index_path.clone(),
+            ]
+        );
+        assert!(single_path.is_file());
+        assert!(!index_path.exists());
+        assert!(!dir.join("model-00001-of-00002.safetensors").exists());
+        assert!(!dir.join("model-00002-of-00002.safetensors").exists());
+
+        // 4. Re-export from single `.safetensors` to 2 shards via `-o model.safetensors`:
+        //    stale `model.safetensors` must be removed after committing shards and manifest.
+        let r2_from_single = store
+            .save_safetensors_sharded(&single_path, SafetensorsShardOptions { max_shard_size: 32 })
+            .expect("re-export single to 2 shards");
+        assert_eq!(r2_from_single.shard_files.len(), 2);
+        assert_eq!(r2_from_single.index_file.as_ref(), Some(&index_path));
+        assert_eq!(
+            r2_from_single.removed_stale_files,
+            vec![single_path.clone()]
+        );
+        assert!(!single_path.exists());
+        assert!(index_path.is_file());
+
+        // 5. All unrelated files must still exist untouched.
+        for p in [&unrelated_a, &unrelated_b, &unrelated_c, &unrelated_d] {
+            assert!(p.is_file(), "unrelated file {} was removed", p.display());
+            assert_eq!(
+                std::fs::read(p).expect("read unrelated"),
+                b"keep",
+                "unrelated file {} was modified",
+                p.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_single_file_empty_stem_skips_stale_model_cleanup() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_st_empty_stem_cleanup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let unrelated_idx = dir.join("model.safetensors.index.json");
+        let unrelated_shard = dir.join("model-00001-of-00001.safetensors");
+        std::fs::write(&unrelated_idx, b"keep-idx").expect("write unrelated idx");
+        std::fs::write(&unrelated_shard, b"keep-shard").expect("write unrelated shard");
+
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "w",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+
+        let dot_st = dir.join(".safetensors");
+        let report = store
+            .save_safetensors_sharded(
+                &dot_st,
+                SafetensorsShardOptions {
+                    max_shard_size: 4096,
+                },
+            )
+            .expect("save .safetensors");
+        assert!(dot_st.is_file());
+        assert!(report.removed_stale_files.is_empty());
+        assert!(report.stale_removal_errors.is_empty());
+        assert_eq!(
+            std::fs::read(&unrelated_idx).expect("read idx"),
+            b"keep-idx"
+        );
+        assert_eq!(
+            std::fs::read(&unrelated_shard).expect("read shard"),
+            b"keep-shard"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
