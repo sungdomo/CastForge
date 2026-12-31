@@ -1778,6 +1778,14 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     flex-wrap: wrap;
     gap: 8px;
   }}
+  .graph-search-group {{
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex: 1 1 320px;
+    min-width: 0;
+  }}
   .graph-search-row {{
     display: flex;
     align-items: center;
@@ -1791,6 +1799,15 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     border: 1px solid var(--border-interactive);
     background: rgba(11, 17, 32, 0.95);
     transition: border-color 0.15s, box-shadow 0.15s;
+  }}
+  .search-esc-hint {{
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }}
+  .search-esc-hint[hidden] {{
+    display: none;
   }}
   .graph-search-row:focus-within {{
     border-color: var(--accent);
@@ -1990,6 +2007,85 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .graph-viewport.has-overlay .graph-viewport-hint {{
     display: none;
+  }}
+  .graph-viewport.has-search-banner .graph-stage {{
+    padding-top: 64px;
+  }}
+  .search-zero-match-banner {{
+    position: absolute;
+    top: 10px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 4;
+    width: min(680px, calc(100% - 24px));
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background:
+      linear-gradient(rgba(15, 23, 42, 0.96), rgba(15, 23, 42, 0.96)) padding-box,
+      linear-gradient(90deg, rgba(56, 189, 248, 0.75), rgba(245, 158, 11, 0.75)) border-box;
+    box-shadow: 0 4px 16px rgba(2, 6, 23, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }}
+  .search-zero-match-banner[hidden] {{
+    display: none;
+  }}
+  .search-banner-msg {{
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    font-size: 12px;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }}
+  .search-banner-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: #fbbf24;
+    flex-shrink: 0;
+  }}
+  .search-banner-query {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    color: #7dd3fc;
+  }}
+  .search-banner-actions {{
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }}
+  .search-banner-kbd {{
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border-interactive);
+    background: #1e293b;
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10px;
+    line-height: 1.2;
+  }}
+  .search-banner-clear-btn {{
+    min-height: 26px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #082f49;
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }}
+  .search-banner-clear-btn:hover {{
+    background: #7dd3fc;
+    border-color: #7dd3fc;
   }}
   .graph-stage {{
     position: relative;
@@ -3456,49 +3552,52 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       <h2 class="sr-only">Computation Graph</h2>
       <div class="graph-toolbar" id="graphToolbar">
         <div class="graph-toolbar-row">
-          <div class="graph-search-row">
-            <div class="graph-search-field">
-              <input
-                id="graphSearchInput"
-                class="graph-search-input"
-                type="search"
-                placeholder="Find ops, SSA, or types (Ctrl+F)"
-                aria-label="Find or filter graph nodes"
-                aria-keyshortcuts="Control+F Meta+F"
-              />
-            </div>
-            <span
-              id="graphMatchCount"
-              class="graph-match-count"
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-            >0 matching nodes</span>
-            <div class="search-nav-controls" role="group" aria-label="Search match navigation">
+          <div class="graph-search-group">
+            <div class="graph-search-row">
+              <div class="graph-search-field">
+                <input
+                  id="graphSearchInput"
+                  class="graph-search-input"
+                  type="search"
+                  placeholder="Find ops, SSA, or types (Ctrl+F)"
+                  aria-label="Find or filter graph nodes"
+                  aria-keyshortcuts="Control+F Meta+F"
+                />
+              </div>
+              <span
+                id="graphMatchCount"
+                class="graph-match-count"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >0 matching nodes</span>
+              <div class="search-nav-controls" role="group" aria-label="Search match navigation">
+                <button
+                  id="searchPrevBtn"
+                  type="button"
+                  class="search-nav-btn"
+                  aria-label="Previous match"
+                  title="Previous match (Shift+Enter)"
+                  disabled
+                >&uarr;</button>
+                <button
+                  id="searchNextBtn"
+                  type="button"
+                  class="search-nav-btn search-nav-btn-sep"
+                  aria-label="Next match"
+                  title="Next match (Enter)"
+                  disabled
+                >&darr;</button>
+              </div>
               <button
-                id="searchPrevBtn"
+                id="searchFilterOnlyBtn"
                 type="button"
-                class="search-nav-btn"
-                aria-label="Previous match"
-                title="Previous match (Shift+Enter)"
-                disabled
-              >&uarr;</button>
-              <button
-                id="searchNextBtn"
-                type="button"
-                class="search-nav-btn search-nav-btn-sep"
-                aria-label="Next match"
-                title="Next match (Enter)"
-                disabled
-              >&darr;</button>
+                class="mini-btn search-filter-btn"
+                aria-pressed="false"
+                title="Show only matching nodes"
+              >Filter only</button>
             </div>
-            <button
-              id="searchFilterOnlyBtn"
-              type="button"
-              class="mini-btn search-filter-btn"
-              aria-pressed="false"
-              title="Show only matching nodes"
-            >Filter only</button>
+            <span id="searchEscHint" class="search-esc-hint" hidden>Esc to clear</span>
           </div>
           <div class="graph-actions">
             <div class="zoom-controls pan-controls" role="group" aria-label="Graph pan controls">
@@ -3600,6 +3699,29 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         role="region"
         aria-label="IR graph viewport"
       >
+        <div
+          class="search-zero-match-banner"
+          id="searchZeroMatchBanner"
+          hidden
+        >
+          <span class="search-banner-msg">
+            <span class="search-banner-dot" aria-hidden="true"></span>
+            <span
+              id="searchZeroMatchText"
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+            ></span>
+          </span>
+          <span class="search-banner-actions">
+            <kbd class="search-banner-kbd" aria-hidden="true">Esc</kbd>
+            <button
+              id="clearSearchBannerBtn"
+              type="button"
+              class="search-banner-clear-btn"
+            >Clear search</button>
+          </span>
+        </div>
         <div class="graph-stage" id="graphStage">
           <div id="canvasContent"></div>
         </div>
@@ -3917,10 +4039,66 @@ function syncSearchControls() {{
   const prevBtn = document.getElementById('searchPrevBtn');
   const nextBtn = document.getElementById('searchNextBtn');
   const filterBtn = document.getElementById('searchFilterOnlyBtn');
+  const escHint = document.getElementById('searchEscHint');
   if (prevBtn) prevBtn.disabled = !hasMatches;
   if (nextBtn) nextBtn.disabled = !hasMatches;
   if (filterBtn) {{
     filterBtn.setAttribute('aria-pressed', searchFilterOnly ? 'true' : 'false');
+  }}
+  if (escHint) escHint.hidden = !hasQuery;
+}}
+
+let zeroMatchBannerTimer = null;
+
+function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debounce = false) {{
+  const banner = document.getElementById('searchZeroMatchBanner');
+  const textEl = document.getElementById('searchZeroMatchText');
+  const vp = document.getElementById('graphViewport');
+  const show = Boolean(hasQuery && matchCount === 0 && !searchFilterOnly && renderedCount > 0);
+  if (zeroMatchBannerTimer) {{
+    clearTimeout(zeroMatchBannerTimer);
+    zeroMatchBannerTimer = null;
+  }}
+  if (banner) banner.hidden = !show;
+  if (vp) vp.classList.toggle('has-search-banner', show);
+  if (show && textEl) {{
+    const applyText = () => {{
+      textEl.textContent = '';
+      textEl.appendChild(document.createTextNode('No matches for '));
+      const qSpan = document.createElement('span');
+      qSpan.className = 'search-banner-query';
+      qSpan.textContent = `"${{rawQuery}}"`;
+      textEl.appendChild(qSpan);
+      const noun = renderedCount === 1 ? 'node is' : 'nodes are';
+      textEl.appendChild(
+        document.createTextNode(` \u2014 all ${{renderedCount}} ${{noun}} dimmed.`)
+      );
+    }};
+    if (debounce) {{
+      zeroMatchBannerTimer = setTimeout(() => {{
+        zeroMatchBannerTimer = null;
+        applyText();
+      }}, 180);
+    }} else {{
+      applyText();
+    }}
+  }} else if (textEl) {{
+    textEl.textContent = '';
+  }}
+}}
+
+function clearGraphSearch(focusSelector) {{
+  const inp = document.getElementById('graphSearchInput');
+  searchQuery = '';
+  activeMatchIdx = -1;
+  searchMatchIds = [];
+  if (inp) inp.value = '';
+  renderGraph(false);
+  if (focusSelector) {{
+    const target = document.querySelector(focusSelector);
+    if (target && typeof target.focus === 'function') {{
+      target.focus({{ preventScroll: true }});
+    }}
   }}
 }}
 
@@ -3955,9 +4133,31 @@ function syncActiveSearchMatch(shouldPan) {{
     false
   );
   syncSearchControls();
-  if (shouldPan && activeId) {{
+  if (activeId) {{
     const card = findRenderedCardById(activeId);
-    if (card) ensureCardInViewport(card);
+    const target = nodes.find(n => n.id === activeId) || null;
+    if (target) {{
+      const prevFocus = document.activeElement;
+      selectNode(target, card, false);
+      const keepSearchFocus = Boolean(
+        prevFocus
+        && (
+          prevFocus.id === 'graphSearchInput'
+          || prevFocus.id === 'searchPrevBtn'
+          || prevFocus.id === 'searchNextBtn'
+        )
+      );
+      if (
+        keepSearchFocus
+        && document.activeElement !== prevFocus
+        && typeof prevFocus.focus === 'function'
+      ) {{
+        prevFocus.focus({{ preventScroll: true }});
+      }}
+    }}
+    if (shouldPan) {{
+      if (card) ensureCardInViewport(card);
+    }}
   }}
 }}
 
@@ -5548,6 +5748,7 @@ function renderGraph(debounceCount = false) {{
       Boolean(debounceCount)
     );
     syncSearchControls();
+    syncZeroMatchBanner(false, '', 0, 0);
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.textContent = 'No graph operations in this pass step.';
@@ -5565,6 +5766,7 @@ function renderGraph(debounceCount = false) {{
       Boolean(debounceCount)
     );
     syncSearchControls();
+    syncZeroMatchBanner(false, '', 0, 0);
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.innerHTML = '<div>No matching nodes for current filter.</div>';
@@ -5795,6 +5997,13 @@ function renderGraph(debounceCount = false) {{
     Boolean(debounceCount)
   );
   syncSearchControls();
+  syncZeroMatchBanner(
+    hasQuery,
+    searchQuery.trim(),
+    searchMatchIds.length,
+    renderedNodes.length,
+    Boolean(debounceCount)
+  );
 
   reconcileSelectionAfterGraphRender(f, nodes, edges, cardById);
   syncExportButtonsState(true);
@@ -6103,6 +6312,7 @@ function setupViewportPanZoom() {{
     }}
     let onNodeTrigger = false;
     if (e.target && typeof e.target.closest === 'function') {{
+      if (e.target.closest('#searchZeroMatchBanner')) return;
       if (e.target.closest('input, textarea, select, a')) return;
       const btn = e.target.closest('button');
       if (btn) {{
@@ -7668,11 +7878,8 @@ if (graphSearchInputEl) {{
     if (e.key === 'Escape') {{
       e.preventDefault();
       e.stopPropagation();
-      if (e.target.value) {{
-        searchQuery = '';
-        e.target.value = '';
-        activeMatchIdx = -1;
-        renderGraph(false);
+      if (e.target.value || searchQuery.trim().length > 0) {{
+        clearGraphSearch('#graphSearchInput');
       }} else {{
         const vp = document.getElementById('graphViewport');
         if (vp) vp.focus({{ preventScroll: true }});
@@ -7680,6 +7887,10 @@ if (graphSearchInputEl) {{
       }}
     }}
   }});
+}}
+const clearSearchBannerBtn = document.getElementById('clearSearchBannerBtn');
+if (clearSearchBannerBtn) {{
+  clearSearchBannerBtn.onclick = () => clearGraphSearch('#graphSearchInput');
 }}
 const searchPrevBtn = document.getElementById('searchPrevBtn');
 if (searchPrevBtn) searchPrevBtn.onclick = () => stepSearchMatch(-1);
@@ -7816,11 +8027,13 @@ window.addEventListener('keydown', e => {{
     focusGraphSearch();
     return;
   }}
+  const hasActiveSearch = searchQuery.trim().length > 0;
   if (
     e.key === 'Escape'
     && !inTextInput
     && (
-      selectedNodeId
+      hasActiveSearch
+      || selectedNodeId
       || selectedNodeKey
       || selectedEdgeKey
       || hoveredMlirNodeId
@@ -7828,7 +8041,13 @@ window.addEventListener('keydown', e => {{
     )
   ) {{
     e.preventDefault();
-    if (selectedNodeId || selectedNodeKey || selectedEdgeKey) {{
+    if (hasActiveSearch) {{
+      withFocusHandoff(
+        active,
+        () => clearGraphSearch(null),
+        ['#graphViewport', '#graphSearchInput']
+      );
+    }} else if (selectedNodeId || selectedNodeKey || selectedEdgeKey) {{
       clearSelection();
     }} else {{
       hoveredMlirNodeId = null;
@@ -8908,6 +9127,58 @@ mod tests {
         assert!(
             !html.contains("e.key === '/'"),
             "rendered HTML must not bind single-key '/' search shortcut (WCAG 2.1.4)"
+        );
+    }
+
+    #[test]
+    fn timeline_html_syncs_inspector_on_search_step_global_esc_and_zero_match_banner() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"id="searchEscHint""#,
+            "Esc to clear",
+            r#"id="searchZeroMatchBanner""#,
+            r#"id="searchZeroMatchText""#,
+            r#"id="clearSearchBannerBtn""#,
+            "Clear search",
+            ".search-zero-match-banner {",
+            ".graph-viewport.has-search-banner .graph-stage {",
+            "function syncZeroMatchBanner(\
+             hasQuery, rawQuery, matchCount, renderedCount, debounce = false)",
+            "role=\"status\"",
+            "aria-atomic=\"true\"",
+            "function clearGraphSearch(focusSelector)",
+            "selectNode(target, card, false);",
+            "if (e.target.closest('#searchZeroMatchBanner')) return;",
+            "clearSearchBannerBtn.onclick = () => clearGraphSearch('#graphSearchInput');",
+            "const hasActiveSearch = searchQuery.trim().length > 0;",
+            "() => clearGraphSearch(null),",
+            "['#graphViewport', '#graphSearchInput']",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing search sync / zero-match invariant `{needle}`"
+            );
+        }
+        let banner_open = html
+            .split(r#"id="searchZeroMatchBanner""#)
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("#searchZeroMatchBanner element must exist");
+        assert!(
+            !banner_open.contains("role=\"status\"") && !banner_open.contains("aria-live="),
+            "#searchZeroMatchBanner must not wrap interactive button in a live region"
+        );
+        let text_open = html
+            .split(r#"id="searchZeroMatchText""#)
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("#searchZeroMatchText element must exist");
+        assert!(
+            text_open.contains("role=\"status\"")
+                && text_open.contains("aria-live=\"polite\"")
+                && text_open.contains("aria-atomic=\"true\""),
+            "#searchZeroMatchText must own polite atomic status live region"
         );
     }
 
