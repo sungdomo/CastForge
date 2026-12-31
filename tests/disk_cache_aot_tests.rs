@@ -12,18 +12,17 @@ use castforge::codegen::{
 use castforge::codegen::{
     compile_native_artifact_detailed, compute_artifact_cache_key_with_openmp,
 };
+#[cfg(feature = "cli")]
+use castforge::ffi::castforge_session_create_from_lib;
 use castforge::ffi::{
     CASTFORGE_ABI_VERSION, CastForgeDType, CastForgeSession, CastForgeTensor,
     castforge_free_string, castforge_free_tensors, castforge_session_create,
-    castforge_session_destroy, castforge_session_run,
+    castforge_session_destroy, castforge_session_metadata, castforge_session_run,
 };
-#[cfg(feature = "cli")]
-use castforge::ffi::{castforge_session_create_from_lib, castforge_session_metadata};
 use castforge::ir::{DType, Dim, TensorEntry, TensorType, parse_mlir};
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "cli")]
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1069,6 +1068,7 @@ fn test_cli_openmp_fail_fast_default_warning_and_metadata_reporting() {
             "-t",
             "lib",
             "--parallel=true",
+            "--no-cache",
             "-o",
             explicit_so.to_str().expect("so"),
         ])
@@ -1096,6 +1096,7 @@ fn test_cli_openmp_fail_fast_default_warning_and_metadata_reporting() {
             "lib",
             "--arch",
             host_par_arch,
+            "--no-cache",
             "-o",
             fallback_so.to_str().expect("so"),
         ])
@@ -2038,7 +2039,7 @@ fn bench_compute_artifact_cache_key_llama_8l_external_weights() {
 fn test_abi_version_1_rejected_before_dlopen() {
     assert_eq!(CASTFORGE_ABI_VERSION, 1);
     assert_eq!(castforge::ffi::castforge_abi_version(), 1);
-    assert_eq!(castforge::codegen::ARTIFACT_SESSION_ABI_VERSION, 2);
+    assert_eq!(castforge::codegen::ARTIFACT_SESSION_ABI_VERSION, 3);
 
     let dir = fresh_temp_dir("abi_v1_reject");
     let _cleanup = DirCleanup(dir.clone());
@@ -2069,7 +2070,8 @@ fn test_abi_version_1_rejected_before_dlopen() {
         .validate_for_runtime()
         .expect_err("legacy session ABI v1 metadata must fail validation");
     assert!(
-        val_err.contains("session ABI version `1`") && val_err.contains("session ABI version `2`"),
+        val_err.contains("session ABI version `1`")
+            && val_err.contains("session ABI versions `2` and `3`"),
         "unexpected session ABI v1 error: {val_err}"
     );
 
@@ -3442,7 +3444,10 @@ module {
     );
     let text_stdout = String::from_utf8_lossy(&text_so.stdout);
     assert!(text_stdout.contains("ABI Version:"));
-    assert!(text_stdout.contains("Session ABI Version: 2"));
+    assert!(text_stdout.contains(&format!(
+        "Session ABI Version: {}",
+        castforge::codegen::ARTIFACT_SESSION_ABI_VERSION
+    )));
     assert!(text_stdout.contains("Function: @add_i64"));
     assert!(text_stdout.contains("SHA-256: VERIFIED"));
     assert!(text_stdout.contains("i64"));
@@ -3457,7 +3462,10 @@ module {
     let parsed_so: serde_json::Value =
         serde_json::from_slice(&json_so.stdout).expect("parse .so inspect json");
     assert_eq!(parsed_so["abi_version"], CASTFORGE_ABI_VERSION);
-    assert_eq!(parsed_so["session_abi_version"], 2);
+    assert_eq!(
+        parsed_so["session_abi_version"],
+        castforge::codegen::ARTIFACT_SESSION_ABI_VERSION
+    );
     assert_eq!(parsed_so["function"], "add_i64");
     assert_eq!(parsed_so["sha256_status"], "verified");
     assert_eq!(parsed_so["runtime_compatible"], true);
@@ -3823,4 +3831,351 @@ fn test_env_cache_max_bytes_auto_evicts_on_cli_writes() {
     );
     assert_eq!(report.corrupt_entries, 0);
     assert_eq!(report.orphan_sidecars, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_runtime_openmp_threads_cache_hit_precompiled_override_and_isolation() {
+    use castforge::codegen::{
+        CompiledArtifact, compile_shared_lib_cached, emit_c_module_with_config, sha256_hex,
+    };
+    use castforge::ffi::{build_artifact_metadata, castforge_session_create_from_lib_with_config};
+    use std::ffi::c_char;
+
+    let gemm_mlir = r#"
+module @rt_omp_gemm {
+  func.func @gemm(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) -> tensor<16x16xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<16x16xf32>, tensor<16x16xf32>) -> tensor<16x16xf32>
+    func.return %c : tensor<16x16xf32>
+  }
+}
+"#;
+    let module = parse_mlir(gemm_mlir).expect("parse gemm");
+    let cfg_par = TargetConfig::default().with_parallel(true);
+    let cfg_t2 = TargetConfig::default().with_intra_op_num_threads(2);
+    let cfg_t4 = TargetConfig::default().with_intra_op_num_threads(4);
+    let cfg_t1 = TargetConfig::default().with_intra_op_num_threads(1);
+
+    // 1. Generated C contains no compile-time `num_threads(<int>)` literal and compiles with and
+    //    without `-fopenmp` on GCC and Clang (when installed).
+    let c_src = emit_c_module_with_config(&module, &cfg_t4).expect("emit c");
+    assert!(c_src.contains("if(cf_num_threads != 1) num_threads(cf_num_threads)"));
+    assert!(!c_src.contains("num_threads(4)"));
+    assert!(c_src.contains("#ifdef _OPENMP\n#include <omp.h>"));
+
+    let dir = fresh_temp_dir("rt_omp_threads");
+    let _cleanup = DirCleanup(dir.clone());
+    let c_path = dir.join("gemm.c");
+    fs::write(&c_path, &c_src).expect("write gemm.c");
+    for cc_bin in ["gcc", "clang"] {
+        if Command::new(cc_bin).arg("--version").output().is_err() {
+            continue;
+        }
+        let obj_no_omp = dir.join(format!("{cc_bin}_no_omp.o"));
+        let st_no_omp = Command::new(cc_bin)
+            .args([
+                "-std=c99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-unknown-pragmas",
+                "-c",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&obj_no_omp)
+            .output()
+            .expect("run cc without fopenmp");
+        assert!(
+            st_no_omp.status.success(),
+            "{cc_bin} without -fopenmp failed: {}",
+            String::from_utf8_lossy(&st_no_omp.stderr)
+        );
+
+        let obj_omp = dir.join(format!("{cc_bin}_omp.o"));
+        let st_omp = Command::new(cc_bin)
+            .args([
+                "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-fopenmp", "-c",
+            ])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&obj_omp)
+            .output()
+            .expect("run cc with fopenmp");
+        if st_omp.status.success() {
+            assert!(obj_omp.is_file());
+        }
+    }
+
+    // 2. Native disk-cache hits across `intra_op_num_threads = None`, `Some(2)`, `Some(4)` in
+    //    both `compile_shared_lib_cached` and `compile_native_artifact_detailed`.
+    let cache_dir = dir.join("cache");
+    let detailed_none = compile_native_artifact_detailed(
+        &module,
+        &cfg_par,
+        &NativeCompileOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..NativeCompileOptions::default()
+        },
+    )
+    .expect("compile detailed none");
+    if !detailed_none.openmp_enabled {
+        // Host compiler lacks OpenMP support; skip runtime OpenMP assertions cleanly.
+        return;
+    }
+
+    let count_so = |root: &Path| -> usize {
+        fs::read_dir(root)
+            .expect("read cache dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("so"))
+            .count()
+    };
+    assert_eq!(count_so(&cache_dir), 1, "expected 1 cached OpenMP .so");
+
+    let detailed_t2 = compile_native_artifact_detailed(
+        &module,
+        &cfg_t2,
+        &NativeCompileOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..NativeCompileOptions::default()
+        },
+    )
+    .expect("compile detailed t2");
+    assert_eq!(detailed_none.bytes, detailed_t2.bytes);
+    assert_eq!(count_so(&cache_dir), 1, "t2 must hit OpenMP disk cache");
+
+    let detailed_t4 = compile_native_artifact_detailed(
+        &module,
+        &cfg_t4,
+        &NativeCompileOptions {
+            cache_dir: Some(cache_dir.clone()),
+            ..NativeCompileOptions::default()
+        },
+    )
+    .expect("compile detailed t4");
+    assert_eq!(detailed_none.bytes, detailed_t4.bytes);
+    assert_eq!(count_so(&cache_dir), 1, "t4 must hit OpenMP disk cache");
+
+    let cached_t4 = compile_shared_lib_cached(&module, &cfg_t4, Some(&cache_dir))
+        .expect("compile_shared_lib_cached t4");
+    match cached_t4 {
+        CompiledArtifact::InMemory {
+            bytes,
+            openmp_enabled,
+        } => {
+            assert!(openmp_enabled);
+            assert_eq!(bytes, detailed_none.bytes);
+        }
+        CompiledArtifact::CachedPath { .. } => {
+            panic!("expected InMemory artifact");
+        }
+    }
+    assert_eq!(count_so(&cache_dir), 1, "cached t4 must reuse single .so");
+
+    // 3. Write one OpenMP `.so` + sidecar and load with N = 1, 2, 4, None via C API and Rust API.
+    let omp_so = dir.join("libgemm_omp.so");
+    fs::write(&omp_so, &detailed_none.bytes).expect("write omp so");
+    let mut omp_meta = build_artifact_metadata(&module, Some("gemm"), None).expect("build meta");
+    omp_meta.lib_sha256 = sha256_hex(&detailed_none.bytes);
+    omp_meta.openmp_enabled = true;
+    omp_meta.intra_op_num_threads = None;
+    let omp_sidecar = sidecar_path_for_lib(&omp_so);
+    fs::write(
+        &omp_sidecar,
+        serde_json::to_string_pretty(&omp_meta).expect("serialize meta"),
+    )
+    .expect("write sidecar");
+
+    let a: Vec<f32> = (0..256)
+        .map(|i| if i / 16 == i % 16 { 1.0 } else { 0.0 })
+        .collect();
+    let b: Vec<f32> = (1..=256).map(|i| i as f32).collect();
+
+    for req_threads in [None, Some(1usize), Some(2), Some(4)] {
+        let sess = CastForgeSession::from_precompiled_lib_with_threads(&omp_so, None, req_threads)
+            .expect("load precompiled with threads");
+        assert!(sess.openmp_enabled());
+        assert_eq!(sess.intra_op_num_threads(), req_threads);
+        let out = sess.run_f32(&[a.clone(), b.clone()]).expect("run gemm");
+        assert_eq!(out, b);
+
+        // Also exercise `castforge_session_create_from_lib_with_config` C FFI + metadata JSON.
+        let lib_c = CString::new(omp_so.to_string_lossy().as_ref()).expect("lib_c");
+        let cfg_c = req_threads
+            .map(|n| CString::new(format!(r#"{{"intra_op_num_threads": {n}}}"#)).expect("cfg_c"));
+        let mut raw_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut raw_err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create_from_lib_with_config(
+                lib_c.as_ptr(),
+                std::ptr::null(),
+                cfg_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                &raw mut raw_sess,
+                &raw mut raw_err,
+            )
+        };
+        assert_eq!(rc, 0, "C API load failed for {req_threads:?}");
+        assert!(raw_err.is_null());
+        let mut meta_ptr: *mut c_char = std::ptr::null_mut();
+        let mrc =
+            unsafe { castforge_session_metadata(raw_sess, &raw mut meta_ptr, &raw mut raw_err) };
+        assert_eq!(mrc, 0);
+        let meta_str = unsafe { CStr::from_ptr(meta_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        let meta_json: serde_json::Value = serde_json::from_str(&meta_str).expect("meta json");
+        assert_eq!(meta_json["openmp_enabled"], true);
+        match req_threads {
+            Some(n) => assert_eq!(meta_json["intra_op_num_threads"], n),
+            None => assert!(meta_json["intra_op_num_threads"].is_null()),
+        }
+        unsafe {
+            castforge_free_string(meta_ptr);
+            castforge_session_destroy(raw_sess);
+        }
+    }
+
+    // 4. Two concurrent sessions with different thread counts execute without clobbering.
+    let s1 = Arc::new(
+        CastForgeSession::from_precompiled_lib_with_threads(&omp_so, None, Some(1))
+            .expect("load s1"),
+    );
+    let s4 = Arc::new(
+        CastForgeSession::from_precompiled_lib_with_threads(&omp_so, None, Some(4))
+            .expect("load s4"),
+    );
+    let a_arc = Arc::new(a.clone());
+    let b_arc = Arc::new(b.clone());
+    let h1 = {
+        let (s, a, b) = (Arc::clone(&s1), Arc::clone(&a_arc), Arc::clone(&b_arc));
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                assert_eq!(s.intra_op_num_threads(), Some(1));
+                let out = s.run_f32(&[(*a).clone(), (*b).clone()]).expect("run s1");
+                assert_eq!(out, *b);
+            }
+        })
+    };
+    let h4 = {
+        let (s, a, b) = (Arc::clone(&s4), Arc::clone(&a_arc), Arc::clone(&b_arc));
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                assert_eq!(s.intra_op_num_threads(), Some(4));
+                let out = s.run_f32(&[(*a).clone(), (*b).clone()]).expect("run s4");
+                assert_eq!(out, *b);
+            }
+        })
+    };
+    h1.join().expect("join s1");
+    h4.join().expect("join s4");
+
+    // 5. Non-OpenMP `.so` rejects `intra_op_num_threads >= 2` and `0`, accepts `None` and `1`.
+    let single_out =
+        compile_native_artifact_detailed(&module, &cfg_t1, &NativeCompileOptions::default())
+            .expect("compile single");
+    assert!(!single_out.openmp_enabled);
+    let single_so = dir.join("libgemm_single.so");
+    fs::write(&single_so, &single_out.bytes).expect("write single so");
+    let mut single_meta = build_artifact_metadata(&module, Some("gemm"), None).expect("meta");
+    single_meta.lib_sha256 = sha256_hex(&single_out.bytes);
+    single_meta.openmp_enabled = false;
+    single_meta.intra_op_num_threads = Some(1);
+    fs::write(
+        sidecar_path_for_lib(&single_so),
+        serde_json::to_string_pretty(&single_meta).expect("serialize single meta"),
+    )
+    .expect("write single sidecar");
+
+    let err_zero = CastForgeSession::from_precompiled_lib_with_threads(&single_so, None, Some(0))
+        .err()
+        .expect("0 must fail");
+    assert!(err_zero.contains("Invalid intra-op thread count 0"));
+
+    let err_multi = CastForgeSession::from_precompiled_lib_with_threads(&single_so, None, Some(2))
+        .err()
+        .expect("2 on non-OpenMP artifact must fail");
+    assert!(err_multi.contains("openmp_enabled: false"));
+
+    let ok_none = CastForgeSession::from_precompiled_lib_with_threads(&single_so, None, None)
+        .expect("None on non-OpenMP artifact must succeed");
+    assert!(!ok_none.openmp_enabled());
+    assert_eq!(ok_none.intra_op_num_threads(), Some(1));
+    assert_eq!(ok_none.run_f32(&[a.clone(), b.clone()]).expect("run"), b);
+
+    let ok_one = CastForgeSession::from_precompiled_lib_with_threads(&single_so, None, Some(1))
+        .expect("1 on non-OpenMP artifact must succeed");
+    assert!(!ok_one.openmp_enabled());
+    assert_eq!(ok_one.intra_op_num_threads(), Some(1));
+    assert_eq!(ok_one.run_f32(&[a, b.clone()]).expect("run"), b);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_session_abi_v2_backward_compat_and_thread_override_rejection() {
+    use castforge::codegen::sha256_hex;
+    use castforge::ffi::build_artifact_metadata;
+
+    let mlir = r#"
+module @v2_compat {
+  func.func @add4(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %c = stablehlo.add %a, %b : tensor<4xf32>
+    func.return %c : tensor<4xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse v2 module");
+    let dir = fresh_temp_dir("abi_v2_compat");
+    let _cleanup = DirCleanup(dir.clone());
+    let c_path = dir.join("add4_v2.c");
+    let so_path = dir.join("libadd4_v2.so");
+    // Emit a genuine 2-argument session ABI v2 entry point.
+    let c_src = r#"
+void add4__cf_session_entry(const void *const *ins, void *const *outs) {
+    const float *a = (const float *)ins[0];
+    const float *b = (const float *)ins[1];
+    float *o = (float *)outs[0];
+    for (int i = 0; i < 4; ++i) o[i] = a[i] + b[i];
+}
+"#;
+    fs::write(&c_path, c_src).expect("write v2 c");
+    let cc_out = Command::new("cc")
+        .args(["-std=c99", "-O2", "-shared", "-fPIC", "-o"])
+        .arg(&so_path)
+        .arg(&c_path)
+        .output()
+        .expect("compile v2 so");
+    assert!(
+        cc_out.status.success(),
+        "v2 cc failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let so_bytes = fs::read(&so_path).expect("read v2 so");
+    let mut meta = build_artifact_metadata(&module, Some("add4"), None).expect("meta");
+    meta.session_abi_version = 2;
+    meta.lib_sha256 = sha256_hex(&so_bytes);
+    meta.openmp_enabled = true;
+    meta.intra_op_num_threads = None;
+    fs::write(
+        sidecar_path_for_lib(&so_path),
+        serde_json::to_string_pretty(&meta).expect("serialize v2 meta"),
+    )
+    .expect("write v2 sidecar");
+
+    let sess = CastForgeSession::from_precompiled_lib(&so_path, None)
+        .expect("v2 artifact must load via dual v2/v3 dispatch");
+    let out = sess
+        .run_f32(&[vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]])
+        .expect("run v2 artifact");
+    assert_eq!(out, vec![11.0, 22.0, 33.0, 44.0]);
+
+    let err = CastForgeSession::from_precompiled_lib_with_threads(&so_path, None, Some(2))
+        .err()
+        .expect("runtime thread override on v2 OpenMP artifact must fail");
+    assert!(
+        err.contains("session ABI v2") && err.contains("session ABI v3"),
+        "unexpected v2 override error: {err}"
+    );
 }

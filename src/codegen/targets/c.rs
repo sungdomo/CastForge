@@ -41,12 +41,10 @@ fn write_omp_parallel_for(out: &mut String, config: &TargetConfig, collapse_2: b
     if collapse_2 {
         out.push_str(" collapse(2)");
     }
-    out.push_str(" schedule(static)");
-    if let Some(threads) = config.intra_op_num_threads.filter(|&n| n >= 2) {
-        writeln!(out, " num_threads({threads})")?;
-    } else {
-        out.push('\n');
-    }
+    writeln!(
+        out,
+        " schedule(static) if(cf_num_threads != 1) num_threads(cf_num_threads)"
+    )?;
     Ok(())
 }
 
@@ -685,6 +683,25 @@ pub(crate) fn emit_c_module_with_config_verified(
     } else {
         writeln!(out, "#include <stdint.h>\n#include <math.h>")?;
     }
+    writeln!(out, "#ifdef _OPENMP")?;
+    writeln!(out, "#include <omp.h>")?;
+    writeln!(
+        out,
+        "static inline int cf_resolve_num_threads(int32_t requested) {{"
+    )?;
+    writeln!(out, "    if (requested > 0) return (int)requested;")?;
+    writeln!(out, "    int n = omp_get_max_threads();")?;
+    writeln!(out, "    return n > 0 ? n : 1;")?;
+    writeln!(out, "}}")?;
+    writeln!(out, "#else")?;
+    writeln!(
+        out,
+        "static inline int cf_resolve_num_threads(int32_t requested) {{"
+    )?;
+    writeln!(out, "    (void)requested;")?;
+    writeln!(out, "    return 1;")?;
+    writeln!(out, "}}")?;
+    writeln!(out, "#endif")?;
     let has_round_nearest_even = module
         .live_ops()
         .into_iter()
@@ -1089,6 +1106,13 @@ pub(crate) fn emit_c_module_with_config_verified(
                         proto_params.push(format!("float* restrict out_buf_{out_idx}"));
                     }
                 }
+                let mut impl_proto_params = proto_params.clone();
+                impl_proto_params.push("int32_t cf_requested_threads".to_string());
+                writeln!(
+                    out,
+                    "static void {fn_name}__cf_impl({});",
+                    impl_proto_params.join(", ")
+                )?;
                 writeln!(out, "void {fn_name}({});", proto_params.join(", "))?;
             }
         }
@@ -1233,19 +1257,34 @@ fn emit_c_func(
     let mut counter = 0usize;
 
     let mut params = Vec::new();
+    let mut param_names = Vec::new();
     for &arg_id in &block.arguments {
         let name = value_ident(module, arg_id, &mut names, &mut counter);
         params.push(format!("const float* restrict {name}"));
+        param_names.push(name);
     }
     if num_outputs == 1 {
         params.push("float* restrict out_buf".to_string());
+        param_names.push("out_buf".to_string());
     } else {
         for out_idx in 0..num_outputs {
             params.push(format!("float* restrict out_buf_{out_idx}"));
+            param_names.push(format!("out_buf_{out_idx}"));
         }
     }
 
-    writeln!(out, "void {fn_name}({}) {{", params.join(", "))?;
+    let mut impl_params = params.clone();
+    impl_params.push("int32_t cf_requested_threads".to_string());
+    writeln!(
+        out,
+        "static void {fn_name}__cf_impl({}) {{",
+        impl_params.join(", ")
+    )?;
+    writeln!(
+        out,
+        "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
+    )?;
+    writeln!(out, "    (void)cf_num_threads;")?;
 
     let arena_elems = plan.arena_f32_len();
     let heap_arena = arena_elems > STACK_ARENA_MAX_ELEMS;
@@ -1478,6 +1517,7 @@ fn emit_c_func(
                 .get("callee")
                 .and_then(|a| a.as_str())
                 .unwrap_or("callee");
+            let mut is_module_callee = false;
             if let Some(callee_id) = module.functions().into_iter().find(|&fid| {
                 module.ops[fid]
                     .attributes
@@ -1485,6 +1525,7 @@ fn emit_c_func(
                     .and_then(|a| a.as_str())
                     == Some(raw_callee)
             }) {
+                is_module_callee = true;
                 let callee_op = &module.ops[callee_id];
                 let c_blk_id = module.regions[callee_op.regions[0]].blocks[0];
                 let c_args = &module.blocks[c_blk_id].arguments;
@@ -1524,7 +1565,12 @@ fn emit_c_func(
                 .map(|&v| value_ident(module, v, &mut names, &mut counter))
                 .collect();
             call_args.push(res_name.clone());
-            writeln!(out, "    {callee}({});", call_args.join(", "))?;
+            if is_module_callee {
+                call_args.push("cf_requested_threads".to_string());
+                writeln!(out, "    {callee}__cf_impl({});", call_args.join(", "))?;
+            } else {
+                writeln!(out, "    {callee}({});", call_args.join(", "))?;
+            }
             if let Some(slot) = active_prof_slot {
                 writeln!(out, "    clock_gettime(CLOCK_MONOTONIC, &__castforge_t1);")?;
                 writeln!(
@@ -1562,22 +1608,32 @@ fn emit_c_func(
         writeln!(out, "    free(arena);")?;
     }
     writeln!(out, "}}")?;
+    let mut wrapper_call_args = param_names;
+    wrapper_call_args.push("0".to_string());
+    writeln!(out, "\nvoid {fn_name}({}) {{", params.join(", "))?;
+    writeln!(
+        out,
+        "    {fn_name}__cf_impl({});",
+        wrapper_call_args.join(", ")
+    )?;
+    writeln!(out, "}}")?;
     if !is_private {
-        let mut call_args = Vec::with_capacity(block.arguments.len() + num_outputs);
+        let mut call_args = Vec::with_capacity(block.arguments.len() + num_outputs + 1);
         for i in 0..block.arguments.len() {
             call_args.push(format!("(const float*)inputs[{i}]"));
         }
         for i in 0..num_outputs {
             call_args.push(format!("(float*)outputs[{i}]"));
         }
+        call_args.push("intra_op_num_threads".to_string());
         writeln!(
             out,
             "\nvoid {fn_name}__cf_session_entry(\
-             const void* const* inputs, void* const* outputs) {{"
+             const void* const* inputs, void* const* outputs, int32_t intra_op_num_threads) {{"
         )?;
         writeln!(out, "    (void)inputs;")?;
         writeln!(out, "    (void)outputs;")?;
-        writeln!(out, "    {fn_name}({});", call_args.join(", "))?;
+        writeln!(out, "    {fn_name}__cf_impl({});", call_args.join(", "))?;
         writeln!(out, "}}")?;
     }
     Ok(())
@@ -4385,14 +4441,18 @@ module @omp_threads_test {
             assert!(cfg.uses_openmp_parallel());
             let code = emit_c_module_with_config(&module, &cfg).expect("emit c");
             assert!(
-                code.contains("num_threads(4)"),
-                "expected num_threads(4) for {cfg:?}, got:\n{code}"
+                code.contains("if(cf_num_threads != 1) num_threads(cf_num_threads)"),
+                "expected runtime OpenMP thread clause for {cfg:?}, got:\n{code}"
+            );
+            assert!(
+                !code.contains("num_threads(4)"),
+                "compile-time num_threads(4) literal must not be emitted for {cfg:?}, got:\n{code}"
             );
         }
     }
 
     #[test]
-    fn test_c_openmp_single_thread_omits_parallel_pragma_and_none_preserves_legacy() {
+    fn test_c_openmp_single_thread_omits_parallel_pragma_and_none_uses_runtime_threads() {
         let module = parse_mlir(GEMM_MLIR).expect("parse gemm mlir");
 
         // N = 1 must omit `#pragma omp parallel for` even if `parallel` was set manually.
@@ -4408,15 +4468,20 @@ module @omp_threads_test {
             "single-threaded config must omit OpenMP parallel pragma:\n{single_code}"
         );
 
-        // None + parallel=true preserves exact existing pragma without num_threads(...).
+        // None + parallel=true uses runtime `cf_num_threads` without compile-time literals.
         let legacy_cfg = TargetConfig::default().with_parallel(true);
         assert!(legacy_cfg.uses_openmp_parallel());
         let legacy_code = emit_c_module_with_config(&module, &legacy_cfg).expect("emit legacy");
         assert!(
-            legacy_code.contains("#pragma omp parallel for collapse(2) schedule(static)\n"),
-            "legacy parallel pragma mismatch:\n{legacy_code}"
+            legacy_code.contains(
+                "#pragma omp parallel for collapse(2) schedule(static) \
+                 if(cf_num_threads != 1) num_threads(cf_num_threads)\n"
+            ),
+            "runtime parallel pragma mismatch:\n{legacy_code}"
         );
-        assert!(!legacy_code.contains("num_threads("));
+        assert!(legacy_code.contains("#ifdef _OPENMP\n#include <omp.h>"));
+        assert!(legacy_code.contains("int32_t intra_op_num_threads)"));
+        assert!(!legacy_code.contains("num_threads(4)"));
 
         assert!(validate_thread_count(0).is_err());
         assert_eq!(validate_thread_count(1).expect("1 valid"), 1);

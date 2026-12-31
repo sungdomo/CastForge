@@ -281,9 +281,26 @@ int32_t castforge_session_create_from_lib(
 );
 
 /**
+ * Creates a compiled inference session directly from a precompiled native shared library
+ * (`lib_path`), its companion JSON metadata sidecar (`metadata_path`, or
+ * `<lib_path>.castforge.json` when NULL or empty), and an optional JSON runtime configuration
+ * (`config_json`, e.g. `{"intra_op_num_threads": 4}`), without parsing MLIR or invoking a
+ * compiler.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_session_create_from_lib_with_config(
+    const char *lib_path,
+    const char *metadata_path,
+    const char *config_json,
+    CastForgeSession **out_session,
+    char **out_error
+);
+
+/**
  * Destroys a session created by `castforge_session_create`, `castforge_session_create_from_file`,
- * `castforge_session_create_from_bytes`, or `castforge_session_create_from_lib`, releasing all
- * cached IR, weights, and any loaded native shared library / temporary files.
+ * `castforge_session_create_from_bytes`, `castforge_session_create_from_lib`, or
+ * `castforge_session_create_from_lib_with_config`, releasing all cached IR, weights, and any
+ * loaded native shared library / temporary files.
  * Safe to call with NULL.
  */
 void castforge_session_destroy(CastForgeSession *session);

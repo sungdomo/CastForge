@@ -1133,7 +1133,18 @@ impl ModuleArtifactDigest {
         extra_fields: &[(&str, &str)],
     ) -> String {
         let mut hasher = self.hasher.clone();
-        let cfg_json = serde_json::to_string(config).unwrap_or_else(|_| format!("{config:?}"));
+        let normalized_cfg;
+        let cfg_for_key = if openmp_enabled && config.intra_op_num_threads.is_some() {
+            normalized_cfg = TargetConfig {
+                intra_op_num_threads: None,
+                ..*config
+            };
+            &normalized_cfg
+        } else {
+            config
+        };
+        let cfg_json =
+            serde_json::to_string(cfg_for_key).unwrap_or_else(|_| format!("{cfg_for_key:?}"));
         hasher.update_len_prefixed(b"target_config", cfg_json.as_bytes());
         hasher.update_len_prefixed(b"openmp_enabled", if openmp_enabled { b"1" } else { b"0" });
 
@@ -3075,7 +3086,7 @@ pub struct ArtifactTensorSpec {
 
 /// Compiled-kernel session entry-point ABI version (`__cf_session_entry`) recorded in
 /// [`ArtifactMetadata::session_abi_version`].
-pub const ARTIFACT_SESSION_ABI_VERSION: u32 = 2;
+pub const ARTIFACT_SESSION_ABI_VERSION: u32 = 3;
 
 fn default_legacy_session_abi_version() -> u32 {
     1
@@ -3124,10 +3135,10 @@ impl ArtifactMetadata {
                 self.abi_version
             ));
         }
-        if self.session_abi_version != ARTIFACT_SESSION_ABI_VERSION {
+        if !matches!(self.session_abi_version, 2 | ARTIFACT_SESSION_ABI_VERSION) {
             return Err(format!(
                 "Unsupported compiled session ABI version `{}` \
-                 (runtime supports session ABI version `{ARTIFACT_SESSION_ABI_VERSION}`); \
+                 (runtime supports session ABI versions `2` and `{ARTIFACT_SESSION_ABI_VERSION}`); \
                  rebuild the artifact with `castforge codegen -t lib`",
                 self.session_abi_version
             ));

@@ -27,7 +27,8 @@ pub use session::{
     build_artifact_metadata_with_overrides, castforge_free_tensors, castforge_list_devices,
     castforge_session_create, castforge_session_create_from_bytes,
     castforge_session_create_from_file, castforge_session_create_from_lib,
-    castforge_session_destroy, castforge_session_metadata, castforge_session_run,
+    castforge_session_create_from_lib_with_config, castforge_session_destroy,
+    castforge_session_metadata, castforge_session_run,
 };
 
 /// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
@@ -1966,7 +1967,7 @@ mod tests {
         assert!(!single.parallel);
         assert_eq!(single.intra_op_num_threads, Some(1));
 
-        // Verify castforge_compile_mlir_with_config emits num_threads(3).
+        // Verify castforge_compile_mlir_with_config emits runtime OpenMP thread clause.
         let mlir = CString::new(
             "module @m {\n  func.func @gemm(%a: tensor<8x8xf32>, %b: tensor<8x8xf32>) -> \
              tensor<8x8xf32> {\n    %c = stablehlo.dot_general %a, %b, \
@@ -1993,8 +1994,12 @@ mod tests {
         assert!(out_err.is_null());
         let code = take_c_string(out_code);
         assert!(
-            code.contains("num_threads(3)"),
-            "missing num_threads(3):\n{code}"
+            code.contains("if(cf_num_threads != 1) num_threads(cf_num_threads)"),
+            "missing runtime OpenMP thread clause:\n{code}"
+        );
+        assert!(
+            !code.contains("num_threads(3)"),
+            "unexpected compile-time num_threads(3) literal:\n{code}"
         );
     }
 
