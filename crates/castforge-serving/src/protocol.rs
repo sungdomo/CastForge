@@ -7,6 +7,7 @@ use serde::ser::{Error as _, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -413,6 +414,121 @@ impl TensorMetadata {
         }
         Ok(total)
     }
+
+    /// Computes the element count for a single item along axis 0 (`shape[1..]`).
+    ///
+    /// Dynamic batching requires rank `>= 1`, a leading dimension of `-1` (dynamic) or `1`,
+    /// and non-negative static trailing dimensions.
+    pub fn per_sample_num_elements(&self) -> ServingResult<usize> {
+        let Some((&leading, trailing)) = self.shape.split_first() else {
+            return Err(ServingError::invalid_arg(format!(
+                "tensor `{}` has rank 0; dynamic batching requires rank >= 1",
+                self.name
+            )));
+        };
+        if leading != -1 && leading != 1 {
+            return Err(ServingError::invalid_arg(format!(
+                "tensor `{}` has invalid leading batch dimension {leading}; expected -1 or 1",
+                self.name
+            )));
+        }
+        let mut total: usize = 1;
+        for &dim in trailing {
+            let dim_usize = usize::try_from(dim).map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "tensor `{}` has negative or unsupported trailing dimension {dim}",
+                    self.name
+                ))
+            })?;
+            total = total.checked_mul(dim_usize).ok_or_else(|| {
+                ServingError::invalid_arg(format!(
+                    "tensor `{}` trailing shape {trailing:?} overflows element count",
+                    self.name
+                ))
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// Computes the element count for a dynamic batch of size `batch_size` along axis 0.
+    pub fn num_elements_for_batch(&self, batch_size: usize) -> ServingResult<usize> {
+        if batch_size == 0 {
+            return Err(ServingError::invalid_arg(format!(
+                "tensor `{}` batch size must be >= 1",
+                self.name
+            )));
+        }
+        let per_sample = self.per_sample_num_elements()?;
+        batch_size.checked_mul(per_sample).ok_or_else(|| {
+            ServingError::invalid_arg(format!(
+                "tensor `{}` shape {:?} with batch size {batch_size} overflows element count",
+                self.name, self.shape
+            ))
+        })
+    }
+
+    /// Returns the concrete tensor shape `[batch_size, shape[1..]]` for a dynamic batch.
+    pub fn shape_for_batch(&self, batch_size: usize) -> ServingResult<Vec<i64>> {
+        if self.shape.is_empty() {
+            return Err(ServingError::invalid_arg(format!(
+                "tensor `{}` has rank 0; dynamic batching requires rank >= 1",
+                self.name
+            )));
+        }
+        if batch_size == 0 {
+            return Err(ServingError::invalid_arg(format!(
+                "tensor `{}` batch size must be >= 1",
+                self.name
+            )));
+        }
+        let batch_i64 = i64::try_from(batch_size).map_err(|_| {
+            ServingError::invalid_arg(format!(
+                "tensor `{}` batch size {batch_size} exceeds i64::MAX",
+                self.name
+            ))
+        })?;
+        let mut out = Vec::with_capacity(self.shape.len());
+        out.push(batch_i64);
+        out.extend_from_slice(&self.shape[1..]);
+        Ok(out)
+    }
+
+    /// Validates that this tensor metadata is compatible with dynamic batching up to
+    /// `max_batch_size`, returning `(dtype, per_sample_byte_len)`.
+    pub(crate) fn validate_dynamic_batch_spec(
+        &self,
+        max_batch_size: usize,
+    ) -> ServingResult<(KServeDataType, usize)> {
+        if max_batch_size == 0 {
+            return Err(ServingError::invalid_arg(
+                "max_batch_size must be >= 1 when dynamic batching is enabled",
+            ));
+        }
+        let _ = i64::try_from(max_batch_size).map_err(|_| {
+            ServingError::invalid_arg(format!("max_batch_size {max_batch_size} exceeds i64::MAX"))
+        })?;
+        let dtype = KServeDataType::parse(&self.datatype)?;
+        let per_sample_elems = self.per_sample_num_elements()?;
+        let per_sample_bytes =
+            per_sample_elems
+                .checked_mul(dtype.byte_size())
+                .ok_or_else(|| {
+                    ServingError::invalid_arg(format!(
+                        "tensor `{}` per-sample byte length overflows usize",
+                        self.name
+                    ))
+                })?;
+        per_sample_bytes
+            .checked_mul(max_batch_size)
+            .ok_or_else(|| {
+                ServingError::invalid_arg(format!(
+                    "tensor `{}` max batch byte length overflows usize for max_batch_size \
+                     {max_batch_size}",
+                    self.name
+                ))
+            })?;
+        Ok((dtype, per_sample_bytes))
+    }
 }
 
 /// KServe v2 model metadata response (`GET /v2/models/<model_name>`).
@@ -817,7 +933,7 @@ impl Serialize for StreamingTensorData<'_> {
 #[derive(Serialize)]
 pub(crate) struct StreamingResponseOutput<'a> {
     pub name: &'a str,
-    pub shape: &'a [i64],
+    pub shape: Cow<'a, [i64]>,
     pub datatype: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<Map<String, Value>>,
@@ -1059,10 +1175,11 @@ fn validate_metadata_datatype(
 fn validate_and_extract_ordered_inputs<I, D, T>(
     inputs: impl ExactSizeIterator<Item = I>,
     metadata: &ModelMetadataResponse,
+    max_batch_size: Option<usize>,
     input_header: impl Fn(&I) -> (&str, &[i64]),
     mut validate_dtype: impl FnMut(&I, &TensorMetadata) -> ServingResult<D>,
     mut extract: impl FnMut(I, D, usize) -> ServingResult<T>,
-) -> ServingResult<Vec<T>> {
+) -> ServingResult<(Vec<T>, usize)> {
     let expected_count = metadata.inputs.len();
     if inputs.len() != expected_count {
         return Err(ServingError::invalid_arg(format!(
@@ -1076,6 +1193,7 @@ fn validate_and_extract_ordered_inputs<I, D, T>(
         .take(expected_count)
         .collect();
     let mut seen_names = HashSet::with_capacity(expected_count);
+    let mut request_batch_size: Option<usize> = None;
 
     for req_input in inputs {
         let (pos, dtype_ctx, expected_elems) = {
@@ -1093,13 +1211,52 @@ fn validate_and_extract_ordered_inputs<I, D, T>(
                 )));
             }
             let dtype_ctx = validate_dtype(&req_input, spec)?;
-            if shape != spec.shape {
-                return Err(ServingError::invalid_arg(format!(
-                    "shape mismatch for input `{name}`: expected {:?}, got {shape:?}",
-                    spec.shape
-                )));
-            }
-            let expected_elems = spec.num_elements()?;
+            let expected_elems = if let Some(max_batch) = max_batch_size {
+                if spec.shape.is_empty() {
+                    return Err(ServingError::invalid_arg(format!(
+                        "input `{name}` has rank 0; dynamic batching requires rank >= 1"
+                    )));
+                }
+                if shape.len() != spec.shape.len() || shape[1..] != spec.shape[1..] {
+                    return Err(ServingError::invalid_arg(format!(
+                        "shape mismatch for input `{name}`: expected leading batch axis in \
+                         1..={max_batch} with trailing shape {:?}, got {shape:?}",
+                        &spec.shape[1..]
+                    )));
+                }
+                let batch_dim = usize::try_from(shape[0]).ok().filter(|&b| b >= 1);
+                let Some(batch_size) = batch_dim else {
+                    return Err(ServingError::invalid_arg(format!(
+                        "invalid batch dimension {} for input `{name}`: expected 1..={max_batch}",
+                        shape[0]
+                    )));
+                };
+                if batch_size > max_batch {
+                    return Err(ServingError::invalid_arg(format!(
+                        "batch size {batch_size} for input `{name}` exceeds max_batch_size \
+                         {max_batch}"
+                    )));
+                }
+                if let Some(prev_batch) = request_batch_size {
+                    if prev_batch != batch_size {
+                        return Err(ServingError::invalid_arg(format!(
+                            "inconsistent batch size for input `{name}`: expected {prev_batch} to \
+                             match earlier inputs, got {batch_size}"
+                        )));
+                    }
+                } else {
+                    request_batch_size = Some(batch_size);
+                }
+                spec.num_elements_for_batch(batch_size)?
+            } else {
+                if shape != spec.shape {
+                    return Err(ServingError::invalid_arg(format!(
+                        "shape mismatch for input `{name}`: expected {:?}, got {shape:?}",
+                        spec.shape
+                    )));
+                }
+                spec.num_elements()?
+            };
             (pos, dtype_ctx, expected_elems)
         };
         let extracted = extract(req_input, dtype_ctx, expected_elems)?;
@@ -1118,19 +1275,20 @@ fn validate_and_extract_ordered_inputs<I, D, T>(
             }
         }
     }
-    Ok(result)
+    Ok((result, request_batch_size.unwrap_or(1)))
 }
 
 /// Validates a borrowed [`StreamingInferenceRequest`] against `metadata`, resolving requested
 /// [`SelectedOutputSpec`] entries and extracting ordered little-endian input byte buffers.
 ///
-/// When `binary_payload` is `Some(bytes)`, inputs declaring `parameters.binary_data_size` slice
-/// contiguous little-endian bytes from `bytes` in the order inputs appear in `request.inputs`.
-pub(crate) fn validate_and_extract_streaming_inputs(
+/// When `max_batch_size` is `Some(max_batch)`, allows a variable leading batch axis in
+/// `1..=max_batch` across all inputs and returns the resolved request batch size.
+pub(crate) fn validate_and_extract_streaming_inputs_with_batching(
     request: StreamingInferenceRequest<'_>,
     metadata: &ModelMetadataResponse,
     binary_payload: Option<&[u8]>,
-) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>)> {
+    max_batch_size: Option<usize>,
+) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>, usize)> {
     let default_binary_output = parse_bool_parameter(
         request.parameters.as_ref(),
         "binary_data_output",
@@ -1144,9 +1302,10 @@ pub(crate) fn validate_and_extract_streaming_inputs(
     )?;
 
     let mut binary_cursor = BinaryPayloadCursor::new(binary_payload);
-    let result = validate_and_extract_ordered_inputs(
+    let (result, batch_size) = validate_and_extract_ordered_inputs(
         request.inputs.into_iter(),
         metadata,
+        max_batch_size,
         |req_input| (req_input.name.as_str(), req_input.shape.as_slice()),
         |req_input, spec| validate_metadata_datatype(&req_input.name, &req_input.datatype, spec),
         |req_input, dtype, expected_elems| {
@@ -1163,7 +1322,28 @@ pub(crate) fn validate_and_extract_streaming_inputs(
         },
     )?;
     binary_cursor.finish()?;
-    Ok((result, selected_outputs))
+    Ok((result, selected_outputs, batch_size))
+}
+
+/// Validates a borrowed [`StreamingInferenceRequest`] against `metadata`, resolving requested
+/// [`SelectedOutputSpec`] entries and extracting ordered little-endian input byte buffers.
+///
+/// When `binary_payload` is `Some(bytes)`, inputs declaring `parameters.binary_data_size` slice
+/// contiguous little-endian bytes from `bytes` in the order inputs appear in `request.inputs`.
+#[cfg(test)]
+pub(crate) fn validate_and_extract_streaming_inputs(
+    request: StreamingInferenceRequest<'_>,
+    metadata: &ModelMetadataResponse,
+    binary_payload: Option<&[u8]>,
+) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>)> {
+    let (inputs, selected_outputs, _batch_size) =
+        validate_and_extract_streaming_inputs_with_batching(
+            request,
+            metadata,
+            binary_payload,
+            None,
+        )?;
+    Ok((inputs, selected_outputs))
 }
 
 /// Validates a KServe v2 [`InferenceRequest`] against `metadata` and extracts ordered
@@ -1179,9 +1359,10 @@ pub fn validate_and_extract_inputs(
     resolve_requested_outputs(request.outputs.as_deref(), metadata)?;
 
     let mut binary_cursor = BinaryPayloadCursor::new(binary_payload);
-    let result = validate_and_extract_ordered_inputs(
+    let (result, _batch_size) = validate_and_extract_ordered_inputs(
         request.inputs.iter(),
         metadata,
+        None,
         |req_input| (req_input.name.as_str(), req_input.shape.as_slice()),
         |req_input, spec| validate_metadata_datatype(&req_input.name, &req_input.datatype, spec),
         |req_input, dtype, expected_elems| {
@@ -1208,9 +1389,10 @@ pub fn validate_and_extract_f32_inputs(
 ) -> ServingResult<Vec<Vec<f32>>> {
     resolve_requested_outputs(request.outputs.as_deref(), metadata)?;
 
-    validate_and_extract_ordered_inputs(
+    let (result, _batch_size) = validate_and_extract_ordered_inputs(
         request.inputs.iter(),
         metadata,
+        None,
         |req_input| (req_input.name.as_str(), req_input.shape.as_slice()),
         |req_input, _spec| {
             if req_input.datatype != KSERVE_DATATYPE_FP32 {
@@ -1246,7 +1428,8 @@ pub fn validate_and_extract_f32_inputs(
             }
             Ok(flat)
         },
-    )
+    )?;
+    Ok(result)
 }
 
 const MAX_DATA_NESTING_DEPTH: usize = 64;
@@ -3154,5 +3337,136 @@ mod tests {
             r#"{"inputs":[{"data":[1],"datatype":"INT8","name":"x","shape":[2]}]}"#,
             "element count mismatch for input `x`",
         );
+    }
+
+    #[test]
+    fn test_dynamic_batch_tensor_metadata_helpers_and_validation() {
+        let dyn_spec = TensorMetadata {
+            name: "x".to_string(),
+            datatype: "FP32".to_string(),
+            shape: vec![-1, 3],
+        };
+        assert!(dyn_spec.num_elements().is_err());
+        assert_eq!(dyn_spec.per_sample_num_elements().expect("per sample"), 3);
+        assert_eq!(dyn_spec.num_elements_for_batch(4).expect("batch elems"), 12);
+        assert_eq!(
+            dyn_spec.shape_for_batch(4).expect("batch shape"),
+            vec![4, 3]
+        );
+        assert!(dyn_spec.num_elements_for_batch(0).is_err());
+        assert!(dyn_spec.shape_for_batch(0).is_err());
+
+        let rank0 = TensorMetadata {
+            name: "scalar".to_string(),
+            datatype: "FP32".to_string(),
+            shape: vec![],
+        };
+        assert!(rank0.per_sample_num_elements().is_err());
+        assert!(rank0.validate_dynamic_batch_spec(8).is_err());
+
+        let neg_trailing = TensorMetadata {
+            name: "bad_tail".to_string(),
+            datatype: "FP32".to_string(),
+            shape: vec![-1, -1],
+        };
+        assert!(neg_trailing.per_sample_num_elements().is_err());
+
+        let meta = ModelMetadataResponse {
+            name: "dyn_add".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![
+                TensorMetadata {
+                    name: "a".to_string(),
+                    datatype: "FP32".to_string(),
+                    shape: vec![-1, 2],
+                },
+                TensorMetadata {
+                    name: "b".to_string(),
+                    datatype: "FP32".to_string(),
+                    shape: vec![1, 2],
+                },
+            ],
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![-1, 2],
+            }],
+        };
+
+        let ok_json = r#"{
+            "inputs": [
+                {"name": "a", "shape": [2, 2], "datatype": "FP32", "data": [1, 2, 3, 4]},
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [5, 6, 7, 8]}
+            ]
+        }"#;
+        let parsed: StreamingInferenceRequest<'_> =
+            serde_json::from_str(ok_json).expect("parse ok json");
+        let (inputs, _, batch_size) =
+            validate_and_extract_streaming_inputs_with_batching(parsed, &meta, None, Some(4))
+                .expect("dynamic batch 2 should succeed");
+        assert_eq!(batch_size, 2);
+        assert_eq!(inputs[0].len(), 16);
+        assert_eq!(inputs[1].len(), 16);
+
+        // Batch > max_batch_size -> error.
+        let too_large = r#"{
+            "inputs": [
+                {"name": "a", "shape": [5, 2], "datatype": "FP32", "data": [0,0,0,0,0,0,0,0,0,0]},
+                {"name": "b", "shape": [5, 2], "datatype": "FP32", "data": [0,0,0,0,0,0,0,0,0,0]}
+            ]
+        }"#;
+        let parsed_large: StreamingInferenceRequest<'_> =
+            serde_json::from_str(too_large).expect("parse too large");
+        let err =
+            validate_and_extract_streaming_inputs_with_batching(parsed_large, &meta, None, Some(4))
+                .expect_err("batch > max must fail");
+        assert!(err.message().contains("exceeds max_batch_size"));
+
+        // Batch == 0 -> error.
+        let zero_batch = r#"{
+            "inputs": [
+                {"name": "a", "shape": [0, 2], "datatype": "FP32", "data": []},
+                {"name": "b", "shape": [0, 2], "datatype": "FP32", "data": []}
+            ]
+        }"#;
+        let parsed_zero: StreamingInferenceRequest<'_> =
+            serde_json::from_str(zero_batch).expect("parse zero batch");
+        assert!(
+            validate_and_extract_streaming_inputs_with_batching(parsed_zero, &meta, None, Some(4))
+                .is_err()
+        );
+
+        // Mismatched trailing dim -> error.
+        let bad_trailing = r#"{
+            "inputs": [
+                {"name": "a", "shape": [1, 3], "datatype": "FP32", "data": [1, 2, 3]},
+                {"name": "b", "shape": [1, 2], "datatype": "FP32", "data": [1, 2]}
+            ]
+        }"#;
+        let parsed_tail: StreamingInferenceRequest<'_> =
+            serde_json::from_str(bad_trailing).expect("parse bad trailing");
+        assert!(
+            validate_and_extract_streaming_inputs_with_batching(parsed_tail, &meta, None, Some(4))
+                .is_err()
+        );
+
+        // Inconsistent batch size across inputs -> error.
+        let mismatched_batch = r#"{
+            "inputs": [
+                {"name": "a", "shape": [1, 2], "datatype": "FP32", "data": [1, 2]},
+                {"name": "b", "shape": [2, 2], "datatype": "FP32", "data": [1, 2, 3, 4]}
+            ]
+        }"#;
+        let parsed_mismatch: StreamingInferenceRequest<'_> =
+            serde_json::from_str(mismatched_batch).expect("parse mismatched batch");
+        let err = validate_and_extract_streaming_inputs_with_batching(
+            parsed_mismatch,
+            &meta,
+            None,
+            Some(4),
+        )
+        .expect_err("inconsistent batch across inputs must fail");
+        assert!(err.message().contains("inconsistent batch size"));
     }
 }

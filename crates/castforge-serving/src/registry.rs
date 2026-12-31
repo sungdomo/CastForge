@@ -237,6 +237,19 @@ impl ModelRegistry {
         self.has_repository
     }
 
+    /// Returns the sole backend when created via [`Self::from_single_backend`].
+    pub fn single_backend(&self) -> Option<Arc<dyn InferenceBackend>> {
+        if !self.legacy_single_backend {
+            return None;
+        }
+        let guard = self.models.read().ok()?;
+        guard
+            .values()
+            .next()
+            .and_then(|versions| versions.values().next())
+            .cloned()
+    }
+
     /// Returns the active [`ModelControlMode`].
     pub fn control_mode(&self) -> ModelControlMode {
         self.control_mode
