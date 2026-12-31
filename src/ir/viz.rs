@@ -1774,14 +1774,28 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .graph-search-row {{
     display: flex;
     align-items: center;
-    gap: 8px;
-    flex: 1 1 220px;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: 1 1 320px;
     min-width: 0;
-    max-width: min(420px, 100%);
-    padding: 5px 10px;
+    max-width: min(560px, 100%);
+    padding: 3px 6px 3px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
     background: rgba(11, 17, 32, 0.95);
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }}
+  .graph-search-row:focus-within {{
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+  }}
+  .graph-search-field {{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 170px;
+    min-width: 140px;
+    max-width: min(420px, 100%);
   }}
   .graph-search-input {{
     flex: 1;
@@ -1796,10 +1810,55 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     color: var(--muted);
   }}
   .graph-match-count {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     color: var(--muted);
     white-space: nowrap;
     font-variant-numeric: tabular-nums;
+    padding: 0 2px;
+  }}
+  .search-nav-controls {{
+    display: inline-flex;
+    align-items: center;
+    border-radius: 6px;
+    border: 1px solid var(--border-interactive);
+    background: #0b1120;
+    overflow: hidden;
+    flex-shrink: 0;
+  }}
+  .search-nav-btn {{
+    min-height: 26px;
+    min-width: 26px;
+    padding: 3px 7px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, opacity 0.15s;
+  }}
+  .search-nav-btn:hover:not(:disabled) {{
+    background: rgba(56, 189, 248, 0.16);
+    color: #bae6fd;
+  }}
+  .search-nav-btn:disabled {{
+    opacity: 0.38;
+    cursor: default;
+  }}
+  .search-nav-btn:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }}
+  .search-nav-btn-sep {{
+    border-left: 1px solid var(--border);
+  }}
+  .search-filter-btn {{
+    min-height: 26px;
+    padding: 3px 8px;
+    flex-shrink: 0;
+    white-space: nowrap;
   }}
   .graph-actions {{
     display: flex;
@@ -2054,6 +2113,11 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     stroke-width: 2.35;
     opacity: 1;
     filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.55));
+  }}
+  .edge-path.is-search-match {{
+    stroke: #38bdf8;
+    stroke-width: 2.1;
+    opacity: 0.95;
   }}
   .edge-path.is-dimmed {{
     stroke: #334155;
@@ -2707,9 +2771,41 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: border-color 0.15s, box-shadow 0.15s;
   }}
   .node-card:hover {{ border-color: var(--accent); }}
+  .node-card.search-match,
+  .arg-chip.search-match {{
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.55), 0 4px 12px rgba(56, 189, 248, 0.18);
+  }}
   .node-card.selected {{
     border-color: #7dd3fc;
     box-shadow: 0 0 0 2px var(--accent), 0 6px 16px rgba(56, 189, 248, 0.28);
+  }}
+  .node-card.search-dimmed,
+  .arg-chip.search-dimmed {{
+    opacity: 0.34;
+    transition: opacity 0.15s, border-color 0.15s, box-shadow 0.15s;
+  }}
+  .node-card.search-dimmed:hover,
+  .arg-chip.search-dimmed:hover {{
+    opacity: 0.75;
+  }}
+  .node-card.search-dimmed:focus-visible,
+  .arg-chip.search-dimmed:focus-visible {{
+    opacity: 1;
+  }}
+  .node-card.selected.search-dimmed,
+  .arg-chip.selected.search-dimmed,
+  .node-card.is-producer.search-dimmed,
+  .arg-chip.is-producer.search-dimmed,
+  .node-card.is-consumer.search-dimmed,
+  .arg-chip.is-consumer.search-dimmed {{
+    opacity: 1;
+  }}
+  .node-card.search-active-match,
+  .arg-chip.search-active-match {{
+    border-color: #7dd3fc;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.35);
+    z-index: 2;
   }}
   .node-card.is-producer {{
     outline: 2px dashed #f59e0b;
@@ -3129,13 +3225,16 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       <div class="graph-toolbar" id="graphToolbar">
         <div class="graph-toolbar-row">
           <div class="graph-search-row">
-            <input
-              id="graphSearchInput"
-              class="graph-search-input"
-              type="search"
-              placeholder="Filter ops, SSA values, or types..."
-              aria-label="Filter graph nodes"
-            />
+            <div class="graph-search-field">
+              <input
+                id="graphSearchInput"
+                class="graph-search-input"
+                type="search"
+                placeholder="Find ops, SSA, or types (/ or Ctrl+F)"
+                aria-label="Find or filter graph nodes"
+                aria-keyshortcuts="/ Control+F Meta+F"
+              />
+            </div>
             <span
               id="graphMatchCount"
               class="graph-match-count"
@@ -3143,6 +3242,31 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
               aria-live="polite"
               aria-atomic="true"
             >0 matching nodes</span>
+            <div class="search-nav-controls" role="group" aria-label="Search match navigation">
+              <button
+                id="searchPrevBtn"
+                type="button"
+                class="search-nav-btn"
+                aria-label="Previous match"
+                title="Previous match (Shift+Enter)"
+                disabled
+              >&uarr;</button>
+              <button
+                id="searchNextBtn"
+                type="button"
+                class="search-nav-btn search-nav-btn-sep"
+                aria-label="Next match"
+                title="Next match (Enter)"
+                disabled
+              >&darr;</button>
+            </div>
+            <button
+              id="searchFilterOnlyBtn"
+              type="button"
+              class="mini-btn search-filter-btn"
+              aria-pressed="false"
+              title="Show only matching nodes"
+            >Filter only</button>
           </div>
           <div class="graph-actions">
             <div class="zoom-controls pan-controls" role="group" aria-label="Graph pan controls">
@@ -3415,6 +3539,9 @@ let showDiff = false;
 let wrapMlir = false;
 let changedOnly = false;
 let searchQuery = '';
+let searchFilterOnly = false;
+let searchMatchIds = [];
+let activeMatchIdx = -1;
 const activeCategories = new Set();
 let selectedNodeKey = null;
 let selectedNodeId = null;
@@ -3526,10 +3653,76 @@ function setStatusText(el, text) {{
   }}
 }}
 
-function formatGraphMatchCount(filteredCount, totalCount) {{
+function formatGraphMatchCount(filteredCount, totalCount, activeIdx, matchCount, hasQuery) {{
+  if (hasQuery) {{
+    if (!matchCount || matchCount <= 0) return '0 / 0';
+    const pos = activeIdx >= 0 && activeIdx < matchCount ? activeIdx + 1 : 1;
+    return `${{pos}} / ${{matchCount}}`;
+  }}
   if (filteredCount === 0) return '0 matching nodes';
   const unit = totalCount === 1 ? 'node' : 'nodes';
   return `${{filteredCount}} of ${{totalCount}} ${{unit}}`;
+}}
+
+function syncSearchControls() {{
+  const hasQuery = searchQuery.trim().length > 0;
+  const hasMatches = hasQuery && searchMatchIds.length > 0;
+  const prevBtn = document.getElementById('searchPrevBtn');
+  const nextBtn = document.getElementById('searchNextBtn');
+  const filterBtn = document.getElementById('searchFilterOnlyBtn');
+  if (prevBtn) prevBtn.disabled = !hasMatches;
+  if (nextBtn) nextBtn.disabled = !hasMatches;
+  if (filterBtn) {{
+    filterBtn.setAttribute('aria-pressed', searchFilterOnly ? 'true' : 'false');
+  }}
+}}
+
+function focusGraphSearch() {{
+  if (compactViewportQuery && compactViewportQuery.matches && activeCompactPane !== 'graph') {{
+    setActiveCompactPane('graph', false);
+  }}
+  const inp = document.getElementById('graphSearchInput');
+  if (!inp) return;
+  inp.focus();
+  if (typeof inp.select === 'function') inp.select();
+}}
+
+function syncActiveSearchMatch(shouldPan) {{
+  const activeId = (activeMatchIdx >= 0 && activeMatchIdx < searchMatchIds.length)
+    ? searchMatchIds[activeMatchIdx]
+    : null;
+  document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
+    el.classList.toggle('search-active-match', Boolean(activeId && el.dataset.nodeId === activeId));
+  }});
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const hasQuery = searchQuery.trim().length > 0;
+  updateGraphMatchCount(
+    formatGraphMatchCount(
+      nodes.length,
+      nodes.length,
+      activeMatchIdx,
+      searchMatchIds.length,
+      hasQuery
+    ),
+    false
+  );
+  syncSearchControls();
+  if (shouldPan && activeId) {{
+    const card = findRenderedCardById(activeId);
+    if (card) ensureCardInViewport(card);
+  }}
+}}
+
+function stepSearchMatch(delta) {{
+  const total = searchMatchIds.length;
+  if (total === 0) return;
+  if (activeMatchIdx < 0 || activeMatchIdx >= total) {{
+    activeMatchIdx = delta < 0 ? total - 1 : 0;
+  }} else {{
+    activeMatchIdx = (activeMatchIdx + delta + total) % total;
+  }}
+  syncActiveSearchMatch(true);
 }}
 
 function updateGraphMatchCount(text, debounce) {{
@@ -4289,6 +4482,7 @@ function jumpToNodeById(targetId) {{
     const q = searchQuery.trim().toLowerCase();
     if (q && !nodeMatchesSearch(target, q, edges)) {{
       searchQuery = '';
+      activeMatchIdx = -1;
       const inp = document.getElementById('graphSearchInput');
       if (inp) inp.value = '';
     }}
@@ -4476,6 +4670,7 @@ function renderLegend(counts) {{
     btn.onclick = () => {{
       if (activeCategories.has(cls)) activeCategories.delete(cls);
       else activeCategories.add(cls);
+      activeMatchIdx = -1;
       renderGraph();
       const nextChip = document.querySelector(
         '#legendHost .legend-chip[data-cat="' + cls + '"]'
@@ -4638,6 +4833,7 @@ function selectStep(idx) {{
     return;
   }}
   currentIdx = Math.max(0, Math.min(FRAMES.length - 1, idx));
+  activeMatchIdx = -1;
   renderSidebar();
   renderMain();
 }}
@@ -4753,6 +4949,7 @@ function renderGraph(debounceCount = false) {{
   const edges = (f && f.graph && f.graph.edges) ? f.graph.edges : [];
 
   const q = searchQuery.trim().toLowerCase();
+  const hasQuery = q.length > 0;
   const searchMatched = nodes.filter(n => nodeMatchesSearch(n, q, edges));
   const catCounts = new Map();
   searchMatched.forEach(n => {{
@@ -4761,16 +4958,26 @@ function renderGraph(debounceCount = false) {{
   legendHost.innerHTML = '';
   legendHost.appendChild(renderLegend(catCounts));
 
-  const filtered = searchMatched.filter(n => {{
+  const categoryVisible = nodes.filter(n => {{
     return activeCategories.size === 0 || activeCategories.has(n.category);
   }});
-  updateGraphMatchCount(
-    formatGraphMatchCount(filtered.length, nodes.length),
-    Boolean(debounceCount)
-  );
+  const matchedNodes = hasQuery
+    ? categoryVisible.filter(n => nodeMatchesSearch(n, q, edges))
+    : [];
+  const matchIdSet = new Set(matchedNodes.map(n => n.id));
+  const renderedNodes = (hasQuery && searchFilterOnly)
+    ? matchedNodes
+    : categoryVisible;
 
   canvas.innerHTML = '';
   if (nodes.length === 0) {{
+    searchMatchIds = [];
+    activeMatchIdx = -1;
+    updateGraphMatchCount(
+      formatGraphMatchCount(0, 0, activeMatchIdx, 0, hasQuery),
+      Boolean(debounceCount)
+    );
+    syncSearchControls();
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.textContent = 'No graph operations in this pass step.';
@@ -4780,7 +4987,14 @@ function renderGraph(debounceCount = false) {{
     return;
   }}
 
-  if (filtered.length === 0) {{
+  if (renderedNodes.length === 0) {{
+    searchMatchIds = [];
+    activeMatchIdx = -1;
+    updateGraphMatchCount(
+      formatGraphMatchCount(0, nodes.length, activeMatchIdx, 0, hasQuery),
+      Boolean(debounceCount)
+    );
+    syncSearchControls();
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.innerHTML = '<div>No matching nodes for current filter.</div>';
@@ -4795,9 +5009,13 @@ function renderGraph(debounceCount = false) {{
         clr,
         () => {{
           searchQuery = '';
+          searchFilterOnly = false;
+          activeMatchIdx = -1;
+          searchMatchIds = [];
           activeCategories.clear();
           const inp = document.getElementById('graphSearchInput');
           if (inp) inp.value = '';
+          syncSearchControls();
           renderGraph();
           fitGraphToViewport();
         }},
@@ -4816,10 +5034,11 @@ function renderGraph(debounceCount = false) {{
   const nodeById = new Map();
   nodes.forEach(n => nodeById.set(n.id, n));
   const cardById = new Map();
+  const orderedMatchIds = [];
 
   const groups = [];
   const groupByName = new Map();
-  filtered.forEach(n => {{
+  renderedNodes.forEach(n => {{
     const fnName = n.function_name || 'main';
     let grp = groupByName.get(fnName);
     if (!grp) {{
@@ -4866,7 +5085,12 @@ function renderGraph(debounceCount = false) {{
       argNodes.forEach(n => {{
         const chip = document.createElement('button');
         chip.type = 'button';
-        chip.className = 'arg-chip cat-arg';
+        const isMatch = hasQuery && matchIdSet.has(n.id);
+        const searchCls = hasQuery
+          ? (isMatch ? ' search-match' : ' search-dimmed')
+          : '';
+        if (isMatch) orderedMatchIds.push(n.id);
+        chip.className = `arg-chip cat-arg${{searchCls}}`;
         chip.dataset.nodeId = n.id;
         chip.setAttribute('aria-pressed', 'false');
         const resNames = Array.isArray(n.result_names) ? n.result_names : [];
@@ -4925,7 +5149,12 @@ function renderGraph(debounceCount = false) {{
           }}
           const card = document.createElement('button');
           card.type = 'button';
-          card.className = `node-card cat-${{esc(n.category)}}`;
+          const isMatch = hasQuery && matchIdSet.has(n.id);
+          const searchCls = hasQuery
+            ? (isMatch ? ' search-match' : ' search-dimmed')
+            : '';
+          if (isMatch) orderedMatchIds.push(n.id);
+          card.className = `node-card cat-${{esc(n.category)}}${{searchCls}}`;
           card.dataset.nodeId = n.id;
           card.setAttribute('aria-pressed', 'false');
           const resNames = Array.isArray(n.result_names) ? n.result_names : [];
@@ -4974,6 +5203,28 @@ function renderGraph(debounceCount = false) {{
     section.appendChild(body);
     canvas.appendChild(section);
   }});
+
+  searchMatchIds = orderedMatchIds;
+  if (!hasQuery || searchMatchIds.length === 0) {{
+    activeMatchIdx = -1;
+  }} else if (activeMatchIdx < 0 || activeMatchIdx >= searchMatchIds.length) {{
+    activeMatchIdx = 0;
+  }}
+  if (activeMatchIdx >= 0) {{
+    const activeCard = cardById.get(searchMatchIds[activeMatchIdx]);
+    if (activeCard) activeCard.classList.add('search-active-match');
+  }}
+  updateGraphMatchCount(
+    formatGraphMatchCount(
+      renderedNodes.length,
+      nodes.length,
+      activeMatchIdx,
+      searchMatchIds.length,
+      hasQuery
+    ),
+    Boolean(debounceCount)
+  );
+  syncSearchControls();
 
   reconcileSelectionAfterGraphRender(f, nodes, edges, cardById);
   syncExportButtonsState(true);
@@ -5541,6 +5792,8 @@ function renderEdgeOverlays() {{
 
 function updateEdgeSelectionStyles() {{
   const overlays = document.querySelectorAll('#canvasContent svg.edge-overlay');
+  const hasSearch = searchQuery.trim().length > 0 && !searchFilterOnly;
+  const matchSet = hasSearch ? new Set(searchMatchIds) : null;
   overlays.forEach(svg => {{
     const idx = svg.dataset.fnIndex || '0';
     const defUrl = `url(#edge-arrow-default-${{idx}})`;
@@ -5548,21 +5801,42 @@ function updateEdgeSelectionStyles() {{
     const dimUrl = `url(#edge-arrow-dim-${{idx}})`;
     const activePaths = [];
     svg.querySelectorAll('path.edge-path').forEach(p => {{
-      p.classList.remove('is-active', 'is-incoming', 'is-outgoing', 'is-dimmed');
-      if (!selectedNodeId) {{
-        p.setAttribute('marker-end', defUrl);
+      p.classList.remove(
+        'is-active',
+        'is-incoming',
+        'is-outgoing',
+        'is-search-match',
+        'is-dimmed'
+      );
+      if (selectedNodeId) {{
+        const isIn = p.dataset.to === selectedNodeId;
+        const isOut = p.dataset.from === selectedNodeId;
+        if (isIn || isOut) {{
+          p.classList.add('is-active', isIn ? 'is-incoming' : 'is-outgoing');
+          p.setAttribute('marker-end', actUrl);
+          activePaths.push(p);
+        }} else {{
+          p.classList.add('is-dimmed');
+          p.setAttribute('marker-end', dimUrl);
+        }}
         return;
       }}
-      const isIn = p.dataset.to === selectedNodeId;
-      const isOut = p.dataset.from === selectedNodeId;
-      if (isIn || isOut) {{
-        p.classList.add('is-active', isIn ? 'is-incoming' : 'is-outgoing');
-        p.setAttribute('marker-end', actUrl);
-        activePaths.push(p);
-      }} else {{
-        p.classList.add('is-dimmed');
-        p.setAttribute('marker-end', dimUrl);
+      if (matchSet) {{
+        const fromMatch = matchSet.has(p.dataset.from);
+        const toMatch = matchSet.has(p.dataset.to);
+        if (fromMatch && toMatch) {{
+          p.classList.add('is-search-match');
+          p.setAttribute('marker-end', actUrl);
+          activePaths.push(p);
+        }} else if (fromMatch || toMatch) {{
+          p.setAttribute('marker-end', defUrl);
+        }} else {{
+          p.classList.add('is-dimmed');
+          p.setAttribute('marker-end', dimUrl);
+        }}
+        return;
       }}
+      p.setAttribute('marker-end', defUrl);
     }});
     activePaths.forEach(p => svg.appendChild(p));
   }});
@@ -5717,11 +5991,13 @@ function serializeGraphToSvg() {{
       overlay.querySelectorAll('path.edge-path').forEach(p => {{
         const d = p.getAttribute('d') || '';
         const isAct = p.classList.contains('is-active');
+        const isMatch = p.classList.contains('is-search-match');
         const isDim = p.classList.contains('is-dimmed');
-        const stroke = isAct ? '#38bdf8' : (isDim ? '#334155' : '#64748b');
-        const swVal = isAct ? '2.35' : '1.75';
+        const isHighlight = isAct || isMatch;
+        const stroke = isHighlight ? '#38bdf8' : (isDim ? '#334155' : '#64748b');
+        const swVal = isAct ? '2.35' : (isMatch ? '2.1' : '1.75');
         const opVal = isDim ? '0.18' : '1';
-        const mk = isAct
+        const mk = isHighlight
           ? `url(#exp-arrow-active-${{secIdx}})`
           : (isDim ? `url(#exp-arrow-dim-${{secIdx}})` : `url(#exp-arrow-default-${{secIdx}})`);
         parts.push(
@@ -6069,7 +6345,13 @@ function renderMain() {{
     document.getElementById('stepIndicator').textContent = 'No frames';
     document.getElementById('mlirCode').textContent = '';
     document.getElementById('arenaPanel').textContent = '';
-    updateGraphMatchCount(formatGraphMatchCount(0, 0), false);
+    searchMatchIds = [];
+    activeMatchIdx = -1;
+    updateGraphMatchCount(
+      formatGraphMatchCount(0, 0, -1, 0, searchQuery.trim().length > 0),
+      false
+    );
+    syncSearchControls();
     const legendHost = document.getElementById('legendHost');
     legendHost.innerHTML = '';
     legendHost.appendChild(renderLegend(new Map()));
@@ -6355,10 +6637,51 @@ if (compactTabsEl) {{
     }}
   }});
 }}
-document.getElementById('graphSearchInput').addEventListener('input', e => {{
-  searchQuery = e.target.value || '';
-  renderGraph(true);
-}});
+const graphSearchInputEl = document.getElementById('graphSearchInput');
+if (graphSearchInputEl) {{
+  graphSearchInputEl.addEventListener('input', e => {{
+    searchQuery = e.target.value || '';
+    activeMatchIdx = -1;
+    renderGraph(true);
+    if (searchQuery.trim().length > 0 && activeMatchIdx >= 0) {{
+      const card = findRenderedCardById(searchMatchIds[activeMatchIdx]);
+      if (card) ensureCardInViewport(card);
+    }}
+  }});
+  graphSearchInputEl.addEventListener('keydown', e => {{
+    if (e.key === 'Enter') {{
+      e.preventDefault();
+      stepSearchMatch(e.shiftKey ? -1 : 1);
+      return;
+    }}
+    if (e.key === 'Escape') {{
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.target.value) {{
+        searchQuery = '';
+        e.target.value = '';
+        activeMatchIdx = -1;
+        renderGraph(false);
+      }} else {{
+        const vp = document.getElementById('graphViewport');
+        if (vp) vp.focus({{ preventScroll: true }});
+        else e.target.blur();
+      }}
+    }}
+  }});
+}}
+const searchPrevBtn = document.getElementById('searchPrevBtn');
+if (searchPrevBtn) searchPrevBtn.onclick = () => stepSearchMatch(-1);
+const searchNextBtn = document.getElementById('searchNextBtn');
+if (searchNextBtn) searchNextBtn.onclick = () => stepSearchMatch(1);
+const searchFilterOnlyBtn = document.getElementById('searchFilterOnlyBtn');
+if (searchFilterOnlyBtn) {{
+  searchFilterOnlyBtn.onclick = () => {{
+    searchFilterOnly = !searchFilterOnly;
+    syncSearchControls();
+    renderGraph(false);
+  }};
+}}
 document.getElementById('prevChangeBtn').onclick = () => {{
   jumpToDiffChange(currentChangeIdx - 1);
 }};
@@ -6453,10 +6776,27 @@ if (mlirCodeEl) {{
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 window.addEventListener('keydown', e => {{
   const active = document.activeElement;
-  const inTextInput = Boolean(active && active.closest('input, textarea, select'));
+  const inTextInput = Boolean(
+    active && (active.closest('input, textarea, select') || active.isContentEditable)
+  );
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && String(e.key || '').toLowerCase() === 'e') {{
     e.preventDefault();
     exportGraphSvg();
+    return;
+  }}
+  if (
+    (e.ctrlKey || e.metaKey)
+    && !e.shiftKey
+    && !e.altKey
+    && String(e.key || '').toLowerCase() === 'f'
+  ) {{
+    e.preventDefault();
+    focusGraphSearch();
+    return;
+  }}
+  if (e.key === '/' && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey) {{
+    e.preventDefault();
+    focusGraphSearch();
     return;
   }}
   if (
@@ -7509,6 +7849,42 @@ mod tests {
     }
 
     #[test]
+    fn timeline_html_emits_graph_find_shortcuts_highlights_and_match_navigation() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"id="graphSearchInput""#,
+            r#"aria-keyshortcuts="/ Control+F Meta+F""#,
+            r#"placeholder="Find ops, SSA, or types (/ or Ctrl+F)""#,
+            r#"id="searchPrevBtn""#,
+            r#"id="searchNextBtn""#,
+            r#"id="searchFilterOnlyBtn""#,
+            r#"aria-pressed="false""#,
+            "Filter only",
+            ".node-card.search-match,",
+            ".node-card.search-active-match,",
+            ".node-card.search-dimmed,",
+            ".edge-path.is-search-match {",
+            "let searchFilterOnly = false;",
+            "let searchMatchIds = [];",
+            "let activeMatchIdx = -1;",
+            "function focusGraphSearch()",
+            "function syncActiveSearchMatch(shouldPan)",
+            "function stepSearchMatch(delta)",
+            "if (card) ensureCardInViewport(card);",
+            "String(e.key || '').toLowerCase() === 'f'",
+            "if (e.key === '/' && !inTextInput && !e.ctrlKey && !e.metaKey && !e.altKey)",
+            "stepSearchMatch(e.shiftKey ? -1 : 1);",
+            "if (e.key === 'Escape')",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing graph find/navigation invariant `{needle}`"
+            );
+        }
+    }
+
+    #[test]
     fn timeline_html_emits_full_width_scroll_track_sticky_gutter_and_diff_hunk_wrap() {
         let html = render_timeline_html(&[]);
 
@@ -7873,7 +8249,8 @@ mod tests {
             ".edge-path.is-active {",
             ".edge-path.is-dimmed {",
             "const DEFAULT_EDGE_COLOR = '#64748b';",
-            "const stroke = isAct ? '#38bdf8' : (isDim ? '#334155' : '#64748b');",
+            "const isHighlight = isAct || isMatch;",
+            "const stroke = isHighlight ? '#38bdf8' : (isDim ? '#334155' : '#64748b');",
             r##"fill="#64748b"/></marker>"##,
             ".arg-chip > .rel-tag {",
             "padding-top: 6px;",
