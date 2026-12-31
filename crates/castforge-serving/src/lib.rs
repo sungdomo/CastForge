@@ -6,6 +6,7 @@
 pub mod error;
 pub mod http_server;
 pub mod kv_codecs;
+pub mod metrics;
 pub mod protocol;
 pub mod registry;
 pub mod security;
@@ -18,13 +19,15 @@ pub use http_server::{
     HttpServerConfig, InferenceBackend,
 };
 pub use kv_codecs::*;
+pub use metrics::{PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 pub use protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
-    InferenceResponse, KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY,
-    KServeDataType, LegacyHealthResponse, MODEL_STATE_READY, MODEL_STATE_UNAVAILABLE,
-    ModelMetadataResponse, RepositoryIndexEntry, RepositoryIndexRequest, RequestInput,
-    RequestOutput, ResponseOutput, ServerMetadataResponse, TensorMetadata, parse_bool_parameter,
-    validate_and_extract_f32_inputs, validate_and_extract_inputs,
+    InferenceResponse, InferenceStats, KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA,
+    KSERVE_EXT_MODEL_REPOSITORY, KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse,
+    MODEL_STATE_READY, MODEL_STATE_UNAVAILABLE, ModelMetadataResponse, ModelStatistics,
+    ModelStatisticsResponse, RepositoryIndexEntry, RepositoryIndexRequest, RequestInput,
+    RequestOutput, ResponseOutput, ServerMetadataResponse, StatDuration, TensorMetadata,
+    parse_bool_parameter, validate_and_extract_f32_inputs, validate_and_extract_inputs,
 };
 pub use registry::{
     LoadedModelVersion, ModelControlMode, ModelLoader, ModelRegistry,
