@@ -4,7 +4,7 @@
 use super::{
     SpecializeShapesPass, collect_non_batch_weight_operands, specialize_and_resize_single_traversal,
 };
-use crate::ir::{Attribute, Dim, Module, OpName, Type, ValueId};
+use crate::ir::{Attribute, Dim, Module, OpDesc, OpName, Type, ValueId};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use smallvec::SmallVec;
@@ -165,13 +165,15 @@ impl Pass for BucketShapesPass {
                 let cloned_regions = module.clone_regions_local(&op.regions, &mut val_map);
                 let new_op_id = module.add_operation(
                     dst_blk,
-                    op.name,
-                    mapped_operands,
-                    res_specs,
-                    attrs,
-                    cloned_regions,
-                    op.custom_syntax,
-                    op.location,
+                    OpDesc {
+                        name: op.name,
+                        operands: mapped_operands,
+                        result_types: res_specs,
+                        attributes: attrs,
+                        regions: cloned_regions,
+                        custom_syntax: op.custom_syntax,
+                        location: op.location,
+                    },
                 );
                 for (&old_r, &new_r) in op.results.iter().zip(module.ops[new_op_id].results.iter())
                 {
@@ -195,13 +197,12 @@ impl Pass for BucketShapesPass {
             let loc = module.ops[src_fn_id].location.clone();
             module.add_operation(
                 mod_body,
-                OpName::new("func", "func"),
-                SmallVec::new(),
-                Vec::new(),
-                fn_attrs,
-                vec![dst_reg],
-                true,
-                loc,
+                OpDesc {
+                    attributes: fn_attrs,
+                    regions: vec![dst_reg],
+                    location: loc,
+                    ..OpDesc::new(OpName::new("func", "func"))
+                },
             );
             created_fns += 1;
         }

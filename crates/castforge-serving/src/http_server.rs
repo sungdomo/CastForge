@@ -8,9 +8,10 @@ use crate::batcher::{
 use crate::metrics::{ActiveRequestGuard, PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse,
-    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY,
-    KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse, ModelMetadataResponse,
-    RepositoryIndexRequest, SelectedOutputSpec, ServerMetadataResponse, StreamingInferenceRequest,
+    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_CONFIGURATION,
+    KSERVE_EXT_MODEL_REPOSITORY, KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse,
+    ModelConfigDynamicBatching, ModelConfigResponse, ModelMetadataResponse, RepositoryIndexRequest,
+    SelectedOutputSpec, ServerMetadataResponse, StreamingInferenceRequest,
     StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
     validate_and_extract_streaming_inputs_with_batching,
 };
@@ -1646,6 +1647,10 @@ enum ModelRoute<'a> {
         model: &'a str,
         version: Option<&'a str>,
     },
+    Config {
+        model: &'a str,
+        version: Option<&'a str>,
+    },
     Ready {
         model: &'a str,
         version: Option<&'a str>,
@@ -1667,6 +1672,10 @@ fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
             model,
             version: None,
         }),
+        [model, "config"] if !model.is_empty() => Some(ModelRoute::Config {
+            model,
+            version: None,
+        }),
         [model, "ready"] if !model.is_empty() => Some(ModelRoute::Ready {
             model,
             version: None,
@@ -1681,6 +1690,12 @@ fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
         }),
         [model, "versions", ver] if !model.is_empty() && !ver.is_empty() => {
             Some(ModelRoute::Metadata {
+                model,
+                version: Some(ver),
+            })
+        }
+        [model, "versions", ver, "config"] if !model.is_empty() && !ver.is_empty() => {
+            Some(ModelRoute::Config {
                 model,
                 version: Some(ver),
             })
@@ -1855,7 +1870,10 @@ fn dispatch_request(
                 "expected GET for /v2",
             ));
         }
-        let mut extensions = vec![KSERVE_EXT_BINARY_DATA.to_string()];
+        let mut extensions = vec![
+            KSERVE_EXT_BINARY_DATA.to_string(),
+            KSERVE_EXT_MODEL_CONFIGURATION.to_string(),
+        ];
         if metrics.is_some() {
             extensions.push(KSERVE_EXT_STATISTICS.to_string());
         }
@@ -2105,6 +2123,30 @@ fn dispatch_request(
                     };
                     DispatchOutcome::Response(HttpResponse::json(200, "OK", &metadata))
                 }
+                ModelRoute::Config { model, version } => {
+                    if method != "GET" {
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                            "GET",
+                            "expected GET for /v2/models/<model_name>/config",
+                        ));
+                    }
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return DispatchOutcome::Response(resp),
+                    };
+                    let Some(metadata) = registry.model_metadata(&model_name, version) else {
+                        return DispatchOutcome::Response(missing_model_or_version_response(
+                            registry,
+                            &model_name,
+                            version,
+                        ));
+                    };
+                    let model_config = build_model_config_response(
+                        &metadata,
+                        batch_submitter.map(BatchSubmitter::config),
+                    );
+                    DispatchOutcome::Response(HttpResponse::json(200, "OK", &model_config))
+                }
             };
         }
     }
@@ -2114,6 +2156,33 @@ fn dispatch_request(
         "Not Found",
         format!("route `{path}` not found"),
     ))
+}
+
+fn build_model_config_response(
+    metadata: &ModelMetadataResponse,
+    batch_config: Option<&BatchCoordinatorConfig>,
+) -> ModelConfigResponse {
+    match batch_config {
+        Some(cfg) => {
+            let max_batch_size = u64::try_from(cfg.max_batch_size).unwrap_or(u64::MAX);
+            let preferred_batch_size = cfg
+                .preferred_batch_sizes
+                .iter()
+                .map(|&n| u64::try_from(n).unwrap_or(u64::MAX))
+                .collect();
+            let max_queue_delay_microseconds =
+                u64::try_from(cfg.max_batch_delay.as_micros()).unwrap_or(u64::MAX);
+            ModelConfigResponse::from_metadata(
+                metadata,
+                max_batch_size,
+                Some(ModelConfigDynamicBatching {
+                    preferred_batch_size,
+                    max_queue_delay_microseconds,
+                }),
+            )
+        }
+        None => ModelConfigResponse::from_metadata(metadata, 0, None),
+    }
 }
 
 fn handle_repository_index(body: &[u8], registry: &ModelRegistry) -> HttpResponse {
@@ -2158,6 +2227,153 @@ fn handle_infer(
     )
 }
 
+struct InferFailureRecorder<'a> {
+    metrics: Option<&'a ServingMetrics>,
+    metric_model: &'a str,
+    metric_version: &'a str,
+    queue_wait: Duration,
+    infer_start: Instant,
+}
+
+impl<'a> InferFailureRecorder<'a> {
+    fn new(
+        metadata: &'a ModelMetadataResponse,
+        resolved_model_name: Option<&'a str>,
+        requested_version: Option<&'a str>,
+        metrics: Option<&'a ServingMetrics>,
+        queue_wait: Duration,
+        infer_start: Instant,
+    ) -> Self {
+        let metric_model = resolved_model_name.unwrap_or(&metadata.name);
+        let metric_version = requested_version
+            .or_else(|| metadata.versions.first().map(String::as_str))
+            .unwrap_or("");
+        Self {
+            metrics,
+            metric_model,
+            metric_version,
+            queue_wait,
+            infer_start,
+        }
+    }
+
+    fn record(
+        &self,
+        is_server_error: bool,
+        compute_input: Option<Duration>,
+        compute_infer: Option<Duration>,
+    ) {
+        if let Some(m) = self.metrics {
+            m.record_inference_failure(
+                self.metric_model,
+                self.metric_version,
+                is_server_error,
+                self.queue_wait,
+                compute_input,
+                compute_infer,
+                self.queue_wait.saturating_add(self.infer_start.elapsed()),
+            );
+        }
+    }
+}
+
+struct PreparedInferRequest<'a> {
+    infer_start: Instant,
+    compute_input_dur: Duration,
+    request_id: Option<String>,
+    ordered_inputs: Vec<Vec<u8>>,
+    selected_specs: Vec<SelectedOutputSpec>,
+    request_batch_size: usize,
+    failure_recorder: InferFailureRecorder<'a>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_infer_request<'a>(
+    body: &[u8],
+    inference_header_content_length: Option<usize>,
+    metadata: &'a ModelMetadataResponse,
+    resolved_model_name: Option<&'a str>,
+    requested_version: Option<&'a str>,
+    metrics: Option<&'a ServingMetrics>,
+    queue_wait: Duration,
+    max_batch_size: Option<usize>,
+) -> Result<PreparedInferRequest<'a>, HttpResponse> {
+    let infer_start = Instant::now();
+    let failure_recorder = InferFailureRecorder::new(
+        metadata,
+        resolved_model_name,
+        requested_version,
+        metrics,
+        queue_wait,
+        infer_start,
+    );
+
+    let (json_body, binary_payload) = match inference_header_content_length {
+        Some(header_len) => {
+            if header_len > body.len() {
+                failure_recorder.record(false, None, None);
+                return Err(HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    format!(
+                        "Inference-Header-Content-Length ({header_len}) exceeds request body \
+                         length ({})",
+                        body.len()
+                    ),
+                ));
+            }
+            (&body[..header_len], Some(&body[header_len..]))
+        }
+        None => (body, None),
+    };
+
+    let mut request: StreamingInferenceRequest<'_> = match serde_json::from_slice(json_body) {
+        Ok(req) => req,
+        Err(e) => {
+            failure_recorder.record(false, None, None);
+            return Err(HttpResponse::error(
+                400,
+                "Bad Request",
+                format!("invalid JSON payload: {e}"),
+            ));
+        }
+    };
+    let request_id = request.id.take();
+    let (ordered_inputs, selected_specs, request_batch_size) =
+        match validate_and_extract_streaming_inputs_with_batching(
+            request,
+            metadata,
+            binary_payload,
+            max_batch_size,
+        ) {
+            Ok(extracted) => extracted,
+            Err(e) => {
+                failure_recorder.record(false, None, None);
+                return Err(HttpResponse::error(400, "Bad Request", e.message()));
+            }
+        };
+    let compute_input_dur = infer_start.elapsed();
+
+    if metadata.outputs.is_empty() {
+        failure_recorder.record(true, Some(compute_input_dur), None);
+        return Err(HttpResponse::error(
+            500,
+            "Internal Server Error",
+            "served model has no output tensor metadata",
+        ));
+    }
+
+    Ok(PreparedInferRequest {
+        infer_start,
+        compute_input_dur,
+        request_id,
+        ordered_inputs,
+        selected_specs,
+        request_batch_size,
+        failure_recorder,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_infer_sync(
     body: &[u8],
@@ -2168,89 +2384,28 @@ fn handle_infer_sync(
     metrics: Option<&ServingMetrics>,
     queue_wait: Duration,
 ) -> HttpResponse {
-    let infer_start = Instant::now();
     let metadata = backend.metadata();
-    let metric_model = resolved_model_name.unwrap_or(&metadata.name);
-    let metric_version = requested_version
-        .or_else(|| metadata.versions.first().map(String::as_str))
-        .unwrap_or("");
-    let record_fail = |is_server_error: bool,
-                       extra_wait: Duration,
-                       compute_input: Option<Duration>,
-                       compute_infer: Option<Duration>| {
-        if let Some(m) = metrics {
-            let total_wait = queue_wait.saturating_add(extra_wait);
-            m.record_inference_failure(
-                metric_model,
-                metric_version,
-                is_server_error,
-                total_wait,
-                compute_input,
-                compute_infer,
-                queue_wait.saturating_add(infer_start.elapsed()),
-            );
-        }
+    let prepared = match prepare_infer_request(
+        body,
+        inference_header_content_length,
+        metadata,
+        resolved_model_name,
+        requested_version,
+        metrics,
+        queue_wait,
+        None,
+    ) {
+        Ok(prepared) => prepared,
+        Err(resp) => return resp,
     };
-
-    let (json_body, binary_payload) = match inference_header_content_length {
-        Some(header_len) => {
-            if header_len > body.len() {
-                record_fail(false, Duration::ZERO, None, None);
-                return HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    format!(
-                        "Inference-Header-Content-Length ({header_len}) exceeds request body \
-                         length ({})",
-                        body.len()
-                    ),
-                );
-            }
-            (&body[..header_len], Some(&body[header_len..]))
-        }
-        None => (body, None),
-    };
-
-    let mut request: StreamingInferenceRequest<'_> = match serde_json::from_slice(json_body) {
-        Ok(req) => req,
-        Err(e) => {
-            record_fail(false, Duration::ZERO, None, None);
-            return HttpResponse::error(400, "Bad Request", format!("invalid JSON payload: {e}"));
-        }
-    };
-    let request_id = request.id.take();
-    let (ordered_inputs, selected_specs, request_batch_size) =
-        match validate_and_extract_streaming_inputs_with_batching(
-            request,
-            metadata,
-            binary_payload,
-            None,
-        ) {
-            Ok(extracted) => extracted,
-            Err(e) => {
-                record_fail(false, Duration::ZERO, None, None);
-                return HttpResponse::error(400, "Bad Request", e.message());
-            }
-        };
-    let compute_input_dur = infer_start.elapsed();
-
-    if metadata.outputs.is_empty() {
-        record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
-        return HttpResponse::error(
-            500,
-            "Internal Server Error",
-            "served model has no output tensor metadata",
-        );
-    }
 
     let compute_start = Instant::now();
-    let raw_outputs = match backend.infer(&ordered_inputs) {
+    let raw_outputs = match backend.infer(&prepared.ordered_inputs) {
         Ok(out) => out,
         Err(e) => {
-            record_fail(
+            prepared.failure_recorder.record(
                 true,
-                Duration::ZERO,
-                Some(compute_input_dur),
+                Some(prepared.compute_input_dur),
                 Some(compute_start.elapsed()),
             );
             return HttpResponse::error(
@@ -2266,15 +2421,15 @@ fn handle_infer_sync(
         metadata,
         resolved_model_name,
         requested_version,
-        request_id.as_deref(),
-        &selected_specs,
-        request_batch_size,
+        prepared.request_id.as_deref(),
+        &prepared.selected_specs,
+        prepared.request_batch_size,
         false,
         metrics,
-        infer_start,
+        prepared.infer_start,
         queue_wait,
         Duration::ZERO,
-        compute_input_dur,
+        prepared.compute_input_dur,
         compute_infer_dur,
         1,
     )
@@ -2306,92 +2461,25 @@ fn handle_infer_with_batching(
         ));
     };
 
-    let infer_start = Instant::now();
     let metadata = backend.metadata();
-    let metric_model = resolved_model_name.unwrap_or(&metadata.name);
-    let metric_version = requested_version
-        .or_else(|| metadata.versions.first().map(String::as_str))
-        .unwrap_or("");
-    let record_fail = |is_server_error: bool,
-                       extra_wait: Duration,
-                       compute_input: Option<Duration>,
-                       compute_infer: Option<Duration>| {
-        if let Some(m) = metrics {
-            let total_wait = queue_wait.saturating_add(extra_wait);
-            m.record_inference_failure(
-                metric_model,
-                metric_version,
-                is_server_error,
-                total_wait,
-                compute_input,
-                compute_infer,
-                queue_wait.saturating_add(infer_start.elapsed()),
-            );
-        }
+    let prepared = match prepare_infer_request(
+        body,
+        inference_header_content_length,
+        metadata,
+        resolved_model_name,
+        requested_version,
+        metrics,
+        queue_wait,
+        Some(submitter.max_batch_size()),
+    ) {
+        Ok(prepared) => prepared,
+        Err(resp) => return DispatchOutcome::Response(resp),
     };
-
-    let (json_body, binary_payload) = match inference_header_content_length {
-        Some(header_len) => {
-            if header_len > body.len() {
-                record_fail(false, Duration::ZERO, None, None);
-                return DispatchOutcome::Response(HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    format!(
-                        "Inference-Header-Content-Length ({header_len}) exceeds request body \
-                         length ({})",
-                        body.len()
-                    ),
-                ));
-            }
-            (&body[..header_len], Some(&body[header_len..]))
-        }
-        None => (body, None),
-    };
-
-    let mut request: StreamingInferenceRequest<'_> = match serde_json::from_slice(json_body) {
-        Ok(req) => req,
-        Err(e) => {
-            record_fail(false, Duration::ZERO, None, None);
-            return DispatchOutcome::Response(HttpResponse::error(
-                400,
-                "Bad Request",
-                format!("invalid JSON payload: {e}"),
-            ));
-        }
-    };
-    let request_id = request.id.take();
-    let max_batch_size = Some(submitter.max_batch_size());
-    let (ordered_inputs, selected_specs, request_batch_size) =
-        match validate_and_extract_streaming_inputs_with_batching(
-            request,
-            metadata,
-            binary_payload,
-            max_batch_size,
-        ) {
-            Ok(extracted) => extracted,
-            Err(e) => {
-                record_fail(false, Duration::ZERO, None, None);
-                return DispatchOutcome::Response(HttpResponse::error(
-                    400,
-                    "Bad Request",
-                    e.message(),
-                ));
-            }
-        };
-    let compute_input_dur = infer_start.elapsed();
-
-    if metadata.outputs.is_empty() {
-        record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
-        return DispatchOutcome::Response(HttpResponse::error(
-            500,
-            "Internal Server Error",
-            "served model has no output tensor metadata",
-        ));
-    }
 
     let Some(conn) = conn_slot.take() else {
-        record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
+        prepared
+            .failure_recorder
+            .record(true, Some(prepared.compute_input_dur), None);
         return DispatchOutcome::Response(HttpResponse::error(
             500,
             "Internal Server Error",
@@ -2411,18 +2499,18 @@ fn handle_infer_with_batching(
         requests_served: conn.requests_served,
         req_keep_alive,
         backend: Arc::clone(&backend),
-        resolved_model_name: metric_model.to_string(),
+        resolved_model_name: prepared.failure_recorder.metric_model.to_string(),
         requested_version: requested_version.map(str::to_owned),
-        request_id,
-        selected_specs,
-        request_batch_size,
-        infer_start,
-        compute_input_dur,
+        request_id: prepared.request_id,
+        selected_specs: prepared.selected_specs,
+        request_batch_size: prepared.request_batch_size,
+        infer_start: prepared.infer_start,
+        compute_input_dur: prepared.compute_input_dur,
         queue_wait,
         active_guard: active_guard.take(),
     };
 
-    match submitter.try_submit(ordered_inputs, request_batch_size, parked) {
+    match submitter.try_submit(prepared.ordered_inputs, prepared.request_batch_size, parked) {
         Ok(()) => DispatchOutcome::HandedOff,
         Err((err, mut reclaimed)) => {
             *active_guard = reclaimed.active_guard.take();
@@ -2437,7 +2525,9 @@ fn handle_infer_with_batching(
                     if let Some(m) = metrics {
                         m.record_overload_rejection();
                     }
-                    record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
+                    prepared
+                        .failure_recorder
+                        .record(true, Some(prepared.compute_input_dur), None);
                     let mut resp = HttpResponse::error(
                         503,
                         "Service Unavailable",
@@ -2447,7 +2537,9 @@ fn handle_infer_with_batching(
                     DispatchOutcome::Response(resp)
                 }
                 BatchSubmitError::ShuttingDown => {
-                    record_fail(true, Duration::ZERO, Some(compute_input_dur), None);
+                    prepared
+                        .failure_recorder
+                        .record(true, Some(prepared.compute_input_dur), None);
                     let mut resp = HttpResponse::error(
                         503,
                         "Service Unavailable",
@@ -3681,7 +3773,11 @@ mod tests {
             json!({
                 "name": "castforge",
                 "version": env!("CARGO_PKG_VERSION"),
-                "extensions": [KSERVE_EXT_BINARY_DATA, KSERVE_EXT_STATISTICS]
+                "extensions": [
+                    KSERVE_EXT_BINARY_DATA,
+                    KSERVE_EXT_MODEL_CONFIGURATION,
+                    KSERVE_EXT_STATISTICS
+                ]
             })
         );
 
@@ -6273,13 +6369,14 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        // 1. GET /v2 advertises binary_data, statistics, and model_repository
+        // 1. GET /v2 advertises binary_data, model_configuration, statistics, and model_repository
         let (st, v2_meta) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(st, 200);
         assert_eq!(
             v2_meta["extensions"],
             json!([
                 KSERVE_EXT_BINARY_DATA,
+                KSERVE_EXT_MODEL_CONFIGURATION,
                 KSERVE_EXT_STATISTICS,
                 KSERVE_EXT_MODEL_REPOSITORY
             ])
@@ -6468,7 +6565,10 @@ mod tests {
 
         let (st, body) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(st, 200);
-        assert_eq!(body["extensions"], json!([KSERVE_EXT_BINARY_DATA]));
+        assert_eq!(
+            body["extensions"],
+            json!([KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_CONFIGURATION])
+        );
 
         let (st, _) = send_raw_http(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(st, 404);
@@ -8400,5 +8500,376 @@ mod tests {
         drop(slow_stream);
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_model_config_endpoint_unversioned_versioned_errors_and_auth() {
+        let mut backend = AddBackend::new();
+        backend.metadata.versions = vec!["1".to_string(), "2".to_string()];
+        let verifier = Arc::new(ApiKeyVerifier::new(["cfg-secret-key"]).expect("verifier"));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            api_key_verifier: Some(verifier),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(backend)).expect("bind server");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. GET /v2 advertises model_configuration.
+        let (st, v2_meta) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 200);
+        assert!(
+            v2_meta["extensions"]
+                .as_array()
+                .expect("extensions array")
+                .iter()
+                .any(|ext| ext == KSERVE_EXT_MODEL_CONFIGURATION)
+        );
+
+        // 2. API key enforcement on unversioned and versioned /config routes.
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/1/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+
+        let expected_config = json!({
+            "name": "add_vec",
+            "platform": "castforge",
+            "max_batch_size": 0,
+            "input": [
+                { "name": "a", "data_type": "TYPE_FP32", "dims": [4] },
+                { "name": "b", "data_type": "TYPE_FP32", "dims": [4] }
+            ],
+            "output": [
+                { "name": "out", "data_type": "TYPE_FP32", "dims": [4] }
+            ]
+        });
+
+        // 3. Unversioned and versioned /config succeed with valid API key.
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/config HTTP/1.1\r\nHost: localhost\r\n\
+              Authorization: Bearer cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body, expected_config);
+        assert!(body.get("dynamic_batching").is_none());
+
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/2/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body, expected_config);
+
+        // 4. Missing model or missing version returns 404 Not Found.
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/unknown_model/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error msg")
+                .contains("unknown_model")
+        );
+
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/99/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+        assert!(body["error"].as_str().expect("error msg").contains("99"));
+
+        // 5. Non-GET requests return 405 Method Not Allowed with Allow: GET.
+        let (st, head, _) = send_raw_http_with_headers(
+            addr,
+            b"POST /v2/models/add_vec/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 405);
+        assert_eq!(header_value(&head, "Allow"), Some("GET"));
+
+        let (st, head, _) = send_raw_http_with_headers(
+            addr,
+            b"POST /v2/models/add_vec/versions/1/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 405);
+        assert_eq!(header_value(&head, "Allow"), Some("GET"));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_model_config_endpoint_with_dynamic_batching_and_delay_clamping() {
+        let backend: Arc<dyn InferenceBackend> = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(8),
+            max_batch_delay: Some(Duration::from_millis(5)),
+            preferred_batch_sizes: vec![4, 2, 8, 4],
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend)).expect("bind server");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/dyn_model/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            body,
+            json!({
+                "name": "dyn_model",
+                "platform": "castforge",
+                "max_batch_size": 8,
+                "input": [
+                    { "name": "x", "data_type": "TYPE_FP32", "dims": [2] }
+                ],
+                "output": [
+                    { "name": "y_double", "data_type": "TYPE_FP32", "dims": [2] },
+                    { "name": "y_plus_one", "data_type": "TYPE_FP32", "dims": [2] }
+                ],
+                "dynamic_batching": {
+                    "preferred_batch_size": [2, 4, 8],
+                    "max_queue_delay_microseconds": 5000
+                }
+            })
+        );
+
+        let (st, ver_body) = send_raw_http(
+            addr,
+            b"GET /v2/models/dyn_model/versions/1/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(ver_body, body);
+
+        // Verify Duration::as_micros() clamping to u64::MAX.
+        let clamped = build_model_config_response(
+            backend.metadata(),
+            Some(&BatchCoordinatorConfig {
+                max_batch_size: 4,
+                max_batch_delay: Duration::MAX,
+                preferred_batch_sizes: vec![2],
+                max_queue_size: 16,
+            }),
+        );
+        assert_eq!(
+            clamped
+                .dynamic_batching
+                .expect("dynamic_batching present")
+                .max_queue_delay_microseconds,
+            u64::MAX
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    struct EmptyOutputsTestBackend {
+        meta: ModelMetadataResponse,
+    }
+
+    impl EmptyOutputsTestBackend {
+        fn new() -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: "empty_out_model".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: "FP32".to_string(),
+                        shape: vec![1, 2],
+                    }],
+                    outputs: Vec::new(),
+                },
+            }
+        }
+    }
+
+    impl InferenceBackend for EmptyOutputsTestBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn infer(&self, _inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn test_infer_preparation_failures_match_across_sync_and_batched_handlers() {
+        let normal_backend: Arc<dyn InferenceBackend> = Arc::new(DynamicBatchTestBackend::new(-1));
+        let empty_out_backend: Arc<dyn InferenceBackend> = Arc::new(EmptyOutputsTestBackend::new());
+        let cfg = BatchCoordinatorConfig {
+            max_batch_size: 4,
+            max_batch_delay: Duration::ZERO,
+            preferred_batch_sizes: Vec::new(),
+            max_queue_size: 4,
+        };
+        let shared =
+            BatchCoordinatorShared::<ParkedBatchRequest>::new(cfg, normal_backend.metadata())
+                .expect("shared");
+        let submitter = shared.new_submitter();
+
+        let valid_body =
+            br#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+        let bad_input_body =
+            br#"{"inputs":[{"name":"wrong","shape":[1,2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+
+        struct PrepFailureCase<'a> {
+            name: &'a str,
+            body: &'a [u8],
+            header_len: Option<usize>,
+            backend: Arc<dyn InferenceBackend>,
+            model_name: &'a str,
+            expected_status: u16,
+            expected_prom_status: &'a str,
+            expected_compute_input_count: u64,
+        }
+
+        let cases = [
+            PrepFailureCase {
+                name: "header_bounds",
+                body: b"{}",
+                header_len: Some(100),
+                backend: Arc::clone(&normal_backend),
+                model_name: "dyn_model",
+                expected_status: 400,
+                expected_prom_status: "client_error",
+                expected_compute_input_count: 0,
+            },
+            PrepFailureCase {
+                name: "invalid_json",
+                body: b"{not valid json",
+                header_len: None,
+                backend: Arc::clone(&normal_backend),
+                model_name: "dyn_model",
+                expected_status: 400,
+                expected_prom_status: "client_error",
+                expected_compute_input_count: 0,
+            },
+            PrepFailureCase {
+                name: "invalid_inputs",
+                body: bad_input_body,
+                header_len: None,
+                backend: Arc::clone(&normal_backend),
+                model_name: "dyn_model",
+                expected_status: 400,
+                expected_prom_status: "client_error",
+                expected_compute_input_count: 0,
+            },
+            PrepFailureCase {
+                name: "empty_outputs",
+                body: valid_body,
+                header_len: None,
+                backend: Arc::clone(&empty_out_backend),
+                model_name: "empty_out_model",
+                expected_status: 500,
+                expected_prom_status: "server_error",
+                expected_compute_input_count: 1,
+            },
+        ];
+
+        for PrepFailureCase {
+            name,
+            body,
+            header_len,
+            backend,
+            model_name,
+            expected_status,
+            expected_prom_status,
+            expected_compute_input_count,
+        } in cases
+        {
+            let sync_metrics = Arc::new(ServingMetrics::new(Arc::new(AtomicUsize::new(0))));
+            let sync_resp = handle_infer_sync(
+                body,
+                header_len,
+                backend.as_ref(),
+                Some(model_name),
+                Some("1"),
+                Some(sync_metrics.as_ref()),
+                Duration::ZERO,
+            );
+
+            let batched_metrics = Arc::new(ServingMetrics::new(Arc::new(AtomicUsize::new(0))));
+            let mut conn_slot = None;
+            let mut active_guard = None;
+            let DispatchOutcome::Response(batched_resp) = handle_infer_with_batching(
+                body,
+                header_len,
+                false,
+                &mut conn_slot,
+                &mut active_guard,
+                Arc::clone(&backend),
+                Some(&submitter),
+                Some(model_name),
+                Some("1"),
+                Some(batched_metrics.as_ref()),
+                Duration::ZERO,
+            ) else {
+                panic!("case `{name}` must return an immediate error response");
+            };
+
+            assert_eq!(
+                sync_resp.status, expected_status,
+                "case `{name}` sync status"
+            );
+            assert_eq!(
+                batched_resp.status, expected_status,
+                "case `{name}` batched status"
+            );
+            assert_eq!(
+                sync_resp.body, batched_resp.body,
+                "case `{name}` response bodies must match"
+            );
+
+            let expected_prom_line = format!(
+                "castforge_inference_requests_total{{model=\"{model_name}\",version=\"1\",\
+                 status=\"{expected_prom_status}\"}} 1"
+            );
+            for (label, metrics) in [("sync", &sync_metrics), ("batched", &batched_metrics)] {
+                let stats = metrics.kserve_model_stats(model_name, Some("1"));
+                let inf_stats = &stats.model_stats[0].inference_stats;
+                assert_eq!(
+                    inf_stats.fail.count, 1,
+                    "case `{name}` ({label}) fail count"
+                );
+                assert_eq!(
+                    inf_stats.compute_input.count, expected_compute_input_count,
+                    "case `{name}` ({label}) compute_input count"
+                );
+                let prom = metrics.render_prometheus();
+                assert!(
+                    prom.contains(&expected_prom_line),
+                    "case `{name}` ({label}) missing `{expected_prom_line}` in:\n{prom}"
+                );
+            }
+        }
     }
 }

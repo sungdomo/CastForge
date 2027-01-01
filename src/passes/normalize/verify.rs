@@ -1,7 +1,7 @@
 //! Unified IR Verification, Numerical Sanitizer, Structural Hashing, Bisection & Roofline
 //! Profiling (`verify-ir`).
 
-use crate::ir::{Attribute, BlockRewriter, Dim, Module, OpName, Operation, ValueId};
+use crate::ir::{Attribute, BlockRewriter, Dim, Module, OpDesc, OpName, Operation, ValueId};
 use crate::ir::{format_shape_verify_errors, verify_module_stablehlo_shapes};
 use crate::passes::{Pass, PassResult};
 use anyhow::{Result, bail};
@@ -639,13 +639,14 @@ impl Pass for SanitizeNumericsPass {
                 let guard_op_id = rewriter.create_and_insert_after(
                     module,
                     op_id,
-                    OpName::new("stablehlo", "composite"),
-                    smallvec![orig_res],
-                    vec![(Some(format!("{base_ssa}_san")), res_ty)],
-                    attrs,
-                    Vec::new(),
-                    false,
-                    op_loc,
+                    OpDesc {
+                        operands: smallvec![orig_res],
+                        result_types: vec![(Some(format!("{base_ssa}_san")), res_ty)],
+                        attributes: attrs,
+                        custom_syntax: false,
+                        location: op_loc,
+                        ..OpDesc::new(OpName::new("stablehlo", "composite"))
+                    },
                 );
                 let guard_res: ValueId = module.ops[guard_op_id].results[0];
 
@@ -976,13 +977,14 @@ impl Pass for InstrumentProfilingPass {
                 let prof_op_id = rewriter.create_and_insert_after(
                     module,
                     op_id,
-                    OpName::new("stablehlo", "composite"),
-                    smallvec![orig_res],
-                    vec![(Some(format!("prof_{created}")), res_ty)],
-                    attrs,
-                    Vec::new(),
-                    false,
-                    op_loc,
+                    OpDesc {
+                        operands: smallvec![orig_res],
+                        result_types: vec![(Some(format!("prof_{created}")), res_ty)],
+                        attributes: attrs,
+                        custom_syntax: false,
+                        location: op_loc,
+                        ..OpDesc::new(OpName::new("stablehlo", "composite"))
+                    },
                 );
                 let prof_res = module.ops[prof_op_id].results[0];
 
