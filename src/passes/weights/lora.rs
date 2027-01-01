@@ -1,6 +1,6 @@
 //! LoRA (`bake-lora`) and Weight-Decomposed Low-Rank Adaptation (`bake-dora`) baking passes.
 
-use crate::ir::{Attribute, BlockId, DType, Dim, Module, ValueDef, ValueId};
+use crate::ir::{Attribute, BlockId, BlockRewriter, DType, Dim, Module, ValueDef, ValueId};
 use crate::passes::{DeadCodeEliminationPass, FoldConstantsPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
@@ -32,6 +32,7 @@ impl Pass for BakeLoraPass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
@@ -103,10 +104,11 @@ impl Pass for BakeLoraPass {
                     .insert("value".to_string(), new_w_attr);
 
                 module.replace_all_uses(add_res, base_dot_val);
-                module.remove_op(block_id, op_id);
+                rewriter.erase_op(module, op_id);
                 modified += 1;
                 removed += 1;
             }
+            rewriter.apply(module);
         }
 
         if modified > 0 || removed > 0 {
