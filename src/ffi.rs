@@ -28,7 +28,8 @@ pub use session::{
     castforge_session_create, castforge_session_create_from_bytes,
     castforge_session_create_from_file, castforge_session_create_from_lib,
     castforge_session_create_from_lib_with_config, castforge_session_destroy,
-    castforge_session_metadata, castforge_session_run, castforge_session_run_into,
+    castforge_session_end_profiling, castforge_session_metadata, castforge_session_run,
+    castforge_session_run_into,
 };
 
 /// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
@@ -105,6 +106,7 @@ struct CompileConfigOverrides {
     loop_skew: Option<bool>,
     double_buffer: Option<bool>,
     simd_isa: Option<String>,
+    profile_ops: Option<bool>,
 }
 
 /// Returns the C ABI version number (`1`).
@@ -1093,6 +1095,9 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
     }
     if let Some(v) = req.simd_width {
         cfg.simd_width = v.max(1);
+    }
+    if let Some(v) = req.profile_ops {
+        cfg.profile_ops = v;
     }
     Ok(cfg)
 }

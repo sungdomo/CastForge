@@ -1002,6 +1002,14 @@ class CastForge:
             ]
             self._lib.castforge_session_metadata.restype = ctypes.c_int32
 
+            if hasattr(self._lib, "castforge_session_end_profiling"):
+                self._lib.castforge_session_end_profiling.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_session_end_profiling.restype = ctypes.c_int32
+
             self._lib.castforge_session_run.argtypes = [
                 ctypes.c_void_p,
                 ctypes.POINTER(_CTensor),
@@ -1367,6 +1375,8 @@ class CastForge:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
+        enable_profiling: bool = False,
+        profile_file_prefix: str | os.PathLike[str] | None = None,
     ) -> InferenceSession:
         """Create a reusable `InferenceSession` backed by this `CastForge` native library.
 
@@ -1390,6 +1400,8 @@ class CastForge:
             allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
+            enable_profiling=enable_profiling,
+            profile_file_prefix=profile_file_prefix,
             client=self,
         )
 
@@ -1437,6 +1449,8 @@ class InferenceSession:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
+        enable_profiling: bool = False,
+        profile_file_prefix: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         cfg_dict: dict[str, Any] = {}
         if isinstance(config, TargetConfig):
@@ -1501,6 +1515,19 @@ class InferenceSession:
             ):
                 raise CastForgeError("Invalid shape_cache_size: expected an integer in 1..=256")
             cfg_dict["shape_cache_size"] = shape_cache_size
+        if not isinstance(enable_profiling, bool):
+            raise CastForgeError("Invalid enable_profiling: expected a boolean")
+        if enable_profiling:
+            cfg_dict["enable_profiling"] = True
+        if profile_file_prefix is not None:
+            if not isinstance(profile_file_prefix, (str, os.PathLike)):
+                raise CastForgeError("Invalid profile_file_prefix: expected a string or PathLike")
+            prefix_str = os.fspath(profile_file_prefix)
+            if "\x00" in prefix_str:
+                raise CastForgeError("Invalid profile_file_prefix: must not contain NUL bytes")
+            if not prefix_str.strip():
+                raise CastForgeError("Invalid profile_file_prefix: must not be empty")
+            cfg_dict["profile_file_prefix"] = prefix_str
         cfg_dict["execution_mode"] = execution_mode
         return cfg_dict
 
@@ -1652,6 +1679,8 @@ class InferenceSession:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
+        enable_profiling: bool = False,
+        profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> None:
@@ -1669,6 +1698,8 @@ class InferenceSession:
             allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
+            enable_profiling=enable_profiling,
+            profile_file_prefix=profile_file_prefix,
         )
 
         if isinstance(model, os.PathLike):
@@ -1760,6 +1791,8 @@ class InferenceSession:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
+        enable_profiling: bool = False,
+        profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -1779,6 +1812,8 @@ class InferenceSession:
             allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
+            enable_profiling=enable_profiling,
+            profile_file_prefix=profile_file_prefix,
         )
         self._init_from_file(
             path,
@@ -1811,6 +1846,8 @@ class InferenceSession:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
+        enable_profiling: bool = False,
+        profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -1832,6 +1869,8 @@ class InferenceSession:
             allow_lossy_narrowing=allow_lossy_narrowing,
             free_dim_overrides=free_dim_overrides,
             shape_cache_size=shape_cache_size,
+            enable_profiling=enable_profiling,
+            profile_file_prefix=profile_file_prefix,
         )
         self._init_from_bytes(
             bytes(data),
@@ -1851,6 +1890,8 @@ class InferenceSession:
         *,
         metadata_path: str | os.PathLike[str] | None = None,
         intra_op_num_threads: int | None = None,
+        enable_profiling: bool = False,
+        profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -1859,6 +1900,22 @@ class InferenceSession:
             isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int)
         ):
             raise CastForgeError("Invalid intra_op_num_threads: expected an integer >= 1")
+        if not isinstance(enable_profiling, bool):
+            raise CastForgeError("Invalid enable_profiling: expected a boolean")
+        lib_cfg: dict[str, Any] = {}
+        if intra_op_num_threads is not None:
+            lib_cfg["intra_op_num_threads"] = intra_op_num_threads
+        if enable_profiling:
+            lib_cfg["enable_profiling"] = True
+        if profile_file_prefix is not None:
+            if not isinstance(profile_file_prefix, (str, os.PathLike)):
+                raise CastForgeError("Invalid profile_file_prefix: expected a string or PathLike")
+            prefix_str = os.fspath(profile_file_prefix)
+            if "\x00" in prefix_str:
+                raise CastForgeError("Invalid profile_file_prefix: must not contain NUL bytes")
+            if not prefix_str.strip():
+                raise CastForgeError("Invalid profile_file_prefix: must not be empty")
+            lib_cfg["profile_file_prefix"] = prefix_str
 
         self = cls.__new__(cls)
         self._client = client if client is not None else CastForge(lib_path=lib_path)
@@ -1869,14 +1926,14 @@ class InferenceSession:
         out_sess = ctypes.c_void_p()
         out_err = ctypes.c_void_p()
         try:
-            if intra_op_num_threads is not None:
+            if lib_cfg:
                 if not hasattr(self._client._lib, "castforge_session_create_from_lib_with_config"):
                     raise CastForgeError(
                         "Loaded libcastforge does not export "
                         "`castforge_session_create_from_lib_with_config`"
                     )
                 cfg_bytes = self._client._encode_c_str(
-                    json.dumps({"intra_op_num_threads": intra_op_num_threads}),
+                    json.dumps(lib_cfg),
                     "config_json",
                 )
                 rc = self._client._lib.castforge_session_create_from_lib_with_config(
@@ -2558,6 +2615,33 @@ class InferenceSession:
             for item in keepalive:
                 if isinstance(item, (_ImportedDLPackTensor, _OwnedMemoryView)):
                     item.release()
+            self._client._free_ptr(out_err)
+
+    def end_profiling(self) -> str:
+        """Finalize profiling, write Chrome Trace JSON to disk, and return its file path."""
+        if not self._handle.value:
+            raise CastForgeError("InferenceSession is closed")
+        if not hasattr(self._client._lib, "castforge_session_end_profiling"):
+            raise CastForgeError(
+                "Loaded libcastforge does not export `castforge_session_end_profiling`"
+            )
+        out_path = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        try:
+            rc = self._client._lib.castforge_session_end_profiling(
+                self._handle,
+                ctypes.byref(out_path),
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                err_msg = self._client._take_string(out_err)
+                raise CastForgeError(err_msg or f"castforge_session_end_profiling failed (rc={rc})")
+            path_str = self._client._take_string(out_path)
+            if not path_str:
+                raise CastForgeError("castforge_session_end_profiling returned an empty path")
+            return path_str
+        finally:
+            self._client._free_ptr(out_path)
             self._client._free_ptr(out_err)
 
     @staticmethod
