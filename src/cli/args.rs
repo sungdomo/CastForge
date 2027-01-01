@@ -235,14 +235,74 @@ pub struct MlirPrintArgs {
     pub resources: ResourceEmitArgs,
 }
 
+/// CLI policy for controlling ANSI color escape codes in diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ColorChoiceArg {
+    /// Automatically detect color support from `NO_COLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`, and
+    /// terminal status (default).
+    #[default]
+    Auto,
+    /// Always emit ANSI color escape codes.
+    Always,
+    /// Never emit ANSI color escape codes.
+    Never,
+}
+
+impl From<ColorChoiceArg> for crate::ir::ColorChoice {
+    fn from(arg: ColorChoiceArg) -> Self {
+        match arg {
+            ColorChoiceArg::Auto => Self::Auto,
+            ColorChoiceArg::Always => Self::Always,
+            ColorChoiceArg::Never => Self::Never,
+        }
+    }
+}
+
 /// Top-level `castforge` command-line parser.
 #[derive(Parser)]
 #[command(
     name = "castforge",
     version,
-    about = "Zero-C++ MLIR & StableHLO compiler in pure Rust with standalone CPU/GPU codegen"
+    about = "Zero-C++ MLIR & StableHLO compiler in pure Rust with standalone CPU/GPU codegen",
+    group(
+        ArgGroup::new("verbosity")
+            .args(["quiet", "verbose"])
+            .multiple(false)
+    )
 )]
 pub struct Cli {
+    /// Path to a project configuration TOML file (or legacy pipeline TOML for `opt`)
+    #[arg(
+        short = 'c',
+        long = "config",
+        global = true,
+        value_name = "PATH",
+        conflicts_with = "no_config"
+    )]
+    pub config: Option<PathBuf>,
+
+    /// Disable automatic upward discovery of project configuration files
+    #[arg(long = "no-config", global = true, conflicts_with = "config")]
+    pub no_config: bool,
+
+    /// Control ANSI color output in diagnostics: auto, always, or never
+    #[arg(
+        long = "color",
+        value_name = "WHEN",
+        value_enum,
+        default_value_t = ColorChoiceArg::Auto,
+        global = true
+    )]
+    pub color: ColorChoiceArg,
+
+    /// Suppress non-fatal status and warning output on stderr
+    #[arg(short = 'q', long = "quiet", global = true, conflicts_with = "verbose")]
+    pub quiet: bool,
+
+    /// Emit additional verbose execution details on stderr
+    #[arg(short = 'v', long = "verbose", global = true, conflicts_with = "quiet")]
+    pub verbose: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -251,16 +311,13 @@ pub struct Cli {
 /// Command-line arguments for `castforge opt`.
 #[derive(Args, Debug)]
 pub struct OptArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
-    #[arg(short = 'p', long = "passes", conflicts_with = "config")]
+    #[arg(short = 'p', long = "passes")]
     pub passes: Option<String>,
-
-    /// Path to TOML pipeline configuration file
-    #[arg(short = 'c', long = "config", conflicts_with = "passes")]
-    pub config: Option<PathBuf>,
 
     /// Output MLIR file path (defaults to stdout)
     #[arg(short = 'o', long = "output")]
@@ -291,10 +348,6 @@ pub struct OptArgs {
         action = ArgAction::Set
     )]
     pub stats: bool,
-
-    /// Suppress pass statistics logging to stderr
-    #[arg(short = 'q', long = "quiet")]
-    pub quiet: bool,
 
     /// Verify numerical equivalence before vs. after optimization passes
     #[arg(long = "verify-numerics")]
@@ -405,6 +458,11 @@ pub struct OptArgs {
     )]
     pub input_files: Vec<PathBuf>,
 
+    /// Calibration dataset file (`.npy` or `.safetensors`) or directory of batch files
+    /// (repeatable) for static PTQ and SmoothQuant activation observers
+    #[arg(long = "calibration-data", value_name = "PATH")]
+    pub calibration_data: Vec<PathBuf>,
+
     /// Verify emitted diagnostics against inline `expected-*` comments
     /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
     #[arg(
@@ -423,7 +481,8 @@ pub struct OptArgs {
 /// Command-line arguments for `castforge run`.
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Optional pass pipeline to run and numerically verify against the unoptimized module
@@ -518,7 +577,8 @@ pub struct RunArgs {
 /// Command-line arguments for `castforge codegen`.
 #[derive(Args, Debug)]
 pub struct CodegenArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Codegen target: rust, c, wgsl, cuda, msl, hip, opencl, header, loop-ir, or lib
@@ -718,7 +778,8 @@ impl BenchCompareMetric {
 /// Command-line arguments for `castforge bench`.
 #[derive(Args, Debug)]
 pub struct BenchArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Native JIT target to benchmark: rust, c, or wgsl (defaults to rust in JIT mode)
@@ -879,7 +940,8 @@ pub struct BenchArgs {
 /// Command-line arguments for `castforge autotune`.
 #[derive(Args, Debug)]
 pub struct AutotuneArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Optional pass pipeline to run before schedule auto-tuning
@@ -1343,7 +1405,8 @@ pub enum Commands {
 
     /// Analyze FLOPs, memory bandwidth traffic, arithmetic intensity, and Roofline bottlenecks
     Profile {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
+        /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+        /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
         input: Option<PathBuf>,
 
         /// Optional pass pipeline to compare before vs. after Roofline metrics
@@ -2318,5 +2381,54 @@ mod tests {
             Commands::Serve(args) => assert!(!args.metrics),
             _ => panic!("expected Commands::Serve"),
         }
+    }
+
+    #[test]
+    fn test_global_config_and_no_config_flags() {
+        let before = Cli::try_parse_from([
+            "castforge",
+            "--config",
+            "proj.toml",
+            "codegen",
+            "model.mlir",
+        ])
+        .expect("--config before subcommand");
+        assert_eq!(before.config, Some(PathBuf::from("proj.toml")));
+        assert!(!before.no_config);
+
+        let after = Cli::try_parse_from(["castforge", "bench", "model.mlir", "-c", "proj.toml"])
+            .expect("-c after subcommand");
+        assert_eq!(after.config, Some(PathBuf::from("proj.toml")));
+        assert!(!after.no_config);
+
+        let no_cfg = Cli::try_parse_from(["castforge", "profile", "model.mlir", "--no-config"])
+            .expect("--no-config after subcommand");
+        assert_eq!(no_cfg.config, None);
+        assert!(no_cfg.no_config);
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "--config",
+                "proj.toml",
+                "--no-config",
+                "opt",
+                "model.mlir",
+            ])
+            .is_err(),
+            "--config and --no-config before subcommand must conflict"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "opt",
+                "model.mlir",
+                "--config",
+                "proj.toml",
+                "--no-config",
+            ])
+            .is_err(),
+            "--config and --no-config after subcommand must conflict"
+        );
     }
 }

@@ -536,10 +536,8 @@ impl Pass for VectorizeLoopsPass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::mlir::{Location, OpName};
-    use crate::ir::parse_mlir;
-    use indexmap::IndexMap;
-    use smallvec::SmallVec;
+    use crate::ir::mlir::OpName;
+    use crate::ir::{OpDesc, parse_mlir};
 
     const GEMM_MLIR: &str = r#"
 module @schedule_unit_test {
@@ -592,13 +590,10 @@ module @schedule_unit_test {
         let detached_block = module.create_block(Some("unreachable".to_string()));
         let dead_gemm = module.add_operation(
             detached_block,
-            OpName::new("stablehlo", "dot_general"),
-            SmallVec::new(),
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            OpDesc {
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+            },
         );
 
         let mut pass = LowerTensorCoresPass::default();

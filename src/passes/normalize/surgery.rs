@@ -3,12 +3,11 @@
 
 use super::outline::*;
 use crate::ir::{
-    Attribute, DType, Location, Module, OpName, TensorEntry, TensorType, Type, ValueDef, ValueId,
+    Attribute, DType, Module, OpDesc, OpName, TensorEntry, TensorType, Type, ValueDef, ValueId,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use indexmap::IndexMap;
-use smallvec::SmallVec;
 use std::collections::HashSet;
 
 /// Surgical IR Normalization, Subgraph Outlining/Inlining/Extraction, Input Freezing,
@@ -318,13 +317,11 @@ impl Pass for FreezeInputsPass {
             attrs.insert("value".to_string(), val_attr);
             let const_op_id = module.add_operation(
                 block_id,
-                OpName::new("stablehlo", "constant"),
-                SmallVec::new(),
-                vec![(Some(ssa), ty)],
-                attrs,
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    result_types: vec![(Some(ssa), ty)],
+                    attributes: attrs,
+                    ..OpDesc::new(OpName::new("stablehlo", "constant"))
+                },
             );
             let const_res = module.ops[const_op_id].results[0];
             module.replace_all_uses(arg_id, const_res);

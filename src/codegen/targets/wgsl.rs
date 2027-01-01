@@ -8,15 +8,18 @@ use crate::codegen::{
     ConcatenateInput, DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams,
     FusedGatedMlpParams, LoopDType, LoopModule, MAX_INLINE_CONST_ELEMS, QMatmulParams, SlicePlan,
     TargetConfig, build_memory_plan, concatenate_plan, estimate_module_output_capacity,
-    format_wgsl_f32, fused_attention_params, fused_gated_mlp_params, matmul_dims_ex, norm_params,
-    parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args, rowwise_shape,
-    sanitize_ident, slice_plan, tensor_len, tensor_shape_dims, value_ident, write_wgsl_f32,
-    write_wgsl_f32_hex_array,
+    format_wgsl_f32, fused_attention_params, fused_gated_mlp_params, gather_index_plan,
+    matmul_dims_ex, norm_params, parse_fused_loop_chain_steps, qmatmul_params,
+    resolve_fused_loop_args, rowwise_shape, sanitize_ident, slice_plan, tensor_len,
+    tensor_shape_dims, value_ident, write_wgsl_f32, write_wgsl_f32_hex_array,
 };
-use crate::ir::{Attribute, DType, Module, OpId, Operation, ValueId};
+use crate::ir::{
+    Attribute, ConstFillValues, DType, IndexExpr, LoopCond, LoopExpr, LoopKernel, LoopStmt, Module,
+    OpId, Operation, ValueId,
+};
 use crate::stablehlo::StableHloOp;
 use anyhow::{Result, bail};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
 /// Scalar element type stored in a WGSL `var<storage>` buffer.
@@ -99,6 +102,8 @@ pub struct WgslBindingDesc {
     pub byte_size: u64,
     /// Whether the binding is declared `var<storage, read>`.
     pub read_only: bool,
+    /// Whether the runtime must zero-initialize this buffer before dispatch.
+    pub needs_zero_init: bool,
 }
 
 /// Structured dispatch descriptor for one ordered `@compute` stage entry point.
@@ -458,6 +463,7 @@ fn emit_wgsl_func(
             elem_count,
             byte_size: storage_buffer_byte_size(elem_count, WgslStorageType::F32)?,
             read_only: true,
+            needs_zero_init: false,
         });
         names.insert(arg_id, name.clone());
         writeln!(
@@ -499,6 +505,7 @@ fn emit_wgsl_func(
             elem_count: out_elems,
             byte_size,
             read_only: false,
+            needs_zero_init: true,
         });
         outputs.push(WgslOutputDesc {
             name: out_name.clone(),
@@ -1147,107 +1154,40 @@ fn emit_wgsl_op_stmt(
                     writeln!(out, "        }}")?;
                     writeln!(out, "    }}")?;
                 } else {
-                    let tbl_len = tensor_len(module, operand);
-                    let idx_len = tensor_len(module, start_indices);
-                    if tbl_len == 0 {
-                        bail!(
-                            "stablehlo.gather: operand table cannot be empty for non-empty result"
-                        );
-                    }
-                    if !spec.start_index_map.is_empty() && idx_len == 0 {
-                        bail!("stablehlo.gather: start_indices cannot be empty");
-                    }
-                    let need_si = !spec.start_index_map.is_empty();
-                    let mut used_res_dims = vec![false; spec.result_shape.len()];
-                    if need_si {
-                        for &rd in &spec.result_batch_dims {
-                            used_res_dims[rd] = true;
-                        }
-                    }
-                    for dim_plan in &spec.operand_dim_plans {
-                        if let Some(rd) = dim_plan.batch_result_dim {
-                            used_res_dims[rd] = true;
-                        }
-                        if let Some(rd) = dim_plan.offset_result_dim {
-                            used_res_dims[rd] = true;
-                        }
-                    }
+                    let gather_plan = gather_index_plan(
+                        &spec,
+                        tensor_len(module, operand),
+                        tensor_len(module, start_indices),
+                    )?;
                     writeln!(out, "    for (var i = 0u; i < {res_len}u; i = i + 1u) {{")?;
-                    for (r, &used) in used_res_dims.iter().enumerate() {
-                        if !used {
-                            continue;
-                        }
-                        let stride = spec.result_strides[r];
-                        let dim = spec.result_shape[r];
-                        let expr = if stride == 1 && r == 0 {
-                            "i".to_string()
-                        } else if stride == 1 {
-                            format!("i % {dim}u")
-                        } else if r == 0 {
-                            format!("i / {stride}u")
-                        } else {
-                            format!("(i / {stride}u) % {dim}u")
-                        };
-                        writeln!(out, "        let c_{r} = {expr};")?;
+                    for coord in &gather_plan.result_coords {
+                        let expr = coord.index_expr("u");
+                        writeln!(out, "        let c_{} = {expr};", coord.res_dim)?;
                     }
-                    if need_si {
-                        let mut si_terms = Vec::new();
-                        for (&rd, &sd) in
-                            spec.result_batch_dims.iter().zip(spec.si_batch_dims.iter())
-                        {
-                            let s = spec.start_indices_strides[sd];
-                            if s == 1 {
-                                si_terms.push(format!("c_{rd}"));
-                            } else {
-                                si_terms.push(format!("c_{rd} * {s}u"));
-                            }
-                        }
-                        let si_base = if si_terms.is_empty() {
-                            "0u".to_string()
-                        } else {
-                            si_terms.join(" + ")
-                        };
+                    if gather_plan.need_si {
+                        let si_base = gather_plan.si_base_expr("0u", "u");
                         writeln!(out, "        let si_base = {si_base};")?;
                     }
-                    let ivd_stride = if spec.index_vector_dim == spec.start_indices_shape.len() {
-                        0
-                    } else {
-                        spec.start_indices_strides[spec.index_vector_dim]
-                    };
                     writeln!(out, "        var op_idx = 0u;")?;
-                    for (d, dim_plan) in spec.operand_dim_plans.iter().enumerate() {
-                        let mut parts = Vec::new();
-                        if let Some(rd) = dim_plan.batch_result_dim {
-                            parts.push(format!("c_{rd}"));
-                        }
-                        if let Some((j, max_start)) = dim_plan.start_index_pos {
-                            let off = j * ivd_stride;
-                            let si_expr = if off == 0 {
-                                "si_base".to_string()
-                            } else {
-                                format!("si_base + {off}u")
-                            };
+                    for dim_term in &gather_plan.operand_dims {
+                        if let Some(si) = dim_term.start_index {
+                            let si_expr = si.si_index_expr("u");
                             writeln!(
                                 out,
-                                "        let s_{j} = \
-                                 u32(clamp(i32(round({idx_v}[{si_expr}])), 0, {max_start}));"
+                                "        let s_{} = \
+                                 u32(clamp(i32(round({idx_v}[{si_expr}])), 0, {}));",
+                                si.index_pos, si.max_start
                             )?;
-                            parts.push(format!("s_{j}"));
                         }
-                        if let Some(rd) = dim_plan.offset_result_dim {
-                            parts.push(format!("c_{rd}"));
-                        }
-                        if !parts.is_empty() {
-                            let coord = if parts.len() == 1 {
-                                parts[0].clone()
-                            } else {
-                                format!("({})", parts.join(" + "))
-                            };
-                            let stride = spec.operand_strides[d];
-                            if stride == 1 {
+                        if let Some(coord) = dim_term.coord_expr() {
+                            if dim_term.operand_stride == 1 {
                                 writeln!(out, "        op_idx = op_idx + {coord};")?;
                             } else {
-                                writeln!(out, "        op_idx = op_idx + {coord} * {stride}u;")?;
+                                writeln!(
+                                    out,
+                                    "        op_idx = op_idx + {coord} * {}u;",
+                                    dim_term.operand_stride
+                                )?;
                             }
                         }
                     }
@@ -2045,6 +1985,508 @@ pub fn emit_wgsl_with_metadata_from_loop_ir(
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AffineIndex {
+    constant: i64,
+    terms: BTreeMap<String, i64>,
+}
+
+impl AffineIndex {
+    fn from_index_expr(expr: &IndexExpr) -> Option<Self> {
+        match expr {
+            IndexExpr::Const(c) => Some(Self {
+                constant: *c,
+                terms: BTreeMap::new(),
+            }),
+            IndexExpr::Var(v) => {
+                let mut terms = BTreeMap::new();
+                terms.insert(v.clone(), 1);
+                Some(Self { constant: 0, terms })
+            }
+            IndexExpr::Add(a, b) => {
+                let mut lhs = Self::from_index_expr(a)?;
+                let rhs = Self::from_index_expr(b)?;
+                lhs.constant = lhs.constant.checked_add(rhs.constant)?;
+                for (k, v) in rhs.terms {
+                    let entry = lhs.terms.entry(k.clone()).or_insert(0);
+                    *entry = entry.checked_add(v)?;
+                    if *entry == 0 {
+                        lhs.terms.remove(&k);
+                    }
+                }
+                Some(lhs)
+            }
+            IndexExpr::Sub(a, b) => {
+                let mut lhs = Self::from_index_expr(a)?;
+                let rhs = Self::from_index_expr(b)?;
+                lhs.constant = lhs.constant.checked_sub(rhs.constant)?;
+                for (k, v) in rhs.terms {
+                    let entry = lhs.terms.entry(k.clone()).or_insert(0);
+                    *entry = entry.checked_sub(v)?;
+                    if *entry == 0 {
+                        lhs.terms.remove(&k);
+                    }
+                }
+                Some(lhs)
+            }
+            IndexExpr::Mul(a, b) => {
+                let lhs = Self::from_index_expr(a)?;
+                let rhs = Self::from_index_expr(b)?;
+                if lhs.terms.is_empty() {
+                    rhs.scale(lhs.constant)
+                } else if rhs.terms.is_empty() {
+                    lhs.scale(rhs.constant)
+                } else {
+                    None
+                }
+            }
+            IndexExpr::LoadToInt { .. }
+            | IndexExpr::Div(_, _)
+            | IndexExpr::Rem(_, _)
+            | IndexExpr::Clamp { .. } => None,
+        }
+    }
+
+    fn scale(mut self, factor: i64) -> Option<Self> {
+        self.constant = self.constant.checked_mul(factor)?;
+        if factor == 0 {
+            self.terms.clear();
+            return Some(self);
+        }
+        for v in self.terms.values_mut() {
+            *v = v.checked_mul(factor)?;
+        }
+        Some(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SliceCoverage {
+    base_const: i64,
+    base_terms: BTreeMap<String, i64>,
+    covered: Vec<(i64, usize)>,
+}
+
+impl SliceCoverage {
+    fn contiguous_span(&self) -> Option<usize> {
+        let mut dims = self.covered.clone();
+        dims.sort_unstable_by_key(|&(stride, _)| stride);
+        let mut span = 1usize;
+        for (stride, upper) in dims {
+            if stride <= 0 || upper == 0 {
+                return None;
+            }
+            let stride_u = usize::try_from(stride).ok()?;
+            if stride_u != span {
+                return None;
+            }
+            span = span.checked_mul(upper)?;
+        }
+        Some(span)
+    }
+
+    fn covers_read(&self, read_idx: &IndexExpr, active_loops: &[(String, usize)]) -> bool {
+        let Some(span) = self.contiguous_span() else {
+            return false;
+        };
+        let Some(aff) = AffineIndex::from_index_expr(read_idx) else {
+            return false;
+        };
+        for (var, &expected_coeff) in &self.base_terms {
+            if aff.terms.get(var).copied().unwrap_or(0) != expected_coeff {
+                return false;
+            }
+        }
+        let Some(mut rem_max) = aff.constant.checked_sub(self.base_const) else {
+            return false;
+        };
+        if rem_max < 0 {
+            return false;
+        }
+        for (var, &coeff) in &aff.terms {
+            if self.base_terms.contains_key(var) {
+                continue;
+            }
+            if coeff < 0 {
+                return false;
+            }
+            let Some(&(_, upper)) = active_loops.iter().rev().find(|(v, _)| v == var) else {
+                return false;
+            };
+            if upper == 0 {
+                return false;
+            }
+            let Ok(max_iter) = i64::try_from(upper - 1) else {
+                return false;
+            };
+            let Some(term_max) = coeff.checked_mul(max_iter) else {
+                return false;
+            };
+            let Some(next_max) = rem_max.checked_add(term_max) else {
+                return false;
+            };
+            rem_max = next_max;
+        }
+        usize::try_from(rem_max).is_ok_and(|max_off| max_off < span)
+    }
+
+    fn lift_loop(&self, var: &str, upper: usize) -> Option<Self> {
+        if upper == 0 {
+            return None;
+        }
+        let &stride = self.base_terms.get(var)?;
+        if stride <= 0 {
+            return None;
+        }
+        let mut base_terms = self.base_terms.clone();
+        base_terms.remove(var);
+        let mut covered = self.covered.clone();
+        covered.push((stride, upper));
+        Some(Self {
+            base_const: self.base_const,
+            base_terms,
+            covered,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BufInitState {
+    Uninit,
+    FullyWritten,
+    MustZeroInit,
+}
+
+fn const_fill_value_len(values: &ConstFillValues) -> usize {
+    match values {
+        ConstFillValues::Splat { len, .. }
+        | ConstFillValues::SplatF64 { len, .. }
+        | ConstFillValues::SplatInt { len, .. } => *len,
+        ConstFillValues::Dense(v) => v.len(),
+        ConstFillValues::DenseF64(v) => v.len(),
+        ConstFillValues::DenseInt(v) => v.len(),
+    }
+}
+
+struct OverwriteAnalyzer {
+    buf_lens: HashMap<String, usize>,
+    states: HashMap<String, BufInitState>,
+    active_loops: Vec<(String, usize)>,
+}
+
+impl OverwriteAnalyzer {
+    fn new(buf_lens: HashMap<String, usize>) -> Self {
+        let states = buf_lens
+            .keys()
+            .map(|name| (name.clone(), BufInitState::Uninit))
+            .collect();
+        Self {
+            buf_lens,
+            states,
+            active_loops: Vec::new(),
+        }
+    }
+
+    fn record_read(
+        &mut self,
+        buf: &str,
+        index: Option<&IndexExpr>,
+        local_slices: &HashMap<String, SliceCoverage>,
+    ) {
+        let Some(state) = self.states.get_mut(buf) else {
+            return;
+        };
+        if *state != BufInitState::Uninit {
+            return;
+        }
+        if let Some(idx) = index
+            && let Some(slice) = local_slices.get(buf)
+            && slice.covers_read(idx, &self.active_loops)
+        {
+            return;
+        }
+        *state = BufInitState::MustZeroInit;
+    }
+
+    fn check_index_reads(
+        &mut self,
+        expr: &IndexExpr,
+        local_slices: &HashMap<String, SliceCoverage>,
+    ) {
+        match expr {
+            IndexExpr::Const(_) | IndexExpr::Var(_) => {}
+            IndexExpr::LoadToInt { buf, index } => {
+                self.check_index_reads(index, local_slices);
+                self.record_read(buf, Some(index), local_slices);
+            }
+            IndexExpr::Add(a, b)
+            | IndexExpr::Sub(a, b)
+            | IndexExpr::Mul(a, b)
+            | IndexExpr::Div(a, b)
+            | IndexExpr::Rem(a, b) => {
+                self.check_index_reads(a, local_slices);
+                self.check_index_reads(b, local_slices);
+            }
+            IndexExpr::Clamp { val, .. } => self.check_index_reads(val, local_slices),
+        }
+    }
+
+    fn check_expr_reads(&mut self, expr: &LoopExpr, local_slices: &HashMap<String, SliceCoverage>) {
+        match expr {
+            LoopExpr::ConstF32(_) | LoopExpr::Var(_) => {}
+            LoopExpr::IndexAsF32(idx) => self.check_index_reads(idx, local_slices),
+            LoopExpr::Load { buf, index } => {
+                self.check_index_reads(index, local_slices);
+                self.record_read(buf, Some(index), local_slices);
+            }
+            LoopExpr::Unary { arg, .. }
+            | LoopExpr::IsNan(arg)
+            | LoopExpr::DequantI8 { val: arg, .. } => {
+                self.check_expr_reads(arg, local_slices);
+            }
+            LoopExpr::Binary { lhs, rhs, .. } | LoopExpr::Compare { lhs, rhs, .. } => {
+                self.check_expr_reads(lhs, local_slices);
+                self.check_expr_reads(rhs, local_slices);
+            }
+            LoopExpr::Select {
+                cond,
+                on_true,
+                on_false,
+            } => {
+                self.check_expr_reads(cond, local_slices);
+                self.check_expr_reads(on_true, local_slices);
+                self.check_expr_reads(on_false, local_slices);
+            }
+        }
+    }
+
+    fn check_cond_reads(&mut self, cond: &LoopCond, local_slices: &HashMap<String, SliceCoverage>) {
+        match cond {
+            LoopCond::InBounds { expr, .. } => self.check_index_reads(expr, local_slices),
+            LoopCond::And(a, b) => {
+                self.check_cond_reads(a, local_slices);
+                self.check_cond_reads(b, local_slices);
+            }
+            LoopCond::NonZero(expr) => self.check_expr_reads(expr, local_slices),
+        }
+    }
+
+    fn visit_stmts(
+        &mut self,
+        stmts: &[&LoopStmt],
+        top_level_extent: Option<usize>,
+        local_slices: &mut HashMap<String, SliceCoverage>,
+    ) {
+        for stmt in stmts {
+            match stmt {
+                LoopStmt::Comment(_) | LoopStmt::Alloc { .. } => {}
+                LoopStmt::ConstFill { dst, values } => {
+                    if self.states.get(dst) == Some(&BufInitState::Uninit) {
+                        let fill_len = const_fill_value_len(values);
+                        let buf_len = self.buf_lens.get(dst).copied().unwrap_or(0);
+                        if buf_len > 0 && fill_len >= buf_len {
+                            if self.active_loops.is_empty() {
+                                self.states.insert(dst.clone(), BufInitState::FullyWritten);
+                            } else {
+                                local_slices.insert(
+                                    dst.clone(),
+                                    SliceCoverage {
+                                        base_const: 0,
+                                        base_terms: BTreeMap::new(),
+                                        covered: vec![(1, fill_len)],
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                LoopStmt::LetScalar { init: expr, .. } | LoopStmt::SetScalar { expr, .. } => {
+                    self.check_expr_reads(expr, local_slices);
+                }
+                LoopStmt::Assign { dst, index, expr } => {
+                    self.check_index_reads(index, local_slices);
+                    self.check_expr_reads(expr, local_slices);
+                    if self.states.get(dst) == Some(&BufInitState::Uninit)
+                        && let Some(aff) = AffineIndex::from_index_expr(index)
+                    {
+                        let cov = SliceCoverage {
+                            base_const: aff.constant,
+                            base_terms: aff.terms,
+                            covered: Vec::new(),
+                        };
+                        if self.active_loops.is_empty() {
+                            let buf_len = self.buf_lens.get(dst).copied().unwrap_or(0);
+                            if buf_len == 1 && cov.base_const == 0 && cov.base_terms.is_empty() {
+                                self.states.insert(dst.clone(), BufInitState::FullyWritten);
+                            }
+                        } else {
+                            local_slices.entry(dst.clone()).or_insert(cov);
+                        }
+                    }
+                }
+                LoopStmt::For {
+                    var,
+                    lower,
+                    upper,
+                    step,
+                    body,
+                    ..
+                } => {
+                    if *lower >= *upper {
+                        continue;
+                    }
+                    let step_eff = (*step).max(1);
+                    let shadows_active = self.active_loops.iter().any(|(v, _)| v == var);
+                    let valid_unit_loop = *lower == 0
+                        && step_eff == 1
+                        && top_level_extent.is_none_or(|ext| *upper <= ext)
+                        && !shadows_active;
+                    let mut inner_slices = if shadows_active {
+                        HashMap::new()
+                    } else {
+                        local_slices.clone()
+                    };
+                    let body_refs: Vec<&LoopStmt> = body.iter().collect();
+                    if valid_unit_loop {
+                        self.active_loops.push((var.clone(), *upper));
+                        self.visit_stmts(&body_refs, None, &mut inner_slices);
+                        self.active_loops.pop();
+                        for (buf, cov) in inner_slices {
+                            if local_slices.contains_key(&buf)
+                                || self.states.get(&buf) != Some(&BufInitState::Uninit)
+                            {
+                                continue;
+                            }
+                            let buf_len = self.buf_lens.get(&buf).copied().unwrap_or(0);
+                            if let Some(lifted) = cov.lift_loop(var, *upper) {
+                                if self.active_loops.is_empty() {
+                                    if buf_len > 0
+                                        && lifted.base_const == 0
+                                        && lifted.base_terms.is_empty()
+                                        && lifted.contiguous_span() == Some(buf_len)
+                                    {
+                                        self.states.insert(buf, BufInitState::FullyWritten);
+                                    }
+                                } else {
+                                    local_slices.insert(buf, lifted);
+                                }
+                            } else if cov.base_terms.is_empty()
+                                && cov.base_const == 0
+                                && buf_len > 0
+                                && cov.contiguous_span().is_some_and(|s| s >= buf_len)
+                            {
+                                if self.active_loops.is_empty() {
+                                    self.states.insert(buf, BufInitState::FullyWritten);
+                                } else {
+                                    local_slices.insert(buf, cov);
+                                }
+                            }
+                        }
+                    } else if shadows_active {
+                        self.active_loops.push((var.clone(), 0));
+                        self.visit_stmts(&body_refs, None, &mut inner_slices);
+                        self.active_loops.pop();
+                    } else {
+                        self.visit_stmts(&body_refs, None, &mut inner_slices);
+                    }
+                }
+                LoopStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.check_cond_reads(cond, local_slices);
+                    let pre_states = self.states.clone();
+                    let mut then_slices = local_slices.clone();
+                    let mut else_slices = local_slices.clone();
+                    let then_refs: Vec<&LoopStmt> = then_body.iter().collect();
+                    let else_refs: Vec<&LoopStmt> = else_body.iter().collect();
+
+                    self.visit_stmts(&then_refs, None, &mut then_slices);
+                    let then_states = self.states.clone();
+
+                    for (k, pre_v) in &pre_states {
+                        if *pre_v == BufInitState::Uninit
+                            && self.states.get(k) == Some(&BufInitState::FullyWritten)
+                        {
+                            self.states.insert(k.clone(), BufInitState::Uninit);
+                        }
+                    }
+                    self.visit_stmts(&else_refs, None, &mut else_slices);
+
+                    for (k, pre_v) in &pre_states {
+                        if *pre_v != BufInitState::Uninit {
+                            continue;
+                        }
+                        let t = then_states.get(k).copied().unwrap_or(BufInitState::Uninit);
+                        let e = self.states.get(k).copied().unwrap_or(BufInitState::Uninit);
+                        let merged = if t == BufInitState::MustZeroInit
+                            || e == BufInitState::MustZeroInit
+                        {
+                            BufInitState::MustZeroInit
+                        } else if t == BufInitState::FullyWritten && e == BufInitState::FullyWritten
+                        {
+                            BufInitState::FullyWritten
+                        } else {
+                            BufInitState::Uninit
+                        };
+                        self.states.insert(k.clone(), merged);
+                    }
+
+                    for (buf, then_cov) in then_slices {
+                        if !local_slices.contains_key(&buf)
+                            && self.states.get(&buf) == Some(&BufInitState::Uninit)
+                            && else_slices.get(&buf) == Some(&then_cov)
+                        {
+                            local_slices.insert(buf, then_cov);
+                        }
+                    }
+                }
+                LoopStmt::Call { args, .. } => {
+                    for arg in args {
+                        self.record_read(arg, None, local_slices);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn analyze_kernel_buffer_zero_init(
+    kernel: &LoopKernel,
+    gpu_plan: &crate::codegen::targets::gpu_c::GpuKernelPlan<'_>,
+    multi_stage: bool,
+    single_stage_extent: usize,
+) -> HashMap<String, bool> {
+    let mut buf_lens: HashMap<String, usize> = HashMap::new();
+    for (name, len, _) in &gpu_plan.arena_bufs {
+        buf_lens.insert(name.clone(), *len);
+    }
+    for (name, len) in &gpu_plan.non_arena_bufs {
+        buf_lens.insert(name.clone(), *len);
+    }
+    for (name, len) in &kernel.outputs {
+        buf_lens.insert(name.clone(), *len);
+    }
+
+    let mut analyzer = OverwriteAnalyzer::new(buf_lens);
+    let mut local_slices = HashMap::new();
+    if multi_stage {
+        for stage in &gpu_plan.stages {
+            analyzer.visit_stmts(&stage.stmts, Some(stage.extent.max(1)), &mut local_slices);
+        }
+    } else {
+        let body_refs: Vec<&LoopStmt> = kernel.body.iter().collect();
+        analyzer.visit_stmts(&body_refs, Some(single_stage_extent), &mut local_slices);
+    }
+
+    analyzer
+        .states
+        .into_iter()
+        .map(|(name, state)| (name, state != BufInitState::FullyWritten))
+        .collect()
+}
+
 fn emit_wgsl_with_metadata_from_loop_ir_inner(
     loop_mod: &LoopModule,
     wg_size: u32,
@@ -2063,6 +2505,20 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
         let gpu_plan = crate::codegen::targets::gpu_c::split_gpu_stages(kernel);
         let has_workspaces = gpu_plan.arena_len > 0 || !gpu_plan.non_arena_bufs.is_empty();
         let multi_stage = gpu_plan.stages.len() > 1 || has_workspaces;
+        let max_out_len = kernel.outputs.iter().map(|(_, l)| *l).max().unwrap_or(1);
+        let single_stage_extent = gpu_plan
+            .stages
+            .first()
+            .map(|s| s.extent)
+            .unwrap_or(max_out_len)
+            .max(1);
+        let buffer_zero_init =
+            analyze_kernel_buffer_zero_init(kernel, &gpu_plan, multi_stage, single_stage_extent);
+        let arena_needs_zero_init = gpu_plan.arena_bufs.is_empty()
+            || gpu_plan
+                .arena_bufs
+                .iter()
+                .any(|(name, _, _)| buffer_zero_init.get(name).copied().unwrap_or(true));
         let arena_name = if group_idx == 0 {
             "cf_arena".to_string()
         } else {
@@ -2099,6 +2555,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 elem_count: *len,
                 byte_size: storage_buffer_byte_size(*len, storage_type)?,
                 read_only: true,
+                needs_zero_init: false,
             });
             writeln!(
                 out,
@@ -2119,6 +2576,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 elem_count: gpu_plan.arena_len,
                 byte_size: storage_buffer_byte_size(gpu_plan.arena_len, WgslStorageType::F32)?,
                 read_only: false,
+                needs_zero_init: arena_needs_zero_init,
             });
             writeln!(
                 out,
@@ -2133,6 +2591,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
             let ty = target_type_name(dt, LoopDialect::Wgsl);
             let binding = u32::try_from(binding_idx)
                 .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
+            let needs_zero_init = buffer_zero_init.get(ws_name).copied().unwrap_or(true);
             non_arena_workspaces.push((ws_name.clone(), *ws_len, storage_type));
             bindings.push(WgslBindingDesc {
                 group,
@@ -2143,6 +2602,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 elem_count: *ws_len,
                 byte_size: storage_buffer_byte_size(*ws_len, storage_type)?,
                 read_only: false,
+                needs_zero_init,
             });
             writeln!(
                 out,
@@ -2159,6 +2619,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
             let out_binding = u32::try_from(binding_idx)
                 .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
             let byte_size = storage_buffer_byte_size(*out_len, output_storage_type)?;
+            let needs_zero_init = buffer_zero_init.get(out_name).copied().unwrap_or(true);
             bindings.push(WgslBindingDesc {
                 group,
                 binding: out_binding,
@@ -2170,6 +2631,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 elem_count: *out_len,
                 byte_size,
                 read_only: false,
+                needs_zero_init,
             });
             outputs.push(WgslOutputDesc {
                 name: out_name.clone(),
@@ -2186,7 +2648,6 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
         }
         writeln!(out)?;
         let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
-        let max_out_len = kernel.outputs.iter().map(|(_, l)| *l).max().unwrap_or(1);
 
         let mut stages = Vec::new();
         if multi_stage {
@@ -2240,12 +2701,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
             }
         } else {
             let entry_name = format!("{}_wgsl", kernel.name);
-            let extent = gpu_plan
-                .stages
-                .first()
-                .map(|s| s.extent)
-                .unwrap_or(max_out_len)
-                .max(1);
+            let extent = single_stage_extent;
             stages.push(WgslStageDispatch {
                 entry_point: entry_name.clone(),
                 extent,
@@ -2286,4 +2742,442 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
         shader_source: out,
         kernels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BinaryLoopOp, parse_mlir};
+    use indexmap::IndexMap;
+
+    const SINGLE_STAGE_MLIR: &str = r#"
+module @single_stage {
+  func.func @forward(%a: tensor<8xf32>, %b: tensor<8xf32>) -> tensor<8xf32> {
+    %c = stablehlo.add %a, %b : tensor<8xf32>
+    func.return %c : tensor<8xf32>
+  }
+}
+"#;
+
+    const MULTI_STAGE_MLIR: &str = r#"
+module @multi_stage {
+  func.func @forward(%x: tensor<4x4xf32>, %w: tensor<4x4xf32>, %b: tensor<4x4xf32>)
+      -> tensor<4x4xf32> {
+    %mm = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %sum = stablehlo.add %mm, %b : tensor<4x4xf32>
+    %zero = stablehlo.constant dense<0.0> : tensor<4x4xf32>
+    %relu = stablehlo.maximum %sum, %zero : tensor<4x4xf32>
+    %scaled = stablehlo.multiply %relu, %b : tensor<4x4xf32>
+    func.return %scaled : tensor<4x4xf32>
+  }
+}
+"#;
+
+    fn make_loop_module(kernel: LoopKernel) -> LoopModule {
+        LoopModule {
+            name: kernel.name.clone(),
+            kernels: vec![kernel],
+        }
+    }
+
+    #[test]
+    fn dense_overwrite_kernels_mark_needs_zero_init_false() {
+        let single_mod = parse_mlir(SINGLE_STAGE_MLIR).expect("parse single-stage MLIR");
+        let single = emit_wgsl_module_with_metadata(&single_mod, &TargetConfig::default())
+            .expect("emit single-stage WGSL");
+        let single_plan = &single.kernels[0];
+        assert!(
+            single_plan.bindings.iter().all(|b| !b.needs_zero_init),
+            "expected all bindings in dense single-stage kernel to skip zero init: {:?}",
+            single_plan.bindings
+        );
+
+        let multi_mod = parse_mlir(MULTI_STAGE_MLIR).expect("parse multi-stage MLIR");
+        let multi = emit_wgsl_module_with_metadata(&multi_mod, &TargetConfig::default())
+            .expect("emit multi-stage WGSL");
+        let multi_plan = &multi.kernels[0];
+        assert!(multi_plan.stages.len() >= 2);
+        assert!(
+            multi_plan.bindings.iter().all(|b| !b.needs_zero_init),
+            "expected all bindings in dense multi-stage kernel to skip zero init: {:?}",
+            multi_plan.bindings
+        );
+
+        // Transposed 2D overwrite: out[j * 3 + i] = x[i * 4 + j] covers 0..12.
+        let transpose_kernel = LoopKernel {
+            name: "transpose".to_string(),
+            params: vec![("x".to_string(), 12)],
+            outputs: vec![("out".to_string(), 12)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 3,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![LoopStmt::For {
+                    var: "j".to_string(),
+                    lower: 0,
+                    upper: 4,
+                    step: 1,
+                    parallel: false,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("j") * IndexExpr::u(3) + IndexExpr::var("i"),
+                        expr: LoopExpr::load(
+                            "x",
+                            IndexExpr::var("i") * IndexExpr::u(4) + IndexExpr::var("j"),
+                        ),
+                    }],
+                }],
+            }],
+        };
+        let transpose_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(transpose_kernel), 64)
+                .expect("emit transpose WGSL");
+        let out_binding = transpose_compiled.kernels[0]
+            .bindings
+            .iter()
+            .find(|b| matches!(b.kind, WgslBindingKind::Output { .. }))
+            .expect("output binding");
+        assert!(!out_binding.needs_zero_init);
+
+        // Full ConstFill also proves full overwrite.
+        let fill_kernel = LoopKernel {
+            name: "const_fill".to_string(),
+            params: vec![],
+            outputs: vec![("out".to_string(), 8)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::ConstFill {
+                dst: "out".to_string(),
+                values: ConstFillValues::Splat { value: 3.5, len: 8 },
+            }],
+        };
+        let fill_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(fill_kernel), 64)
+                .expect("emit const_fill WGSL");
+        assert!(!fill_compiled.kernels[0].bindings[0].needs_zero_init);
+    }
+
+    #[test]
+    fn partial_conditional_and_read_before_write_mark_needs_zero_init_true() {
+        // 1. Partial loop writes only 2 of 4 elements.
+        let partial_kernel = LoopKernel {
+            name: "partial".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 2,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![LoopStmt::Assign {
+                    dst: "out".to_string(),
+                    index: IndexExpr::var("i"),
+                    expr: LoopExpr::load("x", IndexExpr::var("i")),
+                }],
+            }],
+        };
+        let partial_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(partial_kernel), 64)
+                .expect("emit partial WGSL");
+        assert!(partial_compiled.kernels[0].bindings[1].needs_zero_init);
+
+        // 2. Conditional write without covering else branch.
+        let cond_kernel = LoopKernel {
+            name: "cond_partial".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 4,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![LoopStmt::If {
+                    cond: LoopCond::non_zero(LoopExpr::load("x", IndexExpr::var("i"))),
+                    then_body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::load("x", IndexExpr::var("i")),
+                    }],
+                    else_body: vec![],
+                }],
+            }],
+        };
+        let cond_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(cond_kernel), 64)
+                .expect("emit conditional WGSL");
+        assert!(cond_compiled.kernels[0].bindings[1].needs_zero_init);
+
+        // 3. Conditional write WITH covering else branch proves full overwrite.
+        let cond_full_kernel = LoopKernel {
+            name: "cond_full".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 4,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![LoopStmt::If {
+                    cond: LoopCond::non_zero(LoopExpr::load("x", IndexExpr::var("i"))),
+                    then_body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::load("x", IndexExpr::var("i")),
+                    }],
+                    else_body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::f32(0.0),
+                    }],
+                }],
+            }],
+        };
+        let cond_full_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(cond_full_kernel), 64)
+                .expect("emit full conditional WGSL");
+        assert!(!cond_full_compiled.kernels[0].bindings[1].needs_zero_init);
+
+        // 4. Read-before-write accumulation must keep needs_zero_init = true.
+        let rmw_kernel = LoopKernel {
+            name: "rmw".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 4,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![LoopStmt::Assign {
+                    dst: "out".to_string(),
+                    index: IndexExpr::var("i"),
+                    expr: LoopExpr::binary(
+                        BinaryLoopOp::Add,
+                        LoopExpr::load("out", IndexExpr::var("i")),
+                        LoopExpr::load("x", IndexExpr::var("i")),
+                    ),
+                }],
+            }],
+        };
+        let rmw_compiled = emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(rmw_kernel), 64)
+            .expect("emit rmw WGSL");
+        assert!(rmw_compiled.kernels[0].bindings[1].needs_zero_init);
+
+        // 5. Zero-sized output (padded to 4 bytes) defaults to needs_zero_init = true.
+        let zero_kernel = LoopKernel {
+            name: "zero_out".to_string(),
+            params: vec![],
+            outputs: vec![("out".to_string(), 0)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![],
+        };
+        let zero_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(zero_kernel), 64)
+                .expect("emit zero-sized WGSL");
+        assert!(zero_compiled.kernels[0].bindings[0].needs_zero_init);
+    }
+
+    #[test]
+    fn shadowed_loop_variable_marks_needs_zero_init_true() {
+        // 1. Nested loop shadowing outer variable `i` with partial inner write.
+        let shadowed_write_kernel = LoopKernel {
+            name: "shadowed_write".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 4,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![LoopStmt::For {
+                    var: "i".to_string(),
+                    lower: 0,
+                    upper: 2,
+                    step: 1,
+                    parallel: false,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::load("x", IndexExpr::var("i")),
+                    }],
+                }],
+            }],
+        };
+        let shadowed_write_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(shadowed_write_kernel), 64)
+                .expect("emit shadowed write WGSL");
+        assert!(shadowed_write_compiled.kernels[0].bindings[1].needs_zero_init);
+
+        // 2. Outer loop writes `out[i]`, then shadowed inner loop reads `out[i]`.
+        let shadowed_read_kernel = LoopKernel {
+            name: "shadowed_read".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 4,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![
+                    LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::load("x", IndexExpr::var("i")),
+                    },
+                    LoopStmt::For {
+                        var: "i".to_string(),
+                        lower: 0,
+                        upper: 2,
+                        step: 1,
+                        parallel: false,
+                        vectorized: false,
+                        unroll: 1,
+                        body: vec![LoopStmt::Assign {
+                            dst: "out".to_string(),
+                            index: IndexExpr::var("i"),
+                            expr: LoopExpr::binary(
+                                BinaryLoopOp::Add,
+                                LoopExpr::load("out", IndexExpr::var("i")),
+                                LoopExpr::f32(1.0),
+                            ),
+                        }],
+                    },
+                ],
+            }],
+        };
+        let shadowed_read_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(shadowed_read_kernel), 64)
+                .expect("emit shadowed read WGSL");
+        assert!(shadowed_read_compiled.kernels[0].bindings[1].needs_zero_init);
+
+        // 3. Outer `i in 0..4` with inner shadowed `i in 0..8` reading `out[i]` after
+        // writing only `out[0..4]`, followed by a full top-level overwrite of `out[0..8]`.
+        let shadowed_wider_kernel = LoopKernel {
+            name: "shadowed_wider".to_string(),
+            params: vec![("x".to_string(), 8)],
+            outputs: vec![("out".to_string(), 8)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![
+                LoopStmt::For {
+                    var: "i".to_string(),
+                    lower: 0,
+                    upper: 4,
+                    step: 1,
+                    parallel: true,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![LoopStmt::For {
+                        var: "i".to_string(),
+                        lower: 0,
+                        upper: 8,
+                        step: 1,
+                        parallel: false,
+                        vectorized: false,
+                        unroll: 1,
+                        body: vec![
+                            LoopStmt::For {
+                                var: "j".to_string(),
+                                lower: 0,
+                                upper: 4,
+                                step: 1,
+                                parallel: false,
+                                vectorized: false,
+                                unroll: 1,
+                                body: vec![LoopStmt::Assign {
+                                    dst: "out".to_string(),
+                                    index: IndexExpr::var("j"),
+                                    expr: LoopExpr::f32(1.0),
+                                }],
+                            },
+                            LoopStmt::Assign {
+                                dst: "out".to_string(),
+                                index: IndexExpr::c(0),
+                                expr: LoopExpr::load("out", IndexExpr::var("i")),
+                            },
+                        ],
+                    }],
+                },
+                LoopStmt::For {
+                    var: "k".to_string(),
+                    lower: 0,
+                    upper: 8,
+                    step: 1,
+                    parallel: true,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("k"),
+                        expr: LoopExpr::f32(2.0),
+                    }],
+                },
+            ],
+        };
+        let shadowed_wider_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(shadowed_wider_kernel), 64)
+                .expect("emit shadowed wider WGSL");
+        assert!(shadowed_wider_compiled.kernels[0].bindings[1].needs_zero_init);
+    }
 }

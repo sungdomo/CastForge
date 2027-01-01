@@ -983,6 +983,13 @@ pub trait Pass: Send + Sync {
     fn expand_for_trace(&self) -> Option<Vec<Box<dyn Pass>>> {
         None
     }
+
+    /// Supplies CLI-level calibration dataset paths to calibration-aware passes when no
+    /// pass-local `calibration_data` option was configured.
+    fn set_calibration_data(&mut self, _paths: &[PathBuf]) {}
+
+    /// Configures quiet mode so passes suppress non-fatal diagnostic warnings to stderr.
+    fn set_quiet(&mut self, _quiet: bool) {}
 }
 
 impl Translator for Box<dyn Pass> {
@@ -1261,6 +1268,23 @@ impl PassManager {
             .iter()
             .map(|p| (Pass::name(p.as_ref()), p.child_passes()))
             .collect()
+    }
+
+    /// Propagates CLI-provided calibration dataset paths to all calibration-aware passes.
+    pub fn set_calibration_data(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        for pass in &mut self.passes {
+            pass.set_calibration_data(paths);
+        }
+    }
+
+    /// Propagates quiet mode to all scheduled passes to suppress non-fatal warnings.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        for pass in &mut self.passes {
+            pass.set_quiet(quiet);
+        }
     }
 
     /// Converts this [`PassManager`] into a [`TranslatorChain`] of `ir -> ir` stages.
@@ -1698,11 +1722,14 @@ pub fn split_pipeline_spec(spec: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
+    let mut quote: Option<char> = None;
     for (i, c) in spec.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' | '|' if depth == 0 => {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), ch) if q == ch => quote = None,
+            (None, '(' | '{') => depth += 1,
+            (None, ')' | '}') => depth = depth.saturating_sub(1),
+            (None, ',' | '|') if depth == 0 => {
                 out.push(&spec[start..i]);
                 start = i + 1;
             }
@@ -1713,17 +1740,30 @@ pub fn split_pipeline_spec(spec: &str) -> Vec<&str> {
     out
 }
 
-/// Parses a single `name(k1=v1,k2=v2)` stage specification into `(name, options)`.
+/// Parses a single `name(k1=v1,k2=v2)` or `name{k1=v1,k2=v2}` stage specification into
+/// `(name, options)`.
 pub fn parse_pass_spec_item(item: &str) -> Result<(String, PassOptions)> {
     let mut opts = PassOptions::new();
     let item = item.trim();
-    if let Some(open) = item.find('(') {
+    let delim = match (item.find('('), item.find('{')) {
+        (Some(p), Some(b)) => {
+            if p < b {
+                Some((p, '(', ')'))
+            } else {
+                Some((b, '{', '}'))
+            }
+        }
+        (Some(p), None) => Some((p, '(', ')')),
+        (None, Some(b)) => Some((b, '{', '}')),
+        (None, None) => None,
+    };
+    if let Some((open, open_ch, close_ch)) = delim {
         let close = item
-            .rfind(')')
-            .ok_or_else(|| anyhow!("Unclosed `(` in pass specification `{item}`"))?;
+            .rfind(close_ch)
+            .ok_or_else(|| anyhow!("Unclosed `{open_ch}` in pass specification `{item}`"))?;
         if !item[close + 1..].trim().is_empty() {
             return Err(anyhow!(
-                "Unexpected trailing characters after `)` in pass specification `{item}`"
+                "Unexpected trailing characters after `{close_ch}` in pass specification `{item}`"
             ));
         }
         let name = item[..open].trim().to_string();

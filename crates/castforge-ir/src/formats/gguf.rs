@@ -1,9 +1,9 @@
 //! Binary GGUF v2/v3 importer and exporter with native K-quant storage, lazy `TensorStore`
 //! indexing, on-demand block dequantization, and lossless typed metadata round-trip.
 
-use super::{collect_module_tensors, sanitize_name};
+use super::{ExportTensorView, sanitize_name};
 use crate::{
-    Attribute, DType, Dim, GgmlBlockStorage, Location, Module, OpName, TensorBacking, TensorEntry,
+    Attribute, DType, Dim, GgmlBlockStorage, Module, OpDesc, OpName, TensorBacking, TensorEntry,
     TensorStore, TensorType, Type, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
     f32_to_f16_bits,
 };
@@ -896,13 +896,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
         );
         let w_op = module.add_operation(
             fn_blk,
-            OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(Some(format!("w{idx}")), Type::Tensor(const_ty))],
-            const_attrs,
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                result_types: vec![(Some(format!("w{idx}")), Type::Tensor(const_ty))],
+                attributes: const_attrs,
+                ..OpDesc::new(OpName::new("stablehlo", "constant"))
+            },
         );
         let w_val = module.ops[w_op].results[0];
 
@@ -923,13 +921,12 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             ));
             let op_id = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", "dot_general"),
-                SmallVec::from_slice(&[cur_val, w_val]),
-                vec![(Some(format!("h{idx}")), out_ty)],
-                dot_attrs,
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur_val, w_val]),
+                    result_types: vec![(Some(format!("h{idx}")), out_ty)],
+                    attributes: dot_attrs,
+                    ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+                },
             );
             cur_cols = next_cols;
             cur_val = module.ops[op_id].results[0];
@@ -940,13 +937,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             ));
             let op_id = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", "add"),
-                SmallVec::from_slice(&[cur_val, w_val]),
-                vec![(Some(format!("h{idx}")), out_ty)],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur_val, w_val]),
+                    result_types: vec![(Some(format!("h{idx}")), out_ty)],
+                    ..OpDesc::new(OpName::new("stablehlo", "add"))
+                },
             );
             cur_val = module.ops[op_id].results[0];
         } else if info.shape.len() == 1 && info.shape[0] == cur_cols {
@@ -961,13 +956,12 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             );
             let bc_op = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", "broadcast_in_dim"),
-                SmallVec::from_slice(&[w_val]),
-                vec![(Some(format!("bc{idx}")), out_ty.clone())],
-                bc_attrs,
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[w_val]),
+                    result_types: vec![(Some(format!("bc{idx}")), out_ty.clone())],
+                    attributes: bc_attrs,
+                    ..OpDesc::new(OpName::new("stablehlo", "broadcast_in_dim"))
+                },
             );
             let bc_val = module.ops[bc_op].results[0];
             let elem_op = if info.name.contains("norm") {
@@ -977,13 +971,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             };
             let op_id = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", elem_op),
-                SmallVec::from_slice(&[cur_val, bc_val]),
-                vec![(Some(format!("h{idx}")), out_ty)],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur_val, bc_val]),
+                    result_types: vec![(Some(format!("h{idx}")), out_ty)],
+                    ..OpDesc::new(OpName::new("stablehlo", elem_op))
+                },
             );
             cur_val = module.ops[op_id].results[0];
         }
@@ -995,13 +987,10 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
     ));
     module.add_operation(
         fn_blk,
-        OpName::new("func", "return"),
-        SmallVec::from_slice(&[cur_val]),
-        Vec::new(),
-        IndexMap::new(),
-        Vec::new(),
-        true,
-        Location::Unknown,
+        OpDesc {
+            operands: SmallVec::from_slice(&[cur_val]),
+            ..OpDesc::new(OpName::new("func", "return"))
+        },
     );
 
     let mut fn_attrs = IndexMap::new();
@@ -1019,13 +1008,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
     let root_blk = module.body_block();
     module.add_operation(
         root_blk,
-        OpName::new("func", "func"),
-        SmallVec::new(),
-        Vec::new(),
-        fn_attrs,
-        vec![fn_reg],
-        true,
-        Location::Unknown,
+        OpDesc {
+            attributes: fn_attrs,
+            regions: vec![fn_reg],
+            ..OpDesc::new(OpName::new("func", "func"))
+        },
     );
     module.tensor_store = store;
     module.gguf_metadata = header.metadata;
@@ -1495,10 +1482,10 @@ struct GgufModelLayout {
 }
 
 impl GgufModelLayout {
-    fn from_store(store: &TensorStore) -> Self {
+    fn from_names<'a>(names: impl Iterator<Item = &'a str>) -> Self {
         let mut max_layer: Option<usize> = None;
         let mut has_output_tensor = false;
-        for (name, _) in store.iter() {
+        for name in names {
             if is_output_tensor_name(name) {
                 has_output_tensor = true;
             }
@@ -1510,6 +1497,15 @@ impl GgufModelLayout {
             num_layers: max_layer.map_or(0, |m| m.saturating_add(1)),
             has_output_tensor,
         }
+    }
+
+    fn from_view(view: &ExportTensorView<'_>) -> Self {
+        Self::from_names(view.iter().map(|(name, _)| name.as_str()))
+    }
+
+    #[cfg(test)]
+    fn from_store(store: &TensorStore) -> Self {
+        Self::from_names(store.iter().map(|(name, _)| name.as_str()))
     }
 }
 
@@ -1980,17 +1976,17 @@ fn write_splat_as_ggml<W: Write>(
 
 fn plan_gguf_export<'a>(
     module: &Module,
-    store: &'a TensorStore,
+    view: &'a ExportTensorView<'a>,
     options: &GgufExportOptions,
 ) -> Result<GgufExportPlan<'a>> {
     options.validate()?;
     let effective_preset = options.effective_preset();
 
-    let layout = GgufModelLayout::from_store(store);
+    let layout = GgufModelLayout::from_view(view);
     let mut header_bytes = Vec::new();
     header_bytes.extend_from_slice(GGUF_MAGIC);
     header_bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
-    let tensor_count = store.len() as u64;
+    let tensor_count = view.len() as u64;
     header_bytes.extend_from_slice(&tensor_count.to_le_bytes());
 
     let effective_file_type = match options.preset {
@@ -2051,14 +2047,14 @@ fn plan_gguf_export<'a>(
         write_gguf_value(&mut header_bytes, &ft_val);
     }
 
-    let mut tensors: Vec<GgufTensorPlan<'a>> = Vec::with_capacity(store.len());
+    let mut tensors: Vec<GgufTensorPlan<'a>> = Vec::with_capacity(view.len());
     let mut current_offset = 0usize;
     let mut report = GgufExportReport {
-        total_tensors: store.len(),
+        total_tensors: view.len(),
         ..GgufExportReport::default()
     };
 
-    for (name, tensor) in store.iter() {
+    for (name, tensor) in view.iter() {
         write_gguf_string(&mut header_bytes, name);
         let mut static_dims: Vec<u64> = tensor
             .ty
@@ -2242,12 +2238,12 @@ fn plan_gguf_export<'a>(
             TensorBacking::SplatF32(val) => {
                 let needed_f32_bytes = expected_len.saturating_mul(size_of::<f32>());
                 if expected_len > crate::MAX_INLINE_DENSE_ELEMENTS
-                    || needed_f32_bytes > store.max_bytes()
+                    || needed_f32_bytes > view.max_bytes()
                 {
                     bail!(
                         "Splat tensor `{name}` ({expected_len} elements, {needed_f32_bytes} B) \
                          exceeds TensorStore budget ({} B)",
-                        store.max_bytes()
+                        view.max_bytes()
                     );
                 }
                 let target = resolved_target.unwrap_or(native_float);
@@ -2352,7 +2348,7 @@ fn plan_gguf_export<'a>(
 }
 
 fn write_gguf_plan<W: Write>(
-    store: &TensorStore,
+    view: &ExportTensorView<'_>,
     plan: &GgufExportPlan<'_>,
     writer: &mut W,
 ) -> Result<()> {
@@ -2446,7 +2442,7 @@ fn write_gguf_plan<W: Write>(
                     key: item.name.to_string(),
                     ty: item.tensor.ty.clone(),
                 };
-                let f32_vals = store
+                let f32_vals = view
                     .try_resolve_f32_attr(&attr, item.expected_len)?
                     .or_else(|| item.tensor.as_f32_slice().map(|s| s.to_vec()))
                     .ok_or_else(|| {
@@ -2481,19 +2477,19 @@ pub fn export_gguf_writer<W: Write>(
     options: &GgufExportOptions,
     writer: &mut W,
 ) -> Result<()> {
-    let store = collect_module_tensors(module);
-    let plan = plan_gguf_export(module, &store, options)?;
-    write_gguf_plan(&store, &plan, writer)
+    let view = ExportTensorView::from_module(module);
+    let plan = plan_gguf_export(module, &view, options)?;
+    write_gguf_plan(&view, &plan, writer)
 }
 
 fn export_gguf_bytes_impl(
     module: &Module,
     options: &GgufExportOptions,
 ) -> Result<(Vec<u8>, GgufExportReport)> {
-    let store = collect_module_tensors(module);
-    let plan = plan_gguf_export(module, &store, options)?;
+    let view = ExportTensorView::from_module(module);
+    let plan = plan_gguf_export(module, &view, options)?;
     let mut out = Vec::with_capacity(plan.total_bytes);
-    write_gguf_plan(&store, &plan, &mut out)?;
+    write_gguf_plan(&view, &plan, &mut out)?;
     Ok((out, plan.report))
 }
 
@@ -2554,13 +2550,13 @@ pub fn export_gguf_file_with_report(
     path: impl AsRef<Path>,
     options: &GgufExportOptions,
 ) -> Result<GgufExportReport> {
-    let store = collect_module_tensors(module);
-    let plan = plan_gguf_export(module, &store, options)?;
+    let view = ExportTensorView::from_module(module);
+    let plan = plan_gguf_export(module, &view, options)?;
     let path_ref = path.as_ref();
     let (tmp_file, mut guard) = crate::tensor_store::SiblingTempFile::create(path_ref)
         .with_context(|| format!("Failed to create temp GGUF file for {}", path_ref.display()))?;
     let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
-    write_gguf_plan(&store, &plan, &mut writer)?;
+    write_gguf_plan(&view, &plan, &mut writer)?;
     writer
         .flush()
         .with_context(|| format!("Failed to flush GGUF file {}", path_ref.display()))?;

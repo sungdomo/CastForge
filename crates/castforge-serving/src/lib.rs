@@ -24,11 +24,13 @@ pub use metrics::{PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 pub use protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse, InferenceRequest,
     InferenceResponse, InferenceStats, KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA,
-    KSERVE_EXT_MODEL_REPOSITORY, KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse,
-    MODEL_STATE_READY, MODEL_STATE_UNAVAILABLE, ModelMetadataResponse, ModelStatistics,
-    ModelStatisticsResponse, RepositoryIndexEntry, RepositoryIndexRequest, RequestInput,
-    RequestOutput, ResponseOutput, ServerMetadataResponse, StatDuration, TensorMetadata,
-    parse_bool_parameter, validate_and_extract_f32_inputs, validate_and_extract_inputs,
+    KSERVE_EXT_MODEL_CONFIGURATION, KSERVE_EXT_MODEL_REPOSITORY, KSERVE_EXT_STATISTICS,
+    KServeDataType, LegacyHealthResponse, MODEL_STATE_READY, MODEL_STATE_UNAVAILABLE,
+    ModelConfigDynamicBatching, ModelConfigResponse, ModelConfigTensor, ModelMetadataResponse,
+    ModelStatistics, ModelStatisticsResponse, RepositoryIndexEntry, RepositoryIndexRequest,
+    RequestInput, RequestOutput, ResponseOutput, ServerMetadataResponse, StatDuration,
+    TensorMetadata, parse_bool_parameter, validate_and_extract_f32_inputs,
+    validate_and_extract_inputs,
 };
 pub use registry::{
     LoadedModelVersion, ModelControlMode, ModelFingerprint, ModelLoader, ModelRegistry,

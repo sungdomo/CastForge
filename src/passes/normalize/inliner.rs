@@ -1,6 +1,6 @@
 //! Submodule `inliner` of `normalize_ir`.
 
-use crate::ir::{Attribute, BlockId, Module, OpId, Type, ValueDef, ValueId};
+use crate::ir::{Attribute, BlockId, BlockRewriter, Module, OpDesc, OpId, Type, ValueDef, ValueId};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use smallvec::{SmallVec, smallvec};
@@ -229,6 +229,7 @@ impl Pass for InlineCallsPass {
         for block_id in blocks {
             let caller_fn_name = block_to_fn_name.get(&block_id).cloned();
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for call_op_id in ops {
                 let Some(call_op_ref) = module.ops.get(call_op_id) else {
                     continue;
@@ -282,7 +283,6 @@ impl Pass for InlineCallsPass {
                 if ret_count != call_op.results.len() {
                     continue;
                 }
-                let mut new_op_ids = Vec::new();
                 let mut return_values = Vec::new();
 
                 for src_op_id in callee_ops {
@@ -315,15 +315,18 @@ impl Pass for InlineCallsPass {
                         .collect();
 
                     let cloned_regions = module.clone_regions_local(&src_op.regions, &mut val_map);
-                    let cloned_id = module.add_operation(
-                        block_id,
-                        src_op.name.clone(),
-                        mapped_operands,
-                        res_types,
-                        src_op.attributes.clone(),
-                        cloned_regions,
-                        src_op.custom_syntax,
-                        src_op.location.clone(),
+                    let cloned_id = rewriter.create_and_insert_before(
+                        module,
+                        call_op_id,
+                        OpDesc {
+                            name: src_op.name.clone(),
+                            operands: mapped_operands,
+                            result_types: res_types,
+                            attributes: src_op.attributes.clone(),
+                            regions: cloned_regions,
+                            custom_syntax: src_op.custom_syntax,
+                            location: src_op.location.clone(),
+                        },
                     );
                     for (&old_res, &new_res) in src_op
                         .results
@@ -332,7 +335,6 @@ impl Pass for InlineCallsPass {
                     {
                         val_map.insert(old_res, new_res);
                     }
-                    new_op_ids.push(cloned_id);
                     created += 1;
                 }
 
@@ -340,10 +342,10 @@ impl Pass for InlineCallsPass {
                     module.replace_all_uses(call_res, ret_val);
                 }
 
-                module.move_ops_before(block_id, &new_op_ids, call_op_id);
-                module.remove_op(block_id, call_op_id);
+                rewriter.erase_op(module, call_op_id);
                 removed += 1;
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {

@@ -15,7 +15,7 @@ use crate::codegen::{
 use crate::ir::{DType, Dim, Module, OpId, Type, f16_bits_to_f32, f32_to_f16_bits};
 use crate::passes::{Pass, SpecializeShapesPass};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -281,16 +281,71 @@ impl SessionTensorData {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct SessionTensorSpec {
     name: String,
     shape: Vec<i64>,
-    #[serde(skip)]
     dims: Vec<Dim>,
     dtype: String,
     dtype_code: i32,
     num_elements: usize,
     byte_len: usize,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SymbolicDimValue<'a> {
+    Static(i64),
+    Symbolic(&'a str),
+}
+
+impl Serialize for SessionTensorSpec {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        struct SessionTensorSpecJson<'a> {
+            name: &'a str,
+            shape: &'a [i64],
+            symbolic_shape: Vec<Option<SymbolicDimValue<'a>>>,
+            dim_params: Vec<Option<&'a str>>,
+            dtype: &'a str,
+            dtype_code: i32,
+            num_elements: usize,
+            byte_len: usize,
+        }
+
+        let symbolic_shape: Vec<Option<SymbolicDimValue<'_>>> = self
+            .dims
+            .iter()
+            .map(|dim| match dim {
+                Dim::Static(n) => Some(SymbolicDimValue::Static(*n)),
+                Dim::Symbolic(name) => Some(SymbolicDimValue::Symbolic(name.as_str())),
+                Dim::Dynamic => None,
+            })
+            .collect();
+        let dim_params: Vec<Option<&str>> = self
+            .dims
+            .iter()
+            .map(|dim| match dim {
+                Dim::Symbolic(name) => Some(name.as_str()),
+                Dim::Static(_) | Dim::Dynamic => None,
+            })
+            .collect();
+
+        SessionTensorSpecJson {
+            name: &self.name,
+            shape: &self.shape,
+            symbolic_shape,
+            dim_params,
+            dtype: &self.dtype,
+            dtype_code: self.dtype_code,
+            num_elements: self.num_elements,
+            byte_len: self.byte_len,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3050,7 +3105,7 @@ struct RawInputTensor<'a> {
     dtype: CastForgeDType,
 }
 
-impl RawInputTensor<'_> {
+impl<'a> RawInputTensor<'a> {
     fn byte_range(&self) -> Option<(usize, usize)> {
         if self.byte_len == 0 {
             None
@@ -3061,6 +3116,10 @@ impl RawInputTensor<'_> {
     }
 
     unsafe fn as_bytes(&self) -> &[u8] {
+        unsafe { (*self).into_bytes() }
+    }
+
+    unsafe fn into_bytes(self) -> &'a [u8] {
         if self.byte_len == 0 {
             &[]
         } else {
@@ -3488,20 +3547,12 @@ fn invoke_compiled_into_with_lib(
 
         let mut dummy_outs = [0u64; FAST_STACK_TENSOR_CAP];
         let mut output_ptrs = [std::ptr::null_mut::<c_void>(); FAST_STACK_TENSOR_CAP];
-        for (idx, out) in outputs.iter().enumerate() {
-            if out.byte_len == 0 {
-                output_ptrs[idx] = std::ptr::from_mut(&mut dummy_outs[idx]).cast::<c_void>();
-            } else if (cfg!(target_endian = "little") || out.dtype.byte_size() == 1)
-                && out.data.addr().is_multiple_of(out.dtype.c_alignment())
-            {
-                output_ptrs[idx] = out.data.cast::<c_void>();
-            } else {
-                staged_outputs.push((idx, vec![0u64; out.byte_len.div_ceil(8)]));
-            }
-        }
-        for (idx, words) in &mut staged_outputs {
-            output_ptrs[*idx] = words.as_mut_ptr().cast::<c_void>();
-        }
+        stage_native_output_pointers(
+            outputs,
+            &mut dummy_outs[..num_outputs],
+            &mut output_ptrs[..num_outputs],
+            &mut staged_outputs,
+        );
 
         // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
         // match the validated compiled kernel signature.
@@ -3552,20 +3603,12 @@ fn invoke_compiled_into_with_lib(
 
         let mut dummy_outs = vec![0u64; num_outputs];
         let mut output_ptrs = vec![std::ptr::null_mut::<c_void>(); num_outputs];
-        for (idx, out) in outputs.iter().enumerate() {
-            if out.byte_len == 0 {
-                output_ptrs[idx] = std::ptr::from_mut(&mut dummy_outs[idx]).cast::<c_void>();
-            } else if (cfg!(target_endian = "little") || out.dtype.byte_size() == 1)
-                && out.data.addr().is_multiple_of(out.dtype.c_alignment())
-            {
-                output_ptrs[idx] = out.data.cast::<c_void>();
-            } else {
-                staged_outputs.push((idx, vec![0u64; out.byte_len.div_ceil(8)]));
-            }
-        }
-        for (idx, words) in &mut staged_outputs {
-            output_ptrs[*idx] = words.as_mut_ptr().cast::<c_void>();
-        }
+        stage_native_output_pointers(
+            outputs,
+            &mut dummy_outs,
+            &mut output_ptrs,
+            &mut staged_outputs,
+        );
 
         // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
         // match the validated compiled kernel signature.
@@ -3578,6 +3621,30 @@ fn invoke_compiled_into_with_lib(
         copy_staged_words_to_output(words, &mut outputs[*idx]);
     }
     Ok(())
+}
+
+fn stage_native_output_pointers(
+    outputs: &[RawOutputTensor<'_>],
+    dummy_outs: &mut [u64],
+    output_ptrs: &mut [*mut c_void],
+    staged_outputs: &mut Vec<(usize, Vec<u64>)>,
+) {
+    debug_assert_eq!(outputs.len(), dummy_outs.len());
+    debug_assert_eq!(outputs.len(), output_ptrs.len());
+    for (idx, out) in outputs.iter().enumerate() {
+        if out.byte_len == 0 {
+            output_ptrs[idx] = std::ptr::from_mut(&mut dummy_outs[idx]).cast::<c_void>();
+        } else if (cfg!(target_endian = "little") || out.dtype.byte_size() == 1)
+            && out.data.addr().is_multiple_of(out.dtype.c_alignment())
+        {
+            output_ptrs[idx] = out.data.cast::<c_void>();
+        } else {
+            staged_outputs.push((idx, vec![0u64; out.byte_len.div_ceil(8)]));
+        }
+    }
+    for (idx, words) in staged_outputs {
+        output_ptrs[*idx] = words.as_mut_ptr().cast::<c_void>();
+    }
 }
 
 fn invoke_wgpu_into_with_executor(
@@ -4249,79 +4316,9 @@ unsafe fn validate_input_tensor<'a>(
     tensor: &'a CastForgeTensor,
     spec: &SessionTensorSpec,
 ) -> Result<(&'a [u8], &'a [i64], CastForgeDType), String> {
-    let dtype = CastForgeDType::from_raw(tensor.dtype)?;
-    let expected_dtype = CastForgeDType::from_raw(spec.dtype_code)?;
-    if dtype != expected_dtype {
-        return Err(format!(
-            "Input {idx} (`{}`) dtype mismatch: expected `{}` ({}), got `{}` ({})",
-            spec.name,
-            expected_dtype.as_str(),
-            spec.dtype_code,
-            dtype.as_str(),
-            tensor.dtype
-        ));
-    }
-    if tensor.rank != spec.shape.len() {
-        return Err(format!(
-            "Input {idx} (`{}`) rank mismatch: expected rank {} (shape {:?}), got rank {}",
-            spec.name,
-            spec.shape.len(),
-            spec.shape,
-            tensor.rank
-        ));
-    }
-    let actual_shape: &'a [i64] = if tensor.rank == 0 {
-        &[]
-    } else if tensor.shape.is_null() {
-        return Err(format!(
-            "Input {idx} (`{}`) has null shape pointer with rank {}",
-            spec.name, tensor.rank
-        ));
-    } else {
-        unsafe { std::slice::from_raw_parts(tensor.shape, tensor.rank) }
-    };
-
-    let mut actual_elems: usize = 1;
-    for (dim_idx, (&got, &expected)) in actual_shape.iter().zip(spec.shape.iter()).enumerate() {
-        if got < 0 {
-            return Err(format!(
-                "Input {idx} (`{}`) has negative dimension {got} at axis {dim_idx}",
-                spec.name
-            ));
-        }
-        if expected >= 0 && got != expected {
-            return Err(format!(
-                "Input {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
-                spec.name, spec.shape, actual_shape
-            ));
-        }
-        let d = usize::try_from(got)
-            .map_err(|_| format!("Input {idx} dimension {got} overflows usize"))?;
-        actual_elems = actual_elems
-            .checked_mul(d)
-            .ok_or_else(|| format!("Input {idx} (`{}`) element count overflow", spec.name))?;
-    }
-
-    let expected_bytes = actual_elems
-        .checked_mul(dtype.byte_size())
-        .ok_or_else(|| format!("Input {idx} (`{}`) byte length overflow", spec.name))?;
-    if tensor.byte_len != expected_bytes {
-        return Err(format!(
-            "Input {idx} (`{}`) byte length mismatch: expected {expected_bytes} bytes, got {}",
-            spec.name, tensor.byte_len
-        ));
-    }
-    if tensor.byte_len == 0 {
-        return Ok((&[], actual_shape, dtype));
-    }
-    if tensor.data.is_null() {
-        return Err(format!(
-            "Input {idx} (`{}`) has null data pointer with byte_len {}",
-            spec.name, tensor.byte_len
-        ));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(tensor.data, tensor.byte_len) };
-    Ok((bytes, actual_shape, dtype))
+    let raw = unsafe { validate_input_tensor_raw(idx, tensor, spec)? };
+    let bytes = unsafe { raw.into_bytes() };
+    Ok((bytes, raw.shape, raw.dtype))
 }
 
 fn resolve_output_shape(
@@ -5006,6 +5003,65 @@ fn marshal_host_bytes_to_wgsl<'a>(
     }
 }
 
+fn wgsl_unmarshal_host_byte_len(
+    raw_len: usize,
+    dtype: CastForgeDType,
+    storage_type: WgslStorageType,
+    output_idx: usize,
+    output_name: &str,
+) -> Result<usize, String> {
+    let storage_elem_size = storage_type.byte_size();
+    if !raw_len.is_multiple_of(storage_elem_size) {
+        return Err(format!(
+            "Wgpu output {output_idx} (`{output_name}`) raw storage byte length {raw_len} is not \
+             divisible by {storage_elem_size}"
+        ));
+    }
+    let count = raw_len / storage_elem_size;
+    count.checked_mul(dtype.byte_size()).ok_or_else(|| {
+        format!(
+            "Wgpu output {output_idx} (`{output_name}`) element count {count} overflows host \
+             byte size"
+        )
+    })
+}
+
+fn wgsl_unmarshal_supported(dtype: CastForgeDType, storage_type: WgslStorageType) -> bool {
+    matches!(
+        (dtype, storage_type),
+        (CastForgeDType::F32, WgslStorageType::F32)
+            | (CastForgeDType::I32, WgslStorageType::I32)
+            | (CastForgeDType::U32, WgslStorageType::U32)
+            | (CastForgeDType::I1, WgslStorageType::U32)
+            | (CastForgeDType::I8, WgslStorageType::I32)
+            | (CastForgeDType::I16, WgslStorageType::I32)
+            | (CastForgeDType::U8, WgslStorageType::U32)
+            | (CastForgeDType::U16, WgslStorageType::U32)
+            | (
+                CastForgeDType::I64 | CastForgeDType::Index,
+                WgslStorageType::I32
+            )
+            | (CastForgeDType::U64, WgslStorageType::U32)
+            | (CastForgeDType::F16, WgslStorageType::F32)
+            | (CastForgeDType::BF16, WgslStorageType::F32)
+            | (CastForgeDType::F64, WgslStorageType::F32)
+    )
+}
+
+fn unsupported_wgsl_unmarshal_error(
+    dtype: CastForgeDType,
+    storage_type: WgslStorageType,
+    output_idx: usize,
+    output_name: &str,
+) -> String {
+    format!(
+        "Unsupported Wgpu output unmarshaling for output {output_idx} (`{output_name}`): \
+         WGSL `{}` storage cannot be unmarshaled to host dtype `{}`",
+        wgsl_storage_type_label(storage_type),
+        dtype.as_str()
+    )
+}
+
 fn unmarshal_wgsl_bytes_to_host(
     raw_bytes: Vec<u8>,
     dtype: CastForgeDType,
@@ -5013,110 +5069,42 @@ fn unmarshal_wgsl_bytes_to_host(
     output_idx: usize,
     output_name: &str,
 ) -> Result<Vec<u8>, String> {
-    let storage_elem_size = storage_type.byte_size();
-    if !raw_bytes.len().is_multiple_of(storage_elem_size) {
-        return Err(format!(
-            "Wgpu output {output_idx} (`{output_name}`) raw storage byte length {} is not \
-             divisible by {storage_elem_size}",
-            raw_bytes.len()
+    let host_byte_len = wgsl_unmarshal_host_byte_len(
+        raw_bytes.len(),
+        dtype,
+        storage_type,
+        output_idx,
+        output_name,
+    )?;
+
+    if matches!(
+        (dtype, storage_type),
+        (CastForgeDType::F32, WgslStorageType::F32)
+            | (CastForgeDType::I32, WgslStorageType::I32)
+            | (CastForgeDType::U32, WgslStorageType::U32)
+    ) {
+        return Ok(raw_bytes);
+    }
+
+    if !wgsl_unmarshal_supported(dtype, storage_type) {
+        return Err(unsupported_wgsl_unmarshal_error(
+            dtype,
+            storage_type,
+            output_idx,
+            output_name,
         ));
     }
-    let count = raw_bytes.len() / storage_elem_size;
-    let host_byte_len = count.checked_mul(dtype.byte_size()).ok_or_else(|| {
-        format!(
-            "Wgpu output {output_idx} (`{output_name}`) element count {count} overflows host \
-             byte size"
-        )
-    })?;
 
-    match (dtype, storage_type) {
-        (CastForgeDType::F32, WgslStorageType::F32)
-        | (CastForgeDType::I32, WgslStorageType::I32)
-        | (CastForgeDType::U32, WgslStorageType::U32) => Ok(raw_bytes),
-        (CastForgeDType::I1, WgslStorageType::U32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                out.push(u8::from(u32::from_le_bytes(chunk) != 0));
-            }
-            Ok(out)
-        }
-        (CastForgeDType::I8, WgslStorageType::I32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                out.push((i32::from_le_bytes(chunk) as i8) as u8);
-            }
-            Ok(out)
-        }
-        (CastForgeDType::I16, WgslStorageType::I32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                let v = i32::from_le_bytes(chunk) as i16;
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
-        }
-        (CastForgeDType::U8, WgslStorageType::U32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                out.push(u32::from_le_bytes(chunk) as u8);
-            }
-            Ok(out)
-        }
-        (CastForgeDType::U16, WgslStorageType::U32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                let v = u32::from_le_bytes(chunk) as u16;
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
-        }
-        (CastForgeDType::I64 | CastForgeDType::Index, WgslStorageType::I32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                let v = i64::from(i32::from_le_bytes(chunk));
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
-        }
-        (CastForgeDType::U64, WgslStorageType::U32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                let v = u64::from(u32::from_le_bytes(chunk));
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
-        }
-        (CastForgeDType::F16, WgslStorageType::F32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                let bits = f32_to_f16_bits(f32::from_le_bytes(chunk));
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-            Ok(out)
-        }
-        (CastForgeDType::BF16, WgslStorageType::F32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                let bits = crate::ir::f32_to_bf16_bits(f32::from_le_bytes(chunk));
-                out.extend_from_slice(&bits.to_le_bytes());
-            }
-            Ok(out)
-        }
-        (CastForgeDType::F64, WgslStorageType::F32) => {
-            let mut out = Vec::with_capacity(host_byte_len);
-            for &chunk in raw_bytes.as_chunks::<4>().0 {
-                let v = f64::from(f32::from_le_bytes(chunk));
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
-        }
-        _ => Err(format!(
-            "Unsupported Wgpu output unmarshaling for output {output_idx} (`{output_name}`): \
-             WGSL `{}` storage cannot be unmarshaled to host dtype `{}`",
-            wgsl_storage_type_label(storage_type),
-            dtype.as_str()
-        )),
-    }
+    let mut out = vec![0u8; host_byte_len];
+    unmarshal_wgsl_bytes_into_host(
+        &raw_bytes,
+        &mut out,
+        dtype,
+        storage_type,
+        output_idx,
+        output_name,
+    )?;
+    Ok(out)
 }
 
 fn unmarshal_wgsl_bytes_into_host(
@@ -5127,21 +5115,13 @@ fn unmarshal_wgsl_bytes_into_host(
     output_idx: usize,
     output_name: &str,
 ) -> Result<(), String> {
-    let storage_elem_size = storage_type.byte_size();
-    if !raw_bytes.len().is_multiple_of(storage_elem_size) {
-        return Err(format!(
-            "Wgpu output {output_idx} (`{output_name}`) raw storage byte length {} is not \
-             divisible by {storage_elem_size}",
-            raw_bytes.len()
-        ));
-    }
-    let count = raw_bytes.len() / storage_elem_size;
-    let host_byte_len = count.checked_mul(dtype.byte_size()).ok_or_else(|| {
-        format!(
-            "Wgpu output {output_idx} (`{output_name}`) element count {count} overflows host \
-             byte size"
-        )
-    })?;
+    let host_byte_len = wgsl_unmarshal_host_byte_len(
+        raw_bytes.len(),
+        dtype,
+        storage_type,
+        output_idx,
+        output_name,
+    )?;
     if dst.len() != host_byte_len {
         return Err(format!(
             "Wgpu output {output_idx} (`{output_name}`) destination byte length mismatch: \
@@ -5259,11 +5239,11 @@ fn unmarshal_wgsl_bytes_into_host(
             }
             Ok(())
         }
-        _ => Err(format!(
-            "Unsupported Wgpu output unmarshaling for output {output_idx} (`{output_name}`): \
-             WGSL `{}` storage cannot be unmarshaled to host dtype `{}`",
-            wgsl_storage_type_label(storage_type),
-            dtype.as_str()
+        _ => Err(unsupported_wgsl_unmarshal_error(
+            dtype,
+            storage_type,
+            output_idx,
+            output_name,
         )),
     }
 }
@@ -10033,6 +10013,7 @@ mod tests {
                     elem_count: 4,
                     byte_size: 16,
                     read_only: true,
+                    needs_zero_init: false,
                 },
                 crate::codegen::WgslBindingDesc {
                     group: 0,
@@ -10043,6 +10024,7 @@ mod tests {
                     elem_count: 4,
                     byte_size: 16,
                     read_only: false,
+                    needs_zero_init: false,
                 },
             ],
             arena_elems: 0,
@@ -10097,5 +10079,493 @@ mod tests {
             true,
         )
         .expect("wgpu f64 storage narrowing must succeed with opt-in");
+    }
+
+    #[test]
+    fn test_validate_input_tensor_rejects_isize_max_and_allows_empty_null() {
+        let elems_over_isize = (isize::MAX as usize / 4) + 1;
+        let shape_over = [elems_over_isize as i64];
+        let spec_over = SessionTensorSpec {
+            name: "huge".to_string(),
+            shape: vec![-1],
+            dims: vec![Dim::Symbolic("N".to_string())],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 0,
+            byte_len: 0,
+        };
+        let tensor_over = CastForgeTensor {
+            data: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+            byte_len: elems_over_isize * 4,
+            shape: shape_over.as_ptr().cast_mut(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let err = unsafe { validate_input_tensor(0, &tensor_over, &spec_over) }
+            .expect_err("byte_len > isize::MAX must be rejected");
+        assert!(
+            err.contains("exceeds platform limit"),
+            "unexpected error: {err}"
+        );
+
+        let shape_empty = [0i64];
+        let tensor_empty = CastForgeTensor {
+            data: std::ptr::null_mut(),
+            byte_len: 0,
+            shape: shape_empty.as_ptr().cast_mut(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let (bytes, shape, dtype) = unsafe { validate_input_tensor(0, &tensor_empty, &spec_over) }
+            .expect("empty tensor with null data must be accepted");
+        assert!(bytes.is_empty());
+        assert_eq!(shape, &[0]);
+        assert_eq!(dtype, CastForgeDType::F32);
+    }
+
+    #[test]
+    fn test_unmarshal_wgsl_bytes_into_host_mismatches_and_conversions() {
+        let mut dst = [0u8; 4];
+        let div_err = unmarshal_wgsl_bytes_into_host(
+            &[1, 2, 3],
+            &mut dst,
+            CastForgeDType::F32,
+            WgslStorageType::F32,
+            0,
+            "out",
+        )
+        .expect_err("non-multiple raw length must fail");
+        assert!(div_err.contains("not divisible by 4"), "got: {div_err}");
+
+        let mut wrong_dst = [0u8; 2];
+        let len_err = unmarshal_wgsl_bytes_into_host(
+            &1.5f32.to_le_bytes(),
+            &mut wrong_dst,
+            CastForgeDType::F32,
+            WgslStorageType::F32,
+            0,
+            "out",
+        )
+        .expect_err("mismatched destination length must fail");
+        assert!(
+            len_err.contains("destination byte length mismatch"),
+            "got: {len_err}"
+        );
+
+        let unsup_into = unmarshal_wgsl_bytes_into_host(
+            &1u32.to_le_bytes(),
+            &mut dst,
+            CastForgeDType::F32,
+            WgslStorageType::U32,
+            1,
+            "bad_out",
+        )
+        .expect_err("unsupported pair in into_host must fail");
+        assert!(
+            unsup_into.contains("Unsupported Wgpu output unmarshaling"),
+            "got: {unsup_into}"
+        );
+
+        let unsup_to = unmarshal_wgsl_bytes_to_host(
+            1u32.to_le_bytes().to_vec(),
+            CastForgeDType::F32,
+            WgslStorageType::U32,
+            1,
+            "bad_out",
+        )
+        .expect_err("unsupported pair in to_host must fail");
+        assert_eq!(unsup_to, unsup_into);
+
+        // Identity copy path (F32 -> F32)
+        let f32_raw = [1.25f32, -2.5f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut f32_dst = vec![0u8; f32_raw.len()];
+        unmarshal_wgsl_bytes_into_host(
+            &f32_raw,
+            &mut f32_dst,
+            CastForgeDType::F32,
+            WgslStorageType::F32,
+            0,
+            "f32_out",
+        )
+        .expect("f32 identity unmarshal");
+        assert_eq!(f32_dst, f32_raw);
+
+        // Narrowing/widening conversions (I1, I8, I16, U8, U16, I64, Index, U64, F16, BF16, F64)
+        let u32_raw = [0u32, 300u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut i1_dst = [0u8; 2];
+        unmarshal_wgsl_bytes_into_host(
+            &u32_raw,
+            &mut i1_dst,
+            CastForgeDType::I1,
+            WgslStorageType::U32,
+            0,
+            "i1_out",
+        )
+        .expect("i1 unmarshal");
+        assert_eq!(i1_dst, [0, 1]);
+
+        let mut u8_dst = [0u8; 2];
+        unmarshal_wgsl_bytes_into_host(
+            &u32_raw,
+            &mut u8_dst,
+            CastForgeDType::U8,
+            WgslStorageType::U32,
+            0,
+            "u8_out",
+        )
+        .expect("u8 unmarshal");
+        assert_eq!(u8_dst, [0, 44]);
+
+        let mut u16_dst = [0u8; 4];
+        unmarshal_wgsl_bytes_into_host(
+            &u32_raw,
+            &mut u16_dst,
+            CastForgeDType::U16,
+            WgslStorageType::U32,
+            0,
+            "u16_out",
+        )
+        .expect("u16 unmarshal");
+        assert_eq!(u16_dst, [0, 0, 44, 1]);
+
+        let mut u64_dst = [0u8; 16];
+        unmarshal_wgsl_bytes_into_host(
+            &u32_raw,
+            &mut u64_dst,
+            CastForgeDType::U64,
+            WgslStorageType::U32,
+            0,
+            "u64_out",
+        )
+        .expect("u64 unmarshal");
+        assert_eq!(
+            u64_dst[8..16],
+            300u64.to_le_bytes(),
+            "u64 second element mismatch"
+        );
+
+        let i32_raw = [-5i32, 1000i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut i8_dst = [0u8; 2];
+        unmarshal_wgsl_bytes_into_host(
+            &i32_raw,
+            &mut i8_dst,
+            CastForgeDType::I8,
+            WgslStorageType::I32,
+            0,
+            "i8_out",
+        )
+        .expect("i8 unmarshal");
+        assert_eq!(i8_dst[0] as i8, -5);
+
+        let mut i16_dst = [0u8; 4];
+        unmarshal_wgsl_bytes_into_host(
+            &i32_raw,
+            &mut i16_dst,
+            CastForgeDType::I16,
+            WgslStorageType::I32,
+            0,
+            "i16_out",
+        )
+        .expect("i16 unmarshal");
+        assert_eq!(i16_dst[2..4], 1000i16.to_le_bytes());
+
+        let mut i64_dst = [0u8; 16];
+        unmarshal_wgsl_bytes_into_host(
+            &i32_raw,
+            &mut i64_dst,
+            CastForgeDType::I64,
+            WgslStorageType::I32,
+            0,
+            "i64_out",
+        )
+        .expect("i64 unmarshal");
+        assert_eq!(i64_dst[0..8], (-5i64).to_le_bytes());
+
+        let mut idx_dst = [0u8; 16];
+        unmarshal_wgsl_bytes_into_host(
+            &i32_raw,
+            &mut idx_dst,
+            CastForgeDType::Index,
+            WgslStorageType::I32,
+            0,
+            "idx_out",
+        )
+        .expect("index unmarshal");
+        assert_eq!(idx_dst, i64_dst);
+
+        let mut f16_dst = [0u8; 4];
+        unmarshal_wgsl_bytes_into_host(
+            &f32_raw,
+            &mut f16_dst,
+            CastForgeDType::F16,
+            WgslStorageType::F32,
+            0,
+            "f16_out",
+        )
+        .expect("f16 unmarshal");
+        assert_eq!(f16_dst[0..2], f32_to_f16_bits(1.25).to_le_bytes());
+
+        let mut bf16_dst = [0u8; 4];
+        unmarshal_wgsl_bytes_into_host(
+            &f32_raw,
+            &mut bf16_dst,
+            CastForgeDType::BF16,
+            WgslStorageType::F32,
+            0,
+            "bf16_out",
+        )
+        .expect("bf16 unmarshal");
+        assert_eq!(
+            bf16_dst[0..2],
+            crate::ir::f32_to_bf16_bits(1.25).to_le_bytes()
+        );
+
+        let mut f64_dst = [0u8; 16];
+        unmarshal_wgsl_bytes_into_host(
+            &f32_raw,
+            &mut f64_dst,
+            CastForgeDType::F64,
+            WgslStorageType::F32,
+            0,
+            "f64_out",
+        )
+        .expect("f64 unmarshal");
+        assert_eq!(f64_dst[0..8], 1.25f64.to_le_bytes());
+    }
+
+    #[test]
+    fn test_stage_native_output_pointers_zero_aligned_and_unaligned() {
+        let mut aligned_words = [0u64; 2];
+        let aligned_ptr = aligned_words.as_mut_ptr().cast::<u8>();
+        let mut unaligned_buf = [0u64; 3];
+        // Offset by 1 byte so the pointer is not 4-byte aligned for F32.
+        let unaligned_ptr = unsafe { unaligned_buf.as_mut_ptr().cast::<u8>().add(1) };
+
+        let shape_zero = [0i64];
+        let shape_two = [2i64];
+        let outputs = [
+            RawOutputTensor {
+                data: std::ptr::null_mut(),
+                byte_len: 0,
+                shape: &shape_zero,
+                dtype: CastForgeDType::F32,
+            },
+            RawOutputTensor {
+                data: aligned_ptr,
+                byte_len: 8,
+                shape: &shape_two,
+                dtype: CastForgeDType::F32,
+            },
+            RawOutputTensor {
+                data: unaligned_ptr,
+                byte_len: 8,
+                shape: &shape_two,
+                dtype: CastForgeDType::F32,
+            },
+        ];
+
+        let mut dummy_outs = [0u64; 3];
+        let mut output_ptrs = [std::ptr::null_mut::<c_void>(); 3];
+        let mut staged_outputs: Vec<(usize, Vec<u64>)> = Vec::new();
+        stage_native_output_pointers(
+            &outputs,
+            &mut dummy_outs,
+            &mut output_ptrs,
+            &mut staged_outputs,
+        );
+
+        assert_eq!(
+            output_ptrs[0],
+            std::ptr::from_mut(&mut dummy_outs[0]).cast::<c_void>()
+        );
+        if cfg!(target_endian = "little") {
+            assert_eq!(output_ptrs[1], aligned_ptr.cast::<c_void>());
+            assert_eq!(staged_outputs.len(), 1);
+            assert_eq!(staged_outputs[0].0, 2);
+            assert_eq!(staged_outputs[0].1.len(), 1);
+            assert_eq!(
+                output_ptrs[2],
+                staged_outputs[0].1.as_mut_ptr().cast::<c_void>()
+            );
+        } else {
+            assert_eq!(staged_outputs.len(), 2);
+            assert_eq!(staged_outputs[0].0, 1);
+            assert_eq!(staged_outputs[1].0, 2);
+            assert_eq!(
+                output_ptrs[1],
+                staged_outputs[0].1.as_mut_ptr().cast::<c_void>()
+            );
+            assert_eq!(
+                output_ptrs[2],
+                staged_outputs[1].1.as_mut_ptr().cast::<c_void>()
+            );
+        }
+    }
+
+    #[test]
+    fn test_session_metadata_symbolic_shape_and_dim_params() {
+        let fetch_meta = |mlir: &str, cfg: &str| -> serde_json::Value {
+            let mlir_c = CString::new(mlir).expect("mlir");
+            let cfg_c = CString::new(cfg).expect("cfg");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_c.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 0, "session create failed: {}", take_c_string(err));
+            let mut meta_ptr: *mut c_char = std::ptr::null_mut();
+            let mut meta_err: *mut c_char = std::ptr::null_mut();
+            let rc_meta =
+                unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut meta_err) };
+            assert_eq!(rc_meta, 0, "metadata failed: {}", take_c_string(meta_err));
+            let meta_val: serde_json::Value =
+                serde_json::from_str(&take_c_string(meta_ptr)).expect("parse metadata json");
+            unsafe { castforge_session_destroy(sess) };
+            meta_val
+        };
+
+        // 1. Mixed static, unnamed dynamic, and named symbolic dimensions.
+        let mixed_mlir = "module @mixed_dims {\n\
+            func.func @forward(%a: tensor<batchx?x4xf32>, %b: tensor<batchx?x4xf32>) \
+                -> tensor<batchx?x4xf32> {\n\
+              %c = stablehlo.add %a, %b : tensor<batchx?x4xf32>\n\
+              func.return %c : tensor<batchx?x4xf32>\n\
+            }\n\
+          }\n";
+        let mixed_meta = fetch_meta(mixed_mlir, r#"{"execution_mode":"interpreter"}"#);
+        for field in ["inputs", "outputs"] {
+            assert_eq!(
+                mixed_meta[field][0]["shape"],
+                serde_json::json!([-1, -1, 4])
+            );
+            assert_eq!(
+                mixed_meta[field][0]["symbolic_shape"],
+                serde_json::json!(["batch", null, 4])
+            );
+            assert_eq!(
+                mixed_meta[field][0]["dim_params"],
+                serde_json::json!(["batch", null, null])
+            );
+        }
+
+        // 2. Static tensor dimensions.
+        let static_mlir = "module @static_dims {\n\
+            func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {\n\
+              %y = stablehlo.add %x, %x : tensor<2x3xf32>\n\
+              func.return %y : tensor<2x3xf32>\n\
+            }\n\
+          }\n";
+        let static_meta = fetch_meta(static_mlir, r#"{"execution_mode":"interpreter"}"#);
+        assert_eq!(static_meta["inputs"][0]["shape"], serde_json::json!([2, 3]));
+        assert_eq!(
+            static_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([2, 3])
+        );
+        assert_eq!(
+            static_meta["inputs"][0]["dim_params"],
+            serde_json::json!([null, null])
+        );
+
+        // 3. Rank-0 scalar tensor (tensor<f32>) and Type::Scalar spec.
+        let scalar_mlir = "module @scalar_dims {\n\
+            func.func @forward(%x: tensor<f32>) -> tensor<f32> {\n\
+              %y = stablehlo.add %x, %x : tensor<f32>\n\
+              func.return %y : tensor<f32>\n\
+            }\n\
+          }\n";
+        let scalar_meta = fetch_meta(scalar_mlir, r#"{"execution_mode":"interpreter"}"#);
+        assert_eq!(scalar_meta["inputs"][0]["shape"], serde_json::json!([]));
+        assert_eq!(
+            scalar_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            scalar_meta["inputs"][0]["dim_params"],
+            serde_json::json!([])
+        );
+        let scalar_spec =
+            spec_from_ir_type("s".to_string(), &Type::Scalar(DType::F32)).expect("scalar spec");
+        let scalar_json = serde_json::to_value(&scalar_spec).expect("serialize scalar spec");
+        assert_eq!(scalar_json["shape"], serde_json::json!([]));
+        assert_eq!(scalar_json["symbolic_shape"], serde_json::json!([]));
+        assert_eq!(scalar_json["dim_params"], serde_json::json!([]));
+
+        // 4. free_dim_overrides full and partial specialization.
+        let sym_mlir = "module @sym_override_meta {\n\
+            func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) \
+                -> tensor<batchxseqx4xf32> {\n\
+              %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n\
+              func.return %c : tensor<batchxseqx4xf32>\n\
+            }\n\
+          }\n";
+        let full_meta = fetch_meta(
+            sym_mlir,
+            r#"{"execution_mode":"compiled","free_dim_overrides":{"batch":2,"seq":3}}"#,
+        );
+        assert_eq!(
+            full_meta["inputs"][0]["shape"],
+            serde_json::json!([2, 3, 4])
+        );
+        assert_eq!(
+            full_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([2, 3, 4])
+        );
+        assert_eq!(
+            full_meta["inputs"][0]["dim_params"],
+            serde_json::json!([null, null, null])
+        );
+        assert_eq!(
+            full_meta["outputs"][0]["symbolic_shape"],
+            serde_json::json!([2, 3, 4])
+        );
+
+        let partial_meta = fetch_meta(
+            sym_mlir,
+            r#"{"execution_mode":"interpreter","free_dim_overrides":{"batch":2}}"#,
+        );
+        assert_eq!(
+            partial_meta["inputs"][0]["shape"],
+            serde_json::json!([2, -1, 4])
+        );
+        assert_eq!(
+            partial_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([2, "seq", 4])
+        );
+        assert_eq!(
+            partial_meta["inputs"][0]["dim_params"],
+            serde_json::json!([null, "seq", null])
+        );
+
+        // 5. Artifact spec round-trip (from_lib sessions).
+        let artifact_spec = ArtifactTensorSpec {
+            name: "%x".to_string(),
+            shape: vec![2, 3],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 6,
+            byte_len: 24,
+        };
+        let from_art = session_spec_from_artifact(artifact_spec);
+        let from_art_json = serde_json::to_value(&from_art).expect("serialize artifact spec");
+        assert_eq!(from_art_json["shape"], serde_json::json!([2, 3]));
+        assert_eq!(from_art_json["symbolic_shape"], serde_json::json!([2, 3]));
+        assert_eq!(from_art_json["dim_params"], serde_json::json!([null, null]));
     }
 }

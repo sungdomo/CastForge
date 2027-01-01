@@ -1,6 +1,8 @@
 //! Submodule `lowering` of `schedule_loops`.
 
-use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpName, TensorType, Type, ValueId};
+use crate::ir::{
+    Attribute, BlockId, DType, Dim, Module, OpDesc, OpName, TensorType, Type, ValueId,
+};
 use crate::passes::{Pass, PassResult, insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
@@ -169,13 +171,13 @@ impl Pass for SplitLargeGemmPass {
                 ));
                 let sl_l_op = module.add_operation(
                     block_id,
-                    OpName::new("stablehlo", "slice"),
-                    smallvec![rhs_id],
-                    vec![(Some("w_split_l".to_string()), w_l_ty)],
-                    sl_l_attrs,
-                    Vec::new(),
-                    true,
-                    op_loc.clone(),
+                    OpDesc {
+                        operands: smallvec![rhs_id],
+                        result_types: vec![(Some("w_split_l".to_string()), w_l_ty)],
+                        attributes: sl_l_attrs,
+                        location: op_loc.clone(),
+                        ..OpDesc::new(OpName::new("stablehlo", "slice"))
+                    },
                 );
                 let w_l_val = module.ops[sl_l_op].results[0];
 
@@ -195,13 +197,13 @@ impl Pass for SplitLargeGemmPass {
                 ));
                 let sl_r_op = module.add_operation(
                     block_id,
-                    OpName::new("stablehlo", "slice"),
-                    smallvec![rhs_id],
-                    vec![(Some("w_split_r".to_string()), w_r_ty)],
-                    sl_r_attrs,
-                    Vec::new(),
-                    true,
-                    op_loc.clone(),
+                    OpDesc {
+                        operands: smallvec![rhs_id],
+                        result_types: vec![(Some("w_split_r".to_string()), w_r_ty)],
+                        attributes: sl_r_attrs,
+                        location: op_loc.clone(),
+                        ..OpDesc::new(OpName::new("stablehlo", "slice"))
+                    },
                 );
                 let w_r_val = module.ops[sl_r_op].results[0];
 
@@ -211,13 +213,13 @@ impl Pass for SplitLargeGemmPass {
                 ));
                 let dot_l_op = module.add_operation(
                     block_id,
-                    OpName::new("stablehlo", "dot_general"),
-                    smallvec![lhs_id, w_l_val],
-                    vec![(Some("gemm_l".to_string()), out_l_ty)],
-                    op_attrs.clone(),
-                    Vec::new(),
-                    true,
-                    op_loc.clone(),
+                    OpDesc {
+                        operands: smallvec![lhs_id, w_l_val],
+                        result_types: vec![(Some("gemm_l".to_string()), out_l_ty)],
+                        attributes: op_attrs.clone(),
+                        location: op_loc.clone(),
+                        ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+                    },
                 );
                 let dot_l_val = module.ops[dot_l_op].results[0];
 
@@ -227,13 +229,13 @@ impl Pass for SplitLargeGemmPass {
                 ));
                 let dot_r_op = module.add_operation(
                     block_id,
-                    OpName::new("stablehlo", "dot_general"),
-                    smallvec![lhs_id, w_r_val],
-                    vec![(Some("gemm_r".to_string()), out_r_ty)],
-                    op_attrs,
-                    Vec::new(),
-                    true,
-                    op_loc.clone(),
+                    OpDesc {
+                        operands: smallvec![lhs_id, w_r_val],
+                        result_types: vec![(Some("gemm_r".to_string()), out_r_ty)],
+                        attributes: op_attrs,
+                        location: op_loc.clone(),
+                        ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+                    },
                 );
                 let dot_r_val = module.ops[dot_r_op].results[0];
 
@@ -242,13 +244,13 @@ impl Pass for SplitLargeGemmPass {
                 let full_out_ty = module.values[orig_res].ty.clone();
                 let cat_op = module.add_operation(
                     block_id,
-                    OpName::new("stablehlo", "concatenate"),
-                    smallvec![dot_l_val, dot_r_val],
-                    vec![(Some("gemm_cat".to_string()), full_out_ty)],
-                    cat_attrs,
-                    Vec::new(),
-                    true,
-                    op_loc,
+                    OpDesc {
+                        operands: smallvec![dot_l_val, dot_r_val],
+                        result_types: vec![(Some("gemm_cat".to_string()), full_out_ty)],
+                        attributes: cat_attrs,
+                        location: op_loc,
+                        ..OpDesc::new(OpName::new("stablehlo", "concatenate"))
+                    },
                 );
                 let cat_val = module.ops[cat_op].results[0];
 

@@ -768,7 +768,8 @@ pub enum OnnxExternalDataMode {
     Never,
 }
 
-/// Configuration options for [`export_onnx_binary_file_with_options`].
+/// Configuration options for [`export_onnx_binary_file_with_options`] and
+/// [`export_onnx_bytes_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnnxExportOptions {
     /// Policy for external-data sidecar emission (`Auto`, `Always`, or `Never`).
@@ -782,6 +783,11 @@ pub struct OnnxExportOptions {
     /// Initializer byte limit at which [`OnnxExternalDataMode::Auto`] enables external-data
     /// spilling. Defaults to [`DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT`] (1.8 GiB).
     pub auto_spill_limit_bytes: u64,
+    /// Optional explicit ONNX default-domain opset version override. When `None`, the exporter
+    /// selects the minimum valid opset automatically (18 by default; 19 for FP8 tensors or
+    /// `F16`/`BF16` QDQ; 21 for 4-bit tensors, `I16`/`U16` QDQ, or blocked QDQ). Overrides below
+    /// the required minimum opset are rejected.
+    pub target_opset: Option<i64>,
 }
 
 impl Default for OnnxExportOptions {
@@ -791,6 +797,7 @@ impl Default for OnnxExportOptions {
             size_threshold_bytes: DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD,
             external_data_location: None,
             auto_spill_limit_bytes: DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT,
+            target_opset: None,
         }
     }
 }
@@ -1085,6 +1092,44 @@ impl SidecarWriter {
     }
 }
 
+fn onnx_storage_dtype(dtype: &DType) -> &DType {
+    match dtype {
+        DType::QuantUniform { storage_type, .. } => onnx_storage_dtype(storage_type),
+        other => other,
+    }
+}
+
+fn required_opset_for_onnx_elem_type(elem_type: i32) -> i64 {
+    match elem_type {
+        21 | 22 => 21, // UINT4, INT4
+        17 | 19 => 19, // FLOAT8E4M3FN, FLOAT8E5M2
+        _ => 18,
+    }
+}
+
+fn required_qdq_opset(float_dtype: &DType, quant_dtype: &DType, is_blocked: bool) -> i64 {
+    let mut opset = 18;
+    if is_blocked {
+        opset = opset.max(21);
+    }
+    if matches!(
+        float_dtype,
+        DType::F16 | DType::BF16 | DType::F8E4M3FN | DType::F8E5M2
+    ) {
+        opset = opset.max(19);
+    }
+    match onnx_storage_dtype(quant_dtype) {
+        DType::I16 | DType::U16 | DType::I4 | DType::U4 => {
+            opset = opset.max(21);
+        }
+        DType::F8E4M3FN | DType::F8E5M2 => {
+            opset = opset.max(19);
+        }
+        _ => {}
+    }
+    opset
+}
+
 /// Estimates total raw initializer byte size across the primary function's `stablehlo.constant`
 /// operations without materializing any tensor buffers in memory.
 fn estimate_onnx_initializer_bytes(module: &Module) -> u64 {
@@ -1124,10 +1169,11 @@ fn estimate_onnx_initializer_bytes(module: &Module) -> u64 {
         if !static_ok {
             continue;
         }
-        let bytes = if matches!(ty.dtype, DType::I4 | DType::U4) {
+        let storage_dtype = onnx_storage_dtype(&ty.dtype);
+        let bytes = if matches!(storage_dtype, DType::I4 | DType::U4) {
             elems.div_ceil(2)
         } else {
-            elems.saturating_mul(ty.dtype.storage_byte_width() as u64)
+            elems.saturating_mul(storage_dtype.storage_byte_width() as u64)
         };
         total = total.saturating_add(bytes);
     }
@@ -1139,6 +1185,32 @@ fn estimate_onnx_initializer_bytes(module: &Module) -> u64 {
 /// Returns an error if the serialized protobuf would exceed Protobuf's 2 GiB message limit; use
 /// [`export_onnx_binary_file_with_options`] with external data for models over 2 GiB.
 pub fn export_onnx_bytes(module: &Module) -> Result<Vec<u8>> {
+    export_onnx_bytes_with_options(module, &OnnxExportOptions::default())
+}
+
+/// Exports a CastForge [`Module`] + [`TensorStore`] to standard binary ONNX protobuf bytes with
+/// configurable [`OnnxExportOptions`] (such as `target_opset`).
+///
+/// Returns an error if `options.external_data_mode` is [`OnnxExternalDataMode::Always`] or
+/// `options.external_data_location` is set, since in-memory byte export cannot write external-data
+/// sidecar files; use [`export_onnx_binary_file_with_options`] instead.
+pub fn export_onnx_bytes_with_options(
+    module: &Module,
+    options: &OnnxExportOptions,
+) -> Result<Vec<u8>> {
+    if options.external_data_mode == OnnxExternalDataMode::Always {
+        bail!(
+            "`OnnxExternalDataMode::Always` is not supported by \
+             `export_onnx_bytes_with_options`; use `export_onnx_binary_file_with_options` for \
+             external-data sidecar export"
+        );
+    }
+    if options.external_data_location.is_some() {
+        bail!(
+            "`external_data_location` is not supported by `export_onnx_bytes_with_options`; use \
+             `export_onnx_binary_file_with_options` for external-data sidecar export"
+        );
+    }
     let est_init_bytes = estimate_onnx_initializer_bytes(module);
     if est_init_bytes > MAX_ONNX_PROTOBUF_BYTES as u64 {
         bail!(
@@ -1147,7 +1219,7 @@ pub fn export_onnx_bytes(module: &Module) -> Result<Vec<u8>> {
              `export_onnx_binary_file_with_options` with external data"
         );
     }
-    let model = build_onnx_proto_model(module, None)?;
+    let model = build_onnx_proto_model(module, None, options.target_opset)?;
     let total_len = encoded_model_proto_len(&model);
     if total_len > MAX_ONNX_PROTOBUF_BYTES {
         bail!(
@@ -1202,7 +1274,7 @@ pub fn export_onnx_binary_file_with_options(
         None
     };
 
-    let model = build_onnx_proto_model(module, sidecar.as_mut())?;
+    let model = build_onnx_proto_model(module, sidecar.as_mut(), options.target_opset)?;
     let total_len = encoded_model_proto_len(&model);
     if total_len > MAX_ONNX_PROTOBUF_BYTES {
         bail!(
@@ -1270,6 +1342,13 @@ fn onnx_attr_ints(name: &str, vals: Vec<i64>) -> OnnxAttributeProto<'static> {
 }
 
 fn tensor_type_to_value_info(name: String, ty: &TensorType) -> Result<OnnxValueInfoProto> {
+    if matches!(ty.dtype, DType::QuantUniform { .. }) {
+        bail!(
+            "Unsupported dtype `{}` for ONNX value `{name}` (quantized tensors must be \
+             dequantized via `stablehlo.uniform_dequantize`)",
+            ty.dtype
+        );
+    }
     let elem_type = ir_dtype_to_onnx(&ty.dtype)?;
     let mut dims = Vec::with_capacity(ty.shape.len());
     for d in &ty.shape {
@@ -1303,6 +1382,203 @@ fn make_i64_initializer(name: String, vals: &[i64]) -> OnnxTensorProto<'static> 
         raw_data: OnnxRawData::Owned(raw),
         ..Default::default()
     }
+}
+
+fn make_float_fill_initializer(
+    name: String,
+    dims: Vec<i64>,
+    val: f64,
+    dtype: &DType,
+) -> Result<OnnxTensorProto<'static>> {
+    let data_type = ir_dtype_to_onnx(dtype)?;
+    let num_elems = validate_static_dims(&dims, &format!("initializer `{name}`"))?;
+    let raw = match dtype {
+        DType::F32 => {
+            let b = (val as f32).to_le_bytes();
+            let mut out = Vec::with_capacity(num_elems.saturating_mul(4));
+            for _ in 0..num_elems {
+                out.extend_from_slice(&b);
+            }
+            out
+        }
+        DType::F16 => {
+            let b = f32_to_f16_bits(val as f32).to_le_bytes();
+            let mut out = Vec::with_capacity(num_elems.saturating_mul(2));
+            for _ in 0..num_elems {
+                out.extend_from_slice(&b);
+            }
+            out
+        }
+        DType::BF16 => {
+            let b = f32_to_bf16_bits(val as f32).to_le_bytes();
+            let mut out = Vec::with_capacity(num_elems.saturating_mul(2));
+            for _ in 0..num_elems {
+                out.extend_from_slice(&b);
+            }
+            out
+        }
+        other => bail!("Unsupported QDQ scale dtype `{other}` for ONNX initializer `{name}`"),
+    };
+    Ok(OnnxTensorProto {
+        name,
+        dims,
+        data_type,
+        raw_data: OnnxRawData::Owned(raw),
+        ..Default::default()
+    })
+}
+
+fn make_quant_zp_initializer(
+    name: String,
+    dims: Vec<i64>,
+    zp: i64,
+    dtype: &DType,
+) -> Result<OnnxTensorProto<'static>> {
+    let storage_dtype = onnx_storage_dtype(dtype);
+    let data_type = ir_dtype_to_onnx(storage_dtype)?;
+    let num_elems = validate_static_dims(&dims, &format!("initializer `{name}`"))?;
+    let raw = match storage_dtype {
+        DType::I8 => {
+            if !(-128..=127).contains(&zp) {
+                bail!("QDQ zero-point {zp} out of range for I8 initializer `{name}`");
+            }
+            vec![(zp as i8) as u8; num_elems]
+        }
+        DType::U8 => {
+            if !(0..=255).contains(&zp) {
+                bail!("QDQ zero-point {zp} out of range for U8 initializer `{name}`");
+            }
+            vec![zp as u8; num_elems]
+        }
+        DType::I4 => {
+            if !(-8..=7).contains(&zp) {
+                bail!("QDQ zero-point {zp} out of range for I4 initializer `{name}`");
+            }
+            let unpacked = vec![(zp as i8) as u8; num_elems];
+            pack_4bit_nibbles(&unpacked, true)?
+        }
+        DType::U4 => {
+            if !(0..=15).contains(&zp) {
+                bail!("QDQ zero-point {zp} out of range for U4 initializer `{name}`");
+            }
+            let unpacked = vec![zp as u8; num_elems];
+            pack_4bit_nibbles(&unpacked, false)?
+        }
+        DType::I16 => {
+            if !(-32768..=32767).contains(&zp) {
+                bail!("QDQ zero-point {zp} out of range for I16 initializer `{name}`");
+            }
+            let b = (zp as i16).to_le_bytes();
+            let mut out = Vec::with_capacity(num_elems.saturating_mul(2));
+            for _ in 0..num_elems {
+                out.extend_from_slice(&b);
+            }
+            out
+        }
+        DType::U16 => {
+            if !(0..=65535).contains(&zp) {
+                bail!("QDQ zero-point {zp} out of range for U16 initializer `{name}`");
+            }
+            let b = (zp as u16).to_le_bytes();
+            let mut out = Vec::with_capacity(num_elems.saturating_mul(2));
+            for _ in 0..num_elems {
+                out.extend_from_slice(&b);
+            }
+            out
+        }
+        DType::I32 => {
+            if zp != 0 {
+                bail!("QDQ zero-point must be 0 for I32 initializer `{name}`, got {zp}");
+            }
+            let b = 0i32.to_le_bytes();
+            let mut out = Vec::with_capacity(num_elems.saturating_mul(4));
+            for _ in 0..num_elems {
+                out.extend_from_slice(&b);
+            }
+            out
+        }
+        other => {
+            bail!("Unsupported QDQ zero-point dtype `{other}` for ONNX initializer `{name}`")
+        }
+    };
+    Ok(OnnxTensorProto {
+        name,
+        dims,
+        data_type,
+        raw_data: OnnxRawData::Owned(raw),
+        ..Default::default()
+    })
+}
+
+fn parse_qdq_block_params(
+    op: &crate::Operation,
+    shape: &[Dim],
+    op_label: &str,
+) -> Result<(Vec<i64>, Vec<OnnxAttributeProto<'static>>, bool)> {
+    let block_size = match op.attributes.get("block_size") {
+        Some(Attribute::Int(bs)) => *bs,
+        Some(other) => {
+            bail!("{op_label} has non-integer `block_size` attribute `{other:?}`")
+        }
+        None => 0,
+    };
+    if block_size < 0 {
+        bail!("{op_label} has negative `block_size` ({block_size})");
+    }
+    if block_size == 0 {
+        if op.attributes.contains_key("axis") {
+            bail!(
+                "{op_label} specifies `axis` without a positive `block_size` \
+                 (per-axis scalar QDQ is unsupported; set `block_size > 0` for blocked QDQ)"
+            );
+        }
+        return Ok((Vec::new(), Vec::new(), false));
+    }
+
+    let rank = shape.len();
+    if rank == 0 {
+        bail!("{op_label} blocked quantization (block_size={block_size}) requires rank >= 1");
+    }
+    let raw_axis = match op.attributes.get("axis") {
+        Some(Attribute::Int(ax)) => *ax,
+        Some(other) => bail!("{op_label} has non-integer `axis` attribute `{other:?}`"),
+        None => 1.min((rank - 1) as i64),
+    };
+    let norm_axis = if raw_axis < 0 {
+        rank as i64 + raw_axis
+    } else {
+        raw_axis
+    };
+    if norm_axis < 0 || norm_axis >= rank as i64 {
+        bail!("{op_label} blocked quantization `axis` ({raw_axis}) out of bounds for rank {rank}");
+    }
+    let axis_usize = norm_axis as usize;
+    let mut param_dims = Vec::with_capacity(rank);
+    for (i, d) in shape.iter().enumerate() {
+        let Dim::Static(sz) = *d else {
+            bail!(
+                "{op_label} blocked quantization (block_size={block_size}) requires static \
+                 tensor dimensions"
+            );
+        };
+        if i == axis_usize {
+            if sz <= 0 {
+                bail!(
+                    "{op_label} blocked quantization requires positive static dimension on axis \
+                     {axis_usize}, got {sz}"
+                );
+            }
+            let n_blocks = (sz as u64).div_ceil(block_size as u64) as i64;
+            param_dims.push(n_blocks);
+        } else {
+            param_dims.push(sz);
+        }
+    }
+    let attrs = vec![
+        onnx_attr_i64("axis", norm_axis),
+        onnx_attr_i64("block_size", block_size),
+    ];
+    Ok((param_dims, attrs, true))
 }
 
 fn validate_f32_backing_dtype(dtype: &DType, name: &str) -> Result<()> {
@@ -1563,11 +1839,198 @@ fn encode_dense_literal_bytes(
     }
 }
 
+enum InitializerPayload<'a> {
+    BorrowedBytes(&'a [u8]),
+    OwnedBytes(Vec<u8>),
+    BorrowedF32(&'a [f32]),
+    OwnedF32(Vec<f32>),
+    SplatF32(f32),
+    ExternalFile {
+        key: &'a str,
+        path: &'a Path,
+        offset: u64,
+        length: u64,
+    },
+}
+
+fn resolve_initializer_payload<'a>(
+    module: &'a Module,
+    name: &str,
+    ty: &TensorType,
+    attr: &'a Attribute,
+    num_elems: usize,
+    expected_bytes: usize,
+) -> Result<InitializerPayload<'a>> {
+    let storage_dtype = onnx_storage_dtype(&ty.dtype);
+    let is_4bit = matches!(storage_dtype, DType::I4 | DType::U4);
+    let expected_bytes_u64 = u64::try_from(expected_bytes)
+        .map_err(|_| anyhow!("ONNX initializer `{name}` byte length overflows u64"))?;
+
+    match attr {
+        Attribute::TensorRef { key, .. } => {
+            let entry = module.tensor_store.get(key).ok_or_else(|| {
+                anyhow!(
+                    "Missing tensor `{key}` in TensorStore while exporting binary ONNX \
+                     initializer `{name}`"
+                )
+            })?;
+            match &entry.backing {
+                TensorBacking::InMemory(bytes) => {
+                    if bytes.len() != expected_bytes {
+                        bail!(
+                            "Tensor `{key}` byte length ({}) does not match expected \
+                             {expected_bytes} bytes for {ty}",
+                            bytes.len()
+                        );
+                    }
+                    if is_4bit {
+                        let signed_4bit = matches!(storage_dtype, DType::I4);
+                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                            bytes,
+                            signed_4bit,
+                        )?))
+                    } else {
+                        Ok(InitializerPayload::BorrowedBytes(bytes.as_slice()))
+                    }
+                }
+                TensorBacking::F32Data(vals) => {
+                    if vals.len() != num_elems {
+                        bail!(
+                            "Tensor `{key}` F32 element count ({}) does not match expected \
+                             {num_elems} for {ty}",
+                            vals.len()
+                        );
+                    }
+                    validate_f32_backing_dtype(&ty.dtype, name)?;
+                    Ok(InitializerPayload::BorrowedF32(vals.as_slice()))
+                }
+                TensorBacking::SplatF32(v) => {
+                    validate_f32_backing_dtype(&ty.dtype, name)?;
+                    Ok(InitializerPayload::SplatF32(*v))
+                }
+                TensorBacking::ExternalFile {
+                    path,
+                    offset,
+                    length,
+                } => {
+                    if *length != expected_bytes_u64 {
+                        bail!(
+                            "External tensor `{key}` byte length ({length}) does not match \
+                             expected {expected_bytes} bytes for {ty}"
+                        );
+                    }
+                    if is_4bit {
+                        let slice = TensorStore::read_external_slice(path, *offset, *length)
+                            .with_context(|| {
+                                format!("Failed to read external tensor `{key}` for binary ONNX")
+                            })?;
+                        let signed_4bit = matches!(storage_dtype, DType::I4);
+                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                            &slice,
+                            signed_4bit,
+                        )?))
+                    } else {
+                        Ok(InitializerPayload::ExternalFile {
+                            key: key.as_str(),
+                            path: path.as_path(),
+                            offset: *offset,
+                            length: *length,
+                        })
+                    }
+                }
+                TensorBacking::QuantizedI8 {
+                    data,
+                    scale,
+                    zero_point,
+                } => match storage_dtype {
+                    DType::I8 | DType::U8 => {
+                        if data.len() != num_elems {
+                            bail!(
+                                "Tensor `{key}` quantized element count ({}) does not match \
+                                 {num_elems}",
+                                data.len()
+                            );
+                        }
+                        Ok(InitializerPayload::OwnedBytes(
+                            data.iter().map(|&q| q as u8).collect(),
+                        ))
+                    }
+                    DType::I4 | DType::U4 => {
+                        if data.len() != num_elems {
+                            bail!(
+                                "Tensor `{key}` quantized element count ({}) does not match \
+                                 {num_elems}",
+                                data.len()
+                            );
+                        }
+                        let raw: Vec<u8> = data.iter().map(|&q| q as u8).collect();
+                        let signed_4bit = matches!(storage_dtype, DType::I4);
+                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                            &raw,
+                            signed_4bit,
+                        )?))
+                    }
+                    DType::F32 => {
+                        if data.len() != num_elems {
+                            bail!(
+                                "Tensor `{key}` I8 element count ({}) does not match expected \
+                                 {num_elems} for {ty}",
+                                data.len()
+                            );
+                        }
+                        let vals: Vec<f32> = data
+                            .iter()
+                            .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
+                            .collect();
+                        Ok(InitializerPayload::OwnedF32(vals))
+                    }
+                    _ => bail!(
+                        "Cannot export QuantizedI8 tensor `{key}` as dtype `{}`",
+                        ty.dtype
+                    ),
+                },
+                TensorBacking::QuantizedBlocks { .. } => {
+                    let vals = entry.to_f32_vec().with_context(|| {
+                        format!("Failed to decode quantized blocks for tensor `{key}`")
+                    })?;
+                    if vals.len() != num_elems {
+                        bail!(
+                            "Tensor `{key}` decoded element count ({}) does not match expected \
+                             {num_elems} for {ty}",
+                            vals.len()
+                        );
+                    }
+                    validate_f32_backing_dtype(&ty.dtype, name)?;
+                    Ok(InitializerPayload::OwnedF32(vals))
+                }
+                TensorBacking::Symbolic => {
+                    bail!("Cannot export symbolic tensor `{key}` to binary ONNX")
+                }
+            }
+        }
+        Attribute::DenseElements { raw_literal, .. } => {
+            let raw = encode_dense_literal_bytes(raw_literal, storage_dtype, num_elems, name)?;
+            if is_4bit {
+                let signed_4bit = matches!(storage_dtype, DType::I4);
+                Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                    &raw,
+                    signed_4bit,
+                )?))
+            } else {
+                Ok(InitializerPayload::OwnedBytes(raw))
+            }
+        }
+        other => {
+            bail!("Unsupported constant attribute `{other:?}` for binary ONNX initializer `{name}`")
+        }
+    }
+}
+
 fn encode_constant_initializer<'a>(
     module: &'a Module,
     name: String,
     ty: &TensorType,
-    value_attr: Option<&Attribute>,
+    value_attr: Option<&'a Attribute>,
     sidecar: Option<&mut SidecarWriter>,
 ) -> Result<OnnxTensorProto<'a>> {
     let data_type = ir_dtype_to_onnx(&ty.dtype)?;
@@ -1579,12 +2042,11 @@ fn encode_constant_initializer<'a>(
         }
     }
     let num_elems = validate_static_dims(&dims, &format!("initializer `{name}`"))?;
-    let is_4bit = matches!(ty.dtype, DType::I4 | DType::U4);
+    let storage_dtype = onnx_storage_dtype(&ty.dtype);
+    let is_4bit = matches!(storage_dtype, DType::I4 | DType::U4);
     let expected_bytes = num_elems
-        .checked_mul(ty.dtype.storage_byte_width())
+        .checked_mul(storage_dtype.storage_byte_width())
         .ok_or_else(|| anyhow!("ONNX initializer `{name}` byte length overflow"))?;
-    let expected_bytes_u64 = u64::try_from(expected_bytes)
-        .map_err(|_| anyhow!("ONNX initializer `{name}` byte length overflows u64"))?;
     let expected_onnx_bytes = if is_4bit {
         num_elems.div_ceil(2)
     } else {
@@ -1596,6 +2058,7 @@ fn encode_constant_initializer<'a>(
     let attr = value_attr.ok_or_else(|| {
         anyhow!("ONNX initializer `{name}` (`stablehlo.constant`) is missing `value` attribute")
     })?;
+    let payload = resolve_initializer_payload(module, &name, ty, attr, num_elems, expected_bytes)?;
 
     if let Some(sc) = sidecar
         && sc.should_spill(expected_onnx_bytes_u64)
@@ -1603,139 +2066,27 @@ fn encode_constant_initializer<'a>(
         let start_offset = sc.offset;
         let location = sc.location.clone();
         let writer = sc.ensure_writer()?;
-        match attr {
-            Attribute::TensorRef { key, .. } => {
-                let entry = module.tensor_store.get(key).ok_or_else(|| {
-                    anyhow!(
-                        "Missing tensor `{key}` in TensorStore while exporting binary ONNX \
-                         initializer `{name}`"
-                    )
-                })?;
-                match &entry.backing {
-                    TensorBacking::InMemory(bytes) => {
-                        if bytes.len() != expected_bytes {
-                            bail!(
-                                "Tensor `{key}` byte length ({}) does not match expected \
-                                 {expected_bytes} bytes for {ty}",
-                                bytes.len()
-                            );
-                        }
-                        if is_4bit {
-                            let packed = pack_4bit_nibbles(bytes);
-                            writer.write_all(&packed)?;
-                        } else {
-                            writer.write_all(bytes)?;
-                        }
-                    }
-                    TensorBacking::F32Data(vals) => {
-                        if vals.len() != num_elems {
-                            bail!(
-                                "Tensor `{key}` F32 element count ({}) does not match expected \
-                                 {num_elems} for {ty}",
-                                vals.len()
-                            );
-                        }
-                        write_f32_slice_as_dtype(vals, &ty.dtype, &name, writer)?;
-                    }
-                    TensorBacking::SplatF32(v) => {
-                        write_splat_f32_as_dtype(*v, num_elems, &ty.dtype, &name, writer)?;
-                    }
-                    TensorBacking::ExternalFile {
-                        path,
-                        offset,
-                        length,
-                    } => {
-                        if *length != expected_bytes_u64 {
-                            bail!(
-                                "External tensor `{key}` byte length ({length}) does not match \
-                                 expected {expected_bytes} bytes for {ty}"
-                            );
-                        }
-                        if is_4bit {
-                            let slice = TensorStore::read_external_slice(path, *offset, *length)
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to read external tensor `{key}` for binary ONNX"
-                                    )
-                                })?;
-                            let packed = pack_4bit_nibbles(&slice);
-                            writer.write_all(&packed)?;
-                        } else {
-                            TensorStore::stream_external_slice(path, *offset, *length, writer)
-                                .with_context(|| {
-                                    format!(
-                                        "Failed to stream external tensor `{key}` for binary ONNX"
-                                    )
-                                })?;
-                        }
-                    }
-                    TensorBacking::QuantizedI8 {
-                        data,
-                        scale,
-                        zero_point,
-                    } => match ty.dtype {
-                        DType::I8 => {
-                            if data.len() != num_elems {
-                                bail!(
-                                    "Tensor `{key}` I8 element count ({}) does not match \
-                                     {num_elems}",
-                                    data.len()
-                                );
-                            }
-                            let raw: Vec<u8> = data.iter().map(|&q| q as u8).collect();
-                            writer.write_all(&raw)?;
-                        }
-                        DType::F32 => {
-                            if data.len() != num_elems {
-                                bail!(
-                                    "Tensor `{key}` I8 element count ({}) does not match \
-                                     expected {num_elems} for {ty}",
-                                    data.len()
-                                );
-                            }
-                            let vals: Vec<f32> = data
-                                .iter()
-                                .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
-                                .collect();
-                            write_f32_slice_as_dtype(&vals, &DType::F32, &name, writer)?;
-                        }
-                        _ => bail!(
-                            "Cannot export QuantizedI8 tensor `{key}` as dtype `{}`",
-                            ty.dtype
-                        ),
-                    },
-                    TensorBacking::QuantizedBlocks { .. } => {
-                        let vals = entry.to_f32_vec().with_context(|| {
-                            format!("Failed to decode quantized blocks for tensor `{key}`")
-                        })?;
-                        if vals.len() != num_elems {
-                            bail!(
-                                "Tensor `{key}` decoded element count ({}) does not match \
-                                 expected {num_elems} for {ty}",
-                                vals.len()
-                            );
-                        }
-                        write_f32_slice_as_dtype(&vals, &ty.dtype, &name, writer)?;
-                    }
-                    TensorBacking::Symbolic => {
-                        bail!("Cannot export symbolic tensor `{key}` to binary ONNX")
-                    }
-                }
+        match payload {
+            InitializerPayload::BorrowedBytes(bytes) => writer.write_all(bytes)?,
+            InitializerPayload::OwnedBytes(bytes) => writer.write_all(&bytes)?,
+            InitializerPayload::BorrowedF32(vals) => {
+                write_f32_slice_as_dtype(vals, &ty.dtype, &name, writer)?;
             }
-            Attribute::DenseElements { raw_literal, .. } => {
-                let raw = encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?;
-                if is_4bit {
-                    let packed = pack_4bit_nibbles(&raw);
-                    writer.write_all(&packed)?;
-                } else {
-                    writer.write_all(&raw)?;
-                }
+            InitializerPayload::OwnedF32(vals) => {
+                write_f32_slice_as_dtype(&vals, &ty.dtype, &name, writer)?;
             }
-            other => {
-                bail!(
-                    "Unsupported constant attribute `{other:?}` for binary ONNX initializer \
-                     `{name}`"
-                )
+            InitializerPayload::SplatF32(v) => {
+                write_splat_f32_as_dtype(v, num_elems, &ty.dtype, &name, writer)?;
+            }
+            InitializerPayload::ExternalFile {
+                key,
+                path,
+                offset,
+                length,
+            } => {
+                TensorStore::stream_external_slice(path, offset, length, writer).with_context(
+                    || format!("Failed to stream external tensor `{key}` for binary ONNX"),
+                )?;
             }
         }
         sc.offset = start_offset
@@ -1756,134 +2107,32 @@ fn encode_constant_initializer<'a>(
         });
     }
 
-    let raw_data = match attr {
-        Attribute::TensorRef { key, .. } => {
-            let entry = module.tensor_store.get(key).ok_or_else(|| {
-                anyhow!(
-                    "Missing tensor `{key}` in TensorStore while exporting binary ONNX \
-                     initializer `{name}`"
-                )
-            })?;
-            match &entry.backing {
-                TensorBacking::InMemory(bytes) => {
-                    if bytes.len() != expected_bytes {
-                        bail!(
-                            "Tensor `{key}` byte length ({}) does not match expected \
-                             {expected_bytes} bytes for {ty}",
-                            bytes.len()
-                        );
-                    }
-                    if is_4bit {
-                        OnnxRawData::Owned(pack_4bit_nibbles(bytes))
-                    } else {
-                        OnnxRawData::BorrowedBytes(bytes.as_slice())
-                    }
-                }
-                TensorBacking::F32Data(vals) => {
-                    if vals.len() != num_elems {
-                        bail!(
-                            "Tensor `{key}` F32 element count ({}) does not match expected \
-                             {num_elems} for {ty}",
-                            vals.len()
-                        );
-                    }
-                    validate_f32_backing_dtype(&ty.dtype, &name)?;
-                    OnnxRawData::BorrowedF32 {
-                        vals: vals.as_slice(),
-                        dtype: ty.dtype.clone(),
-                    }
-                }
-                TensorBacking::SplatF32(v) => {
-                    validate_f32_backing_dtype(&ty.dtype, &name)?;
-                    OnnxRawData::SplatF32 {
-                        val: *v,
-                        num_elems,
-                        dtype: ty.dtype.clone(),
-                    }
-                }
-                TensorBacking::ExternalFile {
-                    path,
-                    offset,
-                    length,
-                } => {
-                    let slice = TensorStore::read_external_slice(path, *offset, *length)
-                        .with_context(|| {
-                            format!("Failed to read external tensor `{key}` for binary ONNX")
-                        })?;
-                    if slice.len() != expected_bytes {
-                        bail!(
-                            "External tensor `{key}` byte length ({}) does not match expected \
-                             {expected_bytes} bytes for {ty}",
-                            slice.len()
-                        );
-                    }
-                    if is_4bit {
-                        OnnxRawData::Owned(pack_4bit_nibbles(&slice))
-                    } else {
-                        OnnxRawData::Owned(slice)
-                    }
-                }
-                TensorBacking::QuantizedI8 {
-                    data,
-                    scale,
-                    zero_point,
-                } => match ty.dtype {
-                    DType::I8 => {
-                        if data.len() != num_elems {
-                            bail!(
-                                "Tensor `{key}` I8 element count ({}) does not match {num_elems}",
-                                data.len()
-                            );
-                        }
-                        OnnxRawData::Owned(data.iter().map(|&q| q as u8).collect())
-                    }
-                    DType::F32 => {
-                        if data.len() != num_elems {
-                            bail!(
-                                "Tensor `{key}` I8 element count ({}) does not match expected \
-                                 {num_elems} for {ty}",
-                                data.len()
-                            );
-                        }
-                        let vals: Vec<f32> = data
-                            .iter()
-                            .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
-                            .collect();
-                        OnnxRawData::Owned(encode_f32_slice_as_dtype(&vals, &DType::F32, &name)?)
-                    }
-                    _ => bail!(
-                        "Cannot export QuantizedI8 tensor `{key}` as dtype `{}`",
-                        ty.dtype
-                    ),
-                },
-                TensorBacking::QuantizedBlocks { .. } => {
-                    let vals = entry.to_f32_vec().with_context(|| {
-                        format!("Failed to decode quantized blocks for tensor `{key}`")
-                    })?;
-                    if vals.len() != num_elems {
-                        bail!(
-                            "Tensor `{key}` decoded element count ({}) does not match expected \
-                             {num_elems} for {ty}",
-                            vals.len()
-                        );
-                    }
-                    OnnxRawData::Owned(encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?)
-                }
-                TensorBacking::Symbolic => {
-                    bail!("Cannot export symbolic tensor `{key}` to binary ONNX")
-                }
-            }
+    let raw_data = match payload {
+        InitializerPayload::BorrowedBytes(bytes) => OnnxRawData::BorrowedBytes(bytes),
+        InitializerPayload::OwnedBytes(bytes) => OnnxRawData::Owned(bytes),
+        InitializerPayload::BorrowedF32(vals) => OnnxRawData::BorrowedF32 {
+            vals,
+            dtype: ty.dtype.clone(),
+        },
+        InitializerPayload::OwnedF32(vals) => {
+            OnnxRawData::Owned(encode_f32_slice_as_dtype(&vals, &ty.dtype, &name)?)
         }
-        Attribute::DenseElements { raw_literal, .. } => {
-            let raw = encode_dense_literal_bytes(raw_literal, &ty.dtype, num_elems, &name)?;
-            if is_4bit {
-                OnnxRawData::Owned(pack_4bit_nibbles(&raw))
-            } else {
-                OnnxRawData::Owned(raw)
-            }
-        }
-        other => {
-            bail!("Unsupported constant attribute `{other:?}` for binary ONNX initializer `{name}`")
+        InitializerPayload::SplatF32(val) => OnnxRawData::SplatF32 {
+            val,
+            num_elems,
+            dtype: ty.dtype.clone(),
+        },
+        InitializerPayload::ExternalFile {
+            key,
+            path,
+            offset,
+            length,
+        } => {
+            let slice =
+                TensorStore::read_external_slice(path, offset, length).with_context(|| {
+                    format!("Failed to read external tensor `{key}` for binary ONNX")
+                })?;
+            OnnxRawData::Owned(slice)
         }
     };
 
@@ -2155,19 +2404,49 @@ fn validate_reduce_window_init_for_onnx(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_reduce_window_to_onnx<'a>(
-    module: &Module,
+struct OnnxEmitContext<'a> {
+    module: &'a Module,
+    used_names: HashSet<String>,
+    aux_counter: usize,
+    initializers: Vec<OnnxTensorProto<'a>>,
+    nodes: Vec<OnnxNodeProto<'a>>,
+    value_infos: Vec<OnnxValueInfoProto>,
+}
+
+impl<'a> OnnxEmitContext<'a> {
+    fn new(module: &'a Module) -> Self {
+        Self {
+            module,
+            used_names: HashSet::new(),
+            aux_counter: 0,
+            initializers: Vec::new(),
+            nodes: Vec::new(),
+            value_infos: Vec::new(),
+        }
+    }
+
+    fn fresh_name(&mut self, base: &str) -> String {
+        if !base.is_empty() && self.used_names.insert(base.to_string()) {
+            return base.to_string();
+        }
+        let prefix = if base.is_empty() { "v" } else { base };
+        loop {
+            let cand = format!("{prefix}_{}", self.aux_counter);
+            self.aux_counter += 1;
+            if self.used_names.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    }
+}
+
+fn emit_reduce_window_to_onnx(
+    ctx: &mut OnnxEmitContext<'_>,
     op: &crate::Operation,
     op_idx: usize,
     in_name: String,
     out_name: String,
     out_ty: &TensorType,
-    used_names: &mut HashSet<String>,
-    fresh_name: &mut impl FnMut(&str, &mut HashSet<String>) -> String,
-    initializers: &mut Vec<OnnxTensorProto<'a>>,
-    nodes: &mut Vec<OnnxNodeProto<'a>>,
-    value_infos: &mut Vec<OnnxValueInfoProto>,
 ) -> Result<()> {
     let win_dims = op
         .attributes
@@ -2271,7 +2550,7 @@ fn emit_reduce_window_to_onnx<'a>(
              for binary ONNX export (only maximum and add are supported)"
         );
     }
-    validate_reduce_window_init_for_onnx(module, op, &out_name, out_ty, is_max)?;
+    validate_reduce_window_init_for_onnx(ctx.module, op, &out_name, out_ty, is_max)?;
 
     let has_dilations = spatial_dils.iter().any(|&d| d != 1);
     if !is_max && has_dilations {
@@ -2290,9 +2569,10 @@ fn emit_reduce_window_to_onnx<'a>(
         attrs.push(onnx_attr_ints("dilations", spatial_dils));
     }
 
-    value_infos.push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+    ctx.value_infos
+        .push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
     if is_max {
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![in_name],
             output: vec![out_name],
             name: format!("node_{op_idx}"),
@@ -2314,7 +2594,7 @@ fn emit_reduce_window_to_onnx<'a>(
             .try_fold(1i64, |acc, &k| acc.checked_mul(k))
             .ok_or_else(|| anyhow!("stablehlo.reduce_window `{out_name}` kernel area overflow"))?;
         if area <= 1 {
-            nodes.push(OnnxNodeProto {
+            ctx.nodes.push(OnnxNodeProto {
                 input: vec![in_name],
                 output: vec![out_name],
                 name: format!("node_{op_idx}"),
@@ -2323,9 +2603,10 @@ fn emit_reduce_window_to_onnx<'a>(
                 ..Default::default()
             });
         } else {
-            let avg_name = fresh_name(&format!("{out_name}_avg"), used_names);
-            value_infos.push(tensor_type_to_value_info(avg_name.clone(), out_ty)?);
-            nodes.push(OnnxNodeProto {
+            let avg_name = ctx.fresh_name(&format!("{out_name}_avg"));
+            ctx.value_infos
+                .push(tensor_type_to_value_info(avg_name.clone(), out_ty)?);
+            ctx.nodes.push(OnnxNodeProto {
                 input: vec![in_name],
                 output: vec![avg_name.clone()],
                 name: format!("node_{op_idx}_avg"),
@@ -2334,20 +2615,20 @@ fn emit_reduce_window_to_onnx<'a>(
                 ..Default::default()
             });
             let dtype = out_ty.dtype.clone();
-            let scale_name = fresh_name(&format!("{out_name}_area"), used_names);
+            let scale_name = ctx.fresh_name(&format!("{out_name}_area"));
             let raw = if dtype == DType::F64 {
                 (area as f64).to_le_bytes().to_vec()
             } else {
                 encode_f32_slice_as_dtype(&[area as f32], &dtype, &scale_name)?
             };
-            initializers.push(OnnxTensorProto {
+            ctx.initializers.push(OnnxTensorProto {
                 name: scale_name.clone(),
                 dims: Vec::new(),
                 data_type: ir_dtype_to_onnx(&dtype)?,
                 raw_data: OnnxRawData::Owned(raw),
                 ..Default::default()
             });
-            nodes.push(OnnxNodeProto {
+            ctx.nodes.push(OnnxNodeProto {
                 input: vec![avg_name, scale_name],
                 output: vec![out_name],
                 name: format!("node_{op_idx}_scale"),
@@ -2505,23 +2786,15 @@ fn validate_gather_axis_for_onnx(
     Ok(axis)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_broadcast_in_dim_to_onnx<F>(
-    module: &Module,
+fn emit_broadcast_in_dim_to_onnx(
+    ctx: &mut OnnxEmitContext<'_>,
     op: &crate::Operation,
     op_idx: usize,
     in_name: String,
     out_name: String,
     out_ty: &TensorType,
-    used_names: &mut HashSet<String>,
-    fresh_name: &mut F,
-    initializers: &mut Vec<OnnxTensorProto>,
-    nodes: &mut Vec<OnnxNodeProto>,
-    value_infos: &mut Vec<OnnxValueInfoProto>,
-) -> Result<()>
-where
-    F: FnMut(&str, &mut HashSet<String>) -> String,
-{
+) -> Result<()> {
+    let module = ctx.module;
     if op.operands.len() != 1 {
         bail!(
             "stablehlo.broadcast_in_dim `{out_name}` expects 1 operand, got {}",
@@ -2603,14 +2876,15 @@ where
     if needs_transpose {
         let perm: Vec<i64> = order.iter().map(|&i| i as i64).collect();
         let next_name = if needs_reshape || needs_expand {
-            let tmp = fresh_name(&format!("{out_name}_transpose"), used_names);
+            let tmp = ctx.fresh_name(&format!("{out_name}_transpose"));
             let tmp_ty = TensorType::new(cur_shape, out_ty.dtype.clone());
-            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            ctx.value_infos
+                .push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
             tmp
         } else {
             out_name.clone()
         };
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![cur_name],
             output: vec![next_name.clone()],
             name: format!("transpose_{op_idx}"),
@@ -2632,17 +2906,19 @@ where
                 ),
             }
         }
-        let shape_init = fresh_name(&format!("{out_name}_reshape_shape"), used_names);
-        initializers.push(make_i64_initializer(shape_init.clone(), &reshape_dims));
+        let shape_init = ctx.fresh_name(&format!("{out_name}_reshape_shape"));
+        ctx.initializers
+            .push(make_i64_initializer(shape_init.clone(), &reshape_dims));
         let next_name = if needs_expand {
-            let tmp = fresh_name(&format!("{out_name}_reshape"), used_names);
+            let tmp = ctx.fresh_name(&format!("{out_name}_reshape"));
             let tmp_ty = TensorType::new(reshaped_shape, out_ty.dtype.clone());
-            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            ctx.value_infos
+                .push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
             tmp
         } else {
             out_name.clone()
         };
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![cur_name, shape_init],
             output: vec![next_name.clone()],
             name: format!("reshape_{op_idx}"),
@@ -2654,9 +2930,10 @@ where
     }
 
     if needs_expand {
-        let shape_init = fresh_name(&format!("{out_name}_expand_shape"), used_names);
-        initializers.push(make_i64_initializer(shape_init.clone(), &out_dims));
-        nodes.push(OnnxNodeProto {
+        let shape_init = ctx.fresh_name(&format!("{out_name}_expand_shape"));
+        ctx.initializers
+            .push(make_i64_initializer(shape_init.clone(), &out_dims));
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![cur_name, shape_init],
             output: vec![out_name.clone()],
             name: format!("expand_{op_idx}"),
@@ -2665,7 +2942,7 @@ where
             attribute: Vec::new(),
         });
     } else if !needs_transpose && !needs_reshape {
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![cur_name],
             output: vec![out_name.clone()],
             name: format!("identity_{op_idx}"),
@@ -2675,28 +2952,21 @@ where
         });
     }
 
-    value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+    ctx.value_infos
+        .push(tensor_type_to_value_info(out_name, out_ty)?);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_pad_to_onnx<F>(
-    module: &Module,
+fn emit_pad_to_onnx(
+    ctx: &mut OnnxEmitContext<'_>,
     op: &crate::Operation,
     op_idx: usize,
     data_in: String,
     pad_value_in: Option<String>,
     out_name: String,
     out_ty: &TensorType,
-    used_names: &mut HashSet<String>,
-    fresh_name: &mut F,
-    initializers: &mut Vec<OnnxTensorProto>,
-    nodes: &mut Vec<OnnxNodeProto>,
-    value_infos: &mut Vec<OnnxValueInfoProto>,
-) -> Result<()>
-where
-    F: FnMut(&str, &mut HashSet<String>) -> String,
-{
+) -> Result<()> {
+    let module = ctx.module;
     let data_id = *op
         .operands
         .first()
@@ -2760,13 +3030,14 @@ where
         let mut pads = Vec::with_capacity(rank * 2);
         pads.extend_from_slice(low);
         pads.extend_from_slice(high);
-        let pads_name = fresh_name(&format!("{out_name}_pads"), used_names);
-        initializers.push(make_i64_initializer(pads_name.clone(), &pads));
+        let pads_name = ctx.fresh_name(&format!("{out_name}_pads"));
+        ctx.initializers
+            .push(make_i64_initializer(pads_name.clone(), &pads));
         let mut pad_inputs = vec![data_in, pads_name];
         if let Some(pv) = pad_value_in {
             pad_inputs.push(pv);
         }
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: pad_inputs,
             output: vec![out_name.clone()],
             name: format!("node_{op_idx}"),
@@ -2774,7 +3045,8 @@ where
             domain: String::new(),
             attribute: Vec::new(),
         });
-        value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+        ctx.value_infos
+            .push(tensor_type_to_value_info(out_name, out_ty)?);
         return Ok(());
     }
 
@@ -2811,15 +3083,17 @@ where
         unsq_dims.extend_from_slice(&static_dims[..=ax]);
         unsq_dims.push(1);
         unsq_dims.extend_from_slice(&static_dims[ax + 1..]);
-        let unsq_shape_init = fresh_name(&format!("{out_name}_d{ax}_unsq_shape"), used_names);
-        initializers.push(make_i64_initializer(unsq_shape_init.clone(), &unsq_dims));
-        let unsq_name = fresh_name(&format!("{out_name}_d{ax}_unsq"), used_names);
+        let unsq_shape_init = ctx.fresh_name(&format!("{out_name}_d{ax}_unsq_shape"));
+        ctx.initializers
+            .push(make_i64_initializer(unsq_shape_init.clone(), &unsq_dims));
+        let unsq_name = ctx.fresh_name(&format!("{out_name}_d{ax}_unsq"));
         let unsq_ty = TensorType::new(
             unsq_dims.iter().map(|&d| Dim::Static(d)).collect(),
             out_ty.dtype.clone(),
         );
-        value_infos.push(tensor_type_to_value_info(unsq_name.clone(), &unsq_ty)?);
-        nodes.push(OnnxNodeProto {
+        ctx.value_infos
+            .push(tensor_type_to_value_info(unsq_name.clone(), &unsq_ty)?);
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![cur_name, unsq_shape_init],
             output: vec![unsq_name.clone()],
             name: format!("pad_{op_idx}_d{ax}_unsq"),
@@ -2832,16 +3106,17 @@ where
         let pad_rank = rank + 1;
         let mut dil_pads = vec![0i64; pad_rank * 2];
         dil_pads[pad_rank + ax + 1] = intr;
-        let dil_pads_init = fresh_name(&format!("{out_name}_d{ax}_pads"), used_names);
-        initializers.push(make_i64_initializer(dil_pads_init.clone(), &dil_pads));
+        let dil_pads_init = ctx.fresh_name(&format!("{out_name}_d{ax}_pads"));
+        ctx.initializers
+            .push(make_i64_initializer(dil_pads_init.clone(), &dil_pads));
         let mut dil_pad_dims = unsq_dims;
         dil_pad_dims[ax + 1] = step_stride;
-        let dil_pad_name = fresh_name(&format!("{out_name}_d{ax}_pad"), used_names);
+        let dil_pad_name = ctx.fresh_name(&format!("{out_name}_d{ax}_pad"));
         let dil_pad_ty = TensorType::new(
             dil_pad_dims.iter().map(|&d| Dim::Static(d)).collect(),
             out_ty.dtype.clone(),
         );
-        value_infos.push(tensor_type_to_value_info(
+        ctx.value_infos.push(tensor_type_to_value_info(
             dil_pad_name.clone(),
             &dil_pad_ty,
         )?);
@@ -2849,7 +3124,7 @@ where
         if let Some(ref pv) = pad_value_in {
             dil_pad_inputs.push(pv.clone());
         }
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: dil_pad_inputs,
             output: vec![dil_pad_name.clone()],
             name: format!("pad_{op_idx}_d{ax}_pad"),
@@ -2861,15 +3136,17 @@ where
         // 3. Reshape to flatten axes `ax` and `ax + 1` back into axis `ax`.
         let mut flat_dims = static_dims;
         flat_dims[ax] = expanded;
-        let flat_shape_init = fresh_name(&format!("{out_name}_d{ax}_flat_shape"), used_names);
-        initializers.push(make_i64_initializer(flat_shape_init.clone(), &flat_dims));
-        let flat_name = fresh_name(&format!("{out_name}_d{ax}_flat"), used_names);
+        let flat_shape_init = ctx.fresh_name(&format!("{out_name}_d{ax}_flat_shape"));
+        ctx.initializers
+            .push(make_i64_initializer(flat_shape_init.clone(), &flat_dims));
+        let flat_name = ctx.fresh_name(&format!("{out_name}_d{ax}_flat"));
         let flat_ty = TensorType::new(
             flat_dims.iter().map(|&d| Dim::Static(d)).collect(),
             out_ty.dtype.clone(),
         );
-        value_infos.push(tensor_type_to_value_info(flat_name.clone(), &flat_ty)?);
-        nodes.push(OnnxNodeProto {
+        ctx.value_infos
+            .push(tensor_type_to_value_info(flat_name.clone(), &flat_ty)?);
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![dil_pad_name, flat_shape_init],
             output: vec![flat_name.clone()],
             name: format!("pad_{op_idx}_d{ax}_flat"),
@@ -2884,20 +3161,25 @@ where
         let slice_out = if is_final {
             out_name.clone()
         } else {
-            let tmp = fresh_name(&format!("{out_name}_d{ax}_slice"), used_names);
+            let tmp = ctx.fresh_name(&format!("{out_name}_d{ax}_slice"));
             let tmp_ty = TensorType::new(cur_shape.clone(), out_ty.dtype.clone());
-            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            ctx.value_infos
+                .push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
             tmp
         };
-        let s_name = fresh_name(&format!("{out_name}_d{ax}_starts"), used_names);
-        let e_name = fresh_name(&format!("{out_name}_d{ax}_ends"), used_names);
-        let a_name = fresh_name(&format!("{out_name}_d{ax}_axes"), used_names);
-        let st_name = fresh_name(&format!("{out_name}_d{ax}_steps"), used_names);
-        initializers.push(make_i64_initializer(s_name.clone(), &[0]));
-        initializers.push(make_i64_initializer(e_name.clone(), &[dilated]));
-        initializers.push(make_i64_initializer(a_name.clone(), &[ax as i64]));
-        initializers.push(make_i64_initializer(st_name.clone(), &[1]));
-        nodes.push(OnnxNodeProto {
+        let s_name = ctx.fresh_name(&format!("{out_name}_d{ax}_starts"));
+        let e_name = ctx.fresh_name(&format!("{out_name}_d{ax}_ends"));
+        let a_name = ctx.fresh_name(&format!("{out_name}_d{ax}_axes"));
+        let st_name = ctx.fresh_name(&format!("{out_name}_d{ax}_steps"));
+        ctx.initializers
+            .push(make_i64_initializer(s_name.clone(), &[0]));
+        ctx.initializers
+            .push(make_i64_initializer(e_name.clone(), &[dilated]));
+        ctx.initializers
+            .push(make_i64_initializer(a_name.clone(), &[ax as i64]));
+        ctx.initializers
+            .push(make_i64_initializer(st_name.clone(), &[1]));
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![flat_name, s_name, e_name, a_name, st_name],
             output: vec![slice_out.clone()],
             name: format!("pad_{op_idx}_d{ax}_slice"),
@@ -2928,12 +3210,14 @@ where
                 cur_shape[ax] = Dim::Static(next_d);
             }
         }
-        let pads_name = fresh_name(&format!("{out_name}_edge_pads"), used_names);
-        initializers.push(make_i64_initializer(pads_name.clone(), &edge_pads));
+        let pads_name = ctx.fresh_name(&format!("{out_name}_edge_pads"));
+        ctx.initializers
+            .push(make_i64_initializer(pads_name.clone(), &edge_pads));
         let pad_out = if has_neg_edge {
-            let tmp = fresh_name(&format!("{out_name}_edge_pad"), used_names);
+            let tmp = ctx.fresh_name(&format!("{out_name}_edge_pad"));
             let tmp_ty = TensorType::new(cur_shape.clone(), out_ty.dtype.clone());
-            value_infos.push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
+            ctx.value_infos
+                .push(tensor_type_to_value_info(tmp.clone(), &tmp_ty)?);
             tmp
         } else {
             out_name.clone()
@@ -2942,7 +3226,7 @@ where
         if let Some(ref pv) = pad_value_in {
             pad_inputs.push(pv.clone());
         }
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: pad_inputs,
             output: vec![pad_out.clone()],
             name: format!("pad_{op_idx}_edge_pad"),
@@ -3002,15 +3286,19 @@ where
                 steps.push(1);
             }
         }
-        let s_name = fresh_name(&format!("{out_name}_crop_starts"), used_names);
-        let e_name = fresh_name(&format!("{out_name}_crop_ends"), used_names);
-        let a_name = fresh_name(&format!("{out_name}_crop_axes"), used_names);
-        let st_name = fresh_name(&format!("{out_name}_crop_steps"), used_names);
-        initializers.push(make_i64_initializer(s_name.clone(), &starts));
-        initializers.push(make_i64_initializer(e_name.clone(), &ends));
-        initializers.push(make_i64_initializer(a_name.clone(), &axes));
-        initializers.push(make_i64_initializer(st_name.clone(), &steps));
-        nodes.push(OnnxNodeProto {
+        let s_name = ctx.fresh_name(&format!("{out_name}_crop_starts"));
+        let e_name = ctx.fresh_name(&format!("{out_name}_crop_ends"));
+        let a_name = ctx.fresh_name(&format!("{out_name}_crop_axes"));
+        let st_name = ctx.fresh_name(&format!("{out_name}_crop_steps"));
+        ctx.initializers
+            .push(make_i64_initializer(s_name.clone(), &starts));
+        ctx.initializers
+            .push(make_i64_initializer(e_name.clone(), &ends));
+        ctx.initializers
+            .push(make_i64_initializer(a_name.clone(), &axes));
+        ctx.initializers
+            .push(make_i64_initializer(st_name.clone(), &steps));
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![cur_name, s_name, e_name, a_name, st_name],
             output: vec![out_name.clone()],
             name: format!("pad_{op_idx}_edge_slice"),
@@ -3020,27 +3308,20 @@ where
         });
     }
 
-    value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+    ctx.value_infos
+        .push(tensor_type_to_value_info(out_name, out_ty)?);
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_reverse_to_onnx<F>(
-    module: &Module,
+fn emit_reverse_to_onnx(
+    ctx: &mut OnnxEmitContext<'_>,
     op: &crate::Operation,
     op_idx: usize,
     in_name: String,
     out_name: String,
     out_ty: &TensorType,
-    used_names: &mut HashSet<String>,
-    fresh_name: &mut F,
-    initializers: &mut Vec<OnnxTensorProto>,
-    nodes: &mut Vec<OnnxNodeProto>,
-    value_infos: &mut Vec<OnnxValueInfoProto>,
-) -> Result<()>
-where
-    F: FnMut(&str, &mut HashSet<String>) -> String,
-{
+) -> Result<()> {
+    let module = ctx.module;
     let data_id = *op
         .operands
         .first()
@@ -3088,7 +3369,7 @@ where
     }
 
     if active_axes.is_empty() {
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![in_name],
             output: vec![out_name.clone()],
             name: format!("reverse_{op_idx}_id"),
@@ -3096,26 +3377,29 @@ where
             domain: String::new(),
             attribute: Vec::new(),
         });
-        value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+        ctx.value_infos
+            .push(tensor_type_to_value_info(out_name, out_ty)?);
         return Ok(());
     }
 
     let mut cur_name = in_name;
     for (step_idx, &(ax, n)) in active_axes.iter().enumerate() {
         let split_sizes = vec![1i64; n];
-        let split_init = fresh_name(&format!("{out_name}_r{ax}_split_sizes"), used_names);
-        initializers.push(make_i64_initializer(split_init.clone(), &split_sizes));
+        let split_init = ctx.fresh_name(&format!("{out_name}_r{ax}_split_sizes"));
+        ctx.initializers
+            .push(make_i64_initializer(split_init.clone(), &split_sizes));
 
         let mut slice_shape = in_ty.shape.clone();
         slice_shape[ax] = Dim::Static(1);
         let slice_ty = TensorType::new(slice_shape, out_ty.dtype.clone());
         let mut split_outs = Vec::with_capacity(n);
         for k in 0..n {
-            let s_name = fresh_name(&format!("{out_name}_r{ax}_s{k}"), used_names);
-            value_infos.push(tensor_type_to_value_info(s_name.clone(), &slice_ty)?);
+            let s_name = ctx.fresh_name(&format!("{out_name}_r{ax}_s{k}"));
+            ctx.value_infos
+                .push(tensor_type_to_value_info(s_name.clone(), &slice_ty)?);
             split_outs.push(s_name);
         }
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: vec![cur_name, split_init],
             output: split_outs.clone(),
             name: format!("reverse_{op_idx}_a{ax}_split"),
@@ -3128,11 +3412,12 @@ where
         let next_name = if step_idx + 1 == active_axes.len() {
             out_name.clone()
         } else {
-            let tmp = fresh_name(&format!("{out_name}_r{ax}"), used_names);
-            value_infos.push(tensor_type_to_value_info(tmp.clone(), out_ty)?);
+            let tmp = ctx.fresh_name(&format!("{out_name}_r{ax}"));
+            ctx.value_infos
+                .push(tensor_type_to_value_info(tmp.clone(), out_ty)?);
             tmp
         };
-        nodes.push(OnnxNodeProto {
+        ctx.nodes.push(OnnxNodeProto {
             input: split_outs,
             output: vec![next_name.clone()],
             name: format!("reverse_{op_idx}_a{ax}_concat"),
@@ -3143,13 +3428,15 @@ where
         cur_name = next_name;
     }
 
-    value_infos.push(tensor_type_to_value_info(out_name, out_ty)?);
+    ctx.value_infos
+        .push(tensor_type_to_value_info(out_name, out_ty)?);
     Ok(())
 }
 
 fn build_onnx_proto_model<'a>(
     module: &'a Module,
     mut sidecar: Option<&mut SidecarWriter>,
+    target_opset: Option<i64>,
 ) -> Result<OnnxModelProto<'a>> {
     use crate::ValueId;
 
@@ -3175,23 +3462,8 @@ fn build_onnx_proto_model<'a>(
         .unwrap_or_else(|| "castforge_exported".to_string());
 
     let mut val_names: HashMap<ValueId, String> = HashMap::new();
-    let mut used_names: HashSet<String> = HashSet::new();
     let mut val_counter = 0usize;
-    let mut aux_counter = 0usize;
-
-    let mut fresh_name = |base: &str, used: &mut HashSet<String>| -> String {
-        if !base.is_empty() && used.insert(base.to_string()) {
-            return base.to_string();
-        }
-        let prefix = if base.is_empty() { "v" } else { base };
-        loop {
-            let cand = format!("{prefix}_{aux_counter}");
-            aux_counter += 1;
-            if used.insert(cand.clone()) {
-                return cand;
-            }
-        }
-    };
+    let mut ctx = OnnxEmitContext::new(module);
 
     let mut name_of = |vid: ValueId, used: &mut HashSet<String>| -> String {
         if let Some(existing) = val_names.get(&vid) {
@@ -3223,7 +3495,7 @@ fn build_onnx_proto_model<'a>(
 
     let mut inputs = Vec::with_capacity(block.arguments.len());
     for &arg_id in &block.arguments {
-        let v_name = name_of(arg_id, &mut used_names);
+        let v_name = name_of(arg_id, &mut ctx.used_names);
         let ty = module.values[arg_id]
             .ty
             .as_tensor()
@@ -3231,17 +3503,15 @@ fn build_onnx_proto_model<'a>(
         inputs.push(tensor_type_to_value_info(v_name, ty)?);
     }
 
-    let mut initializers = Vec::new();
-    let mut nodes = Vec::new();
     let mut outputs = Vec::new();
     let mut output_names: HashSet<String> = HashSet::new();
-    let mut value_infos: Vec<OnnxValueInfoProto> = Vec::new();
+    let mut qdq_min_opset: i64 = 18;
 
     for (op_idx, &op_id) in block.ops.iter().enumerate() {
         let op = &module.ops[op_id];
         if op.is_op("func", "return") {
             for &ret_val in &op.operands {
-                let v_name = name_of(ret_val, &mut used_names);
+                let v_name = name_of(ret_val, &mut ctx.used_names);
                 let ty = module.values[ret_val]
                     .ty
                     .as_tensor()
@@ -3260,7 +3530,7 @@ fn build_onnx_proto_model<'a>(
             );
         }
         let res_val = op.results[0];
-        let out_name = name_of(res_val, &mut used_names);
+        let out_name = name_of(res_val, &mut ctx.used_names);
         let out_ty = module.values[res_val].ty.as_tensor().ok_or_else(|| {
             anyhow!(
                 "Operation `{}` result `{out_name}` is not a tensor",
@@ -3276,14 +3546,14 @@ fn build_onnx_proto_model<'a>(
                 op.attributes.get("value"),
                 sidecar.as_deref_mut(),
             )?;
-            initializers.push(init);
+            ctx.initializers.push(init);
             continue;
         }
 
         let mut op_inputs: Vec<String> = op
             .operands
             .iter()
-            .map(|&v| name_of(v, &mut used_names))
+            .map(|&v| name_of(v, &mut ctx.used_names))
             .collect();
         let mut attrs: Vec<OnnxAttributeProto> = Vec::new();
         let op_type: String;
@@ -3341,9 +3611,10 @@ fn build_onnx_proto_model<'a>(
                     if op_inputs.len() != 1 {
                         bail!("stablehlo.rsqrt expects 1 operand, got {}", op_inputs.len());
                     }
-                    let sqrt_name = fresh_name(&format!("{out_name}_sqrt"), &mut used_names);
-                    value_infos.push(tensor_type_to_value_info(sqrt_name.clone(), out_ty)?);
-                    nodes.push(OnnxNodeProto {
+                    let sqrt_name = ctx.fresh_name(&format!("{out_name}_sqrt"));
+                    ctx.value_infos
+                        .push(tensor_type_to_value_info(sqrt_name.clone(), out_ty)?);
+                    ctx.nodes.push(OnnxNodeProto {
                         input: op_inputs,
                         output: vec![sqrt_name.clone()],
                         name: format!("sqrt_{op_idx}"),
@@ -3403,8 +3674,9 @@ fn build_onnx_proto_model<'a>(
                             ),
                         }
                     }
-                    let shape_name = fresh_name(&format!("{out_name}_shape"), &mut used_names);
-                    initializers.push(make_i64_initializer(shape_name.clone(), &target_dims));
+                    let shape_name = ctx.fresh_name(&format!("{out_name}_shape"));
+                    ctx.initializers
+                        .push(make_i64_initializer(shape_name.clone(), &target_dims));
                     op_inputs.push(shape_name);
                     op_type = "Reshape".to_string();
                 }
@@ -3434,14 +3706,18 @@ fn build_onnx_proto_model<'a>(
                         .map(<[i64]>::to_vec)
                         .unwrap_or_else(|| vec![1; starts.len()]);
                     let axes: Vec<i64> = (0..starts.len() as i64).collect();
-                    let s_name = fresh_name(&format!("{out_name}_starts"), &mut used_names);
-                    let e_name = fresh_name(&format!("{out_name}_ends"), &mut used_names);
-                    let a_name = fresh_name(&format!("{out_name}_axes"), &mut used_names);
-                    let st_name = fresh_name(&format!("{out_name}_steps"), &mut used_names);
-                    initializers.push(make_i64_initializer(s_name.clone(), starts));
-                    initializers.push(make_i64_initializer(e_name.clone(), ends));
-                    initializers.push(make_i64_initializer(a_name.clone(), &axes));
-                    initializers.push(make_i64_initializer(st_name.clone(), &strides));
+                    let s_name = ctx.fresh_name(&format!("{out_name}_starts"));
+                    let e_name = ctx.fresh_name(&format!("{out_name}_ends"));
+                    let a_name = ctx.fresh_name(&format!("{out_name}_axes"));
+                    let st_name = ctx.fresh_name(&format!("{out_name}_steps"));
+                    ctx.initializers
+                        .push(make_i64_initializer(s_name.clone(), starts));
+                    ctx.initializers
+                        .push(make_i64_initializer(e_name.clone(), ends));
+                    ctx.initializers
+                        .push(make_i64_initializer(a_name.clone(), &axes));
+                    ctx.initializers
+                        .push(make_i64_initializer(st_name.clone(), &strides));
                     op_inputs.push(s_name);
                     op_inputs.push(e_name);
                     op_inputs.push(a_name);
@@ -3455,18 +3731,13 @@ fn build_onnx_proto_model<'a>(
                     })?;
                     let pad_value_in = in_iter.next();
                     emit_pad_to_onnx(
-                        module,
+                        &mut ctx,
                         op,
                         op_idx,
                         data_in,
                         pad_value_in,
                         out_name,
                         out_ty,
-                        &mut used_names,
-                        &mut fresh_name,
-                        &mut initializers,
-                        &mut nodes,
-                        &mut value_infos,
                     )?;
                     continue;
                 }
@@ -3474,19 +3745,7 @@ fn build_onnx_proto_model<'a>(
                     let in_name = op_inputs.into_iter().next().ok_or_else(|| {
                         anyhow!("stablehlo.reverse `{out_name}` missing input operand")
                     })?;
-                    emit_reverse_to_onnx(
-                        module,
-                        op,
-                        op_idx,
-                        in_name,
-                        out_name,
-                        out_ty,
-                        &mut used_names,
-                        &mut fresh_name,
-                        &mut initializers,
-                        &mut nodes,
-                        &mut value_infos,
-                    )?;
+                    emit_reverse_to_onnx(&mut ctx, op, op_idx, in_name, out_name, out_ty)?;
                     continue;
                 }
                 "gather" => {
@@ -3510,8 +3769,9 @@ fn build_onnx_proto_model<'a>(
                         .get("dimensions")
                         .and_then(|a| a.as_int_slice())
                     {
-                        let axes_name = fresh_name(&format!("{out_name}_axes"), &mut used_names);
-                        initializers.push(make_i64_initializer(axes_name.clone(), dims));
+                        let axes_name = ctx.fresh_name(&format!("{out_name}_axes"));
+                        ctx.initializers
+                            .push(make_i64_initializer(axes_name.clone(), dims));
                         op_inputs.push(axes_name);
                     }
                     attrs.push(onnx_attr_i64("keepdims", 0));
@@ -3520,19 +3780,7 @@ fn build_onnx_proto_model<'a>(
                     let in_name = op_inputs.into_iter().next().ok_or_else(|| {
                         anyhow!("stablehlo.reduce_window `{out_name}` missing input operand")
                     })?;
-                    emit_reduce_window_to_onnx(
-                        module,
-                        op,
-                        op_idx,
-                        in_name,
-                        out_name,
-                        out_ty,
-                        &mut used_names,
-                        &mut fresh_name,
-                        &mut initializers,
-                        &mut nodes,
-                        &mut value_infos,
-                    )?;
+                    emit_reduce_window_to_onnx(&mut ctx, op, op_idx, in_name, out_name, out_ty)?;
                     continue;
                 }
                 "convolution" => {
@@ -3574,13 +3822,16 @@ fn build_onnx_proto_model<'a>(
                             ],
                             out_t.dtype.clone(),
                         );
-                        let x_nchw = fresh_name(&format!("{out_name}_x_nchw"), &mut used_names);
-                        let w_oihw = fresh_name(&format!("{out_name}_w_oihw"), &mut used_names);
-                        let y_nchw = fresh_name(&format!("{out_name}_y_nchw"), &mut used_names);
-                        value_infos.push(tensor_type_to_value_info(x_nchw.clone(), &x_nchw_ty)?);
-                        value_infos.push(tensor_type_to_value_info(w_oihw.clone(), &w_oihw_ty)?);
-                        value_infos.push(tensor_type_to_value_info(y_nchw.clone(), &y_nchw_ty)?);
-                        nodes.push(OnnxNodeProto {
+                        let x_nchw = ctx.fresh_name(&format!("{out_name}_x_nchw"));
+                        let w_oihw = ctx.fresh_name(&format!("{out_name}_w_oihw"));
+                        let y_nchw = ctx.fresh_name(&format!("{out_name}_y_nchw"));
+                        ctx.value_infos
+                            .push(tensor_type_to_value_info(x_nchw.clone(), &x_nchw_ty)?);
+                        ctx.value_infos
+                            .push(tensor_type_to_value_info(w_oihw.clone(), &w_oihw_ty)?);
+                        ctx.value_infos
+                            .push(tensor_type_to_value_info(y_nchw.clone(), &y_nchw_ty)?);
+                        ctx.nodes.push(OnnxNodeProto {
                             input: vec![op_inputs[0].clone()],
                             output: vec![x_nchw.clone()],
                             name: format!("node_{op_idx}_x_nchw"),
@@ -3588,7 +3839,7 @@ fn build_onnx_proto_model<'a>(
                             attribute: vec![onnx_attr_ints("perm", vec![0, 3, 1, 2])],
                             ..Default::default()
                         });
-                        nodes.push(OnnxNodeProto {
+                        ctx.nodes.push(OnnxNodeProto {
                             input: vec![op_inputs[1].clone()],
                             output: vec![w_oihw.clone()],
                             name: format!("node_{op_idx}_w_oihw"),
@@ -3596,7 +3847,7 @@ fn build_onnx_proto_model<'a>(
                             attribute: vec![onnx_attr_ints("perm", vec![3, 2, 0, 1])],
                             ..Default::default()
                         });
-                        nodes.push(OnnxNodeProto {
+                        ctx.nodes.push(OnnxNodeProto {
                             input: vec![x_nchw, w_oihw],
                             output: vec![y_nchw.clone()],
                             name: format!("node_{op_idx}"),
@@ -3604,8 +3855,9 @@ fn build_onnx_proto_model<'a>(
                             attribute: attrs,
                             ..Default::default()
                         });
-                        value_infos.push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
-                        nodes.push(OnnxNodeProto {
+                        ctx.value_infos
+                            .push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+                        ctx.nodes.push(OnnxNodeProto {
                             input: vec![y_nchw],
                             output: vec![out_name],
                             name: format!("node_{op_idx}_y_nhwc"),
@@ -3621,19 +3873,221 @@ fn build_onnx_proto_model<'a>(
                     let in_name = op_inputs.into_iter().next().ok_or_else(|| {
                         anyhow!("stablehlo.broadcast_in_dim `{out_name}` missing operand")
                     })?;
-                    emit_broadcast_in_dim_to_onnx(
-                        module,
-                        op,
-                        op_idx,
-                        in_name,
-                        out_name,
-                        out_ty,
-                        &mut used_names,
-                        &mut fresh_name,
-                        &mut initializers,
-                        &mut nodes,
-                        &mut value_infos,
-                    )?;
+                    emit_broadcast_in_dim_to_onnx(&mut ctx, op, op_idx, in_name, out_name, out_ty)?;
+                    continue;
+                }
+                "composite" => {
+                    let comp_name = op
+                        .attributes
+                        .get("name")
+                        .and_then(|a| a.as_str())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "Unsupported operation `stablehlo.composite` without `name` \
+                                 attribute for binary ONNX protobuf export"
+                            )
+                        })?;
+                    if comp_name != "castforge.static_quantize" {
+                        bail!(
+                            "Unsupported operation `stablehlo.composite` (name=`{comp_name}`) \
+                             for binary ONNX protobuf export"
+                        );
+                    }
+                    if op.operands.len() != 1 {
+                        bail!(
+                            "`castforge.static_quantize` `{out_name}` expected 1 operand, got {}",
+                            op.operands.len()
+                        );
+                    }
+                    let in_val = op.operands[0];
+                    let in_ty = module.values[in_val].ty.as_tensor().ok_or_else(|| {
+                        anyhow!("`castforge.static_quantize` `{out_name}` operand is not a tensor")
+                    })?;
+                    if !in_ty.dtype.is_float() || !out_ty.dtype.is_float() {
+                        bail!(
+                            "`castforge.static_quantize` `{out_name}` requires floating-point \
+                             input/output, got {} -> {}",
+                            in_ty.dtype,
+                            out_ty.dtype
+                        );
+                    }
+                    if in_ty.dtype != out_ty.dtype {
+                        bail!(
+                            "`castforge.static_quantize` `{out_name}` requires matching input \
+                             and output dtypes, got {} -> {}",
+                            in_ty.dtype,
+                            out_ty.dtype
+                        );
+                    }
+                    if in_ty.shape != out_ty.shape {
+                        bail!(
+                            "`castforge.static_quantize` `{out_name}` requires matching input \
+                             and output shapes, got {in_ty} -> {out_ty}"
+                        );
+                    }
+                    let scale = match op.attributes.get("scale") {
+                        Some(Attribute::Float(f)) if f.is_finite() && *f > 0.0 => *f,
+                        Some(other) => bail!(
+                            "`castforge.static_quantize` `{out_name}` has invalid `scale` \
+                             attribute `{other:?}` (expected positive finite float)"
+                        ),
+                        None => bail!(
+                            "`castforge.static_quantize` `{out_name}` is missing `scale` attribute"
+                        ),
+                    };
+                    let bits = match op.attributes.get("bits") {
+                        Some(Attribute::Int(b)) => *b,
+                        Some(other) => bail!(
+                            "`castforge.static_quantize` `{out_name}` has non-integer `bits` \
+                             attribute `{other:?}`"
+                        ),
+                        None => bail!(
+                            "`castforge.static_quantize` `{out_name}` is missing `bits` attribute"
+                        ),
+                    };
+                    let q_dtype = match bits {
+                        8 => DType::I8,
+                        4 => DType::I4,
+                        other => bail!(
+                            "Unsupported bit width `{other}` in `castforge.static_quantize` \
+                             `{out_name}` for binary ONNX export (supported: 4, 8)"
+                        ),
+                    };
+                    let op_label = format!("`castforge.static_quantize` `{out_name}`");
+                    let (param_dims, qdq_attrs, is_blocked) =
+                        parse_qdq_block_params(op, &out_ty.shape, &op_label)?;
+                    qdq_min_opset =
+                        qdq_min_opset.max(required_qdq_opset(&out_ty.dtype, &q_dtype, is_blocked));
+                    let in_name = op_inputs.into_iter().next().ok_or_else(|| {
+                        anyhow!("`castforge.static_quantize` `{out_name}` missing operand")
+                    })?;
+                    let scale_name = ctx.fresh_name(&format!("{out_name}_scale"));
+                    let zp_name = ctx.fresh_name(&format!("{out_name}_zp"));
+                    let q_name = ctx.fresh_name(&format!("{out_name}_q"));
+
+                    ctx.initializers.push(make_float_fill_initializer(
+                        scale_name.clone(),
+                        param_dims.clone(),
+                        scale,
+                        &out_ty.dtype,
+                    )?);
+                    ctx.initializers.push(make_quant_zp_initializer(
+                        zp_name.clone(),
+                        param_dims,
+                        0,
+                        &q_dtype,
+                    )?);
+                    let q_ty = TensorType::new(out_ty.shape.clone(), q_dtype);
+                    ctx.value_infos
+                        .push(tensor_type_to_value_info(q_name.clone(), &q_ty)?);
+                    ctx.nodes.push(OnnxNodeProto {
+                        input: vec![in_name, scale_name.clone(), zp_name.clone()],
+                        output: vec![q_name.clone()],
+                        name: format!("quantizelinear_{op_idx}"),
+                        op_type: "QuantizeLinear".to_string(),
+                        domain: String::new(),
+                        attribute: qdq_attrs.clone(),
+                    });
+                    ctx.value_infos
+                        .push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+                    ctx.nodes.push(OnnxNodeProto {
+                        input: vec![q_name, scale_name, zp_name],
+                        output: vec![out_name],
+                        name: format!("dequantizelinear_{op_idx}"),
+                        op_type: "DequantizeLinear".to_string(),
+                        domain: String::new(),
+                        attribute: qdq_attrs,
+                    });
+                    continue;
+                }
+                "uniform_dequantize" => {
+                    if op.operands.len() != 1 {
+                        bail!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` expected 1 operand, \
+                             got {}",
+                            op.operands.len()
+                        );
+                    }
+                    let in_val = op.operands[0];
+                    let in_ty = module.values[in_val].ty.as_tensor().ok_or_else(|| {
+                        anyhow!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` operand is not a tensor"
+                        )
+                    })?;
+                    let DType::QuantUniform {
+                        storage_type,
+                        scale: scale_str,
+                        zero_point,
+                        ..
+                    } = &in_ty.dtype
+                    else {
+                        bail!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` requires a quantized \
+                             input type, got {}",
+                            in_ty.dtype
+                        );
+                    };
+                    if !out_ty.dtype.is_float() {
+                        bail!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` requires a \
+                             floating-point output type, got {}",
+                            out_ty.dtype
+                        );
+                    }
+                    if in_ty.shape != out_ty.shape {
+                        bail!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` requires matching input \
+                             and output shapes, got {in_ty} -> {out_ty}"
+                        );
+                    }
+                    let scale: f64 = scale_str.parse().with_context(|| {
+                        format!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` has invalid scale \
+                             `{scale_str}`"
+                        )
+                    })?;
+                    if !scale.is_finite() || scale <= 0.0 {
+                        bail!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` requires positive \
+                             finite scale, got `{scale_str}`"
+                        );
+                    }
+                    let op_label = format!("`stablehlo.uniform_dequantize` `{out_name}`");
+                    let (param_dims, dql_attrs, is_blocked) =
+                        parse_qdq_block_params(op, &in_ty.shape, &op_label)?;
+                    qdq_min_opset = qdq_min_opset.max(required_qdq_opset(
+                        &out_ty.dtype,
+                        storage_type,
+                        is_blocked,
+                    ));
+                    let in_name = op_inputs.into_iter().next().ok_or_else(|| {
+                        anyhow!("`stablehlo.uniform_dequantize` `{out_name}` missing operand")
+                    })?;
+                    let scale_name = ctx.fresh_name(&format!("{out_name}_scale"));
+                    let zp_name = ctx.fresh_name(&format!("{out_name}_zp"));
+
+                    ctx.initializers.push(make_float_fill_initializer(
+                        scale_name.clone(),
+                        param_dims.clone(),
+                        scale,
+                        &out_ty.dtype,
+                    )?);
+                    ctx.initializers.push(make_quant_zp_initializer(
+                        zp_name.clone(),
+                        param_dims,
+                        *zero_point,
+                        storage_type,
+                    )?);
+                    ctx.value_infos
+                        .push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+                    ctx.nodes.push(OnnxNodeProto {
+                        input: vec![in_name, scale_name, zp_name],
+                        output: vec![out_name],
+                        name: format!("dequantizelinear_{op_idx}"),
+                        op_type: "DequantizeLinear".to_string(),
+                        domain: String::new(),
+                        attribute: dql_attrs,
+                    });
                     continue;
                 }
                 other => {
@@ -3650,8 +4104,9 @@ fn build_onnx_proto_model<'a>(
         }
 
         let node_name = format!("{}_{op_idx}", op_type.to_ascii_lowercase());
-        value_infos.push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
-        nodes.push(OnnxNodeProto {
+        ctx.value_infos
+            .push(tensor_type_to_value_info(out_name.clone(), out_ty)?);
+        ctx.nodes.push(OnnxNodeProto {
             input: op_inputs,
             output: vec![out_name],
             name: node_name,
@@ -3664,15 +4119,42 @@ fn build_onnx_proto_model<'a>(
     if outputs.is_empty() {
         bail!("Function has no return values to export to binary ONNX");
     }
-    value_infos.retain(|vi| !output_names.contains(&vi.name));
+    ctx.value_infos
+        .retain(|vi| !output_names.contains(&vi.name));
+
+    let mut min_opset: i64 = 18;
+    for vi in inputs
+        .iter()
+        .chain(outputs.iter())
+        .chain(ctx.value_infos.iter())
+    {
+        min_opset = min_opset.max(required_opset_for_onnx_elem_type(vi.elem_type));
+    }
+    for init in &ctx.initializers {
+        min_opset = min_opset.max(required_opset_for_onnx_elem_type(init.data_type));
+    }
+    min_opset = min_opset.max(qdq_min_opset);
+
+    let opset_version = match target_opset {
+        Some(requested) => {
+            if requested < min_opset {
+                bail!(
+                    "Requested ONNX target opset {requested} is below minimum required opset \
+                     {min_opset} for the exported graph"
+                );
+            }
+            requested
+        }
+        None => min_opset,
+    };
 
     let graph = OnnxGraphProto {
-        node: nodes,
+        node: ctx.nodes,
         name: graph_name,
-        initializer: initializers,
+        initializer: ctx.initializers,
         input: inputs,
         output: outputs,
-        value_info: value_infos,
+        value_info: ctx.value_infos,
     };
 
     Ok(OnnxModelProto {
@@ -3683,7 +4165,7 @@ fn build_onnx_proto_model<'a>(
         graph: Some(graph),
         opset_import: vec![OnnxOpsetIdProto {
             domain: String::new(),
-            version: 18,
+            version: opset_version,
         }],
     })
 }
@@ -4711,5 +5193,990 @@ module @borrowed_backings {
             err.to_string().contains("1024") && err.to_string().contains("1025"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_export_static_quantize_qdq_int8_and_int4_roundtrip() {
+        let mlir_i8 = concat!(
+            "module @static_q_i8 {\n",
+            "  func.func @main(%x: tensor<2x4xf32>, %w: tensor<4x3xf32>) -> tensor<2x3xf32> {\n",
+            "    %xq = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "decomposition = @static_quantize_impl, scale = 0.05 : f64, bits = 8 : i64} : ",
+            "(tensor<2x4xf32>) -> tensor<2x4xf32>\n",
+            "    %y = stablehlo.dot_general %xq, %w, ",
+            "contracting_dims = [1] x [0] : ",
+            "(tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>\n",
+            "    func.return %y : tensor<2x3xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_i8 = parse_mlir(mlir_i8).expect("parse static_q_i8");
+        let bytes_i8 = export_onnx_bytes(&mod_i8).expect("export static_q_i8");
+        let proto_i8 =
+            super::super::onnx_proto::decode_model_proto(&bytes_i8).expect("decode static_q_i8");
+        assert_eq!(proto_i8.opset_import.len(), 1);
+        assert_eq!(proto_i8.opset_import[0].version, 18);
+        let graph_i8 = proto_i8.graph.expect("graph_i8");
+        let ops_i8: Vec<&str> = graph_i8.node.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(ops_i8, vec!["QuantizeLinear", "DequantizeLinear", "MatMul"]);
+        assert_eq!(graph_i8.initializer.len(), 2);
+        assert_eq!(graph_i8.initializer[0].data_type, 1); // F32 scale
+        assert!(graph_i8.initializer[0].dims.is_empty());
+        assert_eq!(graph_i8.initializer[1].data_type, 3); // I8 zero-point
+        assert!(graph_i8.initializer[1].dims.is_empty());
+        let reimp_i8 = import_onnx_bytes(&bytes_i8).expect("reimport static_q_i8");
+        assert!(reimp_i8.verify_strict().is_ok());
+
+        // 4-bit static_quantize bumps opset to 21 and uses INT4 (data_type=22).
+        let mlir_i4 = concat!(
+            "module @static_q_i4 {\n",
+            "  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {\n",
+            "    %xq = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "decomposition = @static_quantize_impl, scale = 0.125 : f64, bits = 4 : i64} : ",
+            "(tensor<2x4xf32>) -> tensor<2x4xf32>\n",
+            "    func.return %xq : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_i4 = parse_mlir(mlir_i4).expect("parse static_q_i4");
+        let bytes_i4 = export_onnx_bytes(&mod_i4).expect("export static_q_i4");
+        let proto_i4 =
+            super::super::onnx_proto::decode_model_proto(&bytes_i4).expect("decode static_q_i4");
+        assert_eq!(proto_i4.opset_import[0].version, 21);
+        let graph_i4 = proto_i4.graph.expect("graph_i4");
+        let ops_i4: Vec<&str> = graph_i4.node.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(ops_i4, vec!["QuantizeLinear", "DequantizeLinear"]);
+        assert_eq!(graph_i4.initializer[1].data_type, 22); // INT4
+        let reimp_i4 = import_onnx_bytes(&bytes_i4).expect("reimport static_q_i4");
+        assert!(reimp_i4.verify_strict().is_ok());
+    }
+
+    #[test]
+    fn test_export_uniform_dequantize_quant_uniform_inline_and_sidecar() {
+        use crate::{TensorBacking, TensorEntry};
+
+        // 1. INT8 QuantUniform constant + uniform_dequantize -> opset 18.
+        let mlir_i8 = concat!(
+            "module @udq_i8 {\n",
+            "  func.func @main(%x: tensor<2x3xf32>) -> tensor<2x2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_q8> : ",
+            "tensor<3x2x!quant.uniform<i8:f32, 0.25:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<3x2x!quant.uniform<i8:f32, 0.25:0>>) -> tensor<3x2xf32>\n",
+            "    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : ",
+            "(tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>\n",
+            "    func.return %y : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_i8 = parse_mlir(mlir_i8).expect("parse udq_i8");
+        let q8_ty = TensorType::static_shape(
+            &[3, 2],
+            DType::QuantUniform {
+                storage_type: Box::new(DType::I8),
+                expressed_type: Box::new(DType::F32),
+                scale: "0.25".to_string(),
+                zero_point: 0,
+            },
+        );
+        mod_i8.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: q8_ty,
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![-4, -2, 0, 2, 4, 6],
+                scale: 0.25,
+                zero_point: 0,
+            },
+        });
+        let bytes_i8 = export_onnx_bytes(&mod_i8).expect("export udq_i8");
+        let proto_i8 =
+            super::super::onnx_proto::decode_model_proto(&bytes_i8).expect("decode udq_i8");
+        assert_eq!(proto_i8.opset_import[0].version, 18);
+        let graph_i8 = proto_i8.graph.expect("graph_i8");
+        let ops_i8: Vec<&str> = graph_i8.node.iter().map(|n| n.op_type.as_str()).collect();
+        assert_eq!(ops_i8, vec!["DequantizeLinear", "MatMul"]);
+        assert_eq!(graph_i8.initializer[0].data_type, 3); // INT8 weight kept quantized
+        let reimp_i8 = import_onnx_bytes(&bytes_i8).expect("reimport udq_i8");
+        assert!(reimp_i8.verify_strict().is_ok());
+
+        // 2. INT4 QuantUniform constant (odd element count 5) inline + external-data sidecar.
+        let mlir_i4 = concat!(
+            "module @udq_i4 {\n",
+            "  func.func @main(%x: tensor<1x5xf32>) -> tensor<1x5xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_q4> : ",
+            "tensor<1x5x!quant.uniform<i4:f32, 0.5:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<1x5x!quant.uniform<i4:f32, 0.5:0>>) -> tensor<1x5xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<1x5xf32>\n",
+            "    func.return %y : tensor<1x5xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_i4 = parse_mlir(mlir_i4).expect("parse udq_i4");
+        let q4_ty = TensorType::static_shape(
+            &[1, 5],
+            DType::QuantUniform {
+                storage_type: Box::new(DType::I4),
+                expressed_type: Box::new(DType::F32),
+                scale: "0.5".to_string(),
+                zero_point: 0,
+            },
+        );
+        mod_i4.tensor_store.insert(TensorEntry {
+            name: "w_q4".to_string(),
+            ty: q4_ty,
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![-8, -1, 0, 3, 7],
+                scale: 0.5,
+                zero_point: 0,
+            },
+        });
+        let bytes_i4 = export_onnx_bytes(&mod_i4).expect("export udq_i4");
+        let proto_i4 =
+            super::super::onnx_proto::decode_model_proto(&bytes_i4).expect("decode udq_i4");
+        assert_eq!(proto_i4.opset_import[0].version, 21);
+        let graph_i4 = proto_i4.graph.expect("graph_i4");
+        assert_eq!(graph_i4.initializer[0].data_type, 22); // INT4
+        let reimp_i4 = import_onnx_bytes(&bytes_i4).expect("reimport udq_i4");
+        assert!(reimp_i4.verify_strict().is_ok());
+
+        // External-data sidecar export for INT4 QuantUniform.
+        let dir =
+            std::env::temp_dir().join(format!("castforge_onnx_q4_sidecar_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let onnx_path = dir.join("udq_i4.onnx");
+        let opts = OnnxExportOptions {
+            external_data_mode: OnnxExternalDataMode::Always,
+            size_threshold_bytes: 1,
+            ..Default::default()
+        };
+        export_onnx_binary_file_with_options(&mod_i4, &onnx_path, &opts)
+            .expect("export sidecar udq_i4");
+        let sidecar_bytes = fs::read(dir.join("udq_i4.onnx.data")).expect("read sidecar");
+        assert_eq!(sidecar_bytes.len(), 3, "5 INT4 elements pack into 3 bytes");
+        let reimp_file = import_onnx_file(&onnx_path).expect("reimport sidecar udq_i4");
+        assert!(reimp_file.verify_strict().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_export_blocked_qdq_fp8_and_target_opset_validation() {
+        // 1. Blocked QDQ sets axis & block_size and bumps opset to 21.
+        let mlir_blk = concat!(
+            "module @blocked_qdq {\n",
+            "  func.func @main(%x: tensor<2x8xf32>) -> tensor<2x8xf32> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "decomposition = @static_quantize_impl, scale = 0.1 : f64, bits = 8 : i64, ",
+            "axis = 1 : i64, block_size = 4 : i64} : (tensor<2x8xf32>) -> tensor<2x8xf32>\n",
+            "    func.return %y : tensor<2x8xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_blk = parse_mlir(mlir_blk).expect("parse blocked_qdq");
+        let bytes_blk = export_onnx_bytes(&mod_blk).expect("export blocked_qdq");
+        let proto_blk =
+            super::super::onnx_proto::decode_model_proto(&bytes_blk).expect("decode blocked_qdq");
+        assert_eq!(proto_blk.opset_import[0].version, 21);
+        let graph_blk = proto_blk.graph.expect("graph_blk");
+        assert_eq!(graph_blk.initializer[0].dims, vec![2, 2]);
+        assert_eq!(graph_blk.initializer[1].dims, vec![2, 2]);
+        for node in &graph_blk.node {
+            let ax = node
+                .attribute
+                .iter()
+                .find(|a| a.name == "axis")
+                .and_then(|a| a.i);
+            let bs = node
+                .attribute
+                .iter()
+                .find(|a| a.name == "block_size")
+                .and_then(|a| a.i);
+            assert_eq!(ax, Some(1));
+            assert_eq!(bs, Some(4));
+        }
+        let reimp_blk = import_onnx_bytes(&bytes_blk).expect("reimport blocked_qdq");
+        assert!(reimp_blk.verify_strict().is_ok());
+
+        // Reject target_opset override below 21 for blocked QDQ.
+        let low_opts = OnnxExportOptions {
+            target_opset: Some(18),
+            ..Default::default()
+        };
+        let err_low = export_onnx_bytes_with_options(&mod_blk, &low_opts)
+            .expect_err("must reject target_opset=18 for blocked QDQ");
+        assert!(
+            err_low.to_string().contains("18") && err_low.to_string().contains("21"),
+            "unexpected error: {err_low}"
+        );
+
+        // Allow explicit target_opset >= min_opset.
+        let ok_opts = OnnxExportOptions {
+            target_opset: Some(22),
+            ..Default::default()
+        };
+        let bytes_22 = export_onnx_bytes_with_options(&mod_blk, &ok_opts)
+            .expect("target_opset=22 must succeed");
+        let proto_22 =
+            super::super::onnx_proto::decode_model_proto(&bytes_22).expect("decode opset 22");
+        assert_eq!(proto_22.opset_import[0].version, 22);
+
+        // 2. FP8 tensor selects opset 19.
+        let mlir_fp8 = concat!(
+            "module @fp8_mod {\n",
+            "  func.func @main(%x: tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32> {\n",
+            "    %y = stablehlo.convert %x : (tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32>\n",
+            "    func.return %y : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_fp8 = parse_mlir(mlir_fp8).expect("parse fp8_mod");
+        let bytes_fp8 = export_onnx_bytes(&mod_fp8).expect("export fp8_mod");
+        let proto_fp8 =
+            super::super::onnx_proto::decode_model_proto(&bytes_fp8).expect("decode fp8_mod");
+        assert_eq!(proto_fp8.opset_import[0].version, 19);
+
+        // 3. Reject unsupported bit width and unknown stablehlo.composite ops.
+        let mlir_bad_bits = concat!(
+            "module @bad_bits {\n",
+            "  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.1 : f64, bits = 2 : i64} : (tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+            "    func.return %y : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_bad_bits = parse_mlir(mlir_bad_bits).expect("parse bad_bits");
+        let err_bits =
+            export_onnx_bytes(&mod_bad_bits).expect_err("must reject unsupported bits=2");
+        assert!(
+            err_bits.to_string().contains("Unsupported bit width"),
+            "unexpected error: {err_bits}"
+        );
+
+        let mlir_bad_comp = concat!(
+            "module @bad_comp {\n",
+            "  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"custom.unknown_op\"} : ",
+            "(tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+            "    func.return %y : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_bad_comp = parse_mlir(mlir_bad_comp).expect("parse bad_comp");
+        let err_comp = export_onnx_bytes(&mod_bad_comp).expect_err("must reject unknown composite");
+        assert!(
+            err_comp.to_string().contains("custom.unknown_op"),
+            "unexpected error: {err_comp}"
+        );
+    }
+
+    #[test]
+    fn test_export_qdq_opset_and_validation_edge_cases() {
+        use crate::{TensorBacking, TensorEntry};
+
+        // 1. F16 / BF16 QDQ requires opset >= 19, while non-QDQ F16/BF16 stays at opset 18.
+        let mlir_f16_qdq = concat!(
+            "module @f16_qdq {\n",
+            "  func.func @main(%x: tensor<2x2xf16>) -> tensor<2x2xf16> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.25 : f64, bits = 8 : i64} : (tensor<2x2xf16>) -> tensor<2x2xf16>\n",
+            "    func.return %y : tensor<2x2xf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_f16_qdq = parse_mlir(mlir_f16_qdq).expect("parse f16_qdq");
+        let bytes_f16_qdq = export_onnx_bytes(&mod_f16_qdq).expect("export f16_qdq");
+        let proto_f16_qdq =
+            super::super::onnx_proto::decode_model_proto(&bytes_f16_qdq).expect("decode f16_qdq");
+        assert_eq!(proto_f16_qdq.opset_import[0].version, 19);
+        assert!(
+            export_onnx_bytes_with_options(
+                &mod_f16_qdq,
+                &OnnxExportOptions {
+                    target_opset: Some(18),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let mlir_f16_add = concat!(
+            "module @f16_add {\n",
+            "  func.func @main(%x: tensor<2x2xf16>) -> tensor<2x2xf16> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<2x2xf16>\n",
+            "    func.return %y : tensor<2x2xf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_f16_add = parse_mlir(mlir_f16_add).expect("parse f16_add");
+        let bytes_f16_add = export_onnx_bytes(&mod_f16_add).expect("export f16_add");
+        let proto_f16_add =
+            super::super::onnx_proto::decode_model_proto(&bytes_f16_add).expect("decode f16_add");
+        assert_eq!(proto_f16_add.opset_import[0].version, 18);
+
+        let mlir_bf16_qdq = concat!(
+            "module @bf16_qdq {\n",
+            "  func.func @main(%x: tensor<2x2xbf16>) -> tensor<2x2xbf16> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.25 : f64, bits = 8 : i64} : (tensor<2x2xbf16>) -> tensor<2x2xbf16>\n",
+            "    func.return %y : tensor<2x2xbf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_bf16_qdq = parse_mlir(mlir_bf16_qdq).expect("parse bf16_qdq");
+        let bytes_bf16_qdq = export_onnx_bytes(&mod_bf16_qdq).expect("export bf16_qdq");
+        let proto_bf16_qdq =
+            super::super::onnx_proto::decode_model_proto(&bytes_bf16_qdq).expect("decode bf16_qdq");
+        assert_eq!(proto_bf16_qdq.opset_import[0].version, 19);
+        assert!(
+            export_onnx_bytes_with_options(
+                &mod_bf16_qdq,
+                &OnnxExportOptions {
+                    target_opset: Some(18),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let mlir_bf16_add = concat!(
+            "module @bf16_add {\n",
+            "  func.func @main(%x: tensor<2x2xbf16>) -> tensor<2x2xbf16> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<2x2xbf16>\n",
+            "    func.return %y : tensor<2x2xbf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_bf16_add = parse_mlir(mlir_bf16_add).expect("parse bf16_add");
+        let bytes_bf16_add = export_onnx_bytes(&mod_bf16_add).expect("export bf16_add");
+        let proto_bf16_add =
+            super::super::onnx_proto::decode_model_proto(&bytes_bf16_add).expect("decode bf16_add");
+        assert_eq!(proto_bf16_add.opset_import[0].version, 18);
+
+        // 2. I16 / U16 QDQ requires opset >= 21, while non-QDQ I16 stays at opset 18.
+        for (q_str, storage_ty) in [("i16", DType::I16), ("ui16", DType::U16)] {
+            let mlir = format!(
+                "module @udq_{q_str} {{\n\
+                 \x20 func.func @main() -> tensor<2xf32> {{\n\
+                 \x20   %wq = stablehlo.constant dense_resource<w_{q_str}> : \
+                 tensor<2x!quant.uniform<{q_str}:f32, 0.5:0>>\n\
+                 \x20   %w = stablehlo.uniform_dequantize %wq : \
+                 (tensor<2x!quant.uniform<{q_str}:f32, 0.5:0>>) -> tensor<2xf32>\n\
+                 \x20   func.return %w : tensor<2xf32>\n\
+                 \x20 }}\n\
+                 }}\n"
+            );
+            let mut m = parse_mlir(&mlir).expect("parse udq 16-bit");
+            let q_ty = TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(storage_ty),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.5".to_string(),
+                    zero_point: 0,
+                },
+            );
+            m.tensor_store.insert(TensorEntry {
+                name: format!("w_{q_str}"),
+                ty: q_ty,
+                backing: TensorBacking::InMemory(vec![1, 0, 2, 0]),
+            });
+            let bytes = export_onnx_bytes(&m).expect("export udq 16-bit");
+            let proto =
+                super::super::onnx_proto::decode_model_proto(&bytes).expect("decode udq 16-bit");
+            assert_eq!(proto.opset_import[0].version, 21);
+            assert!(
+                export_onnx_bytes_with_options(
+                    &m,
+                    &OnnxExportOptions {
+                        target_opset: Some(20),
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+            );
+        }
+
+        let mlir_i16_add = concat!(
+            "module @i16_add {\n",
+            "  func.func @main(%x: tensor<2xi16>) -> tensor<2xi16> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<2xi16>\n",
+            "    func.return %y : tensor<2xi16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_i16_add = parse_mlir(mlir_i16_add).expect("parse i16_add");
+        let bytes_i16_add = export_onnx_bytes(&mod_i16_add).expect("export i16_add");
+        let proto_i16_add =
+            super::super::onnx_proto::decode_model_proto(&bytes_i16_add).expect("decode i16_add");
+        assert_eq!(proto_i16_add.opset_import[0].version, 18);
+
+        // 3. Reject F64 QDQ scale dtypes and non-zero I32 zero-points (allow zero I32 zp).
+        let mlir_f64_qdq = concat!(
+            "module @f64_qdq {\n",
+            "  func.func @main(%x: tensor<2xf64>) -> tensor<2xf64> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64} : (tensor<2xf64>) -> tensor<2xf64>\n",
+            "    func.return %y : tensor<2xf64>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_f64_qdq = parse_mlir(mlir_f64_qdq).expect("parse f64_qdq");
+        let err_f64 = export_onnx_bytes(&mod_f64_qdq).expect_err("must reject F64 QDQ scale");
+        assert!(
+            err_f64.to_string().contains("Unsupported QDQ scale dtype"),
+            "unexpected error: {err_f64}"
+        );
+
+        let mlir_i32_nz = concat!(
+            "module @i32_nz {\n",
+            "  func.func @main() -> tensor<2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_i32> : ",
+            "tensor<2x!quant.uniform<i32:f32, 0.25:3>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x!quant.uniform<i32:f32, 0.25:3>>) -> tensor<2xf32>\n",
+            "    func.return %w : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_i32_nz = parse_mlir(mlir_i32_nz).expect("parse i32_nz");
+        mod_i32_nz.tensor_store.insert(TensorEntry {
+            name: "w_i32".to_string(),
+            ty: TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I32),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.25".to_string(),
+                    zero_point: 3,
+                },
+            ),
+            backing: TensorBacking::InMemory(vec![0; 8]),
+        });
+        let err_i32_nz =
+            export_onnx_bytes(&mod_i32_nz).expect_err("must reject non-zero I32 zero-point");
+        assert!(
+            err_i32_nz.to_string().contains("zero-point must be 0"),
+            "unexpected error: {err_i32_nz}"
+        );
+
+        let mlir_i32_zero = concat!(
+            "module @i32_zero {\n",
+            "  func.func @main() -> tensor<2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_i32> : ",
+            "tensor<2x!quant.uniform<i32:f32, 0.25:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x!quant.uniform<i32:f32, 0.25:0>>) -> tensor<2xf32>\n",
+            "    func.return %w : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_i32_zero = parse_mlir(mlir_i32_zero).expect("parse i32_zero");
+        mod_i32_zero.tensor_store.insert(TensorEntry {
+            name: "w_i32".to_string(),
+            ty: TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I32),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.25".to_string(),
+                    zero_point: 0,
+                },
+            ),
+            backing: TensorBacking::InMemory(vec![0; 8]),
+        });
+        assert!(export_onnx_bytes(&mod_i32_zero).is_ok());
+
+        // 4. Validate dtype/shape parity in static_quantize and shape parity in uniform_dequantize.
+        let mlir_dtype_mismatch = concat!(
+            "module @sq_dtype_mismatch {\n",
+            "  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf16> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64} : (tensor<2x2xf32>) -> tensor<2x2xf16>\n",
+            "    func.return %y : tensor<2x2xf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_dm = parse_mlir(mlir_dtype_mismatch).expect("parse sq_dtype_mismatch");
+        let err_dm =
+            export_onnx_bytes(&mod_dm).expect_err("must reject static_quantize dtype mismatch");
+        assert!(
+            err_dm
+                .to_string()
+                .contains("matching input and output dtypes"),
+            "unexpected error: {err_dm}"
+        );
+
+        let mlir_sq_shape_mismatch = concat!(
+            "module @sq_shape_mismatch {\n",
+            "  func.func @main(%x: tensor<2x4xf32>) -> tensor<4x2xf32> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64} : (tensor<2x4xf32>) -> tensor<4x2xf32>\n",
+            "    func.return %y : tensor<4x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_sm = parse_mlir(mlir_sq_shape_mismatch).expect("parse sq_shape_mismatch");
+        let err_sm =
+            export_onnx_bytes(&mod_sm).expect_err("must reject static_quantize shape mismatch");
+        assert!(
+            err_sm
+                .to_string()
+                .contains("matching input and output shapes"),
+            "unexpected error: {err_sm}"
+        );
+
+        let mlir_udq_shape_mismatch = concat!(
+            "module @udq_shape_mismatch {\n",
+            "  func.func @main() -> tensor<4x2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_q8> : ",
+            "tensor<2x4x!quant.uniform<i8:f32, 0.25:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x4x!quant.uniform<i8:f32, 0.25:0>>) -> tensor<4x2xf32>\n",
+            "    func.return %w : tensor<4x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_udq_sm = parse_mlir(mlir_udq_shape_mismatch).expect("parse udq_shape_mismatch");
+        mod_udq_sm.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: TensorType::static_shape(
+                &[2, 4],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I8),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.25".to_string(),
+                    zero_point: 0,
+                },
+            ),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![0; 8],
+                scale: 0.25,
+                zero_point: 0,
+            },
+        });
+        let err_udq_sm = export_onnx_bytes(&mod_udq_sm)
+            .expect_err("must reject uniform_dequantize shape mismatch");
+        assert!(
+            err_udq_sm
+                .to_string()
+                .contains("matching input and output shapes"),
+            "unexpected error: {err_udq_sm}"
+        );
+
+        // 5. Reject out-of-range 4-bit weights, unexpected axis when block_size==0, and
+        // external_data_mode=Always / external_data_location in export_onnx_bytes_with_options.
+        let mlir_oob_i4 = concat!(
+            "module @oob_i4 {\n",
+            "  func.func @main() -> tensor<2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_q4> : ",
+            "tensor<2x!quant.uniform<i4:f32, 0.5:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x!quant.uniform<i4:f32, 0.5:0>>) -> tensor<2xf32>\n",
+            "    func.return %w : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_oob_i4 = parse_mlir(mlir_oob_i4).expect("parse oob_i4");
+        mod_oob_i4.tensor_store.insert(TensorEntry {
+            name: "w_q4".to_string(),
+            ty: TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I4),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.5".to_string(),
+                    zero_point: 0,
+                },
+            ),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![0, 8], // 8 is out of range for signed I4 (-8..=7)
+                scale: 0.5,
+                zero_point: 0,
+            },
+        });
+        let err_oob_i4 =
+            export_onnx_bytes(&mod_oob_i4).expect_err("must reject out-of-range I4 value 8");
+        assert!(
+            err_oob_i4.to_string().contains("out of range"),
+            "unexpected error: {err_oob_i4}"
+        );
+
+        let mlir_stray_axis = concat!(
+            "module @stray_axis {\n",
+            "  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64, axis = 1 : i64} : ",
+            "(tensor<2x4xf32>) -> tensor<2x4xf32>\n",
+            "    func.return %y : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_stray_axis = parse_mlir(mlir_stray_axis).expect("parse stray_axis");
+        let err_axis =
+            export_onnx_bytes(&mod_stray_axis).expect_err("must reject axis when block_size == 0");
+        assert!(
+            err_axis.to_string().contains("axis"),
+            "unexpected error: {err_axis}"
+        );
+
+        let err_ext_always = export_onnx_bytes_with_options(
+            &mod_bf16_add,
+            &OnnxExportOptions {
+                external_data_mode: OnnxExternalDataMode::Always,
+                ..Default::default()
+            },
+        )
+        .expect_err("must reject external_data_mode=Always in bytes export");
+        assert!(
+            err_ext_always.to_string().contains("Always"),
+            "unexpected error: {err_ext_always}"
+        );
+
+        let err_ext_loc = export_onnx_bytes_with_options(
+            &mod_bf16_add,
+            &OnnxExportOptions {
+                external_data_location: Some("weights.data".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("must reject external_data_location in bytes export");
+        assert!(
+            err_ext_loc.to_string().contains("external_data_location"),
+            "unexpected error: {err_ext_loc}"
+        );
+    }
+
+    #[test]
+    fn test_export_external_file_length_mismatch_fails_before_read_inline_and_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_onnx_ext_len_mismatch_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let missing_path = dir.join("does_not_exist.bin");
+
+        for (case_name, mlir_ty, dtype, shape, bad_len) in [
+            (
+                "f32_mismatch",
+                "tensor<4xf32>",
+                DType::F32,
+                vec![Dim::Static(4)],
+                12u64, // expected 16 bytes
+            ),
+            (
+                "i4_mismatch",
+                "tensor<5xi4>",
+                DType::I4,
+                vec![Dim::Static(5)],
+                3u64, // expected 5 unpacked bytes
+            ),
+        ] {
+            let mlir = format!(
+                "module @{case_name} {{\n\
+                 \x20 func.func @main(%x: {mlir_ty}) -> {mlir_ty} {{\n\
+                 \x20   %w = stablehlo.constant dense_resource<w_ext> : {mlir_ty}\n\
+                 \x20   %y = stablehlo.add %x, %w : {mlir_ty}\n\
+                 \x20   func.return %y : {mlir_ty}\n\
+                 \x20 }}\n\
+                 }}\n"
+            );
+            let mut module = parse_mlir(&mlir).expect("parse external mismatch module");
+            module.tensor_store.insert(TensorEntry {
+                name: "w_ext".to_string(),
+                ty: TensorType::new(shape, dtype),
+                backing: TensorBacking::ExternalFile {
+                    path: missing_path.clone(),
+                    offset: 0,
+                    length: bad_len,
+                },
+            });
+
+            let inline_err = export_onnx_bytes(&module)
+                .expect_err("inline export must reject mismatched ExternalFile length before read");
+            let inline_msg = inline_err.to_string();
+            assert!(
+                inline_msg.contains("byte length") && !inline_msg.contains("Failed to read"),
+                "{case_name} inline unexpected error: {inline_msg}"
+            );
+
+            let onnx_path = dir.join(format!("{case_name}.onnx"));
+            let sidecar_name = format!("{case_name}.data");
+            let opts = OnnxExportOptions {
+                external_data_mode: OnnxExternalDataMode::Always,
+                external_data_location: Some(sidecar_name.clone()),
+                ..Default::default()
+            };
+            let sidecar_err = export_onnx_binary_file_with_options(&module, &onnx_path, &opts)
+                .expect_err(
+                    "sidecar export must reject mismatched ExternalFile length before read",
+                );
+            let sidecar_msg = sidecar_err.to_string();
+            assert!(
+                sidecar_msg.contains("byte length")
+                    && !sidecar_msg.contains("Failed to read")
+                    && !sidecar_msg.contains("Failed to stream"),
+                "{case_name} sidecar unexpected error: {sidecar_msg}"
+            );
+            assert!(
+                !dir.join(&sidecar_name).exists(),
+                "{case_name} sidecar file must not be created on pre-read validation failure"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_export_initializer_parity_across_all_backings_and_4bit_packing() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_onnx_all_backings_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Build an external backing file with F32 (16 bytes), I4 (5 bytes), and U4 (5 bytes).
+        let ext_f32_vals = [1.5_f32, -2.25, 3.75, 0.25];
+        let ext_i4_unpacked: [u8; 5] = [(-8i8) as u8, 7, (-1i8) as u8, 0, (-5i8) as u8];
+        let ext_u4_unpacked: [u8; 5] = [1, 15, 0, 9, 7];
+        let mut ext_buf = Vec::new();
+        let ext_f32_off = ext_buf.len() as u64;
+        for v in ext_f32_vals {
+            ext_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let ext_i4_off = ext_buf.len() as u64;
+        ext_buf.extend_from_slice(&ext_i4_unpacked);
+        let ext_u4_off = ext_buf.len() as u64;
+        ext_buf.extend_from_slice(&ext_u4_unpacked);
+        let ext_path = dir.join("weights.bin");
+        fs::write(&ext_path, &ext_buf).expect("write external backing file");
+
+        let mlir = concat!(
+            "module @all_backings {\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w_mem = stablehlo.constant dense_resource<w_mem> : tensor<4xf32>\n",
+            "    %w_f32 = stablehlo.constant dense_resource<w_f32> : tensor<4xf32>\n",
+            "    %w_splat = stablehlo.constant dense_resource<w_splat> : tensor<4xf32>\n",
+            "    %w_ext = stablehlo.constant dense_resource<w_ext> : tensor<4xf32>\n",
+            "    %w_qi8_f32 = stablehlo.constant dense_resource<w_qi8_f32> : tensor<4xf32>\n",
+            "    %w_qi8_i8 = stablehlo.constant dense_resource<w_qi8_i8> : tensor<4xi8>\n",
+            "    %w_qblk = stablehlo.constant dense_resource<w_qblk> : tensor<32xf32>\n",
+            "    %w_dense = stablehlo.constant dense<[0.5, -1.5, 2.5, -3.5]> : tensor<4xf32>\n",
+            "    %w_mem_i4 = stablehlo.constant dense_resource<w_mem_i4> : tensor<5xi4>\n",
+            "    %w_mem_u4 = stablehlo.constant dense_resource<w_mem_u4> : tensor<5xui4>\n",
+            "    %w_ext_i4 = stablehlo.constant dense_resource<w_ext_i4> : tensor<5xi4>\n",
+            "    %w_ext_u4 = stablehlo.constant dense_resource<w_ext_u4> : tensor<5xui4>\n",
+            "    %w_dense_i4 = stablehlo.constant dense<[-8, 7, -1, 0, -5]> : tensor<5xi4>\n",
+            "    %w_dense_u4 = stablehlo.constant dense<[1, 15, 0, 9, 7]> : tensor<5xui4>\n",
+            "    %s0 = stablehlo.add %x, %w_mem : tensor<4xf32>\n",
+            "    %s1 = stablehlo.add %s0, %w_f32 : tensor<4xf32>\n",
+            "    %s2 = stablehlo.add %s1, %w_splat : tensor<4xf32>\n",
+            "    %s3 = stablehlo.add %s2, %w_ext : tensor<4xf32>\n",
+            "    %s4 = stablehlo.add %s3, %w_qi8_f32 : tensor<4xf32>\n",
+            "    %s5 = stablehlo.add %s4, %w_dense : tensor<4xf32>\n",
+            "    func.return %s5 : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut module = parse_mlir(mlir).expect("parse all_backings");
+
+        let ty_f32_4 = TensorType::new(vec![Dim::Static(4)], DType::F32);
+        let ty_i8_4 = TensorType::new(vec![Dim::Static(4)], DType::I8);
+        let ty_f32_32 = TensorType::new(vec![Dim::Static(32)], DType::F32);
+        let ty_i4_5 = TensorType::new(vec![Dim::Static(5)], DType::I4);
+        let ty_u4_5 = TensorType::new(vec![Dim::Static(5)], DType::U4);
+
+        let mem_vals = [10.0_f32, 20.0, 30.0, 40.0];
+        let mem_bytes: Vec<u8> = mem_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        module.tensor_store.insert(TensorEntry {
+            name: "w_mem".to_string(),
+            ty: ty_f32_4.clone(),
+            backing: TensorBacking::InMemory(mem_bytes),
+        });
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "w_f32",
+            ty_f32_4.clone(),
+            vec![1.25, -2.5, 3.0, 4.75],
+        ));
+        module.tensor_store.insert(TensorEntry::from_splat_f32(
+            "w_splat",
+            ty_f32_4.clone(),
+            0.5,
+        ));
+        module.tensor_store.insert(TensorEntry {
+            name: "w_ext".to_string(),
+            ty: ty_f32_4.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: ext_path.clone(),
+                offset: ext_f32_off,
+                length: 16,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_qi8_f32".to_string(),
+            ty: ty_f32_4.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![-4, 0, 2, 6],
+                scale: 0.5,
+                zero_point: 0,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_qi8_i8".to_string(),
+            ty: ty_i8_4,
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![-12, 0, 7, 127],
+                scale: 0.25,
+                zero_point: 0,
+            },
+        });
+        let q8_src: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.25).collect();
+        let q8_bytes = crate::formats::gguf::encode_ggml_blocks(&q8_src, crate::GgmlType::Q8_0)
+            .expect("encode Q8_0");
+        module.tensor_store.insert(TensorEntry {
+            name: "w_qblk".to_string(),
+            ty: ty_f32_32,
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: crate::GgmlType::Q8_0,
+                storage: crate::GgmlBlockStorage::InMemory(q8_bytes),
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_mem_i4".to_string(),
+            ty: ty_i4_5.clone(),
+            backing: TensorBacking::InMemory(ext_i4_unpacked.to_vec()),
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_mem_u4".to_string(),
+            ty: ty_u4_5.clone(),
+            backing: TensorBacking::InMemory(ext_u4_unpacked.to_vec()),
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_ext_i4".to_string(),
+            ty: ty_i4_5,
+            backing: TensorBacking::ExternalFile {
+                path: ext_path.clone(),
+                offset: ext_i4_off,
+                length: 5,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_ext_u4".to_string(),
+            ty: ty_u4_5,
+            backing: TensorBacking::ExternalFile {
+                path: ext_path,
+                offset: ext_u4_off,
+                length: 5,
+            },
+        });
+
+        let inline_bytes = export_onnx_bytes(&module).expect("inline export all_backings");
+        let sidecar_onnx_path = dir.join("all_backings.onnx");
+        let sidecar_opts = OnnxExportOptions {
+            external_data_mode: OnnxExternalDataMode::Always,
+            external_data_location: Some("all_backings.data".to_string()),
+            ..Default::default()
+        };
+        export_onnx_binary_file_with_options(&module, &sidecar_onnx_path, &sidecar_opts)
+            .expect("sidecar export all_backings");
+
+        let inline_mod = import_onnx_bytes(&inline_bytes).expect("reimport inline all_backings");
+        let sidecar_mod =
+            import_onnx_file(&sidecar_onnx_path).expect("reimport sidecar all_backings");
+
+        for init_name in [
+            "w_mem",
+            "w_f32",
+            "w_splat",
+            "w_ext",
+            "w_qi8_f32",
+            "w_qi8_i8",
+            "w_qblk",
+            "w_dense",
+            "w_mem_i4",
+            "w_mem_u4",
+            "w_ext_i4",
+            "w_ext_u4",
+            "w_dense_i4",
+            "w_dense_u4",
+        ] {
+            let lhs = inline_mod
+                .tensor_store
+                .get(init_name)
+                .unwrap_or_else(|| panic!("inline missing `{init_name}`"));
+            let rhs = sidecar_mod
+                .tensor_store
+                .get(init_name)
+                .unwrap_or_else(|| panic!("sidecar missing `{init_name}`"));
+            assert_eq!(lhs.ty, rhs.ty, "dtype/shape mismatch for `{init_name}`");
+            assert_eq!(
+                lhs.to_f32_vec().expect("inline to_f32_vec"),
+                rhs.to_f32_vec().expect("sidecar to_f32_vec"),
+                "inline vs sidecar value mismatch for `{init_name}`"
+            );
+        }
+
+        // Verify 4-bit nibble packing produced identical values across InMemory, ExternalFile,
+        // and DenseElements backings.
+        let expected_i4 = vec![-8.0_f32, 7.0, -1.0, 0.0, -5.0];
+        let expected_u4 = vec![1.0_f32, 15.0, 0.0, 9.0, 7.0];
+        for name in ["w_mem_i4", "w_ext_i4", "w_dense_i4"] {
+            assert_eq!(
+                inline_mod
+                    .tensor_store
+                    .get(name)
+                    .expect("i4 entry")
+                    .to_f32_vec()
+                    .expect("i4 vals"),
+                expected_i4,
+                "unexpected I4 values for `{name}`"
+            );
+        }
+        for name in ["w_mem_u4", "w_ext_u4", "w_dense_u4"] {
+            assert_eq!(
+                inline_mod
+                    .tensor_store
+                    .get(name)
+                    .expect("u4 entry")
+                    .to_f32_vec()
+                    .expect("u4 vals"),
+                expected_u4,
+                "unexpected U4 values for `{name}`"
+            );
+        }
+
+        // Verify Symbolic backing is rejected on both inline and sidecar paths.
+        let sym_mlir = concat!(
+            "module @sym_reject {\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w = stablehlo.constant dense_resource<w_sym> : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut sym_mod = parse_mlir(sym_mlir).expect("parse sym_reject");
+        sym_mod.tensor_store.insert(TensorEntry {
+            name: "w_sym".to_string(),
+            ty: ty_f32_4,
+            backing: TensorBacking::Symbolic,
+        });
+        assert!(
+            export_onnx_bytes(&sym_mod)
+                .expect_err("inline must reject Symbolic")
+                .to_string()
+                .contains("symbolic")
+        );
+        let sym_path = dir.join("sym.onnx");
+        assert!(
+            export_onnx_binary_file_with_options(&sym_mod, &sym_path, &sidecar_opts)
+                .expect_err("sidecar must reject Symbolic")
+                .to_string()
+                .contains("symbolic")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

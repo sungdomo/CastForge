@@ -1,6 +1,7 @@
 //! Opt-in `castforge serve` HTTP server runner backed by [`CastForgeSession`] and
 //! `castforge-serving`.
 
+use crate::cli::output::{status_eprintln, verbose_eprintln};
 use crate::codegen::sidecar_path_for_lib;
 use crate::ffi::{CastForgeDType, CastForgeSession};
 use anyhow::{Context, Result};
@@ -893,15 +894,6 @@ fn load_api_key_auth(
     }))
 }
 
-#[cfg(test)]
-fn build_api_key_verifier(
-    cli_keys: &[String],
-    api_key_file: Option<&Path>,
-    env_api_key: Option<&str>,
-) -> Result<Option<Arc<ApiKeyVerifier>>> {
-    Ok(load_api_key_auth(cli_keys, api_key_file, env_api_key)?.map(|auth| auth.verifier))
-}
-
 fn format_auth_clause(auth: Option<&LoadedApiKeyAuth>) -> String {
     match auth {
         Some(loaded) => {
@@ -1081,14 +1073,14 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     )?;
 
     if !opts.api_keys.is_empty() {
-        eprintln!(
+        status_eprintln!(
             "Warning: --api-key arguments can appear in process listings; prefer \
              --api-key-file or {API_KEY_ENV_VAR} in production."
         );
     }
 
     if loaded_auth.is_none() && !is_loopback_host(opts.host) {
-        eprintln!(
+        status_eprintln!(
             "Warning: binding CastForge HTTP server to non-loopback host `{}` without API key \
              authentication; set --api-key, --api-key-file, or {API_KEY_ENV_VAR} to protect \
              /v2/models/* and /v2/repository/* endpoints.",
@@ -1096,7 +1088,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         );
     }
     if opts.metrics_enabled && !is_loopback_host(opts.host) {
-        eprintln!(
+        status_eprintln!(
             "Notice: Prometheus /metrics is exposed without authentication on non-loopback host \
              `{}`; restrict access via firewall/reverse proxy or pass --metrics=false.",
             opts.host
@@ -1106,6 +1098,12 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
     let config = build_http_server_config(opts, api_key_verifier)?;
     let worker_count = config.workers;
+    verbose_eprintln!(
+        "[castforge:verbose] serve: bind={}:{}, workers={}",
+        opts.host,
+        opts.port,
+        worker_count,
+    );
     if opts.model_repository.is_some() && config.max_batch_size.is_some() {
         anyhow::bail!(
             "--max-batch-size is not supported with --model-repository; use single-model --model \
@@ -1113,7 +1111,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         );
     }
     if config.max_batch_size.is_some() {
-        eprintln!(
+        status_eprintln!(
             "Notice: precompiled SessionInferenceBackend executes dynamic batches sequentially \
              per item (default infer_batch)."
         );
@@ -1130,7 +1128,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
                 .reconcile_repository()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             for (name, err) in &report.failed {
-                eprintln!("Warning: failed to load model `{name}` at startup: {err}");
+                status_eprintln!("Warning: failed to load model `{name}` at startup: {err}");
                 if opts.exit_on_error {
                     anyhow::bail!(
                         "failed to load model `{name}` at startup with --exit-on-error: {err}"
@@ -1151,7 +1149,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
                         }
                     }
                     Err(err) => {
-                        eprintln!("Warning: failed to load model `{name}` at startup: {err}");
+                        status_eprintln!(
+                            "Warning: failed to load model `{name}` at startup: {err}"
+                        );
                         registry.record_unavailable(&name, err.message());
                         if opts.exit_on_error {
                             anyhow::bail!(
@@ -1242,6 +1242,14 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_api_key_verifier(
+        cli_keys: &[String],
+        api_key_file: Option<&Path>,
+        env_api_key: Option<&str>,
+    ) -> Result<Option<Arc<ApiKeyVerifier>>> {
+        Ok(load_api_key_auth(cli_keys, api_key_file, env_api_key)?.map(|auth| auth.verifier))
+    }
 
     #[test]
     fn test_is_loopback_host() {

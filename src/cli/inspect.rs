@@ -385,11 +385,7 @@ pub fn run_inspect(
     }
 
     if let Some(p) = input
-        && (p
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".safetensors")
-            || TensorStore::is_safetensors_index_path(p))
+        && is_safetensors_path(p)
     {
         if passes.is_some() && weights.is_some() {
             anyhow::bail!(
@@ -500,6 +496,26 @@ fn emit_inspection_report(
     write_text_output(output, &text)
 }
 
+pub(crate) fn is_safetensors_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".safetensors")
+        || lower.ends_with(".st")
+        || TensorStore::is_safetensors_index_path(path)
+}
+
+pub(crate) fn is_external_model_path(path: &Path) -> bool {
+    if path.as_os_str() == "-" {
+        return false;
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        || is_safetensors_path(path)
+        || path.is_dir()
+        || lower.ends_with("config.json")
+        || lower.ends_with(".onnx")
+        || lower.ends_with(".onnx.json")
+}
+
 pub(crate) fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
     if let Some(path) = input
         && path.as_os_str() != "-"
@@ -507,7 +523,7 @@ pub(crate) fn load_any_module(input: Option<&PathBuf>) -> Result<Module> {
         let lower = path.to_string_lossy().to_ascii_lowercase();
         if lower.ends_with(".gguf") {
             return import_gguf_file(path);
-        } else if lower.ends_with(".safetensors") || TensorStore::is_safetensors_index_path(path) {
+        } else if is_safetensors_path(path) {
             return import_safetensors_file(path);
         } else if path.is_dir() || lower.ends_with("config.json") {
             return import_hf_model_dir(path);
@@ -841,6 +857,143 @@ mod tests {
         assert!(
             err_both.to_string().contains("--passes") && err_both.to_string().contains("--weights")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_external_model_path_matches_supported_formats_and_excludes_mlir_and_stdin() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_cli_ext_detect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        assert!(is_external_model_path(Path::new("model.gguf")));
+        assert!(is_external_model_path(Path::new("MODEL.GGUF")));
+        assert!(is_external_model_path(Path::new("weights.safetensors")));
+        assert!(is_external_model_path(Path::new("weights.st")));
+        assert!(is_external_model_path(Path::new("WEIGHTS.ST")));
+        assert!(is_external_model_path(Path::new(
+            "model.safetensors.index.json"
+        )));
+        assert!(is_external_model_path(Path::new("/tmp/hf/config.json")));
+        assert!(is_external_model_path(&dir));
+        assert!(is_external_model_path(Path::new("graph.onnx")));
+        assert!(is_external_model_path(Path::new("graph.onnx.json")));
+
+        assert!(!is_external_model_path(Path::new("-")));
+        assert!(!is_external_model_path(Path::new("model.mlir")));
+        assert!(!is_external_model_path(Path::new("model.mlirbc")));
+        assert!(!is_external_model_path(Path::new("notes.txt")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_any_module_supports_st_safetensors_onnx_gguf_hf_dir_and_mlir() {
+        use castforge_ir::{
+            DType, Dim, TensorEntry, TensorType, export_gguf_file, export_onnx_binary_file,
+            parse_mlir,
+        };
+
+        let dir =
+            std::env::temp_dir().join(format!("castforge_cli_load_any_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. `.st` and `.safetensors`
+        let mut store = TensorStore::new();
+        store.insert(TensorEntry::from_f32(
+            "w_bias",
+            TensorType::new(vec![Dim::Static(4)], DType::F32),
+            vec![1.0, 2.0, 3.0, 4.0],
+        ));
+        let st_path = dir.join("weights.st");
+        let safetensors_path = dir.join("weights.safetensors");
+        store
+            .save_safetensors_file(&st_path)
+            .expect("save .st file");
+        store
+            .save_safetensors_file(&safetensors_path)
+            .expect("save .safetensors file");
+
+        let mod_st = load_any_module(Some(&st_path)).expect("load .st");
+        assert!(mod_st.tensor_store.get("w_bias").is_some());
+        let mod_safetensors = load_any_module(Some(&safetensors_path)).expect("load .safetensors");
+        assert!(mod_safetensors.tensor_store.get("w_bias").is_some());
+
+        // `run_inspect` also supports `.st` via the lazy SafeTensors path.
+        let st_inspect_out = dir.join("inspect_st.json");
+        run_inspect(Some(&st_path), None, None, true, Some(&st_inspect_out))
+            .expect("run_inspect .st");
+        let st_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&st_inspect_out).expect("read inspect json"))
+                .expect("parse inspect json");
+        assert_eq!(st_json["tensor_store_entries"][0]["name"], "w_bias");
+
+        // 2. `.onnx` binary protobuf & `.gguf` & `.mlir`
+        let mlir_src = r#"module {
+  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.constant dense_resource<w_bias> : tensor<4xf32>
+    %1 = stablehlo.add %arg0, %0 : tensor<4xf32>
+    return %1 : tensor<4xf32>
+  }
+}
+"#;
+        let mlir_path = dir.join("model.mlir");
+        fs::write(&mlir_path, mlir_src).expect("write mlir");
+        let mut base_mod = parse_mlir(mlir_src).expect("parse mlir");
+        base_mod.tensor_store = store;
+
+        let onnx_path = dir.join("model.onnx");
+        export_onnx_binary_file(&base_mod, &onnx_path).expect("export onnx");
+        let mod_onnx = load_any_module(Some(&onnx_path)).expect("load .onnx");
+        assert!(!mod_onnx.ops.is_empty());
+
+        let gguf_path = dir.join("model.gguf");
+        export_gguf_file(&base_mod, &gguf_path).expect("export gguf");
+        let mod_gguf = load_any_module(Some(&gguf_path)).expect("load .gguf");
+        assert!(mod_gguf.tensor_store.get("w_bias").is_some());
+
+        let mod_mlir = load_any_module(Some(&mlir_path)).expect("load .mlir");
+        assert!(!mod_mlir.ops.is_empty());
+
+        // 3. HuggingFace directory
+        let hf_dir = dir.join("hf_tiny");
+        fs::create_dir_all(&hf_dir).expect("create hf dir");
+        let cfg = r#"{
+  "model_type": "llama",
+  "hidden_size": 4,
+  "intermediate_size": 4,
+  "num_hidden_layers": 1,
+  "num_attention_heads": 1,
+  "num_key_value_heads": 1,
+  "vocab_size": 8
+}"#;
+        fs::write(hf_dir.join("config.json"), cfg).expect("write config.json");
+        let mut hf_store = TensorStore::new();
+        for name in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+        ] {
+            hf_store.insert(TensorEntry::from_f32(
+                name,
+                TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+                vec![0.1; 16],
+            ));
+        }
+        hf_store
+            .save_safetensors_file(hf_dir.join("model.safetensors"))
+            .expect("write hf safetensors");
+
+        let mod_hf = load_any_module(Some(&hf_dir)).expect("load hf dir");
+        assert!(!mod_hf.ops.is_empty());
+        assert!(!mod_hf.tensor_store.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

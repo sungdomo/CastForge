@@ -65,6 +65,25 @@ impl KServeDataType {
         }
     }
 
+    /// Returns the Triton `ModelConfig` datatype string (e.g. `"TYPE_FP32"`).
+    pub fn as_triton_type(self) -> &'static str {
+        match self {
+            Self::Bool => "TYPE_BOOL",
+            Self::Int8 => "TYPE_INT8",
+            Self::Int16 => "TYPE_INT16",
+            Self::Int32 => "TYPE_INT32",
+            Self::Int64 => "TYPE_INT64",
+            Self::Uint8 => "TYPE_UINT8",
+            Self::Uint16 => "TYPE_UINT16",
+            Self::Uint32 => "TYPE_UINT32",
+            Self::Uint64 => "TYPE_UINT64",
+            Self::Fp16 => "TYPE_FP16",
+            Self::Bf16 => "TYPE_BF16",
+            Self::Fp32 => "TYPE_FP32",
+            Self::Fp64 => "TYPE_FP64",
+        }
+    }
+
     /// Parses a KServe v2 datatype string into a [`KServeDataType`].
     pub fn parse(tag: &str) -> ServingResult<Self> {
         match tag {
@@ -298,6 +317,9 @@ pub const CASTFORGE_PLATFORM: &str = "castforge";
 
 /// KServe v2 protocol extension name for raw binary tensor payloads.
 pub const KSERVE_EXT_BINARY_DATA: &str = "binary_data";
+
+/// KServe v2 protocol extension name for Triton-compatible model configuration endpoints.
+pub const KSERVE_EXT_MODEL_CONFIGURATION: &str = "model_configuration";
 
 /// KServe v2 protocol extension name for model repository management endpoints.
 pub const KSERVE_EXT_MODEL_REPOSITORY: &str = "model_repository";
@@ -545,6 +567,106 @@ pub struct ModelMetadataResponse {
     pub inputs: Vec<TensorMetadata>,
     /// Ordered output tensor descriptors.
     pub outputs: Vec<TensorMetadata>,
+}
+
+/// Tensor input or output descriptor in a Triton-compatible [`ModelConfigResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelConfigTensor {
+    /// Tensor name matching the compiled function signature.
+    pub name: String,
+    /// Triton `ModelConfig` element datatype string (e.g. `"TYPE_FP32"`).
+    pub data_type: String,
+    /// Tensor dimensions (excluding the implicit leading batch dimension when
+    /// `max_batch_size > 0`).
+    pub dims: Vec<i64>,
+}
+
+impl ModelConfigTensor {
+    /// Converts a KServe v2 [`TensorMetadata`] into a Triton-compatible [`ModelConfigTensor`].
+    ///
+    /// When `strip_batch_dim` is `true`, the leading batch dimension is omitted from `dims` to
+    /// match Triton's `ModelConfig` contract for batched models (`max_batch_size > 0`).
+    pub fn from_metadata(meta: &TensorMetadata, strip_batch_dim: bool) -> Self {
+        let data_type = match KServeDataType::parse(&meta.datatype) {
+            Ok(dtype) => dtype.as_triton_type().to_string(),
+            Err(_) => {
+                if meta.datatype.starts_with("TYPE_") {
+                    meta.datatype.clone()
+                } else {
+                    format!("TYPE_{}", meta.datatype)
+                }
+            }
+        };
+        let dims = if strip_batch_dim {
+            meta.shape.get(1..).unwrap_or_default().to_vec()
+        } else {
+            meta.shape.clone()
+        };
+        Self {
+            name: meta.name.clone(),
+            data_type,
+            dims,
+        }
+    }
+}
+
+/// Dynamic batching policy inside a Triton-compatible [`ModelConfigResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelConfigDynamicBatching {
+    /// Preferred batch sizes prioritized when forming dynamic batches.
+    #[serde(default)]
+    pub preferred_batch_size: Vec<u64>,
+    /// Maximum time (in microseconds) a request may wait in the batch queue before dispatch.
+    pub max_queue_delay_microseconds: u64,
+}
+
+/// Triton-compatible KServe v2 model configuration response
+/// (`GET /v2/models/<model_name>[/versions/<ver>]/config`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelConfigResponse {
+    /// Served model name.
+    pub name: String,
+    /// Execution platform identifier (`"castforge"`).
+    pub platform: String,
+    /// Maximum batch size (`0` when dynamic batching is disabled).
+    pub max_batch_size: u64,
+    /// Ordered input tensor configurations.
+    pub input: Vec<ModelConfigTensor>,
+    /// Ordered output tensor configurations.
+    pub output: Vec<ModelConfigTensor>,
+    /// Dynamic batching configuration (omitted when dynamic batching is disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_batching: Option<ModelConfigDynamicBatching>,
+}
+
+impl ModelConfigResponse {
+    /// Builds a Triton-compatible [`ModelConfigResponse`] from [`ModelMetadataResponse`] and an
+    /// optional `(max_batch_size, dynamic_batching)` configuration.
+    pub fn from_metadata(
+        metadata: &ModelMetadataResponse,
+        max_batch_size: u64,
+        dynamic_batching: Option<ModelConfigDynamicBatching>,
+    ) -> Self {
+        let strip_batch_dim = max_batch_size > 0;
+        let input = metadata
+            .inputs
+            .iter()
+            .map(|t| ModelConfigTensor::from_metadata(t, strip_batch_dim))
+            .collect();
+        let output = metadata
+            .outputs
+            .iter()
+            .map(|t| ModelConfigTensor::from_metadata(t, strip_batch_dim))
+            .collect();
+        Self {
+            name: metadata.name.clone(),
+            platform: metadata.platform.clone(),
+            max_batch_size,
+            input,
+            output,
+            dynamic_batching,
+        }
+    }
 }
 
 /// Event count and cumulative duration in nanoseconds for a KServe v2 statistics stage.
@@ -1323,27 +1445,6 @@ pub(crate) fn validate_and_extract_streaming_inputs_with_batching(
     )?;
     binary_cursor.finish()?;
     Ok((result, selected_outputs, batch_size))
-}
-
-/// Validates a borrowed [`StreamingInferenceRequest`] against `metadata`, resolving requested
-/// [`SelectedOutputSpec`] entries and extracting ordered little-endian input byte buffers.
-///
-/// When `binary_payload` is `Some(bytes)`, inputs declaring `parameters.binary_data_size` slice
-/// contiguous little-endian bytes from `bytes` in the order inputs appear in `request.inputs`.
-#[cfg(test)]
-pub(crate) fn validate_and_extract_streaming_inputs(
-    request: StreamingInferenceRequest<'_>,
-    metadata: &ModelMetadataResponse,
-    binary_payload: Option<&[u8]>,
-) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>)> {
-    let (inputs, selected_outputs, _batch_size) =
-        validate_and_extract_streaming_inputs_with_batching(
-            request,
-            metadata,
-            binary_payload,
-            None,
-        )?;
-    Ok((inputs, selected_outputs))
 }
 
 /// Validates a KServe v2 [`InferenceRequest`] against `metadata` and extracts ordered
@@ -2170,6 +2271,21 @@ fn flatten_f32_data_inner(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn validate_and_extract_streaming_inputs(
+        request: StreamingInferenceRequest<'_>,
+        metadata: &ModelMetadataResponse,
+        binary_payload: Option<&[u8]>,
+    ) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>)> {
+        let (inputs, selected_outputs, _batch_size) =
+            validate_and_extract_streaming_inputs_with_batching(
+                request,
+                metadata,
+                binary_payload,
+                None,
+            )?;
+        Ok((inputs, selected_outputs))
+    }
 
     fn sample_metadata() -> ModelMetadataResponse {
         ModelMetadataResponse {
@@ -3468,5 +3584,128 @@ mod tests {
         )
         .expect_err("inconsistent batch across inputs must fail");
         assert!(err.message().contains("inconsistent batch size"));
+    }
+
+    #[test]
+    fn test_kserve_data_type_as_triton_type_and_model_config_roundtrip() {
+        assert_eq!(KSERVE_EXT_MODEL_CONFIGURATION, "model_configuration");
+
+        let cases = [
+            (KServeDataType::Bool, "TYPE_BOOL"),
+            (KServeDataType::Int8, "TYPE_INT8"),
+            (KServeDataType::Int16, "TYPE_INT16"),
+            (KServeDataType::Int32, "TYPE_INT32"),
+            (KServeDataType::Int64, "TYPE_INT64"),
+            (KServeDataType::Uint8, "TYPE_UINT8"),
+            (KServeDataType::Uint16, "TYPE_UINT16"),
+            (KServeDataType::Uint32, "TYPE_UINT32"),
+            (KServeDataType::Uint64, "TYPE_UINT64"),
+            (KServeDataType::Fp16, "TYPE_FP16"),
+            (KServeDataType::Bf16, "TYPE_BF16"),
+            (KServeDataType::Fp32, "TYPE_FP32"),
+            (KServeDataType::Fp64, "TYPE_FP64"),
+        ];
+        for (dtype, expected) in cases {
+            assert_eq!(dtype.as_triton_type(), expected);
+        }
+
+        let meta = ModelMetadataResponse {
+            name: "add_vec".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![
+                TensorMetadata {
+                    name: "a".to_string(),
+                    datatype: "FP32".to_string(),
+                    shape: vec![-1, 4],
+                },
+                TensorMetadata {
+                    name: "flag".to_string(),
+                    datatype: "BOOL".to_string(),
+                    shape: vec![-1],
+                },
+            ],
+            outputs: vec![TensorMetadata {
+                name: "out".to_string(),
+                datatype: "INT64".to_string(),
+                shape: vec![-1, 4],
+            }],
+        };
+
+        // Without dynamic batching: max_batch_size=0, full shapes kept, dynamic_batching omitted.
+        let unbatched = ModelConfigResponse::from_metadata(&meta, 0, None);
+        let unbatched_json = serde_json::to_value(&unbatched).expect("serialize unbatched config");
+        assert_eq!(
+            unbatched_json,
+            json!({
+                "name": "add_vec",
+                "platform": "castforge",
+                "max_batch_size": 0,
+                "input": [
+                    { "name": "a", "data_type": "TYPE_FP32", "dims": [-1, 4] },
+                    { "name": "flag", "data_type": "TYPE_BOOL", "dims": [-1] }
+                ],
+                "output": [
+                    { "name": "out", "data_type": "TYPE_INT64", "dims": [-1, 4] }
+                ]
+            })
+        );
+        assert!(unbatched_json.get("dynamic_batching").is_none());
+        let decoded_unbatched: ModelConfigResponse =
+            serde_json::from_value(unbatched_json).expect("deserialize unbatched config");
+        assert_eq!(decoded_unbatched, unbatched);
+
+        // With dynamic batching: max_batch_size>0 strips leading batch dim and includes policy.
+        let batched = ModelConfigResponse::from_metadata(
+            &meta,
+            8,
+            Some(ModelConfigDynamicBatching {
+                preferred_batch_size: vec![2, 4, 8],
+                max_queue_delay_microseconds: 5000,
+            }),
+        );
+        let batched_json = serde_json::to_value(&batched).expect("serialize batched config");
+        assert_eq!(
+            batched_json,
+            json!({
+                "name": "add_vec",
+                "platform": "castforge",
+                "max_batch_size": 8,
+                "input": [
+                    { "name": "a", "data_type": "TYPE_FP32", "dims": [4] },
+                    { "name": "flag", "data_type": "TYPE_BOOL", "dims": [] }
+                ],
+                "output": [
+                    { "name": "out", "data_type": "TYPE_INT64", "dims": [4] }
+                ],
+                "dynamic_batching": {
+                    "preferred_batch_size": [2, 4, 8],
+                    "max_queue_delay_microseconds": 5000
+                }
+            })
+        );
+        let decoded_batched: ModelConfigResponse =
+            serde_json::from_value(batched_json).expect("deserialize batched config");
+        assert_eq!(decoded_batched, batched);
+
+        // Custom/unrecognized datatype fallback avoids panicking or duplicating TYPE_ prefix.
+        let custom = ModelConfigTensor::from_metadata(
+            &TensorMetadata {
+                name: "raw".to_string(),
+                datatype: "BYTES".to_string(),
+                shape: vec![2],
+            },
+            false,
+        );
+        assert_eq!(custom.data_type, "TYPE_BYTES");
+        let prefixed = ModelConfigTensor::from_metadata(
+            &TensorMetadata {
+                name: "raw".to_string(),
+                datatype: "TYPE_STRING".to_string(),
+                shape: vec![2],
+            },
+            false,
+        );
+        assert_eq!(prefixed.data_type, "TYPE_STRING");
     }
 }
