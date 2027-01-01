@@ -4,8 +4,9 @@
 use super::epilogue::{try_fuse_dequant_at_op, try_fuse_epilogue_at_op};
 
 use crate::ir::{
-    Attribute, BlockId, ConstantWriteOptions, DType, Dim, INLINE_WEIGHT_PROMOTION_THRESHOLD,
-    Location, Module, OpId, OpName, TensorType, Type, ValueDef, ValueId,
+    Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Dim,
+    INLINE_WEIGHT_PROMOTION_THRESHOLD, Module, OpDesc, OpId, OpName, TensorType, Type, ValueDef,
+    ValueId,
 };
 use crate::passes::{Pass, PassResult};
 use crate::stablehlo::StableHloOp;
@@ -293,18 +294,21 @@ pub(crate) fn fuse_gemm_single_traversal(
 
         // Apply top-down GEMM epilogue fusion on the collected candidate ops.
         if opts.do_epi {
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for op_id in epi_ops {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
                 };
                 let op_owned = op.clone();
-                let (epi_c, epi_r) = try_fuse_epilogue_at_op(module, block_id, op_id, &op_owned);
+                let (epi_c, epi_r) =
+                    try_fuse_epilogue_at_op(module, &mut rewriter, op_id, &op_owned);
                 created += epi_c;
                 removed += epi_r;
                 if (epi_c > 0 || epi_r > 0) && opts.do_deq {
                     deq_ops.push(op_id);
                 }
             }
+            rewriter.apply(module);
         }
 
         // Apply on-the-fly weight dequantization (`uniform_dequantize` -> `fused_qmatmul`).
@@ -614,25 +618,24 @@ pub(crate) fn emit_horizontal_dot_group(
 
     let w_fused_op = module.add_operation(
         block_id,
-        OpName::new("stablehlo", "constant"),
-        SmallVec::new(),
-        vec![(None, Type::Tensor(w_fused_ty))],
-        w_attrs,
-        Vec::new(),
-        false,
-        Location::Unknown,
+        OpDesc {
+            result_types: vec![(None, Type::Tensor(w_fused_ty))],
+            attributes: w_attrs,
+            custom_syntax: false,
+            ..OpDesc::new(OpName::new("stablehlo", "constant"))
+        },
     );
     let w_fused_val = module.ops[w_fused_op].results[0];
 
     let dot_fused_op = module.add_operation(
         block_id,
-        OpName::new("stablehlo", "dot_general"),
-        SmallVec::from_slice(&[lhs_val, w_fused_val]),
-        vec![(None, Type::Tensor(dot_fused_ty))],
-        dot_attrs,
-        Vec::new(),
-        false,
-        Location::Unknown,
+        OpDesc {
+            operands: SmallVec::from_slice(&[lhs_val, w_fused_val]),
+            result_types: vec![(None, Type::Tensor(dot_fused_ty))],
+            attributes: dot_attrs,
+            custom_syntax: false,
+            ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+        },
     );
     let dot_fused_val = module.ops[dot_fused_op].results[0];
 

@@ -921,15 +921,6 @@ fn load_api_key_auth(
     }))
 }
 
-#[cfg(test)]
-fn build_api_key_verifier(
-    cli_keys: &[String],
-    api_key_file: Option<&Path>,
-    env_api_key: Option<&str>,
-) -> Result<Option<Arc<ApiKeyVerifier>>> {
-    Ok(load_api_key_auth(cli_keys, api_key_file, env_api_key)?.map(|auth| auth.verifier))
-}
-
 fn format_auth_clause(auth: Option<&LoadedApiKeyAuth>) -> String {
     match auth {
         Some(loaded) => {
@@ -1155,6 +1146,14 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build_api_key_verifier(
+        cli_keys: &[String],
+        api_key_file: Option<&Path>,
+        env_api_key: Option<&str>,
+    ) -> Result<Option<Arc<ApiKeyVerifier>>> {
+        Ok(load_api_key_auth(cli_keys, api_key_file, env_api_key)?.map(|auth| auth.verifier))
+    }
 
     #[test]
     fn test_is_loopback_host() {

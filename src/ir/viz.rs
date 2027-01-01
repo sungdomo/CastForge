@@ -4006,6 +4006,7 @@ let selectedEdgePresent = false;
 let hoveredEdgeKey = null;
 const edgeOverlayObstacleBoxes = new Map();
 let showEdgeLabels = true;
+let lastEdgeLabelBelowMinZoom = null;
 let hoveredMlirNodeId = null;
 let focusedMlirNodeId = null;
 let diffChangeEls = [];
@@ -6179,7 +6180,10 @@ function applyViewportTransform() {{
   if (lbl) {{
     lbl.textContent = `${{Math.round(zoomScale * 100)}}%`;
   }}
-  updateEdgeLabelVisibility();
+  const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;
+  if (showEdgeLabels && belowMinZoom !== lastEdgeLabelBelowMinZoom) {{
+    updateEdgeLabelVisibility();
+  }}
 }}
 
 function zoomAroundPoint(nextScale, viewX, viewY) {{
@@ -6657,6 +6661,7 @@ function renderEdgeOverlays() {{
     ? (prevFocusedEdge.dataset.edgeKey || '')
     : '';
   edgeOverlayObstacleBoxes.clear();
+  lastEdgeLabelBelowMinZoom = null;
   const defaultEdgeColor = resolveDefaultEdgeColor();
   const bodies = document.querySelectorAll('#canvasContent .fn-body');
   bodies.forEach((body, idx) => {{
@@ -6930,6 +6935,8 @@ function rectsOverlap(a, b, pad) {{
 }}
 
 function updateEdgeLabelVisibility() {{
+  const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;
+  lastEdgeLabelBelowMinZoom = showEdgeLabels ? belowMinZoom : null;
   const labelOverlays = document.querySelectorAll('#canvasContent svg.edge-label-overlay');
   labelOverlays.forEach(svg => {{
     const labels = Array.from(svg.querySelectorAll('g.edge-label'));
@@ -6937,7 +6944,7 @@ function updateEdgeLabelVisibility() {{
       labels.forEach(lbl => lbl.classList.add('is-hidden'));
       return;
     }}
-    if (zoomScale < EDGE_LABEL_MIN_ZOOM) {{
+    if (belowMinZoom) {{
       labels.forEach(lbl => {{
         lbl.classList.toggle('is-hidden', !isEdgeLabelPriority(lbl));
       }});
@@ -9984,6 +9991,63 @@ mod tests {
             !html.contains("#475569"),
             "timeline HTML must not introduce low-contrast #475569"
         );
+    }
+
+    #[test]
+    fn timeline_html_gates_edge_label_visibility_on_zoom_threshold_transitions() {
+        let html = render_timeline_html(&[]);
+
+        assert!(
+            html.contains("let lastEdgeLabelBelowMinZoom = null;"),
+            "rendered HTML must track lastEdgeLabelBelowMinZoom"
+        );
+
+        let Some(apply_start) = html.find("function applyViewportTransform()") else {
+            panic!("rendered HTML missing applyViewportTransform");
+        };
+        let Some(zoom_start) = html[apply_start..].find("function zoomAroundPoint(") else {
+            panic!("rendered HTML missing zoomAroundPoint after applyViewportTransform");
+        };
+        let apply_body = &html[apply_start..apply_start + zoom_start];
+        for needle in [
+            "const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;",
+            "if (showEdgeLabels && belowMinZoom !== lastEdgeLabelBelowMinZoom) {",
+            "updateEdgeLabelVisibility();",
+        ] {
+            assert!(
+                apply_body.contains(needle),
+                "applyViewportTransform missing zoom-threshold gate `{needle}`"
+            );
+        }
+
+        let Some(render_start) = html.find("function renderEdgeOverlays()") else {
+            panic!("rendered HTML missing renderEdgeOverlays");
+        };
+        let Some(render_end) = html[render_start..].find("function isEdgeLabelPriority(") else {
+            panic!("rendered HTML missing isEdgeLabelPriority after renderEdgeOverlays");
+        };
+        let render_body = &html[render_start..render_start + render_end];
+        assert!(
+            render_body.contains("lastEdgeLabelBelowMinZoom = null;"),
+            "renderEdgeOverlays must reset lastEdgeLabelBelowMinZoom"
+        );
+
+        let Some(vis_start) = html.find("function updateEdgeLabelVisibility()") else {
+            panic!("rendered HTML missing updateEdgeLabelVisibility");
+        };
+        let Some(vis_end) = html[vis_start..].find("function updateEdgeSelectionStyles()") else {
+            panic!("rendered HTML missing updateEdgeSelectionStyles after visibility helper");
+        };
+        let vis_body = &html[vis_start..vis_start + vis_end];
+        for needle in [
+            "const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;",
+            "lastEdgeLabelBelowMinZoom = showEdgeLabels ? belowMinZoom : null;",
+        ] {
+            assert!(
+                vis_body.contains(needle),
+                "updateEdgeLabelVisibility missing cache sync `{needle}`"
+            );
+        }
     }
 
     #[test]

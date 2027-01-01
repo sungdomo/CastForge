@@ -19,7 +19,7 @@ use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
 use crate::cli::{
     InputChunk, ObservedDiagnostic, atomic_write_bytes, diagnostic_from_parse_error,
     diagnostics_from_anyhow_error, diagnostics_from_shape_errors, diagnostics_from_verify_error,
-    load_any_module, load_mlir_module, parse_mlir_bytes_with_diagnostics,
+    is_external_model_path, load_any_module, load_mlir_module, parse_mlir_bytes_with_diagnostics,
     parse_mlir_with_diagnostics_at_offset, read_input_bytes, source_label, split_input_chunks,
     verify_chunk_diagnostics, write_text_output,
 };
@@ -46,17 +46,17 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
-    DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, GgmlType, GgufExportOptions, GgufExportPreset,
-    GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor, MAX_BYTECODE_VERSION,
-    MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions, OpId, Payload,
-    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
-    SafetensorsShardOptions, TensorStore, TensorType, collect_module_tensors, detect_export_format,
-    detect_import_format, export_gguf_file, export_gguf_file_with_report,
-    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
-    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
-    is_mlir_bytecode, load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file,
-    load_safetensors_typed_file, parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir,
-    print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
+    DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, ExportTensorView, GgmlType, GgufExportOptions,
+    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor,
+    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
+    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
+    SafetensorsShardOptions, TensorStore, TensorType, detect_export_format, detect_import_format,
+    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file,
+    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
+    load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file, load_safetensors_typed_file,
+    parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -169,22 +169,36 @@ fn run_cli(cli: Cli) -> Result<()> {
                 );
             }
             let registry = PassRegistry::with_builtin_passes();
-            let raw_bytes = read_input_bytes(input.as_ref())?;
-            if verify_diagnostics.is_some() && is_mlir_bytecode(&raw_bytes) {
-                anyhow::bail!(
-                    "--verify-diagnostics is not supported for binary MLIR bytecode (.mlirbc) \
-                     inputs"
-                );
-            }
             let split_src: Option<String> =
                 if split_input_file.is_some() || verify_diagnostics.is_some() {
+                    if let Some(path) = input.as_ref()
+                        && is_external_model_path(path)
+                    {
+                        let flag = if verify_diagnostics.is_some() {
+                            "--verify-diagnostics"
+                        } else {
+                            "--split-input-file"
+                        };
+                        anyhow::bail!(
+                            "{flag} is only supported for UTF-8 MLIR text inputs, not external \
+                             model path `{}`",
+                            path.display()
+                        );
+                    }
+                    let raw_bytes = read_input_bytes(input.as_ref())?;
+                    if verify_diagnostics.is_some() && is_mlir_bytecode(&raw_bytes) {
+                        anyhow::bail!(
+                            "--verify-diagnostics is not supported for binary MLIR bytecode \
+                             (.mlirbc) inputs"
+                        );
+                    }
                     if split_input_file.is_some() && is_mlir_bytecode(&raw_bytes) {
                         anyhow::bail!(
                             "--split-input-file is not supported for binary MLIR bytecode \
                              (.mlirbc) inputs"
                         );
                     }
-                    let text = String::from_utf8(raw_bytes.clone()).map_err(|err| {
+                    let text = String::from_utf8(raw_bytes).map_err(|err| {
                         anyhow::anyhow!("Failed to read input as UTF-8 MLIR text: {err}")
                     })?;
                     Some(text)
@@ -444,7 +458,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                         formatted_chunks.join(&format!("{out_marker}\n")),
                     )))
                 } else {
-                    let mut module = parse_mlir_bytes_with_diagnostics(&raw_bytes, input.as_ref())?;
+                    let mut module = load_any_module(input.as_ref())?;
                     execute_opt_module(&registry, &mut pm, &mut module, &opt_cfg).map(Some)
                 }
             })();
@@ -628,7 +642,6 @@ fn run_cli(cli: Cli) -> Result<()> {
                 );
             }
             let (atol_val, rtol_val) = resolve_tolerances(tolerance, atol, rtol)?;
-            let raw_bytes = read_input_bytes(input.as_ref())?;
             let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
                 device.as_deref(),
                 !no_cpu_fallback,
@@ -651,6 +664,16 @@ fn run_cli(cli: Cli) -> Result<()> {
             };
 
             if let Some(marker) = split_input_file.as_deref() {
+                if let Some(path) = input.as_ref()
+                    && is_external_model_path(path)
+                {
+                    anyhow::bail!(
+                        "--split-input-file is only supported for UTF-8 MLIR text inputs, not \
+                         external model path `{}`",
+                        path.display()
+                    );
+                }
+                let raw_bytes = read_input_bytes(input.as_ref())?;
                 if is_mlir_bytecode(&raw_bytes) {
                     anyhow::bail!(
                         "--split-input-file is not supported for binary MLIR bytecode (.mlirbc) \
@@ -708,7 +731,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     anyhow::bail!("{detail}");
                 }
             } else {
-                let mut module = parse_mlir_bytes_with_diagnostics(&raw_bytes, input.as_ref())?;
+                let mut module = load_any_module(input.as_ref())?;
                 let (chunk_out, failure) = execute_run_module(&mut module, &run_cfg)?;
                 let text = match chunk_out {
                     RunChunkOutput::Text(t) => t,
@@ -1040,7 +1063,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 None
             };
 
-            let mut module = load_mlir_module(input.as_ref())?;
+            let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             let free_dim_overrides = parse_cli_free_dim_overrides(&free_dim_override)?;
@@ -1448,7 +1471,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 return Ok(());
             }
             let loaded_baseline = baseline.as_deref().map(load_bench_baseline).transpose()?;
-            let mut module = load_mlir_module(input.as_ref())?;
+            let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let unopt_module = compare_passes.then(|| module.clone());
             let passes_spec = passes.clone();
@@ -1644,7 +1667,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             output,
         } => {
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
-            let mut module = load_mlir_module(input.as_ref())?;
+            let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             let before = analyze_module_cost_with_roofline(&module, &roofline);
             if let Some(spec) = passes {
@@ -1740,7 +1763,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                      in `castforge autotune`"
                 );
             }
-            let mut module = load_mlir_module(input.as_ref())?;
+            let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
@@ -2114,16 +2137,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                     }
                 }
                 "safetensors" | "st" => {
-                    let store = collect_module_tensors(&module);
+                    let view = ExportTensorView::from_module(&module);
                     if TensorStore::is_safetensors_index_path(&output) || max_shard_size.is_some() {
                         let opts = SafetensorsShardOptions {
                             max_shard_size: max_shard_size
                                 .unwrap_or(DEFAULT_SAFETENSORS_MAX_SHARD_SIZE),
                         };
-                        let report = store.save_safetensors_sharded(&output, opts)?;
+                        let report = view.save_safetensors_sharded(&output, opts)?;
                         report_safetensors_save("[castforge:export]", &output, &report, true);
                     } else {
-                        store.save_safetensors_file(&output)?;
+                        view.save_safetensors_file(&output)?;
                     }
                 }
                 "onnx" | "onnx-bytes" => {
@@ -5668,22 +5691,6 @@ enum ResourceWarningMode<'a> {
     Reproducer(Option<&'a Path>),
 }
 
-#[cfg(test)]
-fn format_omitted_resources_warning(
-    cmd_label: &str,
-    report: &ResourcePrintReport,
-    saved_weights: bool,
-    supports_save_weights: bool,
-    is_bytecode: bool,
-) -> Option<String> {
-    let mode = if supports_save_weights {
-        ResourceWarningMode::SaveWeights
-    } else {
-        ResourceWarningMode::InlineOnly
-    };
-    format_omitted_resources_warning_with_mode(cmd_label, report, saved_weights, mode, is_bytecode)
-}
-
 fn format_omitted_resources_warning_with_mode(
     cmd_label: &str,
     report: &ResourcePrintReport,
@@ -6444,6 +6451,27 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    fn format_omitted_resources_warning(
+        cmd_label: &str,
+        report: &crate::ir::ResourcePrintReport,
+        saved_weights: bool,
+        supports_save_weights: bool,
+        is_bytecode: bool,
+    ) -> Option<String> {
+        let mode = if supports_save_weights {
+            super::ResourceWarningMode::SaveWeights
+        } else {
+            super::ResourceWarningMode::InlineOnly
+        };
+        super::format_omitted_resources_warning_with_mode(
+            cmd_label,
+            report,
+            saved_weights,
+            mode,
+            is_bytecode,
+        )
+    }
+
     #[test]
     fn test_cli_clap_command_debug_assert() {
         Cli::command().debug_assert();
@@ -6964,7 +6992,6 @@ mod tests {
 
     #[test]
     fn test_format_omitted_resources_warning_reason_and_format_aware() {
-        use super::format_omitted_resources_warning;
         use crate::ir::{OmittedResource, OmittedResourceReason, ResourcePrintReport};
 
         let make_report = |reasons: &[OmittedResourceReason]| ResourcePrintReport {

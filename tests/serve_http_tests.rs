@@ -645,10 +645,13 @@ fn test_castforge_serve_binary_data_extension_e2e() {
     let addr = parse_bound_addr(&startup_line);
     let _guard = ChildGuard(Some(child));
 
-    // 1. GET /v2 advertises `"binary_data"` and `"statistics"` extensions
+    // 1. GET /v2 advertises `"binary_data"`, `"model_configuration"`, and `"statistics"` extensions
     let (st, v2_meta) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(st, 200);
-    assert_eq!(v2_meta["extensions"], json!(["binary_data", "statistics"]));
+    assert_eq!(
+        v2_meta["extensions"],
+        json!(["binary_data", "model_configuration", "statistics"])
+    );
 
     // Fetch model metadata to get exact input/output tensor names
     let (st, model_meta) = send_http(
@@ -1176,12 +1179,17 @@ fn test_castforge_serve_model_repository_multi_model_and_versions() {
     let addr = parse_bound_addr(&startup_line);
     let _guard = ChildGuard(Some(child));
 
-    // GET /v2 advertises binary_data, statistics, and model_repository
+    // GET /v2 advertises binary_data, model_configuration, statistics, and model_repository
     let (st, v2) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(st, 200);
     assert_eq!(
         v2["extensions"],
-        json!(["binary_data", "statistics", "model_repository"])
+        json!([
+            "binary_data",
+            "model_configuration",
+            "statistics",
+            "model_repository"
+        ])
     );
 
     // POST /v2/repository/index lists all loaded models and versions
@@ -1432,7 +1440,10 @@ fn test_castforge_serve_e2e_metrics_and_kserve_stats_toggle() {
 
     let (st, v2_meta) = send_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(st, 200);
-    assert_eq!(v2_meta["extensions"], json!(["binary_data", "statistics"]));
+    assert_eq!(
+        v2_meta["extensions"],
+        json!(["binary_data", "model_configuration", "statistics"])
+    );
 
     let (st, model_meta) = send_http(
         addr,
@@ -1514,7 +1525,10 @@ fn test_castforge_serve_e2e_metrics_and_kserve_stats_toggle() {
 
     let (st, v2_off) = send_http(addr_off, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(st, 200);
-    assert_eq!(v2_off["extensions"], json!(["binary_data"]));
+    assert_eq!(
+        v2_off["extensions"],
+        json!(["binary_data", "model_configuration"])
+    );
 
     let (st, _) = send_http(
         addr_off,

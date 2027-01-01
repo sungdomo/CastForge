@@ -2,7 +2,7 @@
 //! and Host-Device DRAM Offloading (`offload-activations`).
 
 use crate::ir::{
-    Attribute, BlockId, BlockPositionIndex, Location, Module, OpId, OpName, Operation, ValueId,
+    Attribute, BlockId, BlockPositionIndex, Module, OpDesc, OpId, OpName, Operation, ValueId,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
@@ -86,13 +86,13 @@ impl Pass for RematerializePass {
 
                 let new_op_id = module.add_operation(
                     block_id,
-                    orig_name,
-                    orig_operands,
-                    vec![(None, out_ty)],
-                    new_attrs,
-                    Vec::new(),
-                    custom_syntax,
-                    Location::Unknown,
+                    OpDesc {
+                        operands: orig_operands,
+                        result_types: vec![(None, out_ty)],
+                        attributes: new_attrs,
+                        custom_syntax,
+                        ..OpDesc::new(orig_name)
+                    },
                 );
                 let new_val = module.ops[new_op_id].results[0];
                 module.replace_operand_in_op(user_op_id, old_val, new_val);
@@ -238,13 +238,14 @@ impl Pass for OffloadActivationsPass {
                 let loc = module.ops[prod_op].location.clone();
                 let offload_op_id = module.add_operation(
                     block_id,
-                    OpName::new("stablehlo", "composite"),
-                    smallvec![orig_res],
-                    vec![(Some(format!("{base_ssa}_offload")), res_ty)],
-                    attrs,
-                    Vec::new(),
-                    false,
-                    loc,
+                    OpDesc {
+                        operands: smallvec![orig_res],
+                        result_types: vec![(Some(format!("{base_ssa}_offload")), res_ty)],
+                        attributes: attrs,
+                        custom_syntax: false,
+                        location: loc,
+                        ..OpDesc::new(OpName::new("stablehlo", "composite"))
+                    },
                 );
                 let offload_res = module.ops[offload_op_id].results[0];
 
