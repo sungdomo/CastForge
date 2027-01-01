@@ -2428,7 +2428,8 @@ fn write_gguf_plan<W: Write>(
                 target,
             } => {
                 let zp = zero_point as f32;
-                let f32_vals: Vec<f32> = data.iter().map(|&q| (q as f32 - zp) * scale).collect();
+                let f32_vals: Vec<f32> =
+                    data.iter().map(|&q| (f32::from(q) - zp) * scale).collect();
                 write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
             }
             GgufWriteMode::F32Slice { vals, target } => {
@@ -2729,8 +2730,8 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 let qs = &blk[2..18];
                 let mut tmp = [0.0f32; 32];
                 for j in 0..16 {
-                    let x0 = (qs[j] & 0x0f) as i32 - 8;
-                    let x1 = (qs[j] >> 4) as i32 - 8;
+                    let x0 = i32::from(qs[j] & 0x0f) - 8;
+                    let x1 = i32::from(qs[j] >> 4) - 8;
                     tmp[j] = (x0 as f32) * d;
                     tmp[j + 16] = (x1 as f32) * d;
                 }
@@ -2745,8 +2746,8 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 let qs = &blk[4..20];
                 let mut tmp = [0.0f32; 32];
                 for j in 0..16 {
-                    let x0 = (qs[j] & 0x0f) as f32;
-                    let x1 = (qs[j] >> 4) as f32;
+                    let x0 = f32::from(qs[j] & 0x0f);
+                    let x1 = f32::from(qs[j] >> 4);
                     tmp[j] = x0 * d + m;
                     tmp[j + 16] = x1 * d + m;
                 }
@@ -2763,8 +2764,8 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 for j in 0..16 {
                     let xh0 = (((qh >> j) & 1) << 4) as u8;
                     let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
-                    let x0 = (((qs[j] & 0x0f) | xh0) as i32) - 16;
-                    let x1 = (((qs[j] >> 4) | xh1) as i32) - 16;
+                    let x0 = i32::from((qs[j] & 0x0f) | xh0) - 16;
+                    let x1 = i32::from((qs[j] >> 4) | xh1) - 16;
                     tmp[j] = (x0 as f32) * d;
                     tmp[j + 16] = (x1 as f32) * d;
                 }
@@ -2782,8 +2783,8 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 for j in 0..16 {
                     let xh0 = (((qh >> j) & 1) << 4) as u8;
                     let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
-                    let x0 = ((qs[j] & 0x0f) | xh0) as f32;
-                    let x1 = ((qs[j] >> 4) | xh1) as f32;
+                    let x0 = f32::from((qs[j] & 0x0f) | xh0);
+                    let x1 = f32::from((qs[j] >> 4) | xh1);
                     tmp[j] = x0 * d + m;
                     tmp[j + 16] = x1 * d + m;
                 }
@@ -2796,7 +2797,7 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 for &q in &blk[2..34] {
                     if out.len() < num_elems {
-                        out.push((q as i8 as f32) * d);
+                        out.push(f32::from(q as i8) * d);
                     }
                 }
             }
@@ -2816,18 +2817,18 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                     for _ in 0..4 {
                         let sc = scales[is];
                         is += 1;
-                        let dl = d * ((sc & 0x0f) as f32);
-                        let ml = dmin * ((sc >> 4) as f32);
+                        let dl = d * f32::from(sc & 0x0f);
+                        let ml = dmin * f32::from(sc >> 4);
                         for &qb in &q[0..16] {
-                            tmp[y_idx] = dl * (((qb >> shift) & 3) as f32) - ml;
+                            tmp[y_idx] = dl * f32::from((qb >> shift) & 3) - ml;
                             y_idx += 1;
                         }
                         let sc = scales[is];
                         is += 1;
-                        let dl = d * ((sc & 0x0f) as f32);
-                        let ml = dmin * ((sc >> 4) as f32);
+                        let dl = d * f32::from(sc & 0x0f);
+                        let ml = dmin * f32::from(sc >> 4);
                         for &qb in &q[16..32] {
-                            tmp[y_idx] = dl * (((qb >> shift) & 3) as f32) - ml;
+                            tmp[y_idx] = dl * f32::from((qb >> shift) & 3) - ml;
                             y_idx += 1;
                         }
                         shift += 2;
@@ -2882,18 +2883,18 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                     let q = &qs[n * 32..(n + 1) * 32];
                     let mut shift = 0u32;
                     for _ in 0..4 {
-                        let dl = d_all * (((scales[is] as i8) as i32 - 32) as f32);
+                        let dl = d_all * ((i32::from(scales[is] as i8) - 32) as f32);
                         is += 1;
                         for l in 0..16 {
-                            let low = ((q[l] >> shift) & 3) as i32;
+                            let low = i32::from((q[l] >> shift) & 3);
                             let hi_sub = if (hmask[l] & m) != 0 { 0 } else { 4 };
                             tmp[y_idx] = dl * ((low - hi_sub) as f32);
                             y_idx += 1;
                         }
-                        let dl = d_all * (((scales[is] as i8) as i32 - 32) as f32);
+                        let dl = d_all * ((i32::from(scales[is] as i8) - 32) as f32);
                         is += 1;
                         for l in 0..16 {
-                            let low = ((q[l + 16] >> shift) & 3) as i32;
+                            let low = i32::from((q[l + 16] >> shift) & 3);
                             let hi_sub = if (hmask[l + 16] & m) != 0 { 0 } else { 4 };
                             tmp[y_idx] = dl * ((low - hi_sub) as f32);
                             y_idx += 1;
@@ -2918,16 +2919,16 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 for chunk in qs.as_chunks::<32>().0 {
                     let (sc1, m1) = get_scale_min_k4(is, scales);
                     let (sc2, m2) = get_scale_min_k4(is + 1, scales);
-                    let d1 = d * (sc1 as f32);
-                    let min1 = dmin * (m1 as f32);
-                    let d2 = d * (sc2 as f32);
-                    let min2 = dmin * (m2 as f32);
+                    let d1 = d * f32::from(sc1);
+                    let min1 = dmin * f32::from(m1);
+                    let d2 = d * f32::from(sc2);
+                    let min2 = dmin * f32::from(m2);
                     for &qb in chunk {
-                        tmp[y_idx] = d1 * ((qb & 0x0f) as f32) - min1;
+                        tmp[y_idx] = d1 * f32::from(qb & 0x0f) - min1;
                         y_idx += 1;
                     }
                     for &qb in chunk {
-                        tmp[y_idx] = d2 * ((qb >> 4) as f32) - min2;
+                        tmp[y_idx] = d2 * f32::from(qb >> 4) - min2;
                         y_idx += 1;
                     }
                     is += 2;
@@ -2951,18 +2952,18 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 for chunk in qs.as_chunks::<32>().0 {
                     let (sc1, m1) = get_scale_min_k4(is, scales);
                     let (sc2, m2) = get_scale_min_k4(is + 1, scales);
-                    let d1 = d * (sc1 as f32);
-                    let min1 = dmin * (m1 as f32);
-                    let d2 = d * (sc2 as f32);
-                    let min2 = dmin * (m2 as f32);
+                    let d1 = d * f32::from(sc1);
+                    let min1 = dmin * f32::from(m1);
+                    let d2 = d * f32::from(sc2);
+                    let min2 = dmin * f32::from(m2);
                     for l in 0..32 {
                         let hi = if (qh[l] & u1) != 0 { 16 } else { 0 };
-                        tmp[y_idx] = d1 * (((chunk[l] & 0x0f) + hi) as f32) - min1;
+                        tmp[y_idx] = d1 * f32::from((chunk[l] & 0x0f) + hi) - min1;
                         y_idx += 1;
                     }
                     for l in 0..32 {
                         let hi = if (qh[l] & u2) != 0 { 16 } else { 0 };
-                        tmp[y_idx] = d2 * (((chunk[l] >> 4) + hi) as f32) - min2;
+                        tmp[y_idx] = d2 * f32::from((chunk[l] >> 4) + hi) - min2;
                         y_idx += 1;
                     }
                     is += 2;
@@ -2987,14 +2988,14 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                     let sc = &sc_all[half * 8..(half + 1) * 8];
                     for l in 0..32 {
                         let is = l / 16;
-                        let q1 = (((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) as i32) - 32;
-                        let q2 = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32) - 32;
-                        let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32) - 32;
-                        let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32) - 32;
-                        y[l] = d * ((sc[is] as i8) as f32) * (q1 as f32);
-                        y[l + 32] = d * ((sc[is + 2] as i8) as f32) * (q2 as f32);
-                        y[l + 64] = d * ((sc[is + 4] as i8) as f32) * (q3 as f32);
-                        y[l + 96] = d * ((sc[is + 6] as i8) as f32) * (q4 as f32);
+                        let q1 = i32::from((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) - 32;
+                        let q2 = i32::from((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        let q3 = i32::from((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        let q4 = i32::from((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        y[l] = d * f32::from(sc[is] as i8) * (q1 as f32);
+                        y[l + 32] = d * f32::from(sc[is + 2] as i8) * (q2 as f32);
+                        y[l + 64] = d * f32::from(sc[is + 4] as i8) * (q3 as f32);
+                        y[l + 96] = d * f32::from(sc[is + 6] as i8) * (q4 as f32);
                     }
                 }
                 let take = (num_elems - out.len()).min(QK_K);
@@ -3006,7 +3007,7 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
                 let d = f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
                 for &q in &blk[4..260] {
                     if out.len() < num_elems {
-                        out.push(d * (q as i8 as f32));
+                        out.push(d * f32::from(q as i8));
                     }
                 }
             }
@@ -3124,7 +3125,7 @@ pub fn encode_ggml_blocks(vals: &[f32], ggml_type: GgmlType) -> Result<Vec<u8>> 
                     b.push(q as u8);
                 }
                 for grp in qs.as_chunks::<16>().0 {
-                    let sum: i16 = grp.iter().map(|&q| q as i16).sum();
+                    let sum: i16 = grp.iter().map(|&q| i16::from(q)).sum();
                     b.extend_from_slice(&sum.to_le_bytes());
                 }
             }

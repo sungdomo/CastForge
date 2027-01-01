@@ -1874,7 +1874,7 @@ fn write_expr_mode(
     match expr {
         LoopExpr::ConstF32(v) => match mode {
             ComputeMode::F32 => write_f32_lit(out, *v, dialect)?,
-            ComputeMode::F64 => write_f64_lit(out, *v as f64, dialect)?,
+            ComputeMode::F64 => write_f64_lit(out, f64::from(*v), dialect)?,
             ComputeMode::Int(dt) => write_int_lit(out, *v as i64, dt, dialect)?,
         },
         LoopExpr::Var(v) => out.push_str(v),
@@ -2330,7 +2330,7 @@ pub(crate) fn write_const_elem_lit(
 ) -> Result<()> {
     match dst_dt {
         LoopDType::F64 => {
-            let v = f64_val.unwrap_or_else(|| f32_val.unwrap_or(0.0) as f64);
+            let v = f64_val.unwrap_or_else(|| f64::from(f32_val.unwrap_or(0.0)));
             if matches!(dialect, LoopDialect::Wgsl | LoopDialect::Msl) {
                 write_f32_lit(out, v as f32, dialect)
             } else {

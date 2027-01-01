@@ -5711,8 +5711,8 @@ fn generate_shell_completion_script(shell: clap_complete::Shell) -> Result<Strin
 }
 
 fn format_profile_comparison(before: &ModuleCostReport, after: &ModuleCostReport) -> String {
-    let delta_bytes =
-        after.total_memory_traffic_bytes as i128 - before.total_memory_traffic_bytes as i128;
+    let delta_bytes = i128::from(after.total_memory_traffic_bytes)
+        - i128::from(before.total_memory_traffic_bytes);
     let traffic_str = if delta_bytes < 0 {
         let saved = (-delta_bytes) as u64;
         let pct = if before.total_memory_traffic_bytes > 0 {

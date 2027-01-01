@@ -4524,7 +4524,7 @@ fn test_pr237_review_hardening_and_edge_cases() {
         .map(|i| {
             let adj = 4.0_f64 / (3.0 * 1.5);
             let offset = 1.5 * (1.0 - adj);
-            let x = (offset + (i as f64 + 0.5) / 1.5 - 0.5).clamp(0.0, 2.0);
+            let x = (offset + (f64::from(i) + 0.5) / 1.5 - 0.5).clamp(0.0, 2.0);
             let lo = x.floor() as usize;
             let hi = (lo + 1).min(2);
             let t = x - lo as f64;

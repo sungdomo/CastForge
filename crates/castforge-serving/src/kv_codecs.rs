@@ -270,7 +270,7 @@ impl AsymK16V8Codec {
                     };
                     let base = p * page_stride + t * tok_stride + h * head_stride;
                     for d in 0..encoded.head_dim {
-                        v_f32[base + d] = (encoded.v_int8_codes[base + d] as f32) * scale;
+                        v_f32[base + d] = f32::from(encoded.v_int8_codes[base + d]) * scale;
                     }
                 }
             }
@@ -488,8 +488,8 @@ impl CacheGenCdfCodec {
 
         for &raw_sym in symbols {
             let sym = (raw_sym as usize).min(max_sym);
-            let span = (high as u64)
-                .checked_sub(low as u64)
+            let span = u64::from(high)
+                .checked_sub(u64::from(low))
                 .map(|d| d + 1)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
@@ -497,11 +497,11 @@ impl CacheGenCdfCodec {
                          high ({high}) < low ({low})"
                     )
                 })?;
-            let c_low = cdf[sym] as u64;
+            let c_low = u64::from(cdf[sym]);
             let c_high = if sym == max_sym {
                 0x10000u64
             } else {
-                cdf[sym + 1] as u64
+                u64::from(cdf[sym + 1])
             };
             high = low
                 .wrapping_sub(1)
@@ -576,7 +576,7 @@ impl CacheGenCdfCodec {
             let bit_idx = 7 - (*cursor % 8);
             *cursor += 1;
             if byte_idx < bitstream.len() {
-                ((bitstream[byte_idx] >> bit_idx) & 1) as u32
+                u32::from((bitstream[byte_idx] >> bit_idx) & 1)
             } else {
                 0
             }
@@ -587,7 +587,7 @@ impl CacheGenCdfCodec {
         }
 
         for tok_idx in 0..num_tokens {
-            let range_diff = (high as u64).checked_sub(low as u64).ok_or_else(|| {
+            let range_diff = u64::from(high).checked_sub(u64::from(low)).ok_or_else(|| {
                 anyhow::anyhow!(
                     "CacheGenCdfCodec::decode_channel arithmetic underflow: \
                      high ({high}) < low ({low})"
@@ -597,12 +597,14 @@ impl CacheGenCdfCodec {
             if span == 0 {
                 anyhow::bail!("CacheGenCdfCodec::decode_channel zero range span");
             }
-            let val_diff = (value as u64).checked_sub(low as u64).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "CacheGenCdfCodec::decode_channel arithmetic underflow: \
+            let val_diff = u64::from(value)
+                .checked_sub(u64::from(low))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "CacheGenCdfCodec::decode_channel arithmetic underflow: \
                      value ({value}) < low ({low})"
-                )
-            })?;
+                    )
+                })?;
             if val_diff > range_diff {
                 anyhow::bail!(
                     "CacheGenCdfCodec::decode_channel value ({value}) outside [{low}, {high}]"
@@ -636,11 +638,11 @@ impl CacheGenCdfCodec {
                 break;
             }
 
-            let c_low = cdf[sym] as u64;
+            let c_low = u64::from(cdf[sym]);
             let c_high = if sym == max_sym {
                 0x10000u64
             } else {
-                cdf[sym + 1] as u64
+                u64::from(cdf[sym + 1])
             };
             high = low
                 .wrapping_sub(1)

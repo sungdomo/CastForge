@@ -47,7 +47,7 @@ pub(crate) fn decode_iq2_xxs(slice: &[u8], num_elems: usize, out: &mut Vec<f32>)
                     } else {
                         1.0
                     };
-                    tmp[y_idx] = db * (grid[j] as f32) * sign;
+                    tmp[y_idx] = db * f32::from(grid[j]) * sign;
                     y_idx += 1;
                 }
             }
@@ -67,8 +67,8 @@ pub(crate) fn decode_iq2_xs(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) 
         let mut y_idx = 0usize;
         for (ib32, &scale_b) in scales.iter().enumerate() {
             let db = [
-                d * (0.5 + (scale_b & 0x0f) as f32) * 0.25,
-                d * (0.5 + (scale_b >> 4) as f32) * 0.25,
+                d * (0.5 + f32::from(scale_b & 0x0f)) * 0.25,
+                d * (0.5 + f32::from(scale_b >> 4)) * 0.25,
             ];
             for l in 0..4 {
                 let off = (4 * ib32 + l) * 2;
@@ -82,7 +82,7 @@ pub(crate) fn decode_iq2_xs(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) 
                     } else {
                         1.0
                     };
-                    tmp[y_idx] = dl * (grid[j] as f32) * sign;
+                    tmp[y_idx] = dl * f32::from(grid[j]) * sign;
                     y_idx += 1;
                 }
             }
@@ -104,8 +104,8 @@ pub(crate) fn decode_iq2_s(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
         let mut y_idx = 0usize;
         for ib32 in 0..(QK_K / 32) {
             let db = [
-                d * (0.5 + (scales[ib32] & 0x0f) as f32) * 0.25,
-                d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+                d * (0.5 + f32::from(scales[ib32] & 0x0f)) * 0.25,
+                d * (0.5 + f32::from(scales[ib32] >> 4)) * 0.25,
             ];
             let qs = &qs_all[ib32 * 4..ib32 * 4 + 4];
             let signs = &signs_all[ib32 * 4..ib32 * 4 + 4];
@@ -120,7 +120,7 @@ pub(crate) fn decode_iq2_s(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
                     } else {
                         1.0
                     };
-                    tmp[y_idx] = dl * (grid[j] as f32) * sign;
+                    tmp[y_idx] = dl * f32::from(grid[j]) * sign;
                     y_idx += 1;
                 }
             }
@@ -163,8 +163,8 @@ pub(crate) fn decode_iq3_xxs(slice: &[u8], num_elems: usize, out: &mut Vec<f32>)
                     } else {
                         1.0
                     };
-                    tmp[y_idx + j] = db * (grid1[j] as f32) * s1;
-                    tmp[y_idx + j + 4] = db * (grid2[j] as f32) * s2;
+                    tmp[y_idx + j] = db * f32::from(grid1[j]) * s1;
+                    tmp[y_idx + j + 4] = db * f32::from(grid2[j]) * s2;
                 }
                 y_idx += 8;
             }
@@ -185,8 +185,8 @@ pub(crate) fn decode_iq3_s(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
         let mut tmp = [0.0f32; QK_K];
         let mut y_idx = 0usize;
         for pair in 0..(QK_K / 64) {
-            let db1 = d * (1 + 2 * ((scales[pair] & 0x0f) as i32)) as f32;
-            let db2 = d * (1 + 2 * ((scales[pair] >> 4) as i32)) as f32;
+            let db1 = d * (1 + 2 * i32::from(scales[pair] & 0x0f)) as f32;
+            let db2 = d * (1 + 2 * i32::from(scales[pair] >> 4)) as f32;
             let qh_pair = &qh_all[pair * 2..pair * 2 + 2];
             for (half, db) in [(0usize, db1), (1usize, db2)] {
                 let qs = &qs_all[(pair * 2 + half) * 8..(pair * 2 + half + 1) * 8];
@@ -208,8 +208,8 @@ pub(crate) fn decode_iq3_s(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
                         } else {
                             1.0
                         };
-                        tmp[y_idx + j] = db * (grid1[j] as f32) * s1;
-                        tmp[y_idx + j + 4] = db * (grid2[j] as f32) * s2;
+                        tmp[y_idx + j] = db * f32::from(grid1[j]) * s1;
+                        tmp[y_idx + j + 4] = db * f32::from(grid2[j]) * s2;
                     }
                     y_idx += 8;
                 }
@@ -230,7 +230,7 @@ pub(crate) fn decode_iq1_s(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
         let mut y_idx = 0usize;
         for ib in 0..(QK_K / 32) {
             let qh = u16::from_le_bytes([qh_bytes[ib * 2], qh_bytes[ib * 2 + 1]]);
-            let dl = d * (2 * (((qh >> 12) & 7) as i32) + 1) as f32;
+            let dl = d * (2 * i32::from((qh >> 12) & 7) + 1) as f32;
             let delta = if (qh & 0x8000) != 0 {
                 -IQ1S_DELTA
             } else {
@@ -241,7 +241,7 @@ pub(crate) fn decode_iq1_s(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
                 let idx = (q_b as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
                 let grid = IQ1S_GRID[idx].to_le_bytes();
                 for &g in &grid {
-                    tmp[y_idx] = dl * ((g as i8 as f32) + delta);
+                    tmp[y_idx] = dl * (f32::from(g as i8) + delta);
                     y_idx += 1;
                 }
             }
@@ -269,8 +269,8 @@ pub(crate) fn decode_iq1_m(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
         let mut y_idx = 0usize;
         for ib in 0..(QK_K / 32) {
             let shift = 6 * (ib % 2);
-            let dl1 = d * (2 * (((sc[ib / 2] >> shift) & 0x7) as i32) + 1) as f32;
-            let dl2 = d * (2 * (((sc[ib / 2] >> (shift + 3)) & 0x7) as i32) + 1) as f32;
+            let dl1 = d * (2 * i32::from((sc[ib / 2] >> shift) & 0x7) + 1) as f32;
+            let dl2 = d * (2 * i32::from((sc[ib / 2] >> (shift + 3)) & 0x7) + 1) as f32;
             let qs = &qs_all[ib * 4..ib * 4 + 4];
             let qh = &qh_all[ib * 2..ib * 2 + 2];
             let idx = [
@@ -305,7 +305,7 @@ pub(crate) fn decode_iq1_m(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
                 let dl = if l < 2 { dl1 } else { dl2 };
                 let grid = IQ1S_GRID[idx[l]].to_le_bytes();
                 for &g in &grid {
-                    tmp[y_idx] = dl * ((g as i8 as f32) + delta[l]);
+                    tmp[y_idx] = dl * (f32::from(g as i8) + delta[l]);
                     y_idx += 1;
                 }
             }
@@ -322,8 +322,8 @@ pub(crate) fn decode_iq4_nl(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) 
         let qs = &blk[2..18];
         let mut tmp = [0.0f32; 32];
         for j in 0..16 {
-            tmp[j] = d * (KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as f32);
-            tmp[j + 16] = d * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
+            tmp[j] = d * f32::from(KVALUES_IQ4NL[(qs[j] & 0x0f) as usize]);
+            tmp[j + 16] = d * f32::from(KVALUES_IQ4NL[(qs[j] >> 4) as usize]);
         }
         let take = (num_elems - out.len()).min(32);
         out.extend_from_slice(&tmp[..take]);
@@ -339,14 +339,14 @@ pub(crate) fn decode_iq4_xs(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) 
         let qs_all = &blk[8..136];
         let mut tmp = [0.0f32; QK_K];
         for ib in 0..(QK_K / 32) {
-            let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f) as i32)
-                | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+            let ls = i32::from((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0f)
+                | (i32::from((scales_h >> (2 * ib)) & 3) << 4);
             let dl = d * ((ls - 32) as f32);
             let qs = &qs_all[ib * 16..ib * 16 + 16];
             let base = ib * 32;
             for j in 0..16 {
-                tmp[base + j] = dl * (KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as f32);
-                tmp[base + j + 16] = dl * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
+                tmp[base + j] = dl * f32::from(KVALUES_IQ4NL[(qs[j] & 0x0f) as usize]);
+                tmp[base + j + 16] = dl * f32::from(KVALUES_IQ4NL[(qs[j] >> 4) as usize]);
             }
         }
         let take = (num_elems - out.len()).min(QK_K);
@@ -367,8 +367,8 @@ pub(crate) fn decode_tq1_0(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
         for &p in &POW3[..5] {
             for &qb in &qs[0..32] {
                 let q = qb.wrapping_mul(p);
-                let xi = ((q as u16) * 3) >> 8;
-                tmp[y_idx] = ((xi as i16 - 1) as f32) * d;
+                let xi = (u16::from(q) * 3) >> 8;
+                tmp[y_idx] = f32::from(xi as i16 - 1) * d;
                 y_idx += 1;
             }
         }
@@ -376,8 +376,8 @@ pub(crate) fn decode_tq1_0(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
         for &p in &POW3[..5] {
             for &qb in &qs[32..48] {
                 let q = qb.wrapping_mul(p);
-                let xi = ((q as u16) * 3) >> 8;
-                tmp[y_idx] = ((xi as i16 - 1) as f32) * d;
+                let xi = (u16::from(q) * 3) >> 8;
+                tmp[y_idx] = f32::from(xi as i16 - 1) * d;
                 y_idx += 1;
             }
         }
@@ -385,8 +385,8 @@ pub(crate) fn decode_tq1_0(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
         for &p in &POW3[..4] {
             for &qb in qh {
                 let q = qb.wrapping_mul(p);
-                let xi = ((q as u16) * 3) >> 8;
-                tmp[y_idx] = ((xi as i16 - 1) as f32) * d;
+                let xi = (u16::from(q) * 3) >> 8;
+                tmp[y_idx] = f32::from(xi as i16 - 1) * d;
                 y_idx += 1;
             }
         }
@@ -408,7 +408,7 @@ pub(crate) fn decode_tq2_0(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
                 let shift = l * 2;
                 for &qb in q_chunk {
                     let q = ((qb >> shift) & 3) as i8;
-                    tmp[y_idx] = ((q - 1) as f32) * d;
+                    tmp[y_idx] = f32::from(q - 1) * d;
                     y_idx += 1;
                 }
             }
@@ -486,7 +486,7 @@ fn make_qkx2_quants(
             }
             let mut cur_error = 0.0f32;
             for i in 0..32 {
-                let diff = this_scale * (l_aux[i] as f32) + this_min - x[i];
+                let diff = this_scale * f32::from(l_aux[i]) + this_min - x[i];
                 cur_error += weights[i] * diff * diff;
             }
             if cur_error < best_error {
@@ -637,11 +637,11 @@ fn quantize_k45_superblock(
 
     for j in 0..8 {
         let (sc, m) = get_scale_min_k4(j, &packed_scales);
-        let d = d_f32 * (sc as f32);
+        let d = d_f32 * f32::from(sc);
         if d == 0.0 {
             continue;
         }
-        let dm = dmin_f32 * (m as f32);
+        let dm = dmin_f32 * f32::from(m);
         for ii in 0..32 {
             let l = nearest_int((block[32 * j + ii] + dm) / d).clamp(0, nmax);
             l_quants[32 * j + ii] = l as u8;
@@ -756,7 +756,7 @@ pub(crate) fn encode_q6_k(vals: &[f32]) -> Vec<u8> {
         }
 
         for j in 0..16 {
-            let d = d_f32 * (q_scales[j] as f32);
+            let d = d_f32 * f32::from(q_scales[j]);
             if d == 0.0 {
                 continue;
             }

@@ -429,11 +429,11 @@ fn run_smoothquant(
             );
             op_mut.attributes.insert(
                 "castforge.smoothquant_alpha".to_string(),
-                Attribute::Float(alpha as f64),
+                Attribute::Float(f64::from(alpha)),
             );
             op_mut.attributes.insert(
                 "castforge.quant_bits".to_string(),
-                Attribute::Int(bits as i64),
+                Attribute::Int(i64::from(bits)),
             );
             op_mut.attributes.insert(
                 "castforge.calibration_observer".to_string(),
@@ -452,11 +452,11 @@ fn run_smoothquant(
                     );
                     user_op.attributes.insert(
                         "castforge.smoothquant_alpha".to_string(),
-                        Attribute::Float(alpha as f64),
+                        Attribute::Float(f64::from(alpha)),
                     );
                     user_op.attributes.insert(
                         "castforge.quant_bits".to_string(),
-                        Attribute::Int(bits as i64),
+                        Attribute::Int(i64::from(bits)),
                     );
                     user_op.attributes.insert(
                         "castforge.calibration_observer".to_string(),
@@ -768,7 +768,7 @@ impl Pass for QuantizeGroupwisePass {
                 );
                 op_mut.attributes.insert(
                     "castforge.quant_bits".to_string(),
-                    Attribute::Int(bits as i64),
+                    Attribute::Int(i64::from(bits)),
                 );
                 op_mut.attributes.insert(
                     "castforge.group_size".to_string(),
@@ -793,7 +793,7 @@ impl Pass for QuantizeGroupwisePass {
                         );
                         user_op.attributes.insert(
                             "castforge.quant_bits".to_string(),
-                            Attribute::Int(bits as i64),
+                            Attribute::Int(i64::from(bits)),
                         );
                         user_op.attributes.insert(
                             "castforge.group_size".to_string(),

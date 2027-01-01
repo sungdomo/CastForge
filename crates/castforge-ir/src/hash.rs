@@ -11,7 +11,7 @@ pub const FNV_PRIME: u64 = 0x100000001b3;
 /// Feeds a byte slice into an ongoing 64-bit FNV-1a hash state.
 pub fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
-        hash ^= b as u64;
+        hash ^= u64::from(b);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
@@ -24,7 +24,7 @@ pub fn fnv1a_u64(hash: u64, val: u64) -> u64 {
 
 #[inline]
 fn fnv1a_u8(hash: u64, byte: u8) -> u64 {
-    (hash ^ (byte as u64)).wrapping_mul(FNV_PRIME)
+    (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
 }
 
 #[inline]

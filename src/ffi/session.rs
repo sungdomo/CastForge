@@ -10230,7 +10230,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let sess_handle = shared;
                     for iter in 0..4 {
-                        let batch = ((tid + iter) % 3 + 1) as i64;
+                        let batch = i64::from((tid + iter) % 3 + 1);
                         let n = (batch * 4) as usize;
                         let a = vec![(tid + 1) as f32; n];
                         let b = vec![(iter + 2) as f32; n];

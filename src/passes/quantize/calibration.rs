@@ -351,7 +351,7 @@ impl StreamingObserver {
             Self::MinMax { max_abs, count } => {
                 for &v in values {
                     if v.is_finite() {
-                        *max_abs = (*max_abs).max((v as f64).abs());
+                        *max_abs = (*max_abs).max(f64::from(v).abs());
                         *count += 1;
                     }
                 }
@@ -366,7 +366,7 @@ impl StreamingObserver {
                 let mut finite_count = 0u64;
                 for &v in values {
                     if v.is_finite() {
-                        batch_max = batch_max.max((v as f64).abs());
+                        batch_max = batch_max.max(f64::from(v).abs());
                         finite_count += 1;
                     }
                 }
@@ -388,7 +388,7 @@ impl StreamingObserver {
                 };
                 for &v in values {
                     if v.is_finite() {
-                        let a = (v as f64).abs();
+                        let a = f64::from(v).abs();
                         let idx = if inv_range > 0.0 {
                             ((a * inv_range).floor() as usize).min(n_bins - 1)
                         } else {
@@ -918,7 +918,7 @@ mod tests {
         let gaussian = synthetic_gaussian_distribution(20_000);
         let max_abs = gaussian
             .iter()
-            .fold(0.0_f64, |acc, &v| acc.max((v as f64).abs()));
+            .fold(0.0_f64, |acc, &v| acc.max(f64::from(v).abs()));
 
         let mut obs = StreamingObserver::new(CalibrationObserver::Entropy);
         obs.observe(&gaussian);

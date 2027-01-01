@@ -367,7 +367,7 @@ fn run_bake_dora(module: &mut Module, alpha: f32) -> Result<PassResult> {
                 }
                 let norm = sq_sum.sqrt().max(1e-8);
                 let mag = orig_mags.and_then(|m| m.get(col).copied()).unwrap_or(norm);
-                col_norms.push(mag as f64);
+                col_norms.push(f64::from(mag));
                 // DoRA directional normalization + pre-LoRA magnitude rescaling:
                 // W'_{:, j} = m_j * (V_{:, j} / ||V_{:, j}||_2)
                 for row in 0..k {
