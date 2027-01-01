@@ -1298,7 +1298,12 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
         "Rust source bloated: {}",
         rs_splat.len()
     );
-    assert!(c_splat.contains("calloc(100000"));
+    assert_eq!(
+        c_splat.matches("calloc(").count(),
+        1,
+        "large splat constant should fold into the single fallback activation arena"
+    );
+    assert!(c_splat.contains("calloc(10000"));
     assert!(c_splat.contains("free("));
     assert!(rs_splat.contains("vec![0.5_f32; 100000]"));
     let eval_splat = evaluate_module(&splat_mod, &[vec![2.0]]).expect("eval giant splat");

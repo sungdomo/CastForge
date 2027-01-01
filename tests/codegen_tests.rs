@@ -3548,7 +3548,9 @@ fn test_c99_fused_attention_heap_fallback_and_stack_fast_path() {
     assert!(large_c.contains("free(o_acc);"));
     assert!(large_c.contains("if (r > 0) { for (int d = 0; d < 70000; ++d) o_acc[d] = 0.0f; }"));
     assert!(!large_c.contains("float o_acc[70000]"));
-    assert!(large_c.contains("if (!o_acc) {\n            free(arena);\n            return;"));
+    assert!(large_c.contains(
+        "if (!o_acc) {\n            if (cf_arena_owned) free(arena);\n            return;"
+    ));
 
     // 3. Compile and execute large_attn with C99 -Wall -Werror and verify multi-row parity.
     if Command::new("cc").arg("--version").output().is_ok() {

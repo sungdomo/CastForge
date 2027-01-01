@@ -1179,10 +1179,12 @@ fn emit_rust_func(
     let mut counter = 0usize;
 
     let mut params = Vec::new();
+    let mut param_names = Vec::new();
     for &arg_id in &block.arguments {
         let name = value_ident(module, arg_id, &mut names, &mut counter);
         let len = tensor_len(module, arg_id);
         params.push(format!("{name}: &[f32; {len}]"));
+        param_names.push(name);
     }
 
     // Determine return value from last op (`func.return`)
@@ -1198,25 +1200,32 @@ fn emit_rust_func(
         }
     }
 
+    let arena_elems = plan.arena_f32_len();
+    let ws_const = format!("{}_WORKSPACE_F32_ELEMS", fn_name.to_ascii_uppercase());
+    writeln!(out, "pub const {ws_const}: usize = {arena_elems};\n")?;
+
+    let mut ws_params = params.clone();
+    ws_params.push("workspace: &mut [f32]".to_string());
     writeln!(
         out,
-        "pub fn {fn_name}({}) -> [f32; {ret_len}] {{",
-        params.join(", ")
+        "pub fn {fn_name}_with_workspace({}) -> [f32; {ret_len}] {{",
+        ws_params.join(", ")
     )?;
 
-    let arena_elems = plan.arena_f32_len();
-    if arena_elems > STACK_ARENA_MAX_ELEMS {
+    if arena_elems > 0 {
         writeln!(
             out,
-            "    let mut arena = vec![0.0_f32; {arena_elems}]; // {} B heap activation workspace",
-            plan.arena_workspace_bytes
+            "    assert!(\n        workspace.len() >= {arena_elems},\n        \
+             \"{fn_name}_with_workspace requires at least {arena_elems} f32 workspace elements, \
+             got {{}}\",\n        workspace.len()\n    );"
         )?;
-    } else if arena_elems > 0 {
         writeln!(
             out,
-            "    let mut arena = [0.0_f32; {arena_elems}]; // {} B shared activation workspace",
+            "    let arena = &mut workspace[..{arena_elems}]; // {} B caller-owned workspace",
             plan.arena_workspace_bytes
         )?;
+    } else {
+        writeln!(out, "    let _ = workspace;")?;
     }
 
     for &op_id in &block.ops {
@@ -1445,6 +1454,35 @@ fn emit_rust_func(
         }
     }
 
+    writeln!(out, "}}\n")?;
+    writeln!(
+        out,
+        "pub fn {fn_name}({}) -> [f32; {ret_len}] {{",
+        params.join(", ")
+    )?;
+    let mut call_args = param_names;
+    if arena_elems > STACK_ARENA_MAX_ELEMS {
+        writeln!(
+            out,
+            "    let mut arena = vec![0.0_f32; {arena_elems}]; // {} B heap activation workspace",
+            plan.arena_workspace_bytes
+        )?;
+        call_args.push("&mut arena".to_string());
+    } else if arena_elems > 0 {
+        writeln!(
+            out,
+            "    let mut arena = [0.0_f32; {arena_elems}]; // {} B shared activation workspace",
+            plan.arena_workspace_bytes
+        )?;
+        call_args.push("&mut arena".to_string());
+    } else {
+        call_args.push("&mut []".to_string());
+    }
+    writeln!(
+        out,
+        "    {fn_name}_with_workspace({})",
+        call_args.join(", ")
+    )?;
     writeln!(out, "}}")?;
     Ok(())
 }

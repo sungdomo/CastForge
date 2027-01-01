@@ -7,9 +7,9 @@ use crate::codegen::targets::loop_emit::{
 };
 use crate::codegen::{
     DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams, FusedGatedMlpParams, LoopDType,
-    LoopModule, MemoryPlan, QMatmulParams, format_rust_f32, fused_attention_params,
-    fused_gated_mlp_params, norm_params, parse_fused_loop_chain_steps, qmatmul_params,
-    resolve_fused_loop_args, tensor_len, write_rust_f32, write_rust_f32_bits_array,
+    LoopModule, MemoryPlan, QMatmulParams, STACK_ARENA_MAX_ELEMS, format_rust_f32,
+    fused_attention_params, fused_gated_mlp_params, norm_params, parse_fused_loop_chain_steps,
+    qmatmul_params, resolve_fused_loop_args, tensor_len, write_rust_f32, write_rust_f32_bits_array,
 };
 use crate::ir::{Module, ValueId};
 use anyhow::Result;
@@ -461,6 +461,7 @@ pub(crate) fn emit_rust_from_loop_ir_with_threshold(
                 format!("{n}: &[{ty}; {len}]")
             })
             .collect();
+        let param_names: Vec<String> = kernel.params.iter().map(|(n, _)| n.clone()).collect();
         let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
         let ret_ty = if kernel.outputs.len() == 1 {
             let (out_name, out_len) = &kernel.outputs[0];
@@ -478,24 +479,34 @@ pub(crate) fn emit_rust_from_loop_ir_with_threshold(
             format!("({})", parts.join(", "))
         };
         let vis = if kernel.is_private { "" } else { "pub " };
+        let use_arena = kernel.arena_len > 0 && !kernel.arena_offsets.is_empty();
+        let arena_elems = if use_arena { kernel.arena_len } else { 0 };
+        let ws_const = format!("{}_WORKSPACE_F32_ELEMS", kernel.name.to_ascii_uppercase());
+        writeln!(out, "{vis}const {ws_const}: usize = {arena_elems};\n")?;
+        let mut ws_params = params.clone();
+        ws_params.push("workspace: &mut [f32]".to_string());
         writeln!(
             out,
-            "{vis}fn {}({}) -> {ret_ty} {{",
+            "{vis}fn {}_with_workspace({}) -> {ret_ty} {{",
             kernel.name,
-            params.join(", ")
+            ws_params.join(", ")
         )?;
         for (out_name, out_len) in &kernel.outputs {
             let out_dt = kernel.buffer_dtype(out_name);
             let out_zero = target_zero_lit(out_dt, LoopDialect::Rust);
             writeln!(out, "    let mut {out_name} = [{out_zero}; {out_len}];")?;
         }
-        let use_arena = kernel.arena_len > 0 && !kernel.arena_offsets.is_empty();
         if use_arena {
             writeln!(
                 out,
-                "    let mut cf_arena = vec![0.0_f32; {}];",
-                kernel.arena_len
+                "    assert!(\n        workspace.len() >= {arena_elems},\n        \
+                 \"{}_with_workspace requires at least {arena_elems} f32 workspace elements, \
+                 got {{}}\",\n        workspace.len()\n    );",
+                kernel.name
             )?;
+            writeln!(out, "    let cf_arena = &mut workspace[..{arena_elems}];")?;
+        } else {
+            writeln!(out, "    let _ = workspace;")?;
         }
         for stmt in &kernel.body {
             if use_arena
@@ -570,6 +581,29 @@ pub(crate) fn emit_rust_from_loop_ir_with_threshold(
         } else {
             writeln!(out, "    ({})", out_names.join(", "))?;
         }
+        writeln!(out, "}}\n")?;
+        writeln!(
+            out,
+            "{vis}fn {}({}) -> {ret_ty} {{",
+            kernel.name,
+            params.join(", ")
+        )?;
+        let mut call_args = param_names;
+        if use_arena && arena_elems > STACK_ARENA_MAX_ELEMS {
+            writeln!(out, "    let mut cf_arena = vec![0.0_f32; {arena_elems}];")?;
+            call_args.push("&mut cf_arena".to_string());
+        } else if use_arena {
+            writeln!(out, "    let mut cf_arena = [0.0_f32; {arena_elems}];")?;
+            call_args.push("&mut cf_arena".to_string());
+        } else {
+            call_args.push("&mut []".to_string());
+        }
+        writeln!(
+            out,
+            "    {}_with_workspace({})",
+            kernel.name,
+            call_args.join(", ")
+        )?;
         writeln!(out, "}}\n")?;
     }
     Ok(out)

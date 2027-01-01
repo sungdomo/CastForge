@@ -9,6 +9,7 @@ pub mod rust;
 mod rust_composites;
 pub mod wgsl;
 
+pub(crate) use c::required_function_arena_f32_len;
 pub use c::{
     CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
     SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,

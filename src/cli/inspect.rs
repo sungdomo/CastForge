@@ -70,6 +70,8 @@ pub struct ArtifactInspectionReport {
     /// Configured intra-op thread count (`None` = runtime default when OpenMP is enabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intra_op_num_threads: Option<usize>,
+    /// Required caller-owned activation arena capacity in `f32` elements.
+    pub arena_f32_len: usize,
     /// Expected SHA-256 hex digest recorded in the sidecar.
     pub lib_sha256: String,
     /// Computed SHA-256 hex digest of the companion `.so` file when present.
@@ -242,6 +244,7 @@ pub fn inspect_artifact_path(path: &Path) -> Result<ArtifactInspectionReport> {
         symbol: meta.symbol,
         openmp_enabled: meta.openmp_enabled,
         intra_op_num_threads: meta.intra_op_num_threads,
+        arena_f32_len: meta.arena_f32_len,
         lib_sha256: meta.lib_sha256,
         actual_lib_sha256,
         sha256_status,
@@ -765,6 +768,7 @@ mod tests {
             }],
             openmp_enabled: false,
             intra_op_num_threads: Some(1),
+            arena_f32_len: 0,
         }
     }
 
