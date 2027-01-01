@@ -1,7 +1,7 @@
 //! Submodule `outline` of `normalize_ir`.
 
 use super::*;
-use crate::ir::{Attribute, Location, Module, OpId, OpName, Type, ValueId};
+use crate::ir::{Attribute, Module, OpDesc, OpId, OpName, Type, ValueId};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -227,25 +227,24 @@ impl Pass for OutlineKernelsPass {
             let cloned_regions = module.clone_regions_local(&op.regions, &mut kernel_val_map);
             let inner_op_id = module.add_operation(
                 kernel_block,
-                op.name.clone(),
-                kernel_args,
-                kernel_res_specs,
-                op.attributes.clone(),
-                cloned_regions,
-                op.custom_syntax,
-                op.location.clone(),
+                OpDesc {
+                    name: op.name.clone(),
+                    operands: kernel_args,
+                    result_types: kernel_res_specs,
+                    attributes: op.attributes.clone(),
+                    regions: cloned_regions,
+                    custom_syntax: op.custom_syntax,
+                    location: op.location.clone(),
+                },
             );
             let inner_results: SmallVec<[ValueId; 4]> =
                 SmallVec::from_slice(&module.ops[inner_op_id].results);
             module.add_operation(
                 kernel_block,
-                OpName::new("func", "return"),
-                inner_results,
-                Vec::new(),
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: inner_results,
+                    ..OpDesc::new(OpName::new("func", "return"))
+                },
             );
 
             let kernel_reg = module.create_region(vec![kernel_block]);
@@ -267,13 +266,11 @@ impl Pass for OutlineKernelsPass {
             );
             module.add_operation(
                 mod_body,
-                OpName::new("func", "func"),
-                SmallVec::new(),
-                Vec::new(),
-                fn_attrs,
-                vec![kernel_reg],
-                true,
-                Location::Unknown,
+                OpDesc {
+                    attributes: fn_attrs,
+                    regions: vec![kernel_reg],
+                    ..OpDesc::new(OpName::new("func", "func"))
+                },
             );
 
             let call_res_specs: Vec<(Option<String>, Type)> = op
@@ -292,13 +289,13 @@ impl Pass for OutlineKernelsPass {
             let call_op_id = module.insert_operation_before(
                 caller_block,
                 op_id,
-                OpName::new("func", "call"),
-                op.operands.clone(),
-                call_res_specs,
-                call_attrs,
-                Vec::new(),
-                true,
-                op.location.clone(),
+                OpDesc {
+                    operands: op.operands.clone(),
+                    result_types: call_res_specs,
+                    attributes: call_attrs,
+                    location: op.location.clone(),
+                    ..OpDesc::new(OpName::new("func", "call"))
+                },
             );
             let call_results = module.ops[call_op_id].results.clone();
             for (&old_r, &new_r) in op.results.iter().zip(call_results.iter()) {
@@ -375,13 +372,11 @@ pub fn link_modules(base: &mut Module, other: &Module) -> Result<usize> {
             attrs.insert("sym_name".to_string(), Attribute::String(new_sym));
             base.add_operation(
                 mod_body,
-                OpName::new("func", "func"),
-                SmallVec::new(),
-                Vec::new(),
-                attrs,
-                Vec::new(),
-                true,
-                src_fn.location.clone(),
+                OpDesc {
+                    attributes: attrs,
+                    location: src_fn.location.clone(),
+                    ..OpDesc::new(OpName::new("func", "func"))
+                },
             );
             linked += 1;
             continue;
@@ -415,13 +410,12 @@ pub fn link_modules(base: &mut Module, other: &Module) -> Result<usize> {
         attrs.insert("sym_name".to_string(), Attribute::String(new_sym));
         base.add_operation(
             mod_body,
-            OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            attrs,
-            cloned_regs,
-            true,
-            src_fn.location.clone(),
+            OpDesc {
+                attributes: attrs,
+                regions: cloned_regs,
+                location: src_fn.location.clone(),
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
         );
         linked += 1;
     }
@@ -598,13 +592,12 @@ impl Pass for ComposeFunctionsPass {
         call1_attrs.insert("callee".to_string(), Attribute::String(sym1));
         let call1_id = module.add_operation(
             comp_block,
-            OpName::new("func", "call"),
-            f1_call_args,
-            vec![(Some("stage1_out".to_string()), out1[0].clone())],
-            call1_attrs,
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: f1_call_args,
+                result_types: vec![(Some("stage1_out".to_string()), out1[0].clone())],
+                attributes: call1_attrs,
+                ..OpDesc::new(OpName::new("func", "call"))
+            },
         );
         let stage1_val = module.ops[call1_id].results[0];
 
@@ -614,25 +607,21 @@ impl Pass for ComposeFunctionsPass {
         call2_attrs.insert("callee".to_string(), Attribute::String(sym2));
         let call2_id = module.add_operation(
             comp_block,
-            OpName::new("func", "call"),
-            f2_call_args,
-            vec![(Some("stage2_out".to_string()), out2[0].clone())],
-            call2_attrs,
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: f2_call_args,
+                result_types: vec![(Some("stage2_out".to_string()), out2[0].clone())],
+                attributes: call2_attrs,
+                ..OpDesc::new(OpName::new("func", "call"))
+            },
         );
         let stage2_val = module.ops[call2_id].results[0];
 
         module.add_operation(
             comp_block,
-            OpName::new("func", "return"),
-            smallvec![stage2_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec![stage2_val],
+                ..OpDesc::new(OpName::new("func", "return"))
+            },
         );
 
         let comp_reg = module.create_region(vec![comp_block]);
@@ -648,13 +637,11 @@ impl Pass for ComposeFunctionsPass {
         let mod_body = module.body_block();
         module.add_operation(
             mod_body,
-            OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![comp_reg],
-            true,
-            Location::Unknown,
+            OpDesc {
+                attributes: fn_attrs,
+                regions: vec![comp_reg],
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
         );
 
         Ok(PassResult {
@@ -753,13 +740,13 @@ impl Pass for UnrollCallsPass {
 
                     let call_id = module.add_operation(
                         block_id,
-                        OpName::new("func", "call"),
-                        next_operands,
-                        vec![(Some(format!("call_u{step}")), res_ty.clone())],
-                        attrs,
-                        Vec::new(),
-                        true,
-                        op.location.clone(),
+                        OpDesc {
+                            operands: next_operands,
+                            result_types: vec![(Some(format!("call_u{step}")), res_ty.clone())],
+                            attributes: attrs,
+                            location: op.location.clone(),
+                            ..OpDesc::new(OpName::new("func", "call"))
+                        },
                     );
                     cur_val = module.ops[call_id].results[0];
                     new_call_ids.push(call_id);
