@@ -18,11 +18,14 @@ use crate::passes::{Pass, SpecializeShapesPass};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize, Serializer};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+#[cfg(unix)]
+use std::sync::{OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_SHAPE_CACHE_SIZE: usize = 16;
@@ -754,12 +757,66 @@ fn session_entry_symbol(symbol_name: &str) -> String {
     format!("{symbol_name}{SESSION_ENTRY_SUFFIX}")
 }
 
+#[cfg(unix)]
+type DsoOpProfilerLockMap = HashMap<usize, Weak<RwLock<()>>>;
+
+#[cfg(unix)]
+static DSO_OP_PROFILER_LOCKS: OnceLock<Mutex<DsoOpProfilerLockMap>> = OnceLock::new();
+
+thread_local! {
+    /// Non-zero DSO key (`reset_ptr.addr()`) while the current thread holds the exclusive write
+    /// lock for that DSO's C99 `op_profiler` globals inside
+    /// [`CompiledNativeLib::invoke_profiled_with`].
+    static ACTIVE_OP_PROFILER_DSO: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(unix)]
+fn shared_dso_op_profiler_lock(dso_key: usize) -> Arc<RwLock<()>> {
+    let registry = DSO_OP_PROFILER_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(&dso_key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(RwLock::new(()));
+    map.insert(dso_key, Arc::downgrade(&lock));
+    lock
+}
+
 struct CompiledOpProfiler {
+    dso_key: usize,
     reset_fn: unsafe extern "C" fn(i32),
     num_slots_fn: unsafe extern "C" fn() -> i32,
     read_slot_fn: unsafe extern "C" fn(i32, *mut u64, *mut f64, *mut f64) -> i32,
     op_meta: Vec<OpProfileMeta>,
-    lock: Mutex<()>,
+    lock: Arc<RwLock<()>>,
+}
+
+struct OpProfResetGuard<'a> {
+    op_prof: &'a CompiledOpProfiler,
+    prev_dso_key: usize,
+}
+
+impl<'a> OpProfResetGuard<'a> {
+    fn enter(op_prof: &'a CompiledOpProfiler) -> Self {
+        // SAFETY: Caller holds the exclusive write guard on `op_prof.lock`, serializing all
+        // access to this DSO's C99 profiler globals across sessions and threads.
+        unsafe { (op_prof.reset_fn)(1) };
+        let prev_dso_key = ACTIVE_OP_PROFILER_DSO.with(|cell| cell.replace(op_prof.dso_key));
+        Self {
+            op_prof,
+            prev_dso_key,
+        }
+    }
+}
+
+impl Drop for OpProfResetGuard<'_> {
+    fn drop(&mut self) {
+        ACTIVE_OP_PROFILER_DSO.with(|cell| cell.set(self.prev_dso_key));
+        // SAFETY: The caller's `write_guard` is declared before this guard and therefore remains
+        // held until after `Drop::drop` finishes, including during panic unwinding.
+        unsafe { (self.op_prof.reset_fn)(0) };
+    }
 }
 
 impl CompiledOpProfiler {
@@ -929,7 +986,9 @@ impl CompiledNativeLib {
             let num_ptr = dlsym(handle, c"castforge_prof_api_num_slots".as_ptr());
             let read_ptr = dlsym(handle, c"castforge_prof_api_read_slot".as_ptr());
             (!reset_ptr.is_null() && !num_ptr.is_null() && !read_ptr.is_null()).then(|| {
+                let dso_key = reset_ptr.addr();
                 CompiledOpProfiler {
+                    dso_key,
                     reset_fn: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(i32)>(
                         reset_ptr,
                     ),
@@ -941,7 +1000,7 @@ impl CompiledNativeLib {
                         unsafe extern "C" fn(i32, *mut u64, *mut f64, *mut f64) -> i32,
                     >(read_ptr),
                     op_meta: op_profile_meta,
-                    lock: Mutex::new(()),
+                    lock: shared_dso_op_profiler_lock(dso_key),
                 }
             })
         };
@@ -1011,8 +1070,8 @@ impl CompiledNativeLib {
         F: FnOnce() -> Result<T, String>,
     {
         if let Some(ref op_prof) = self.op_profiler {
-            let guard = op_prof.lock.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe { (op_prof.reset_fn)(1) };
+            let write_guard = op_prof.lock.write().unwrap_or_else(|e| e.into_inner());
+            let reset_guard = OpProfResetGuard::enter(op_prof);
             let run_start = Instant::now();
             let res = f();
             let dur_us = run_start.elapsed().as_secs_f64() * 1e6;
@@ -1021,8 +1080,8 @@ impl CompiledNativeLib {
             } else {
                 Vec::new()
             };
-            unsafe { (op_prof.reset_fn)(0) };
-            drop(guard);
+            drop(reset_guard);
+            drop(write_guard);
             if res.is_ok() {
                 profiling.record_compiled_run(run_start, dur_us, function_name, outputs, op_spans);
             }
@@ -1050,6 +1109,16 @@ impl CompiledNativeLib {
         output_ptrs: &[*mut c_void],
         intra_op_num_threads: i32,
     ) {
+        // Hold a shared read lock on the DSO's C99 profiler lock whenever this `.so` was
+        // compiled with `profile_ops` and this thread is not already holding the exclusive write
+        // lock inside `invoke_profiled_with`. Concurrent unprofiled calls run in parallel while
+        // never racing with an in-flight profiled call (even after `end_profiling()` or across
+        // multiple sessions sharing one `.so`).
+        let _prof_read_guard = self.op_profiler.as_ref().and_then(|op_prof| {
+            let already_holding_write =
+                ACTIVE_OP_PROFILER_DSO.with(|cell| cell.get() == op_prof.dso_key);
+            (!already_holding_write).then(|| op_prof.lock.read().unwrap_or_else(|e| e.into_inner()))
+        });
         let in_ptr = if input_ptrs.is_empty() {
             std::ptr::null()
         } else {
@@ -11106,6 +11175,320 @@ mod tests {
         let events = parsed["traceEvents"].as_array().expect("traceEvents");
         assert_eq!(events.len(), num_threads * iters_per_thread);
 
+        unsafe { castforge_session_destroy(sess_raw) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_profiling_compiled_op_prof_panic_resets_and_recovers() {
+        let dir = create_secure_temp_dir("cf_prof_panic_reset").expect("temp dir");
+        let prefix = dir.join("panic_prof");
+        let mlir = CString::new(
+            "module {\n\
+               func.func @add_mul(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 %p = stablehlo.multiply %s, %b : tensor<4xf32>\n\
+                 func.return %p : tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir cstr");
+        let cfg = CString::new(
+            serde_json::json!({
+                "execution_mode": "compiled",
+                "profile_ops": true,
+                "enable_profiling": true,
+                "profile_file_prefix": prefix.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("cfg cstr");
+
+        let mut sess_raw: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess_raw,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {:?}", take_err(err));
+
+        let sess = unsafe { &*sess_raw };
+        let lib = sess.compiled_lib.as_ref().expect("compiled lib");
+        let op_prof = lib.op_profiler.as_ref().expect("op profiler");
+        let prof = sess.profiling.as_ref().expect("profiling state");
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = lib.invoke_profiled_with(
+                prof,
+                &sess.function_name,
+                &sess.outputs,
+                || -> Result<(), String> {
+                    panic!("simulated panic inside profiled invocation");
+                },
+            );
+        }));
+        assert!(panicked.is_err(), "expected injected panic");
+        assert_eq!(
+            ACTIVE_OP_PROFILER_DSO.with(Cell::get),
+            0,
+            "TLS DSO key must be cleared on unwind"
+        );
+
+        let a_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = [2.0f32, 3.0, 4.0, 5.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let shape = [4i64];
+        let validated = [
+            (a_bytes.as_slice(), shape.as_slice(), CastForgeDType::F32),
+            (b_bytes.as_slice(), shape.as_slice(), CastForgeDType::F32),
+        ];
+
+        // An unprofiled invoke after the panic must not record into C99 slots, proving
+        // `OpProfResetGuard` called `reset_fn(0)` during unwind.
+        let unprof_out = invoke_compiled_raw_with_lib(
+            lib,
+            &sess.outputs,
+            &validated,
+            sess.effective_runtime_num_threads_i32(),
+        )
+        .expect("unprofiled invoke after panic");
+        assert_eq!(unprof_out.len(), 1);
+        assert!(
+            op_prof.collect_spans().is_empty(),
+            "C99 op profiler must remain disabled after panic unwind"
+        );
+
+        // Subsequent profiled invocation recovers cleanly from the poisoned RwLock and records
+        // fresh per-op spans.
+        let prof_out = lib
+            .invoke_profiled_with(prof, &sess.function_name, &sess.outputs, || {
+                invoke_compiled_raw_with_lib(
+                    lib,
+                    &sess.outputs,
+                    &validated,
+                    sess.effective_runtime_num_threads_i32(),
+                )
+            })
+            .expect("profiled invoke recovery");
+        assert_eq!(prof_out.len(), 1);
+
+        let trace_path = sess.end_profiling().expect("end_profiling");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace_path).expect("read trace"))
+                .expect("parse trace");
+        let events = parsed["traceEvents"].as_array().expect("traceEvents");
+        let names: Vec<&str> = events.iter().filter_map(|e| e["name"].as_str()).collect();
+        assert!(
+            names.contains(&"stablehlo.add") && names.contains(&"stablehlo.multiply"),
+            "expected recovered per-op spans, got: {names:?}"
+        );
+
+        unsafe { castforge_session_destroy(sess_raw) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_profiling_compiled_end_profiling_race_and_shared_dso() {
+        use std::sync::Barrier;
+
+        let dir = create_secure_temp_dir("cf_prof_dso_race").expect("temp dir");
+        let prefix = dir.join("dso_race_prof");
+        let mlir = CString::new(
+            "module {\n\
+               func.func @add_mul(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 %p = stablehlo.multiply %s, %b : tensor<4xf32>\n\
+                 func.return %p : tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir cstr");
+        let cfg = CString::new(
+            serde_json::json!({
+                "execution_mode": "compiled",
+                "profile_ops": true,
+                "enable_profiling": true,
+                "profile_file_prefix": prefix.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("cfg cstr");
+
+        let mut sess_raw: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess_raw,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {:?}", take_err(err));
+
+        // Open a second handle to the exact same `.so` and verify both share the same DSO RwLock.
+        let sess_ref = unsafe { &*sess_raw };
+        let lib1 = sess_ref.compiled_lib.as_ref().expect("compiled lib");
+        let so_path = lib1
+            .temp_dir
+            .as_ref()
+            .expect("temp dir")
+            .join("libcastforge_session_kernel.so");
+        let lib2 = Arc::new(
+            CompiledNativeLib::load_path_with_temp(
+                &so_path,
+                &session_entry_symbol("add_mul"),
+                None,
+                false,
+                lib1.session_abi_version,
+                Vec::new(),
+            )
+            .expect("second dlopen of same .so"),
+        );
+        let op1 = lib1.op_profiler.as_ref().expect("op_prof 1");
+        let op2 = lib2.op_profiler.as_ref().expect("op_prof 2");
+        assert_eq!(op1.dso_key, op2.dso_key);
+        assert!(
+            Arc::ptr_eq(&op1.lock, &op2.lock),
+            "two handles to one .so must share one DSO RwLock"
+        );
+
+        let expected: Vec<u8> = [6.0f32, 15.0, 28.0, 45.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let sess_addr = sess_raw as usize;
+        let outputs_clone = sess_ref.outputs.clone();
+        let threads = sess_ref.effective_runtime_num_threads_i32();
+        let barrier = Arc::new(Barrier::new(4));
+
+        // 2 threads run `castforge_session_run` across the `end_profiling()` transition,
+        // 1 thread runs unprofiled invocations through the second handle to the same `.so`,
+        // and the main thread calls `end_profiling()` mid-flight.
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            let exp = expected.clone();
+            handles.push(std::thread::spawn(move || {
+                let sess_ptr = sess_addr as *const CastForgeSession;
+                let mut a_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let mut b_bytes: Vec<u8> = [2.0f32, 3.0, 4.0, 5.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let mut shape = [4i64];
+                let inputs = [
+                    CastForgeTensor {
+                        data: a_bytes.as_mut_ptr(),
+                        byte_len: a_bytes.len(),
+                        shape: shape.as_mut_ptr(),
+                        rank: 1,
+                        dtype: CastForgeDType::F32 as i32,
+                    },
+                    CastForgeTensor {
+                        data: b_bytes.as_mut_ptr(),
+                        byte_len: b_bytes.len(),
+                        shape: shape.as_mut_ptr(),
+                        rank: 1,
+                        dtype: CastForgeDType::F32 as i32,
+                    },
+                ];
+                b.wait();
+                for _ in 0..20 {
+                    let mut outs: *mut CastForgeTensor = std::ptr::null_mut();
+                    let mut out_count = 0usize;
+                    let mut thread_err: *mut c_char = std::ptr::null_mut();
+                    let rc_run = unsafe {
+                        castforge_session_run(
+                            sess_ptr,
+                            inputs.as_ptr(),
+                            inputs.len(),
+                            &raw mut outs,
+                            &raw mut out_count,
+                            &raw mut thread_err,
+                        )
+                    };
+                    assert_eq!(rc_run, 0, "run failed: {:?}", take_err(thread_err));
+                    assert_eq!(out_count, 1);
+                    let got = unsafe {
+                        let out = &*outs;
+                        std::slice::from_raw_parts(out.data, out.byte_len).to_vec()
+                    };
+                    assert_eq!(got, exp);
+                    unsafe { castforge_free_tensors(outs, out_count) };
+                }
+            }));
+        }
+
+        {
+            let b = Arc::clone(&barrier);
+            let exp = expected;
+            let lib2_ref = Arc::clone(&lib2);
+            handles.push(std::thread::spawn(move || {
+                let a_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let b_bytes: Vec<u8> = [2.0f32, 3.0, 4.0, 5.0]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let shape = [4i64];
+                let validated = [
+                    (a_bytes.as_slice(), shape.as_slice(), CastForgeDType::F32),
+                    (b_bytes.as_slice(), shape.as_slice(), CastForgeDType::F32),
+                ];
+                b.wait();
+                for _ in 0..20 {
+                    let out = invoke_compiled_raw_with_lib(
+                        &lib2_ref,
+                        &outputs_clone,
+                        &validated,
+                        threads,
+                    )
+                    .expect("shared-DSO unprofiled invoke");
+                    assert_eq!(out[0].1, exp);
+                }
+            }));
+        }
+
+        barrier.wait();
+        let mut path_ptr: *mut c_char = std::ptr::null_mut();
+        let rc_end =
+            unsafe { castforge_session_end_profiling(sess_raw, &raw mut path_ptr, &raw mut err) };
+        assert_eq!(rc_end, 0, "end_profiling failed: {:?}", take_err(err));
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let trace_path = take_err(path_ptr).expect("trace path");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace_path).expect("read trace"))
+                .expect("parse trace");
+        assert!(parsed["traceEvents"].is_array());
+
+        drop(lib2);
         unsafe { castforge_session_destroy(sess_raw) };
         let _ = std::fs::remove_dir_all(&dir);
     }
