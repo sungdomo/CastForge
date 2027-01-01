@@ -4308,8 +4308,8 @@ module @conv_b1_collapsed {
     assert_eq!(conv_wgsl.kernels[0].stages[0].workgroups_x, 3);
     let conv_cuda = emit_cuda_module_with_config(&conv_mod, &cfg).expect("emit conv cuda");
     assert!(
-        conv_cuda.contains("(48u + threads - 1u) / threads"),
-        "CUDA conv2d must launch 48 threads:\n{conv_cuda}"
+        conv_cuda.contains("(48u - 1u) / threads + 1u"),
+        "CUDA conv2d must launch 48 threads without u32 overflow:\n{conv_cuda}"
     );
     let conv_loop = try_lower_to_loop_ir(&conv_mod, &cfg).expect("lower conv loop");
     let conv_c = emit_c_from_loop_ir(&conv_loop).expect("emit conv c loop");
@@ -4373,8 +4373,8 @@ module @gemv_epilogue {
             "{label} matmul must perform exactly one global store per output element:\n{src}"
         );
         assert!(
-            src.contains("(32u + threads - 1u) / threads"),
-            "{label} GEMV must launch 32 threads:\n{src}"
+            src.contains("(32u - 1u) / threads + 1u"),
+            "{label} GEMV must launch 32 threads without u32 overflow:\n{src}"
         );
     }
 
@@ -4395,10 +4395,12 @@ module @persistent_handle_attn {
 }
 "#;
     let attn_mod = parse_mlir(attn_mlir).expect("parse persistent_handle_attn");
-    for (label, src, malloc_fn, memcpy_fn, memset_fn, free_fn) in [
+    for (label, src, err_ty, invalid_val, malloc_fn, memcpy_fn, memset_fn, free_fn) in [
         (
             "cuda",
             emit_cuda_module_with_config(&attn_mod, &cfg).expect("emit attn cuda"),
+            "cudaError_t",
+            "cudaErrorInvalidValue",
             "cudaMalloc",
             "cudaMemcpy",
             "cudaMemset",
@@ -4407,6 +4409,8 @@ module @persistent_handle_attn {
         (
             "hip",
             emit_hip_module_with_config(&attn_mod, &cfg).expect("emit attn hip"),
+            "hipError_t",
+            "hipErrorInvalidValue",
             "hipMalloc",
             "hipMemcpy",
             "hipMemset",
@@ -4441,6 +4445,23 @@ module @persistent_handle_attn {
         assert!(
             create_def.contains(malloc_fn) && create_def.contains(memcpy_fn),
             "{label} _create must allocate and upload constants once:\n{create_def}"
+        );
+        assert!(
+            create_def.contains("Not thread-safe on the same handle"),
+            "{label} _run must document non-thread-safety on shared handles:\n{create_def}"
+        );
+        assert!(
+            src.contains(&format!(
+                "extern \"C\" {err_ty} forward_{label}_run(forward_{label}_handle_t* handle,"
+            )) && !src.contains(&format!("const forward_{label}_handle_t* handle")),
+            "{label} _run must take a non-const mutable handle pointer:\n{run_def}"
+        );
+        assert!(
+            run_def.contains("if (!cf_arena)")
+                && run_def.contains("if (!cf_consts)")
+                && run_def.contains("if (!attn_scores_")
+                && run_def.matches(&format!("return {invalid_val};")).count() >= 4,
+            "{label} _run must validate handle and every device pointer before launch:\n{run_def}"
         );
         assert!(
             !run_def.contains(malloc_fn)

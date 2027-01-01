@@ -1530,10 +1530,15 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
     if !use_f32_acc && (ctx.dst_dtype == LoopDType::F64 || ctx.dst_dtype.is_int()) {
         ctx.buffer_dtypes.insert(acc_s.clone(), ctx.dst_dtype);
     }
-    let p_acc_loop = seq_for(
-        "p",
-        k,
-        vec![LoopStmt::SetScalar {
+    let p_acc_loop = LoopStmt::For {
+        var: "p".to_string(),
+        lower: 0,
+        upper: k,
+        step: 1,
+        parallel: false,
+        vectorized: false,
+        unroll: ctx.cfg.unroll_factor,
+        body: vec![LoopStmt::SetScalar {
             name: acc_s.clone(),
             expr: LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -1541,7 +1546,7 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
                 LoopExpr::binary(BinaryLoopOp::Mul, lhs_term, rhs_term),
             ),
         }],
-    );
+    };
 
     let mut final_expr = LoopExpr::var(&acc_s);
     if matches!(op_name, "fused_matmul_epilogue" | "fused_qmatmul") && ctx.op.operands.len() >= 3 {
@@ -3385,5 +3390,40 @@ module @loop_err_test {
             .expect_err("u32 overflow must return Err")
             .to_string();
         assert!(u32_err.contains("overflows u32"), "got: {u32_err}");
+    }
+
+    #[test]
+    fn lower_gemm_propagates_unroll_factor_to_inner_p_loop() {
+        let mlir = r#"
+module @gemm_unroll {
+  func.func @forward(%a: tensor<4x8xf32>, %b: tensor<8x6xf32>) -> tensor<4x6xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<4x8xf32>, tensor<8x6xf32>) -> tensor<4x6xf32>
+    func.return %c : tensor<4x6xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse gemm_unroll");
+        let cfg = TargetConfig {
+            unroll_factor: 4,
+            ..TargetConfig::default()
+        };
+        let loop_mod = try_lower_to_loop_ir(&module, &cfg).expect("lower gemm_unroll");
+        let outer = loop_mod.kernels[0]
+            .body
+            .iter()
+            .find_map(|stmt| match stmt {
+                LoopStmt::For { var, body, .. } if var == "out_idx" => Some(body),
+                _ => None,
+            })
+            .expect("collapsed out_idx loop");
+        let p_unroll = outer
+            .iter()
+            .find_map(|stmt| match stmt {
+                LoopStmt::For { var, unroll, .. } if var == "p" => Some(*unroll),
+                _ => None,
+            })
+            .expect("inner p loop");
+        assert_eq!(p_unroll, 4);
     }
 }

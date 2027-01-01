@@ -1208,10 +1208,22 @@ fn emit_host_launcher(
     writeln!(out, "}}\n")?;
 
     // Persistent handle run: steady-state execution with zero malloc/memcpy/free calls.
+    writeln!(
+        out,
+        "// Steady-state execution using a persistent handle (zero alloc/copy/free)."
+    )?;
+    writeln!(
+        out,
+        "// Not thread-safe on the same handle: kernels mutate device scratch buffers"
+    )?;
+    writeln!(
+        out,
+        "// (e.g. cf_arena / non-arena workspaces); synchronize or use one handle per stream."
+    )?;
     let run_sig_params = if host_params.is_empty() {
-        format!("const {handle_type}* handle")
+        format!("{handle_type}* handle")
     } else {
-        format!("const {handle_type}* handle, {}", host_params.join(", "))
+        format!("{handle_type}* handle, {}", host_params.join(", "))
     };
     writeln!(
         out,
@@ -1228,6 +1240,9 @@ fn emit_host_launcher(
     writeln!(out, "    }}")?;
     for (name, ty, _) in &dev_allocs {
         writeln!(out, "    {ty}* {name} = handle->{name};")?;
+        writeln!(out, "    if (!{name}) {{")?;
+        writeln!(out, "        return {};", launcher.invalid_value_code)?;
+        writeln!(out, "    }}")?;
     }
 
     let pad = "    ";
@@ -1278,7 +1293,7 @@ fn emit_host_launcher(
                         kernel.name
                     )
                 })?;
-                let grid = format!("({stage_elems}u + threads - 1u) / threads");
+                let grid = format!("({stage_elems}u - 1u) / threads + 1u");
                 let stage_args = stage.referenced_bufs.join(", ");
                 emit_launch(out, &stage_pad, &fn_name, &grid, &stage_args)?;
                 writeln!(
@@ -1299,7 +1314,7 @@ fn emit_host_launcher(
                     kernel.name
                 )
             })?;
-            let grid = format!("({stage_elems}u + threads - 1u) / threads");
+            let grid = format!("({stage_elems}u - 1u) / threads + 1u");
             let stage_args = stage.referenced_bufs.join(", ");
             emit_launch(out, pad, &fn_name, &grid, &stage_args)?;
         }
@@ -1319,7 +1334,7 @@ fn emit_host_launcher(
         })?;
         writeln!(
             out,
-            "{pad}const unsigned int blocks = ({total}u + threads - 1u) / threads;"
+            "{pad}const unsigned int blocks = ({total}u - 1u) / threads + 1u;"
         )?;
         let fn_name = format!("{prefix}_kernel");
         let single_args: Vec<&str> = kernel
