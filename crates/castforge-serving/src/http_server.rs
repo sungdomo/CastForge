@@ -8,9 +8,10 @@ use crate::batcher::{
 use crate::metrics::{ActiveRequestGuard, PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
     CASTFORGE_PLATFORM, ErrorResponse, HealthLiveResponse, HealthReadyResponse,
-    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_REPOSITORY,
-    KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse, ModelMetadataResponse,
-    RepositoryIndexRequest, SelectedOutputSpec, ServerMetadataResponse, StreamingInferenceRequest,
+    KSERVE_DATATYPE_FP32, KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_CONFIGURATION,
+    KSERVE_EXT_MODEL_REPOSITORY, KSERVE_EXT_STATISTICS, KServeDataType, LegacyHealthResponse,
+    ModelConfigDynamicBatching, ModelConfigResponse, ModelMetadataResponse, RepositoryIndexRequest,
+    SelectedOutputSpec, ServerMetadataResponse, StreamingInferenceRequest,
     StreamingInferenceResponse, StreamingResponseOutput, StreamingTensorData,
     validate_and_extract_streaming_inputs_with_batching,
 };
@@ -1646,6 +1647,10 @@ enum ModelRoute<'a> {
         model: &'a str,
         version: Option<&'a str>,
     },
+    Config {
+        model: &'a str,
+        version: Option<&'a str>,
+    },
     Ready {
         model: &'a str,
         version: Option<&'a str>,
@@ -1667,6 +1672,10 @@ fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
             model,
             version: None,
         }),
+        [model, "config"] if !model.is_empty() => Some(ModelRoute::Config {
+            model,
+            version: None,
+        }),
         [model, "ready"] if !model.is_empty() => Some(ModelRoute::Ready {
             model,
             version: None,
@@ -1681,6 +1690,12 @@ fn parse_model_route(rest: &str) -> Option<ModelRoute<'_>> {
         }),
         [model, "versions", ver] if !model.is_empty() && !ver.is_empty() => {
             Some(ModelRoute::Metadata {
+                model,
+                version: Some(ver),
+            })
+        }
+        [model, "versions", ver, "config"] if !model.is_empty() && !ver.is_empty() => {
+            Some(ModelRoute::Config {
                 model,
                 version: Some(ver),
             })
@@ -1855,7 +1870,10 @@ fn dispatch_request(
                 "expected GET for /v2",
             ));
         }
-        let mut extensions = vec![KSERVE_EXT_BINARY_DATA.to_string()];
+        let mut extensions = vec![
+            KSERVE_EXT_BINARY_DATA.to_string(),
+            KSERVE_EXT_MODEL_CONFIGURATION.to_string(),
+        ];
         if metrics.is_some() {
             extensions.push(KSERVE_EXT_STATISTICS.to_string());
         }
@@ -2105,6 +2123,30 @@ fn dispatch_request(
                     };
                     DispatchOutcome::Response(HttpResponse::json(200, "OK", &metadata))
                 }
+                ModelRoute::Config { model, version } => {
+                    if method != "GET" {
+                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                            "GET",
+                            "expected GET for /v2/models/<model_name>/config",
+                        ));
+                    }
+                    let model_name = match decode_http_model_name(model) {
+                        Ok(name) => name,
+                        Err(resp) => return DispatchOutcome::Response(resp),
+                    };
+                    let Some(metadata) = registry.model_metadata(&model_name, version) else {
+                        return DispatchOutcome::Response(missing_model_or_version_response(
+                            registry,
+                            &model_name,
+                            version,
+                        ));
+                    };
+                    let model_config = build_model_config_response(
+                        &metadata,
+                        batch_submitter.map(BatchSubmitter::config),
+                    );
+                    DispatchOutcome::Response(HttpResponse::json(200, "OK", &model_config))
+                }
             };
         }
     }
@@ -2114,6 +2156,33 @@ fn dispatch_request(
         "Not Found",
         format!("route `{path}` not found"),
     ))
+}
+
+fn build_model_config_response(
+    metadata: &ModelMetadataResponse,
+    batch_config: Option<&BatchCoordinatorConfig>,
+) -> ModelConfigResponse {
+    match batch_config {
+        Some(cfg) => {
+            let max_batch_size = u64::try_from(cfg.max_batch_size).unwrap_or(u64::MAX);
+            let preferred_batch_size = cfg
+                .preferred_batch_sizes
+                .iter()
+                .map(|&n| u64::try_from(n).unwrap_or(u64::MAX))
+                .collect();
+            let max_queue_delay_microseconds =
+                u64::try_from(cfg.max_batch_delay.as_micros()).unwrap_or(u64::MAX);
+            ModelConfigResponse::from_metadata(
+                metadata,
+                max_batch_size,
+                Some(ModelConfigDynamicBatching {
+                    preferred_batch_size,
+                    max_queue_delay_microseconds,
+                }),
+            )
+        }
+        None => ModelConfigResponse::from_metadata(metadata, 0, None),
+    }
 }
 
 fn handle_repository_index(body: &[u8], registry: &ModelRegistry) -> HttpResponse {
@@ -3681,7 +3750,11 @@ mod tests {
             json!({
                 "name": "castforge",
                 "version": env!("CARGO_PKG_VERSION"),
-                "extensions": [KSERVE_EXT_BINARY_DATA, KSERVE_EXT_STATISTICS]
+                "extensions": [
+                    KSERVE_EXT_BINARY_DATA,
+                    KSERVE_EXT_MODEL_CONFIGURATION,
+                    KSERVE_EXT_STATISTICS
+                ]
             })
         );
 
@@ -6273,13 +6346,14 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        // 1. GET /v2 advertises binary_data, statistics, and model_repository
+        // 1. GET /v2 advertises binary_data, model_configuration, statistics, and model_repository
         let (st, v2_meta) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(st, 200);
         assert_eq!(
             v2_meta["extensions"],
             json!([
                 KSERVE_EXT_BINARY_DATA,
+                KSERVE_EXT_MODEL_CONFIGURATION,
                 KSERVE_EXT_STATISTICS,
                 KSERVE_EXT_MODEL_REPOSITORY
             ])
@@ -6468,7 +6542,10 @@ mod tests {
 
         let (st, body) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(st, 200);
-        assert_eq!(body["extensions"], json!([KSERVE_EXT_BINARY_DATA]));
+        assert_eq!(
+            body["extensions"],
+            json!([KSERVE_EXT_BINARY_DATA, KSERVE_EXT_MODEL_CONFIGURATION])
+        );
 
         let (st, _) = send_raw_http(addr, b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(st, 404);
@@ -8398,6 +8475,193 @@ mod tests {
         );
 
         drop(slow_stream);
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_model_config_endpoint_unversioned_versioned_errors_and_auth() {
+        let mut backend = AddBackend::new();
+        backend.metadata.versions = vec!["1".to_string(), "2".to_string()];
+        let verifier = Arc::new(ApiKeyVerifier::new(["cfg-secret-key"]).expect("verifier"));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            api_key_verifier: Some(verifier),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(backend)).expect("bind server");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. GET /v2 advertises model_configuration.
+        let (st, v2_meta) = send_raw_http(addr, b"GET /v2 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(st, 200);
+        assert!(
+            v2_meta["extensions"]
+                .as_array()
+                .expect("extensions array")
+                .iter()
+                .any(|ext| ext == KSERVE_EXT_MODEL_CONFIGURATION)
+        );
+
+        // 2. API key enforcement on unversioned and versioned /config routes.
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+        let (st, _) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/1/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 401);
+
+        let expected_config = json!({
+            "name": "add_vec",
+            "platform": "castforge",
+            "max_batch_size": 0,
+            "input": [
+                { "name": "a", "data_type": "TYPE_FP32", "dims": [4] },
+                { "name": "b", "data_type": "TYPE_FP32", "dims": [4] }
+            ],
+            "output": [
+                { "name": "out", "data_type": "TYPE_FP32", "dims": [4] }
+            ]
+        });
+
+        // 3. Unversioned and versioned /config succeed with valid API key.
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/config HTTP/1.1\r\nHost: localhost\r\n\
+              Authorization: Bearer cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body, expected_config);
+        assert!(body.get("dynamic_batching").is_none());
+
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/2/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(body, expected_config);
+
+        // 4. Missing model or missing version returns 404 Not Found.
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/unknown_model/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error msg")
+                .contains("unknown_model")
+        );
+
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/add_vec/versions/99/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\n\r\n",
+        );
+        assert_eq!(st, 404);
+        assert!(body["error"].as_str().expect("error msg").contains("99"));
+
+        // 5. Non-GET requests return 405 Method Not Allowed with Allow: GET.
+        let (st, head, _) = send_raw_http_with_headers(
+            addr,
+            b"POST /v2/models/add_vec/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 405);
+        assert_eq!(header_value(&head, "Allow"), Some("GET"));
+
+        let (st, head, _) = send_raw_http_with_headers(
+            addr,
+            b"POST /v2/models/add_vec/versions/1/config HTTP/1.1\r\nHost: localhost\r\n\
+              X-API-Key: cfg-secret-key\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 405);
+        assert_eq!(header_value(&head, "Allow"), Some("GET"));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_model_config_endpoint_with_dynamic_batching_and_delay_clamping() {
+        let backend: Arc<dyn InferenceBackend> = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(8),
+            max_batch_delay: Some(Duration::from_millis(5)),
+            preferred_batch_sizes: vec![4, 2, 8, 4],
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend)).expect("bind server");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/dyn_model/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            body,
+            json!({
+                "name": "dyn_model",
+                "platform": "castforge",
+                "max_batch_size": 8,
+                "input": [
+                    { "name": "x", "data_type": "TYPE_FP32", "dims": [2] }
+                ],
+                "output": [
+                    { "name": "y_double", "data_type": "TYPE_FP32", "dims": [2] },
+                    { "name": "y_plus_one", "data_type": "TYPE_FP32", "dims": [2] }
+                ],
+                "dynamic_batching": {
+                    "preferred_batch_size": [2, 4, 8],
+                    "max_queue_delay_microseconds": 5000
+                }
+            })
+        );
+
+        let (st, ver_body) = send_raw_http(
+            addr,
+            b"GET /v2/models/dyn_model/versions/1/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(ver_body, body);
+
+        // Verify Duration::as_micros() clamping to u64::MAX.
+        let clamped = build_model_config_response(
+            backend.metadata(),
+            Some(&BatchCoordinatorConfig {
+                max_batch_size: 4,
+                max_batch_delay: Duration::MAX,
+                preferred_batch_sizes: vec![2],
+                max_queue_size: 16,
+            }),
+        );
+        assert_eq!(
+            clamped
+                .dynamic_batching
+                .expect("dynamic_batching present")
+                .max_queue_delay_microseconds,
+            u64::MAX
+        );
+
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
     }
