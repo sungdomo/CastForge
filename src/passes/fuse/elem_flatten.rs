@@ -2,12 +2,12 @@
 //! (`fuse-reshape-epilogue`).
 
 use crate::ir::{
-    BlockRewriter, DType, Dim, Module, OpId, OpName, Operation, TensorType, Type, ValueDef, ValueId,
+    BlockRewriter, DType, Dim, Module, OpDesc, OpId, OpName, Operation, TensorType, Type, ValueDef,
+    ValueId,
 };
 use crate::passes::canonicalize::transpose_sink::stamp_fused_provenance;
 use crate::passes::{FuseMatmulEpiloguePass, Pass, PassResult};
 use anyhow::Result;
-use indexmap::IndexMap;
 use smallvec::SmallVec;
 
 fn is_flattenable_elemwise_op(op: &Operation) -> bool {
@@ -104,13 +104,12 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
                     let r_op = rewriter.create_and_insert_before(
                         module,
                         op_id,
-                        OpName::new("stablehlo", "reshape"),
-                        smallvec::smallvec![opnd],
-                        vec![(None, flat_in_ty)],
-                        IndexMap::new(),
-                        Vec::new(),
-                        true,
-                        op_location.clone(),
+                        OpDesc {
+                            operands: smallvec::smallvec![opnd],
+                            result_types: vec![(None, flat_in_ty)],
+                            location: op_location.clone(),
+                            ..OpDesc::new(OpName::new("stablehlo", "reshape"))
+                        },
                     );
                     new_operands.push(module.ops[r_op].results[0]);
                 }
@@ -126,13 +125,12 @@ pub fn flatten_elementwise_chains(module: &mut Module) -> usize {
             let exit_r_op = rewriter.create_and_insert_after(
                 module,
                 op_id,
-                OpName::new("stablehlo", "reshape"),
-                smallvec::smallvec![res_val],
-                vec![(None, orig_ty)],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                op_location,
+                OpDesc {
+                    operands: smallvec::smallvec![res_val],
+                    result_types: vec![(None, orig_ty)],
+                    location: op_location,
+                    ..OpDesc::new(OpName::new("stablehlo", "reshape"))
+                },
             );
             let restored_val = module.ops[exit_r_op].results[0];
 

@@ -5,7 +5,7 @@ use super::epilogue::{try_fuse_dequant_at_op, try_fuse_epilogue_at_op};
 
 use crate::ir::{
     Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Dim,
-    INLINE_WEIGHT_PROMOTION_THRESHOLD, Location, Module, OpId, OpName, TensorType, Type, ValueDef,
+    INLINE_WEIGHT_PROMOTION_THRESHOLD, Module, OpDesc, OpId, OpName, TensorType, Type, ValueDef,
     ValueId,
 };
 use crate::passes::{Pass, PassResult};
@@ -618,25 +618,24 @@ pub(crate) fn emit_horizontal_dot_group(
 
     let w_fused_op = module.add_operation(
         block_id,
-        OpName::new("stablehlo", "constant"),
-        SmallVec::new(),
-        vec![(None, Type::Tensor(w_fused_ty))],
-        w_attrs,
-        Vec::new(),
-        false,
-        Location::Unknown,
+        OpDesc {
+            result_types: vec![(None, Type::Tensor(w_fused_ty))],
+            attributes: w_attrs,
+            custom_syntax: false,
+            ..OpDesc::new(OpName::new("stablehlo", "constant"))
+        },
     );
     let w_fused_val = module.ops[w_fused_op].results[0];
 
     let dot_fused_op = module.add_operation(
         block_id,
-        OpName::new("stablehlo", "dot_general"),
-        SmallVec::from_slice(&[lhs_val, w_fused_val]),
-        vec![(None, Type::Tensor(dot_fused_ty))],
-        dot_attrs,
-        Vec::new(),
-        false,
-        Location::Unknown,
+        OpDesc {
+            operands: SmallVec::from_slice(&[lhs_val, w_fused_val]),
+            result_types: vec![(None, Type::Tensor(dot_fused_ty))],
+            attributes: dot_attrs,
+            custom_syntax: false,
+            ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+        },
     );
     let dot_fused_val = module.ops[dot_fused_op].results[0];
 

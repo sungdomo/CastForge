@@ -1233,13 +1233,12 @@ fn test_phase5_parser_strict_verifier_element_limit_and_pass_options() {
     );
     let call_id = bad_call.add_operation(
         blk_id3,
-        OpName::new("func", "call"),
-        smallvec::smallvec![x_arg],
-        vec![(None, x_ty)],
-        call_attrs,
-        Vec::new(),
-        true,
-        Location::Unknown,
+        castforge::ir::OpDesc {
+            operands: smallvec::smallvec![x_arg],
+            result_types: vec![(None, x_ty)],
+            attributes: call_attrs,
+            ..castforge::ir::OpDesc::new(OpName::new("func", "call"))
+        },
     );
     // Place call before return so only callee check fails
     let len_ops = bad_call.blocks[blk_id3].ops.len();
@@ -1271,7 +1270,7 @@ fn test_phase5_parser_strict_verifier_element_limit_and_pass_options() {
 fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arity() {
     use castforge::codegen::{CodegenTarget, evaluate_module, generate_code};
     use castforge::ir::{
-        Attribute, Block, DType, Dim, Location, OpName, Region, TensorType, Type, Value, ValueDef,
+        Attribute, Block, DType, Dim, OpName, Region, TensorType, Type, Value, ValueDef,
         VerifyError,
     };
     use std::process::Command;
@@ -1440,24 +1439,19 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
     );
     let c_true = while_mod.add_operation(
         cond_blk,
-        OpName::new("stablehlo", "constant"),
-        smallvec::SmallVec::new(),
-        vec![(None, ty_cond)],
-        true_attrs,
-        Vec::new(),
-        true,
-        Location::Unknown,
+        castforge::ir::OpDesc {
+            result_types: vec![(None, ty_cond)],
+            attributes: true_attrs,
+            ..castforge::ir::OpDesc::new(OpName::new("stablehlo", "constant"))
+        },
     );
     let true_val = while_mod.ops[c_true].results[0];
     while_mod.add_operation(
         cond_blk,
-        OpName::new("stablehlo", "return"),
-        smallvec::smallvec![true_val],
-        Vec::new(),
-        indexmap::IndexMap::new(),
-        Vec::new(),
-        true,
-        Location::Unknown,
+        castforge::ir::OpDesc {
+            operands: smallvec::smallvec![true_val],
+            ..castforge::ir::OpDesc::new(OpName::new("stablehlo", "return"))
+        },
     );
 
     let body_reg = while_mod.regions.insert(Region {
@@ -1486,24 +1480,20 @@ fn test_phase8_giant_splat_const_unresolved_resource_eval_guards_and_strict_arit
     while_mod.blocks[body_blk].arguments.push(b_arg);
     while_mod.add_operation(
         body_blk,
-        OpName::new("stablehlo", "return"),
-        smallvec::smallvec![b_arg],
-        Vec::new(),
-        indexmap::IndexMap::new(),
-        Vec::new(),
-        true,
-        Location::Unknown,
+        castforge::ir::OpDesc {
+            operands: smallvec::smallvec![b_arg],
+            ..castforge::ir::OpDesc::new(OpName::new("stablehlo", "return"))
+        },
     );
 
     let w_op = while_mod.add_operation(
         fn_blk,
-        OpName::new("stablehlo", "while"),
-        smallvec::smallvec![x_arg],
-        vec![(None, ty_1)],
-        indexmap::IndexMap::new(),
-        vec![cond_reg, body_reg],
-        true,
-        Location::Unknown,
+        castforge::ir::OpDesc {
+            operands: smallvec::smallvec![x_arg],
+            result_types: vec![(None, ty_1)],
+            regions: vec![cond_reg, body_reg],
+            ..castforge::ir::OpDesc::new(OpName::new("stablehlo", "while"))
+        },
     );
     let w_res = while_mod.ops[w_op].results[0];
     while_mod.blocks[fn_blk].ops.swap(0, 1);

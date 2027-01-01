@@ -11,9 +11,9 @@ use crate::parser::{MAX_REGION_NESTING_DEPTH, parse_attribute_value, parse_type}
 use crate::tensor_store::{write_mlir_f32, write_mlir_f64, write_nd_indexed, write_nd_slice};
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
-    MAX_INLINE_DENSE_ELEMENTS, Module, OpName, Payload, RegionId, TensorBacking, TensorEntry,
-    TensorStore, TensorType, Translator, Type, ValueId, bf16_bits_to_f32, f8e4m3fn_bits_to_f32,
-    f8e5m2_bits_to_f32, f16_bits_to_f32,
+    MAX_INLINE_DENSE_ELEMENTS, Module, OpDesc, OpName, Payload, RegionId, TensorBacking,
+    TensorEntry, TensorStore, TensorType, Translator, Type, ValueId, bf16_bits_to_f32,
+    f8e4m3fn_bits_to_f32, f8e5m2_bits_to_f32, f16_bits_to_f32,
 };
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -2724,13 +2724,14 @@ impl<'a> MlirBytecodeReader<'a> {
 
         let op_id = module.add_operation(
             parent_blk,
-            op_name,
-            operands,
-            result_specs,
-            attributes,
-            Vec::new(),
-            false,
-            location,
+            OpDesc {
+                operands,
+                result_types: result_specs,
+                attributes,
+                custom_syntax: false,
+                location,
+                ..OpDesc::new(op_name)
+            },
         );
         for &res_val in &module.ops[op_id].results {
             values.push(res_val);
