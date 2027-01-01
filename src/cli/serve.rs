@@ -959,21 +959,48 @@ fn format_repository_startup_banner(
     )
 }
 
+struct RepositoryPollerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RepositoryPollerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        "unknown panic payload"
+    }
+}
+
 fn spawn_repository_poller(
     registry: Arc<ModelRegistry>,
     poll_interval: Duration,
-    stop: Arc<AtomicBool>,
-) -> Result<std::thread::JoinHandle<()>> {
+) -> Result<RepositoryPollerGuard> {
     const SLEEP_SLICE: Duration = Duration::from_millis(50);
-    std::thread::Builder::new()
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
         .name("castforge-repo-poller".to_string())
         .spawn(move || {
             let mut next_poll = std::time::Instant::now() + poll_interval;
-            while !stop.load(Ordering::Acquire) && !SIGNAL_SHUTDOWN.load(Ordering::Acquire) {
+            while !thread_stop.load(Ordering::Acquire) && !SIGNAL_SHUTDOWN.load(Ordering::Acquire) {
                 let now = std::time::Instant::now();
                 if now >= next_poll {
-                    match registry.reconcile_repository() {
-                        Ok(report) => {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        registry.reconcile_repository()
+                    })) {
+                        Ok(Ok(report)) => {
                             for name in &report.loaded {
                                 eprintln!("castforge-serve: poll loaded model `{name}`");
                             }
@@ -984,8 +1011,14 @@ fn spawn_repository_poller(
                                 eprintln!("Warning: poll failed to load model `{name}`: {err}");
                             }
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             eprintln!("Warning: repository poll failed: {err}");
+                        }
+                        Err(payload) => {
+                            eprintln!(
+                                "Warning: repository poll panicked: {}",
+                                panic_payload_message(payload.as_ref())
+                            );
                         }
                     }
                     next_poll = std::time::Instant::now() + poll_interval;
@@ -995,7 +1028,11 @@ fn spawn_repository_poller(
                 }
             }
         })
-        .context("Failed to spawn repository polling thread")
+        .context("Failed to spawn repository polling thread")?;
+    Ok(RepositoryPollerGuard {
+        stop,
+        handle: Some(handle),
+    })
 }
 
 /// Loads either a single precompiled `.so` artifact or a multi-model repository directory with
@@ -1184,12 +1221,10 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     #[cfg(not(unix))]
     SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
 
-    let stop_poll = Arc::new(AtomicBool::new(false));
-    let poll_handle = match poll_registry {
+    let _poll_guard = match poll_registry {
         Some(registry) => Some(spawn_repository_poller(
             registry,
             Duration::from_secs(opts.repository_poll_secs),
-            Arc::clone(&stop_poll),
         )?),
         None => None,
     };
@@ -1197,16 +1232,10 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     println!("{banner}");
     let _ = std::io::stdout().flush();
 
-    let serve_result = server
+    server
         .serve_until(|| SIGNAL_SHUTDOWN.load(Ordering::Acquire))
-        .map_err(|e| anyhow::anyhow!("{e}"));
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    stop_poll.store(true, Ordering::Release);
-    if let Some(handle) = poll_handle {
-        let _ = handle.join();
-    }
-
-    serve_result?;
     Ok(())
 }
 
@@ -1719,5 +1748,64 @@ mod tests {
         assert_ne!(fp1.get("demo"), fp2.get("demo"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_repository_poller_catches_panics_and_joins_on_guard_drop() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PanickingOnceLoader {
+            calls: AtomicUsize,
+        }
+
+        impl ModelLoader for PanickingOnceLoader {
+            fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+                Ok(Vec::new())
+            }
+
+            fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+                Err(ServingError::not_found(format!(
+                    "model `{model_name}` not found"
+                )))
+            }
+
+            fn discover_model_fingerprints(
+                &self,
+            ) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    panic!("simulated poller panic");
+                }
+                Ok(BTreeMap::new())
+            }
+        }
+
+        SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+        let loader = Arc::new(PanickingOnceLoader {
+            calls: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        ));
+
+        let guard =
+            spawn_repository_poller(registry, Duration::from_millis(20)).expect("spawn poller");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while loader.calls.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            loader.calls.load(Ordering::SeqCst) >= 2,
+            "poller thread must survive a panic in reconcile_repository and continue polling"
+        );
+
+        let drop_start = std::time::Instant::now();
+        drop(guard);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "RepositoryPollerGuard::drop must stop and join promptly"
+        );
     }
 }
