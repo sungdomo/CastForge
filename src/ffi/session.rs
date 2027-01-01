@@ -15,7 +15,7 @@ use crate::codegen::{
 use crate::ir::{DType, Dim, Module, OpId, Type, f16_bits_to_f32, f32_to_f16_bits};
 use crate::passes::{Pass, SpecializeShapesPass};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -281,16 +281,71 @@ impl SessionTensorData {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 struct SessionTensorSpec {
     name: String,
     shape: Vec<i64>,
-    #[serde(skip)]
     dims: Vec<Dim>,
     dtype: String,
     dtype_code: i32,
     num_elements: usize,
     byte_len: usize,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SymbolicDimValue<'a> {
+    Static(i64),
+    Symbolic(&'a str),
+}
+
+impl Serialize for SessionTensorSpec {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        #[derive(Serialize)]
+        struct SessionTensorSpecJson<'a> {
+            name: &'a str,
+            shape: &'a [i64],
+            symbolic_shape: Vec<Option<SymbolicDimValue<'a>>>,
+            dim_params: Vec<Option<&'a str>>,
+            dtype: &'a str,
+            dtype_code: i32,
+            num_elements: usize,
+            byte_len: usize,
+        }
+
+        let symbolic_shape: Vec<Option<SymbolicDimValue<'_>>> = self
+            .dims
+            .iter()
+            .map(|dim| match dim {
+                Dim::Static(n) => Some(SymbolicDimValue::Static(*n)),
+                Dim::Symbolic(name) => Some(SymbolicDimValue::Symbolic(name.as_str())),
+                Dim::Dynamic => None,
+            })
+            .collect();
+        let dim_params: Vec<Option<&str>> = self
+            .dims
+            .iter()
+            .map(|dim| match dim {
+                Dim::Symbolic(name) => Some(name.as_str()),
+                Dim::Static(_) | Dim::Dynamic => None,
+            })
+            .collect();
+
+        SessionTensorSpecJson {
+            name: &self.name,
+            shape: &self.shape,
+            symbolic_shape,
+            dim_params,
+            dtype: &self.dtype,
+            dtype_code: self.dtype_code,
+            num_elements: self.num_elements,
+            byte_len: self.byte_len,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -10352,5 +10407,163 @@ mod tests {
                 staged_outputs[1].1.as_mut_ptr().cast::<c_void>()
             );
         }
+    }
+
+    #[test]
+    fn test_session_metadata_symbolic_shape_and_dim_params() {
+        let fetch_meta = |mlir: &str, cfg: &str| -> serde_json::Value {
+            let mlir_c = CString::new(mlir).expect("mlir");
+            let cfg_c = CString::new(cfg).expect("cfg");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    mlir_c.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_c.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc, 0, "session create failed: {}", take_c_string(err));
+            let mut meta_ptr: *mut c_char = std::ptr::null_mut();
+            let mut meta_err: *mut c_char = std::ptr::null_mut();
+            let rc_meta =
+                unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut meta_err) };
+            assert_eq!(rc_meta, 0, "metadata failed: {}", take_c_string(meta_err));
+            let meta_val: serde_json::Value =
+                serde_json::from_str(&take_c_string(meta_ptr)).expect("parse metadata json");
+            unsafe { castforge_session_destroy(sess) };
+            meta_val
+        };
+
+        // 1. Mixed static, unnamed dynamic, and named symbolic dimensions.
+        let mixed_mlir = "module @mixed_dims {\n\
+            func.func @forward(%a: tensor<batchx?x4xf32>, %b: tensor<batchx?x4xf32>) \
+                -> tensor<batchx?x4xf32> {\n\
+              %c = stablehlo.add %a, %b : tensor<batchx?x4xf32>\n\
+              func.return %c : tensor<batchx?x4xf32>\n\
+            }\n\
+          }\n";
+        let mixed_meta = fetch_meta(mixed_mlir, r#"{"execution_mode":"interpreter"}"#);
+        for field in ["inputs", "outputs"] {
+            assert_eq!(
+                mixed_meta[field][0]["shape"],
+                serde_json::json!([-1, -1, 4])
+            );
+            assert_eq!(
+                mixed_meta[field][0]["symbolic_shape"],
+                serde_json::json!(["batch", null, 4])
+            );
+            assert_eq!(
+                mixed_meta[field][0]["dim_params"],
+                serde_json::json!(["batch", null, null])
+            );
+        }
+
+        // 2. Static tensor dimensions.
+        let static_mlir = "module @static_dims {\n\
+            func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {\n\
+              %y = stablehlo.add %x, %x : tensor<2x3xf32>\n\
+              func.return %y : tensor<2x3xf32>\n\
+            }\n\
+          }\n";
+        let static_meta = fetch_meta(static_mlir, r#"{"execution_mode":"interpreter"}"#);
+        assert_eq!(static_meta["inputs"][0]["shape"], serde_json::json!([2, 3]));
+        assert_eq!(
+            static_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([2, 3])
+        );
+        assert_eq!(
+            static_meta["inputs"][0]["dim_params"],
+            serde_json::json!([null, null])
+        );
+
+        // 3. Rank-0 scalar tensor (tensor<f32>) and Type::Scalar spec.
+        let scalar_mlir = "module @scalar_dims {\n\
+            func.func @forward(%x: tensor<f32>) -> tensor<f32> {\n\
+              %y = stablehlo.add %x, %x : tensor<f32>\n\
+              func.return %y : tensor<f32>\n\
+            }\n\
+          }\n";
+        let scalar_meta = fetch_meta(scalar_mlir, r#"{"execution_mode":"interpreter"}"#);
+        assert_eq!(scalar_meta["inputs"][0]["shape"], serde_json::json!([]));
+        assert_eq!(
+            scalar_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            scalar_meta["inputs"][0]["dim_params"],
+            serde_json::json!([])
+        );
+        let scalar_spec =
+            spec_from_ir_type("s".to_string(), &Type::Scalar(DType::F32)).expect("scalar spec");
+        let scalar_json = serde_json::to_value(&scalar_spec).expect("serialize scalar spec");
+        assert_eq!(scalar_json["shape"], serde_json::json!([]));
+        assert_eq!(scalar_json["symbolic_shape"], serde_json::json!([]));
+        assert_eq!(scalar_json["dim_params"], serde_json::json!([]));
+
+        // 4. free_dim_overrides full and partial specialization.
+        let sym_mlir = "module @sym_override_meta {\n\
+            func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) \
+                -> tensor<batchxseqx4xf32> {\n\
+              %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n\
+              func.return %c : tensor<batchxseqx4xf32>\n\
+            }\n\
+          }\n";
+        let full_meta = fetch_meta(
+            sym_mlir,
+            r#"{"execution_mode":"compiled","free_dim_overrides":{"batch":2,"seq":3}}"#,
+        );
+        assert_eq!(
+            full_meta["inputs"][0]["shape"],
+            serde_json::json!([2, 3, 4])
+        );
+        assert_eq!(
+            full_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([2, 3, 4])
+        );
+        assert_eq!(
+            full_meta["inputs"][0]["dim_params"],
+            serde_json::json!([null, null, null])
+        );
+        assert_eq!(
+            full_meta["outputs"][0]["symbolic_shape"],
+            serde_json::json!([2, 3, 4])
+        );
+
+        let partial_meta = fetch_meta(
+            sym_mlir,
+            r#"{"execution_mode":"interpreter","free_dim_overrides":{"batch":2}}"#,
+        );
+        assert_eq!(
+            partial_meta["inputs"][0]["shape"],
+            serde_json::json!([2, -1, 4])
+        );
+        assert_eq!(
+            partial_meta["inputs"][0]["symbolic_shape"],
+            serde_json::json!([2, "seq", 4])
+        );
+        assert_eq!(
+            partial_meta["inputs"][0]["dim_params"],
+            serde_json::json!([null, "seq", null])
+        );
+
+        // 5. Artifact spec round-trip (from_lib sessions).
+        let artifact_spec = ArtifactTensorSpec {
+            name: "%x".to_string(),
+            shape: vec![2, 3],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 6,
+            byte_len: 24,
+        };
+        let from_art = session_spec_from_artifact(artifact_spec);
+        let from_art_json = serde_json::to_value(&from_art).expect("serialize artifact spec");
+        assert_eq!(from_art_json["shape"], serde_json::json!([2, 3]));
+        assert_eq!(from_art_json["symbolic_shape"], serde_json::json!([2, 3]));
+        assert_eq!(from_art_json["dim_params"], serde_json::json!([null, null]));
     }
 }
