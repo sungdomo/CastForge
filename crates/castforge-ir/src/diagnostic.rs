@@ -23,7 +23,7 @@ pub enum ColorChoice {
 }
 
 /// Returns `true` when ANSI color output is permitted under [`ColorChoice::Auto`] (following
-/// `NO_COLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`, and terminal status).
+/// `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`, and terminal status).
 pub fn should_use_color(is_terminal: bool) -> bool {
     should_use_color_for_choice(ColorChoice::Auto, is_terminal)
 }
@@ -34,13 +34,15 @@ pub fn should_use_color(is_terminal: bool) -> bool {
 /// In [`ColorChoice::Auto`] mode:
 /// - A present, non-empty `NO_COLOR` disables color (per <https://no-color.org/>).
 /// - Otherwise, a non-empty `CLICOLOR_FORCE` or `FORCE_COLOR` whose value is not `"0"` enables
-///   color even when `is_terminal` is `false`.
+///   color even when `is_terminal` is `false` or `CLICOLOR=0`.
+/// - Otherwise, `CLICOLOR=0` disables color.
 /// - Otherwise, color follows `is_terminal`.
 pub fn should_use_color_for_choice(choice: ColorChoice, is_terminal: bool) -> bool {
     should_use_color_with(
         choice,
         is_terminal,
         std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("CLICOLOR").as_deref(),
         std::env::var_os("CLICOLOR_FORCE").as_deref(),
         std::env::var_os("FORCE_COLOR").as_deref(),
     )
@@ -54,6 +56,7 @@ fn should_use_color_with(
     choice: ColorChoice,
     is_terminal: bool,
     no_color: Option<&OsStr>,
+    clicolor: Option<&OsStr>,
     clicolor_force: Option<&OsStr>,
     force_color: Option<&OsStr>,
 ) -> bool {
@@ -65,6 +68,8 @@ fn should_use_color_with(
                 false
             } else if env_var_forces_color(clicolor_force) || env_var_forces_color(force_color) {
                 true
+            } else if clicolor == Some(OsStr::new("0")) {
+                false
             } else {
                 is_terminal
             }
@@ -376,14 +381,16 @@ mod tests {
             false,
             None,
             None,
-            None
+            None,
+            None,
         ));
         assert!(should_use_color_with(
             ColorChoice::Auto,
             true,
             None,
             None,
-            None
+            None,
+            None,
         ));
 
         // Non-empty NO_COLOR disables color; empty NO_COLOR="" does not (no-color.org).
@@ -392,65 +399,125 @@ mod tests {
             true,
             Some(OsStr::new("1")),
             None,
-            None
+            None,
+            None,
         ));
         assert!(should_use_color_with(
             ColorChoice::Auto,
             true,
             Some(OsStr::new("")),
             None,
-            None
+            None,
+            None,
         ));
         assert!(!should_use_color_with(
             ColorChoice::Auto,
             false,
             Some(OsStr::new("")),
             None,
-            None
+            None,
+            None,
         ));
 
-        // CLICOLOR_FORCE and FORCE_COLOR enable color on non-TTY unless empty or "0".
+        // CLICOLOR=0 disables color in Auto mode even on a TTY; non-"0" values follow TTY.
+        assert!(!should_use_color_with(
+            ColorChoice::Auto,
+            true,
+            None,
+            Some(OsStr::new("0")),
+            None,
+            None,
+        ));
         assert!(should_use_color_with(
+            ColorChoice::Auto,
+            true,
+            None,
+            Some(OsStr::new("1")),
+            None,
+            None,
+        ));
+        assert!(!should_use_color_with(
             ColorChoice::Auto,
             false,
             None,
             Some(OsStr::new("1")),
-            None
-        ));
-        assert!(!should_use_color_with(
-            ColorChoice::Auto,
-            false,
             None,
-            Some(OsStr::new("0")),
-            None
+            None,
         ));
-        assert!(!should_use_color_with(
+        assert!(should_use_color_with(
             ColorChoice::Auto,
-            false,
+            true,
             None,
             Some(OsStr::new("")),
-            None
+            None,
+            None,
+        ));
+
+        // CLICOLOR_FORCE and FORCE_COLOR enable color on non-TTY (and override CLICOLOR=0)
+        // unless empty or "0".
+        assert!(should_use_color_with(
+            ColorChoice::Auto,
+            false,
+            None,
+            None,
+            Some(OsStr::new("1")),
+            None,
+        ));
+        assert!(should_use_color_with(
+            ColorChoice::Auto,
+            true,
+            None,
+            Some(OsStr::new("0")),
+            Some(OsStr::new("1")),
+            None,
+        ));
+        assert!(!should_use_color_with(
+            ColorChoice::Auto,
+            false,
+            None,
+            None,
+            Some(OsStr::new("0")),
+            None,
+        ));
+        assert!(!should_use_color_with(
+            ColorChoice::Auto,
+            false,
+            None,
+            None,
+            Some(OsStr::new("")),
+            None,
         ));
         assert!(should_use_color_with(
             ColorChoice::Auto,
             false,
             None,
             None,
-            Some(OsStr::new("1"))
+            None,
+            Some(OsStr::new("1")),
+        ));
+        assert!(should_use_color_with(
+            ColorChoice::Auto,
+            true,
+            None,
+            Some(OsStr::new("0")),
+            None,
+            Some(OsStr::new("1")),
         ));
         assert!(!should_use_color_with(
             ColorChoice::Auto,
             false,
             None,
             None,
-            Some(OsStr::new("0"))
+            None,
+            Some(OsStr::new("0")),
         ));
         assert!(!should_use_color_with(
             ColorChoice::Auto,
             false,
             None,
             None,
-            Some(OsStr::new(""))
+            None,
+            Some(OsStr::new("")),
         ));
 
         // Non-empty NO_COLOR takes precedence over CLICOLOR_FORCE/FORCE_COLOR in Auto mode,
@@ -459,6 +526,7 @@ mod tests {
             ColorChoice::Auto,
             true,
             Some(OsStr::new("1")),
+            None,
             Some(OsStr::new("1")),
             Some(OsStr::new("1")),
         ));
@@ -466,6 +534,7 @@ mod tests {
             ColorChoice::Auto,
             false,
             Some(OsStr::new("")),
+            None,
             Some(OsStr::new("1")),
             None,
         ));
@@ -475,13 +544,15 @@ mod tests {
             ColorChoice::Always,
             false,
             Some(OsStr::new("1")),
+            Some(OsStr::new("0")),
             None,
-            None
+            None,
         ));
         assert!(!should_use_color_with(
             ColorChoice::Never,
             true,
             None,
+            Some(OsStr::new("1")),
             Some(OsStr::new("1")),
             Some(OsStr::new("1")),
         ));

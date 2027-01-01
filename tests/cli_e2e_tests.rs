@@ -10293,6 +10293,7 @@ fn test_cli_global_color_quiet_and_verbose_flags() {
         let mut cmd = Command::new(bin_path());
         cmd.args(args)
             .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
             .env_remove("FORCE_COLOR");
         for (k, v) in envs {
@@ -10463,6 +10464,62 @@ fn test_cli_global_color_quiet_and_verbose_flags() {
             "expected failure for conflicting {argv:?}"
         );
     }
+
+    // 7. -q suppresses the autotune fallback [castforge:warn] warning during schedule resolution.
+    let empty_records = std::env::temp_dir().join(format!(
+        "castforge_cli_e2e_quiet_autotune_{}.jsonl",
+        std::process::id()
+    ));
+    fs::write(&empty_records, "").expect("write empty tuning records");
+    let empty_records_str = empty_records.to_string_lossy().into_owned();
+    let normal_fallback = run_with_env(
+        &[
+            "codegen",
+            "-",
+            "-t",
+            "rust",
+            "--tuning-records",
+            &empty_records_str,
+            "--autotune",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(
+        normal_fallback.status.success(),
+        "normal autotune fallback failed: {}",
+        String::from_utf8_lossy(&normal_fallback.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&normal_fallback.stderr).contains("[castforge:warn]"),
+        "expected [castforge:warn] without -q, got:\n{}",
+        String::from_utf8_lossy(&normal_fallback.stderr)
+    );
+    let quiet_fallback = run_with_env(
+        &[
+            "-q",
+            "codegen",
+            "-",
+            "-t",
+            "rust",
+            "--tuning-records",
+            &empty_records_str,
+            "--autotune",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(
+        quiet_fallback.status.success(),
+        "quiet autotune fallback failed: {}",
+        String::from_utf8_lossy(&quiet_fallback.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&quiet_fallback.stderr).contains("[castforge:warn]"),
+        "expected -q to suppress [castforge:warn], got:\n{}",
+        String::from_utf8_lossy(&quiet_fallback.stderr)
+    );
+    let _ = fs::remove_file(&empty_records);
 }
 
 #[test]

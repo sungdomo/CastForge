@@ -5259,15 +5259,27 @@ fn resolve_schedule_from_records_or_autotune(
     fallback_to_autotune: bool,
     arch: Option<&str>,
 ) -> Result<()> {
-    resolve_schedule_from_records_or_autotune_with_warn(
-        module,
-        cfg,
-        records_path,
-        target,
-        fallback_to_autotune,
-        arch,
-        std::io::stderr(),
-    )
+    if crate::cli::output::is_quiet() {
+        resolve_schedule_from_records_or_autotune_with_warn(
+            module,
+            cfg,
+            records_path,
+            target,
+            fallback_to_autotune,
+            arch,
+            std::io::sink(),
+        )
+    } else {
+        resolve_schedule_from_records_or_autotune_with_warn(
+            module,
+            cfg,
+            records_path,
+            target,
+            fallback_to_autotune,
+            arch,
+            std::io::stderr(),
+        )
+    }
 }
 
 fn resolve_schedule_from_records_or_autotune_with_warn<W: Write>(
