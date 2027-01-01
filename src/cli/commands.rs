@@ -46,17 +46,17 @@ use crate::ir::viz::{
 };
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
-    DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, GgmlType, GgufExportOptions, GgufExportPreset,
-    GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor, MAX_BYTECODE_VERSION,
-    MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions, OpId, Payload,
-    PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
-    SafetensorsShardOptions, TensorStore, TensorType, collect_module_tensors, detect_export_format,
-    detect_import_format, export_gguf_file, export_gguf_file_with_report,
-    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
-    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
-    is_mlir_bytecode, load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file,
-    load_safetensors_typed_file, parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir,
-    print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
+    DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, ExportTensorView, GgmlType, GgufExportOptions,
+    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor,
+    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
+    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
+    SafetensorsShardOptions, TensorStore, TensorType, detect_export_format, detect_import_format,
+    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
+    export_onnx_file, format_shape_verify_errors, import_gguf_file,
+    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
+    load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file, load_safetensors_typed_file,
+    parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -2137,16 +2137,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                     }
                 }
                 "safetensors" | "st" => {
-                    let store = collect_module_tensors(&module);
+                    let view = ExportTensorView::from_module(&module);
                     if TensorStore::is_safetensors_index_path(&output) || max_shard_size.is_some() {
                         let opts = SafetensorsShardOptions {
                             max_shard_size: max_shard_size
                                 .unwrap_or(DEFAULT_SAFETENSORS_MAX_SHARD_SIZE),
                         };
-                        let report = store.save_safetensors_sharded(&output, opts)?;
+                        let report = view.save_safetensors_sharded(&output, opts)?;
                         report_safetensors_save("[castforge:export]", &output, &report, true);
                     } else {
-                        store.save_safetensors_file(&output)?;
+                        view.save_safetensors_file(&output)?;
                     }
                 }
                 "onnx" | "onnx-bytes" => {

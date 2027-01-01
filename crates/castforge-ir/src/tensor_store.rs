@@ -1862,116 +1862,115 @@ impl TensorStore {
                 let Some(entry) = self.get(key) else {
                     return Ok(None);
                 };
-                match &entry.backing {
-                    TensorBacking::F32Data(vals) => Ok(Some(Cow::Borrowed(vals.as_slice()))),
-                    TensorBacking::SplatF32(val) => {
-                        let byte_len = expected_len.saturating_mul(size_of::<f32>());
-                        if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > self.max_bytes {
-                            return Err(TensorResolveError::BudgetExceeded {
-                                key: key.clone(),
-                                expected_len,
-                                requested_bytes: byte_len,
-                                max_bytes: self.max_bytes,
-                                max_elements: MAX_INLINE_DENSE_ELEMENTS,
-                            });
-                        }
-                        Ok(Some(Cow::Owned(vec![*val; expected_len.max(1)])))
-                    }
-                    TensorBacking::QuantizedI8 {
-                        data,
-                        scale,
-                        zero_point,
-                    } => Ok(Some(Cow::Owned(
-                        data.iter()
-                            .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
-                            .collect(),
-                    ))),
-                    TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
-                        GgmlBlockStorage::InMemory(bytes) => {
-                            crate::formats::gguf::decode_ggml_blocks(
-                                bytes,
-                                expected_len,
-                                *ggml_type,
-                            )
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .map_err(|e| {
-                                TensorResolveError::GgmlDecode {
-                                    key: key.clone(),
-                                    ggml_type: *ggml_type,
-                                    message: e.to_string(),
-                                }
-                            })
-                        }
-                        GgmlBlockStorage::ExternalFile {
-                            path,
-                            offset,
-                            length,
-                        } => {
-                            let slice = Self::read_external_slice(path, *offset, *length).map_err(
-                                |source| TensorResolveError::ExternalIo {
-                                    key: key.clone(),
-                                    path: path.clone(),
-                                    offset: *offset,
-                                    length: *length,
-                                    source,
-                                },
-                            )?;
-                            crate::formats::gguf::decode_ggml_blocks(
-                                &slice,
-                                expected_len,
-                                *ggml_type,
-                            )
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .map_err(|e| {
-                                TensorResolveError::GgmlDecode {
-                                    key: key.clone(),
-                                    ggml_type: *ggml_type,
-                                    message: e.to_string(),
-                                }
-                            })
-                        }
-                    },
-                    TensorBacking::InMemory(bytes) => {
-                        Self::decode_raw_bytes_to_f32(bytes, &entry.ty.dtype, expected_len)
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
-                                key: key.clone(),
-                                dtype: entry.ty.dtype.to_string(),
-                                expected_len,
-                                actual_bytes: bytes.len(),
-                                reason: "byte length or dtype is incompatible with f32 decoding"
-                                    .to_string(),
-                            })
-                    }
-                    TensorBacking::ExternalFile {
-                        path,
-                        offset,
-                        length,
-                    } => {
-                        let slice = Self::read_external_slice(path, *offset, *length).map_err(
-                            |source| TensorResolveError::ExternalIo {
-                                key: key.clone(),
+                Self::try_resolve_entry_f32_cow(key, entry, expected_len, self.max_bytes)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn try_resolve_entry_f32_cow<'a>(
+        key: &str,
+        entry: &'a TensorEntry,
+        expected_len: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Cow<'a, [f32]>>, TensorResolveError> {
+        match &entry.backing {
+            TensorBacking::F32Data(vals) => Ok(Some(Cow::Borrowed(vals.as_slice()))),
+            TensorBacking::SplatF32(val) => {
+                let byte_len = expected_len.saturating_mul(size_of::<f32>());
+                if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > max_bytes {
+                    return Err(TensorResolveError::BudgetExceeded {
+                        key: key.to_string(),
+                        expected_len,
+                        requested_bytes: byte_len,
+                        max_bytes,
+                        max_elements: MAX_INLINE_DENSE_ELEMENTS,
+                    });
+                }
+                Ok(Some(Cow::Owned(vec![*val; expected_len.max(1)])))
+            }
+            TensorBacking::QuantizedI8 {
+                data,
+                scale,
+                zero_point,
+            } => Ok(Some(Cow::Owned(
+                data.iter()
+                    .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
+                    .collect(),
+            ))),
+            TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
+                GgmlBlockStorage::InMemory(bytes) => {
+                    crate::formats::gguf::decode_ggml_blocks(bytes, expected_len, *ggml_type)
+                        .map(|vals| Some(Cow::Owned(vals)))
+                        .map_err(|e| TensorResolveError::GgmlDecode {
+                            key: key.to_string(),
+                            ggml_type: *ggml_type,
+                            message: e.to_string(),
+                        })
+                }
+                GgmlBlockStorage::ExternalFile {
+                    path,
+                    offset,
+                    length,
+                } => {
+                    let slice =
+                        Self::read_external_slice(path, *offset, *length).map_err(|source| {
+                            TensorResolveError::ExternalIo {
+                                key: key.to_string(),
                                 path: path.clone(),
                                 offset: *offset,
                                 length: *length,
                                 source,
-                            },
-                        )?;
-                        Self::decode_raw_bytes_to_f32(&slice, &entry.ty.dtype, expected_len)
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
-                                key: key.clone(),
-                                dtype: entry.ty.dtype.to_string(),
-                                expected_len,
-                                actual_bytes: slice.len(),
-                                reason: "byte length or dtype is incompatible with f32 decoding"
-                                    .to_string(),
-                            })
-                    }
-                    TensorBacking::Symbolic => Ok(None),
+                            }
+                        })?;
+                    crate::formats::gguf::decode_ggml_blocks(&slice, expected_len, *ggml_type)
+                        .map(|vals| Some(Cow::Owned(vals)))
+                        .map_err(|e| TensorResolveError::GgmlDecode {
+                            key: key.to_string(),
+                            ggml_type: *ggml_type,
+                            message: e.to_string(),
+                        })
                 }
+            },
+            TensorBacking::InMemory(bytes) => {
+                Self::decode_raw_bytes_to_f32(bytes, &entry.ty.dtype, expected_len)
+                    .map(|vals| Some(Cow::Owned(vals)))
+                    .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
+                        key: key.to_string(),
+                        dtype: entry.ty.dtype.to_string(),
+                        expected_len,
+                        actual_bytes: bytes.len(),
+                        reason: "byte length or dtype is incompatible with f32 decoding"
+                            .to_string(),
+                    })
             }
-            _ => Ok(None),
+            TensorBacking::ExternalFile {
+                path,
+                offset,
+                length,
+            } => {
+                let slice =
+                    Self::read_external_slice(path, *offset, *length).map_err(|source| {
+                        TensorResolveError::ExternalIo {
+                            key: key.to_string(),
+                            path: path.clone(),
+                            offset: *offset,
+                            length: *length,
+                            source,
+                        }
+                    })?;
+                Self::decode_raw_bytes_to_f32(&slice, &entry.ty.dtype, expected_len)
+                    .map(|vals| Some(Cow::Owned(vals)))
+                    .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
+                        key: key.to_string(),
+                        dtype: entry.ty.dtype.to_string(),
+                        expected_len,
+                        actual_bytes: slice.len(),
+                        reason: "byte length or dtype is incompatible with f32 decoding"
+                            .to_string(),
+                    })
+            }
+            TensorBacking::Symbolic => Ok(None),
         }
     }
 
@@ -2263,10 +2262,10 @@ impl TensorStore {
     }
 
     fn plan_safetensors_entry<'a>(
-        &self,
         name: &'a str,
         entry: &'a TensorEntry,
         accumulated_bytes: usize,
+        max_bytes: usize,
     ) -> Result<Option<PlannedSafetensorsEntry<'a>>, std::io::Error> {
         use std::io;
         let shape: Vec<usize> = entry
@@ -2348,14 +2347,13 @@ impl TensorStore {
                     )
                 })?;
                 if count > MAX_INLINE_DENSE_ELEMENTS
-                    || accumulated_bytes.saturating_add(needed_bytes) > self.max_bytes
+                    || accumulated_bytes.saturating_add(needed_bytes) > max_bytes
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::OutOfMemory,
                         format!(
                             "Splat tensor `{name}` ({needed_bytes} bytes) exceeds \
-                             TensorStore serialization budget ({} bytes)",
-                            self.max_bytes
+                             TensorStore serialization budget ({max_bytes} bytes)"
                         ),
                     ));
                 }
@@ -2390,11 +2388,15 @@ impl TensorStore {
         }))
     }
 
-    fn plan_safetensors_layout(&self) -> Result<SafetensorsLayoutPlan<'_>, std::io::Error> {
-        let mut planned = Vec::with_capacity(self.entries.len());
+    fn plan_safetensors_layout_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
+    ) -> Result<SafetensorsLayoutPlan<'a>, std::io::Error> {
+        let mut planned = Vec::with_capacity(len_hint);
         let mut accumulated = 0usize;
-        for (name, entry) in self.entries.as_ref() {
-            if let Some(item) = self.plan_safetensors_entry(name, entry, accumulated)? {
+        for (name, entry) in entries {
+            if let Some(item) = Self::plan_safetensors_entry(name, entry, accumulated, max_bytes)? {
                 accumulated = accumulated.saturating_add(item.byte_len);
                 planned.push(item);
             }
@@ -2402,10 +2404,11 @@ impl TensorStore {
         build_safetensors_layout_plan(planned)
     }
 
-    fn plan_safetensors_shards(
-        &self,
+    fn plan_safetensors_shards_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        max_bytes: usize,
         max_shard_size: u64,
-    ) -> Result<(Vec<SafetensorsLayoutPlan<'_>>, u64, usize), std::io::Error> {
+    ) -> Result<(Vec<SafetensorsLayoutPlan<'a>>, u64, usize), std::io::Error> {
         use std::io;
         if max_shard_size == 0 {
             return Err(io::Error::new(
@@ -2421,8 +2424,9 @@ impl TensorStore {
         let mut accumulated = 0usize;
         let mut tensor_count = 0usize;
 
-        for (name, entry) in self.entries.as_ref() {
-            let Some(item) = self.plan_safetensors_entry(name, entry, accumulated)? else {
+        for (name, entry) in entries {
+            let Some(item) = Self::plan_safetensors_entry(name, entry, accumulated, max_bytes)?
+            else {
                 continue;
             };
             let item_bytes = item.byte_len as u64;
@@ -2541,23 +2545,40 @@ impl TensorStore {
         Ok(())
     }
 
+    pub(crate) fn write_safetensors_from_iter<'a, W: std::io::Write>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
+        writer: &mut W,
+    ) -> Result<(), std::io::Error> {
+        let plan = Self::plan_safetensors_layout_from_iter(entries, len_hint, max_bytes)?;
+        Self::write_safetensors_plan(&plan, writer)
+    }
+
+    pub(crate) fn to_safetensors_bytes_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        let plan = Self::plan_safetensors_layout_from_iter(entries, len_hint, max_bytes)?;
+        let mut out = Vec::with_capacity(plan.total_bytes);
+        Self::write_safetensors_plan(&plan, &mut out)?;
+        Ok(out)
+    }
+
     /// Stream all non-symbolic tensors in `TensorStore` directly into `writer` in binary
     /// `.safetensors` format using a two-pass layout-then-stream pipeline.
     pub fn write_safetensors<W: std::io::Write>(
         &self,
         writer: &mut W,
     ) -> Result<(), std::io::Error> {
-        let plan = self.plan_safetensors_layout()?;
-        Self::write_safetensors_plan(&plan, writer)
+        Self::write_safetensors_from_iter(self.iter(), self.entries.len(), self.max_bytes, writer)
     }
 
     /// Serialize all non-symbolic tensors in `TensorStore` into the binary `.safetensors` format
     /// using a single pre-sized output allocation.
     pub fn to_safetensors_bytes(&self) -> Result<Vec<u8>, std::io::Error> {
-        let plan = self.plan_safetensors_layout()?;
-        let mut out = Vec::with_capacity(plan.total_bytes);
-        Self::write_safetensors_plan(&plan, &mut out)?;
-        Ok(out)
+        Self::to_safetensors_bytes_from_iter(self.iter(), self.entries.len(), self.max_bytes)
     }
 
     /// Construct a `TensorStore` from a `.safetensors` byte slice.
@@ -2695,16 +2716,15 @@ impl TensorStore {
         Ok(loaded)
     }
 
-    /// Save this `TensorStore` to a `.safetensors` file on disk by streaming directly through a
-    /// buffered sibling temp file and atomically renaming into place so in-place overwrites of
-    /// lazy-backed files and Pass 2 errors never truncate or corrupt `path`.
-    pub fn save_safetensors_file(
-        &self,
+    pub(crate) fn save_safetensors_file_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
         path: impl AsRef<std::path::Path>,
     ) -> Result<(), std::io::Error> {
         use std::io::Write;
         let path_ref = path.as_ref();
-        let plan = self.plan_safetensors_layout()?;
+        let plan = Self::plan_safetensors_layout_from_iter(entries, len_hint, max_bytes)?;
         let (tmp_file, mut guard) = SiblingTempFile::create(path_ref)?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
         Self::write_safetensors_plan(&plan, &mut writer)?;
@@ -2716,21 +2736,19 @@ impl TensorStore {
         guard.commit(path_ref)
     }
 
-    /// Save this `TensorStore` to disk as either a single `.safetensors` file or a sharded
-    /// HuggingFace SafeTensors checkpoint (`<stem>-00001-of-NNNNN.safetensors` plus
-    /// `<stem>.safetensors.index.json`).
-    ///
-    /// When `path` is an index manifest path (`*.safetensors.index.json`), numbered shard file(s)
-    /// and the index manifest are always written. Otherwise, when all non-symbolic tensors fit in
-    /// one shard under `options.max_shard_size`, a single `.safetensors` file is written directly
-    /// to `path` without unnecessary sharding; when tensors exceed `options.max_shard_size`,
-    /// numbered shard files and a sibling `<stem>.safetensors.index.json` manifest are written.
-    ///
-    /// All shard files are streamed through sibling temporary files and committed before the index
-    /// manifest is committed, keeping peak RAM bounded for lazy `TensorBacking::ExternalFile`
-    /// weights and ensuring a failed write never leaves a manifest pointing to missing shards.
-    pub fn save_safetensors_sharded(
+    /// Save this `TensorStore` to a `.safetensors` file on disk by streaming directly through a
+    /// buffered sibling temp file and atomically renaming into place so in-place overwrites of
+    /// lazy-backed files and Pass 2 errors never truncate or corrupt `path`.
+    pub fn save_safetensors_file(
         &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), std::io::Error> {
+        Self::save_safetensors_file_from_iter(self.iter(), self.entries.len(), self.max_bytes, path)
+    }
+
+    pub(crate) fn save_safetensors_sharded_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        max_bytes: usize,
         path: impl AsRef<std::path::Path>,
         options: SafetensorsShardOptions,
     ) -> Result<SafetensorsSaveReport, std::io::Error> {
@@ -2738,7 +2756,7 @@ impl TensorStore {
         let path_ref = path.as_ref();
         let is_index_output = Self::is_safetensors_index_path(path_ref);
         let (shard_plans, total_size, tensor_count) =
-            self.plan_safetensors_shards(options.max_shard_size)?;
+            Self::plan_safetensors_shards_from_iter(entries, max_bytes, options.max_shard_size)?;
 
         if !is_index_output && shard_plans.len() <= 1 {
             let single_plan = match shard_plans.into_iter().next() {
@@ -2867,6 +2885,27 @@ impl TensorStore {
             removed_stale_files,
             stale_removal_errors,
         })
+    }
+
+    /// Save this `TensorStore` to disk as either a single `.safetensors` file or a sharded
+    /// HuggingFace SafeTensors checkpoint (`<stem>-00001-of-NNNNN.safetensors` plus
+    /// `<stem>.safetensors.index.json`).
+    ///
+    /// When `path` is an index manifest path (`*.safetensors.index.json`), numbered shard file(s)
+    /// and the index manifest are always written. Otherwise, when all non-symbolic tensors fit in
+    /// one shard under `options.max_shard_size`, a single `.safetensors` file is written directly
+    /// to `path` without unnecessary sharding; when tensors exceed `options.max_shard_size`,
+    /// numbered shard files and a sibling `<stem>.safetensors.index.json` manifest are written.
+    ///
+    /// All shard files are streamed through sibling temporary files and committed before the index
+    /// manifest is committed, keeping peak RAM bounded for lazy `TensorBacking::ExternalFile`
+    /// weights and ensuring a failed write never leaves a manifest pointing to missing shards.
+    pub fn save_safetensors_sharded(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        options: SafetensorsShardOptions,
+    ) -> Result<SafetensorsSaveReport, std::io::Error> {
+        Self::save_safetensors_sharded_from_iter(self.iter(), self.max_bytes, path, options)
     }
 
     /// Load a `.safetensors` file from disk into this `TensorStore`.
