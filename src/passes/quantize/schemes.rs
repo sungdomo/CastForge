@@ -3,6 +3,7 @@
 //! Consolidates `quantize-weights`, `quantize-groupwise`, `quantize-fp8`, `calibrate-quantize`,
 //! **SmoothQuant** (`scheme=smoothquant`), and `rotate-hadamard`.
 
+use super::calibration::{CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed};
 use super::formats::*;
 use crate::ir::{
     Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Location, Module, OpId, OpName,
@@ -13,6 +14,7 @@ use anyhow::Result;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Unified Quantization, Precision Lowering & Outlier Rotation Pass (`quantize`).
 ///
@@ -38,6 +40,9 @@ pub struct QuantizePass {
     pub samples: usize,
     pub alpha: f32,
     pub hadamard: bool,
+    pub calibration_data: Vec<PathBuf>,
+    pub observer: CalibrationObserver,
+    pub percentile: f64,
 }
 
 impl Default for QuantizePass {
@@ -55,6 +60,9 @@ impl Default for QuantizePass {
             samples: 4,
             alpha: 0.5,
             hadamard: false,
+            calibration_data: Vec::new(),
+            observer: CalibrationObserver::MinMax,
+            percentile: 99.9,
         }
     }
 }
@@ -80,6 +88,12 @@ impl Pass for QuantizePass {
             "insert-qat-ste",
             "lower-mixed-precision",
         ]
+    }
+
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
+        if self.calibration_data.is_empty() && !paths.is_empty() {
+            self.calibration_data = paths.to_vec();
+        }
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
@@ -134,12 +148,18 @@ impl Pass for QuantizePass {
             "w8a8" | "calibrate" | "static" => CalibrateQuantizePass {
                 bits: self.bits,
                 num_samples: self.samples,
+                calibration_data: self.calibration_data.clone(),
+                observer: self.observer,
+                percentile: self.percentile,
             }
             .run(module)?,
             "smoothquant" | "smooth" => SmoothQuantizePass {
                 bits: self.bits,
                 alpha: self.alpha,
                 num_samples: self.samples,
+                calibration_data: self.calibration_data.clone(),
+                observer: self.observer,
+                percentile: self.percentile,
             }
             .run(module)?,
             "qat" | "qat_ste" | "ste" => InsertQatStePass { bits: self.bits }.run(module)?,
@@ -159,6 +179,9 @@ pub struct SmoothQuantizePass {
     pub bits: u8,
     pub alpha: f32,
     pub num_samples: usize,
+    pub calibration_data: Vec<PathBuf>,
+    pub observer: CalibrationObserver,
+    pub percentile: f64,
 }
 
 impl Default for SmoothQuantizePass {
@@ -167,6 +190,9 @@ impl Default for SmoothQuantizePass {
             bits: 8,
             alpha: 0.5,
             num_samples: 4,
+            calibration_data: Vec::new(),
+            observer: CalibrationObserver::MinMax,
+            percentile: 99.9,
         }
     }
 }
@@ -180,15 +206,60 @@ impl Pass for SmoothQuantizePass {
         "Migrates activation outlier difficulty into weights via SmoothQuant alpha scaling"
     }
 
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
+        if self.calibration_data.is_empty() && !paths.is_empty() {
+            self.calibration_data = paths.to_vec();
+        }
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
-        Ok(run_smoothquant(module, self.bits, self.alpha, self.num_samples).with_name(self.name()))
+        Ok(run_smoothquant(
+            module,
+            self.bits,
+            self.alpha,
+            self.num_samples,
+            &self.calibration_data,
+            self.observer,
+            self.percentile,
+        )?
+        .with_name(self.name()))
     }
 }
 
-fn run_smoothquant(module: &mut Module, bits: u8, alpha: f32, num_samples: usize) -> PassResult {
+fn run_smoothquant(
+    module: &mut Module,
+    bits: u8,
+    alpha: f32,
+    num_samples: usize,
+    calibration_data: &[PathBuf],
+    observer: CalibrationObserver,
+    percentile: f64,
+) -> Result<PassResult> {
     let alpha = alpha.clamp(0.05, 0.95);
     let (bits, qmin, qmax) = symmetric_int_quant_bounds(bits);
-    let ranges = calibrate_value_ranges(module, num_samples.max(1));
+    let (ranges, observed_samples, observer_label) = if !calibration_data.is_empty() {
+        let obs = calibrate_value_ranges_observed(
+            module,
+            &CalibrationConfig {
+                paths: calibration_data,
+                observer,
+                percentile,
+                bits,
+            },
+        )?;
+        (obs.ranges, obs.batch_count, observer.as_str())
+    } else {
+        eprintln!(
+            "[castforge:warn] smooth-quantize: no --calibration-data supplied; \
+             falling back to synthetic heuristic activation ranges"
+        );
+        let samples = num_samples.max(1);
+        (
+            calibrate_value_ranges(module, samples),
+            samples,
+            "synthetic",
+        )
+    };
     let mut modified = 0usize;
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
@@ -343,6 +414,14 @@ fn run_smoothquant(module: &mut Module, bits: u8, alpha: f32, num_samples: usize
                 "castforge.quant_bits".to_string(),
                 Attribute::Int(bits as i64),
             );
+            op_mut.attributes.insert(
+                "castforge.calibration_observer".to_string(),
+                Attribute::String(observer_label.to_string()),
+            );
+            op_mut.attributes.insert(
+                "castforge.calibration_samples".to_string(),
+                Attribute::Int(observed_samples as i64),
+            );
 
             for user_id in users {
                 if let Some(user_op) = module.ops.get_mut(user_id) {
@@ -357,6 +436,14 @@ fn run_smoothquant(module: &mut Module, bits: u8, alpha: f32, num_samples: usize
                     user_op.attributes.insert(
                         "castforge.quant_bits".to_string(),
                         Attribute::Int(bits as i64),
+                    );
+                    user_op.attributes.insert(
+                        "castforge.calibration_observer".to_string(),
+                        Attribute::String(observer_label.to_string()),
+                    );
+                    user_op.attributes.insert(
+                        "castforge.calibration_samples".to_string(),
+                        Attribute::Int(observed_samples as i64),
                     );
                 }
             }
@@ -375,13 +462,13 @@ fn run_smoothquant(module: &mut Module, bits: u8, alpha: f32, num_samples: usize
         }
     }
 
-    PassResult {
+    Ok(PassResult {
         pass_name: "quantize".to_string(),
         changed: modified > 0,
         ops_removed: 0,
         ops_modified: modified,
         ops_created: 0,
-    }
+    })
 }
 
 /// Weight Quantization Pass (`quantize-weights`).

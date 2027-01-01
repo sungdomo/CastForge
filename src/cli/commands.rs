@@ -54,9 +54,9 @@ use crate::ir::{
     detect_import_format, export_gguf_file, export_gguf_file_with_report,
     export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
     import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
-    is_mlir_bytecode, load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file,
-    load_safetensors_typed_file, parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir,
-    print_mlir_with_report, verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
+    is_mlir_bytecode, load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
+    parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
     ComposeFunctionsPass, CrashReplayContext, CrashReproducerArtifact,
@@ -129,6 +129,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 rtol,
                 inputs: raw_inputs,
                 input_files,
+                calibration_data,
                 verify_diagnostics,
                 split_input:
                     SplitInputArgs {
@@ -249,6 +250,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                     return Err(err);
                 }
             };
+
+            if !calibration_data.is_empty() {
+                crate::passes::expand_calibration_paths(&calibration_data)?;
+                pm.set_calibration_data(&calibration_data);
+            }
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
@@ -3882,41 +3888,13 @@ fn format_actual_shape(shape: &[usize]) -> String {
 }
 
 fn load_input_tensor_file(path: &Path) -> Result<Vec<LoadedInputTensor>> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("npy") => {
-            let (shape, values) = load_npy_f32_file(path)
-                .with_context(|| format!("Failed to load .npy input {}", path.display()))?;
-            Ok(vec![LoadedInputTensor {
-                shape: Some(shape),
-                values,
-            }])
-        }
-        Some("safetensors") => {
-            let loaded = load_safetensors_f32_file(path)
-                .with_context(|| format!("Failed to load .safetensors input {}", path.display()))?;
-            if loaded.is_empty() {
-                anyhow::bail!(
-                    "SafeTensors input file {} contains no tensors",
-                    path.display()
-                );
-            }
-            Ok(loaded
-                .into_iter()
-                .map(|(_, shape, values)| LoadedInputTensor {
-                    shape: Some(shape),
-                    values,
-                })
-                .collect())
-        }
-        _ => anyhow::bail!(
-            "Unsupported input tensor file extension for {} (expected .npy or .safetensors)",
-            path.display()
-        ),
-    }
+    Ok(crate::passes::load_f32_tensor_file(path)?
+        .into_iter()
+        .map(|t| LoadedInputTensor {
+            shape: t.shape,
+            values: t.values,
+        })
+        .collect())
 }
 
 fn parse_cli_inputs(spec: &str) -> Result<Vec<LoadedInputTensor>> {

@@ -158,8 +158,31 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             let mut p = OptionParser::new("calibrate-quantize", opts);
             let bits = p.u8_or(&["bits"], 8)?;
             let num_samples = p.usize_or(&["samples", "num_samples"], 4)?;
+            let calibration_data = p
+                .string_opt(&["calibration_data"])
+                .map(|raw| parse_calibration_data_option(&raw))
+                .unwrap_or_default();
+            let observer = p.enum_or(
+                &["observer"],
+                CalibrationObserver::MinMax,
+                "minmax, percentile, or entropy",
+                CalibrationObserver::parse,
+            )?;
+            let percentile = p.f64_or(&["percentile"], 99.9)?;
+            if !(0.0 < percentile && percentile <= 100.0) {
+                anyhow::bail!(
+                    "calibrate-quantize: invalid value `{percentile}` for option `percentile` \
+                     (expected a number in (0, 100])"
+                );
+            }
             p.finish()?;
-            Ok(Box::new(CalibrateQuantizePass { bits, num_samples }))
+            Ok(Box::new(CalibrateQuantizePass {
+                bits,
+                num_samples,
+                calibration_data,
+                observer,
+                percentile,
+            }))
         },
     );
     reg.register(
@@ -170,11 +193,31 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             let bits = p.u8_or(&["bits"], 8)?;
             let alpha = p.f32_or(&["alpha"], 0.5)?;
             let num_samples = p.usize_or(&["samples", "num_samples"], 4)?;
+            let calibration_data = p
+                .string_opt(&["calibration_data"])
+                .map(|raw| parse_calibration_data_option(&raw))
+                .unwrap_or_default();
+            let observer = p.enum_or(
+                &["observer"],
+                CalibrationObserver::MinMax,
+                "minmax, percentile, or entropy",
+                CalibrationObserver::parse,
+            )?;
+            let percentile = p.f64_or(&["percentile"], 99.9)?;
+            if !(0.0 < percentile && percentile <= 100.0) {
+                anyhow::bail!(
+                    "smooth-quantize: invalid value `{percentile}` for option `percentile` \
+                     (expected a number in (0, 100])"
+                );
+            }
             p.finish()?;
             Ok(Box::new(SmoothQuantizePass {
                 bits,
                 alpha,
                 num_samples,
+                calibration_data,
+                observer,
+                percentile,
             }))
         },
     );

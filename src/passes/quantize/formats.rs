@@ -1,5 +1,6 @@
 //! Submodule `formats` of `quantize`.
 
+use super::calibration::{CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed};
 use crate::ir::{
     Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Dim, Module, OpId, OpName,
     TensorType, Type, ValueDef, ValueId,
@@ -10,11 +11,15 @@ use anyhow::Result;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// Post-Training Static Activation Calibration & W8A8 Quantization Pass (`calibrate-quantize`).
 pub struct CalibrateQuantizePass {
     pub bits: u8,
     pub num_samples: usize,
+    pub calibration_data: Vec<PathBuf>,
+    pub observer: CalibrationObserver,
+    pub percentile: f64,
 }
 
 impl Default for CalibrateQuantizePass {
@@ -22,6 +27,9 @@ impl Default for CalibrateQuantizePass {
         Self {
             bits: 8,
             num_samples: 4,
+            calibration_data: Vec::new(),
+            observer: CalibrationObserver::MinMax,
+            percentile: 99.9,
         }
     }
 }
@@ -35,10 +43,38 @@ impl Pass for CalibrateQuantizePass {
         "Calibrates activation dynamic ranges and inserts static W8A8 quantization scales"
     }
 
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
+        if self.calibration_data.is_empty() && !paths.is_empty() {
+            self.calibration_data = paths.to_vec();
+        }
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (eff_bits, _qmin, qmax_f32) = symmetric_int_quant_bounds(self.bits);
         let qmax = qmax_f32 as f64;
-        let ranges = calibrate_value_ranges(module, self.num_samples.max(1));
+        let (ranges, observed_samples, observer_label) = if !self.calibration_data.is_empty() {
+            let obs = calibrate_value_ranges_observed(
+                module,
+                &CalibrationConfig {
+                    paths: &self.calibration_data,
+                    observer: self.observer,
+                    percentile: self.percentile,
+                    bits: eff_bits,
+                },
+            )?;
+            (obs.ranges, obs.batch_count, self.observer.as_str())
+        } else {
+            eprintln!(
+                "[castforge:warn] calibrate-quantize: no --calibration-data supplied; \
+                 falling back to synthetic heuristic activation ranges"
+            );
+            let samples = self.num_samples.max(1);
+            (
+                calibrate_value_ranges(module, samples),
+                samples,
+                "synthetic",
+            )
+        };
         let mut created = 0usize;
         let mut modified = 0usize;
         let blocks: Vec<BlockId> = module.blocks.keys().collect();
@@ -95,7 +131,11 @@ impl Pass for CalibrateQuantizePass {
                     .insert("rhs_scale".to_string(), Attribute::Float(rhs_scale));
                 op_mut.attributes.insert(
                     "calibration_samples".to_string(),
-                    Attribute::Int(self.num_samples as i64),
+                    Attribute::Int(observed_samples as i64),
+                );
+                op_mut.attributes.insert(
+                    "calibration_observer".to_string(),
+                    Attribute::String(observer_label.to_string()),
                 );
                 created += 1;
                 modified += 1;
