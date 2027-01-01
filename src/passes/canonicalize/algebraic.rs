@@ -3,13 +3,12 @@
 //! dataflow traversal.
 
 use super::constants::{ConstFoldOutcome, FoldConstantsPass, try_fold_constant_op};
-use crate::ir::{Attribute, BlockId, Dim, Module, OpId, OpName, ValueDef, ValueId};
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, insert_op_before};
+use crate::ir::{Attribute, BlockId, BlockRewriter, Dim, Module, OpId, OpName, ValueDef, ValueId};
+use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, rewriter_insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
-use std::collections::HashSet;
 
 /// Unified Algebraic Simplification, Constant Folding & E-Graph Factoring/FMA Pass
 /// (`simplify-algebraic`).
@@ -52,7 +51,7 @@ impl Pass for SimplifyAlgebraicPass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
-            let mut dead_ops: HashSet<OpId> = HashSet::new();
+            let mut rewriter = BlockRewriter::new(module, block_id);
 
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id) else {
@@ -70,7 +69,7 @@ impl Pass for SimplifyAlgebraicPass {
                             continue;
                         }
                         ConstFoldOutcome::Replaced => {
-                            dead_ops.insert(op_id);
+                            rewriter.mark_removed(op_id);
                             removed += 1;
                             continue;
                         }
@@ -79,7 +78,7 @@ impl Pass for SimplifyAlgebraicPass {
                 }
 
                 // 2. Algebraic identities, commutative canonicalization, and reassociation
-                match try_simplify_algebraic_op(module, block_id, op_id) {
+                match try_simplify_algebraic_op(module, &mut rewriter, op_id) {
                     AlgOutcome::ModifiedAndDone(c) => {
                         created += c;
                         modified += 1;
@@ -89,7 +88,7 @@ impl Pass for SimplifyAlgebraicPass {
                         if swapped_before {
                             modified += 1;
                         }
-                        dead_ops.insert(op_id);
+                        rewriter.mark_removed(op_id);
                         removed += 1;
                         continue;
                     }
@@ -101,18 +100,13 @@ impl Pass for SimplifyAlgebraicPass {
 
                 // 3. E-Graph distributive factoring (`a*b +/- a*c -> a*(b +/- c)`) & FMA
                 if self.egraph {
-                    let (c, m) = try_egraph_and_fma_op(module, block_id, op_id, self.fuse_fma);
+                    let (c, m) = try_egraph_and_fma_op(module, &mut rewriter, op_id, self.fuse_fma);
                     created += c;
                     modified += m;
                 }
             }
 
-            if !dead_ops.is_empty() {
-                module.retain_block_ops(block_id, |id| !dead_ops.contains(&id));
-                for dead_id in dead_ops {
-                    module.remove_op_unlinked(dead_id);
-                }
-            }
+            rewriter.apply(module);
         }
 
         if created > 0 || modified > 0 || removed > 0 {
@@ -137,7 +131,11 @@ enum AlgOutcome {
     Replaced(bool),
 }
 
-fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId) -> AlgOutcome {
+fn try_simplify_algebraic_op(
+    module: &mut Module,
+    rewriter: &mut BlockRewriter,
+    op_id: OpId,
+) -> AlgOutcome {
     let Some(op) = module.ops.get(op_id) else {
         return AlgOutcome::Unchanged;
     };
@@ -178,7 +176,7 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
             {
                 let sum_lit = format_splat(c1 + c2);
                 let created = update_or_clone_reassoc_const(
-                    module, block_id, op_id, lhs, c1_val, rhs, c2_op_id, x, c2_ty, sum_lit,
+                    module, rewriter, op_id, lhs, c1_val, rhs, c2_op_id, x, c2_ty, sum_lit,
                 );
                 return AlgOutcome::ModifiedAndDone(created);
             }
@@ -198,7 +196,7 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
             {
                 let prod_lit = format_splat(c1 * c2);
                 let created = update_or_clone_reassoc_const(
-                    module, block_id, op_id, lhs, c1_val, rhs, c2_op_id, x, c2_ty, prod_lit,
+                    module, rewriter, op_id, lhs, c1_val, rhs, c2_op_id, x, c2_ty, prod_lit,
                 );
                 return AlgOutcome::ModifiedAndDone(created);
             }
@@ -299,7 +297,7 @@ fn try_simplify_algebraic_op(module: &mut Module, block_id: BlockId, op_id: OpId
 
 fn try_egraph_and_fma_op(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     op_id: OpId,
     fuse_fma: bool,
 ) -> (usize, usize) {
@@ -338,9 +336,9 @@ fn try_egraph_and_fma_op(
             } else {
                 OpName::new("stablehlo", "add")
             };
-            let bc_val = insert_op_before(
+            let bc_val = rewriter_insert_op_before(
+                rewriter,
                 module,
-                block_id,
                 op_id,
                 inner_op_name,
                 &[b_val, c_val],
@@ -407,7 +405,7 @@ fn is_splat_one(module: &Module, val_id: ValueId) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn update_or_clone_reassoc_const(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     op_id: OpId,
     lhs: ValueId,
     c1_val: ValueId,
@@ -434,9 +432,9 @@ fn update_or_clone_reassoc_const(
         module.set_operand(op_id, 0, x);
         0
     } else {
-        let new_c_val = insert_op_before(
+        let new_c_val = rewriter_insert_op_before(
+            rewriter,
             module,
-            block_id,
             op_id,
             OpName::new("stablehlo", "constant"),
             &[],

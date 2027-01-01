@@ -5,7 +5,7 @@ use super::gemm::{
     DotCandidate, apply_batched_moves_before, emit_horizontal_dot_group,
     try_collect_horizontal_candidate,
 };
-use crate::ir::{Attribute, BlockId, Module, OpId, OpName, ValueDef, ValueId};
+use crate::ir::{Attribute, BlockId, BlockRewriter, Module, OpId, OpName, ValueDef, ValueId};
 use crate::passes::{FoldConstantsPass, Pass, PassResult};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
@@ -123,6 +123,9 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
         let ops = module.block_ops(block_id);
         let mut horiz_groups: IndexMap<HorizGroupKey, Vec<DotCandidate>> = IndexMap::new();
         let mut pending_moves: Vec<(OpId, [OpId; 2])> = Vec::new();
+        let mut rewriter = opts
+            .do_add_max
+            .then(|| BlockRewriter::new(module, block_id));
 
         for op_id in ops {
             if !module.ops.contains_key(op_id) {
@@ -171,7 +174,9 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
                 modified += 1;
             }
 
-            if opts.do_add_max && super::try_fuse_add_max_at_op(module, block_id, op_id) {
+            if let Some(ref mut rw) = rewriter
+                && super::try_fuse_add_max_at_op(module, rw, op_id)
+            {
                 created += 1;
                 removed += 1;
             }
@@ -179,6 +184,10 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
             if opts.do_map_reduce && super::try_fuse_map_reduce_at_op(module, op_id) {
                 created += 1;
             }
+        }
+
+        if let Some(rw) = rewriter {
+            rw.apply(module);
         }
 
         if opts.do_mlp {
