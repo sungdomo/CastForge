@@ -1609,6 +1609,7 @@ pub(crate) fn ir_dtype_to_onnx(dtype: &DType) -> Result<i32> {
         DType::F8E5M2 => Ok(19),
         DType::U4 => Ok(21),
         DType::I4 => Ok(22),
+        DType::QuantUniform { storage_type, .. } => ir_dtype_to_onnx(storage_type),
         other => bail!("Unsupported dtype `{other}` for binary ONNX protobuf export"),
     }
 }
