@@ -1445,6 +1445,109 @@ mod imp {
             Ok((outputs, stage_ns, timing_source))
         }
 
+        /// Uploads pre-encoded little-endian storage byte slices matching each input binding's
+        /// [`WgslStorageType`], executes all ordered WGSL compute stages with per-stage timing
+        /// (GPU `TIMESTAMP_QUERY` when supported, or serialized host-sync fallback), and returns
+        /// raw output storage bytes alongside stage [`OpProfileRecord`]s.
+        pub fn execute_raw_bytes_profiled_all(
+            &self,
+            inputs: &[&[u8]],
+        ) -> Result<(Vec<Vec<u8>>, Vec<OpProfileRecord>)> {
+            let mut state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_raw_bytes_locked(inputs)?;
+
+            let (stage_ns, timing_source) =
+                self.dispatch_profiled_locked(&mut state, self.supports_timestamp_query)?;
+
+            let mut copy_encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("castforge_wgsl_raw_profiled_readback"),
+                    });
+            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
+            }
+            self.queue.submit(std::iter::once(copy_encoder.finish()));
+
+            let outputs = self.map_and_read_staging_raw_all(&state.staging_buffers)?;
+            let calls = vec![1u64; stage_ns.len()];
+            let records = build_stage_profile_records(
+                &self.plan,
+                &calls,
+                &stage_ns,
+                &stage_ns,
+                Some(timing_source),
+            );
+            Ok((outputs, records))
+        }
+
+        /// Uploads pre-encoded little-endian storage byte slices, executes all ordered WGSL
+        /// compute stages with per-stage timing, passes each mapped output staging slice directly
+        /// to `on_output`, and returns stage [`OpProfileRecord`]s.
+        pub fn execute_raw_bytes_profiled_with<F>(
+            &self,
+            inputs: &[&[u8]],
+            mut on_output: F,
+        ) -> Result<Vec<OpProfileRecord>>
+        where
+            F: FnMut(usize, &[u8], WgslStorageType) -> Result<()>,
+        {
+            let mut state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_raw_bytes_locked(inputs)?;
+
+            let (stage_ns, timing_source) =
+                self.dispatch_profiled_locked(&mut state, self.supports_timestamp_query)?;
+
+            let mut copy_encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("castforge_wgsl_raw_into_profiled_readback"),
+                    });
+            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
+            }
+            self.queue.submit(std::iter::once(copy_encoder.finish()));
+
+            let mut idx = 0usize;
+            self.with_mapped_staging_all(
+                &state.staging_buffers,
+                |mapped, elem_count, storage_type| {
+                    let out_idx = idx;
+                    idx += 1;
+                    let slice = if elem_count == 0 {
+                        &[][..]
+                    } else {
+                        let needed = elem_count
+                            .checked_mul(storage_type.byte_size())
+                            .ok_or_else(|| {
+                                anyhow!("Output element count {elem_count} overflows byte size")
+                            })?;
+                        if mapped.len() < needed {
+                            bail!(
+                                "wgpu readback buffer too small: expected at least {needed} \
+                                 bytes, got {}",
+                                mapped.len()
+                            );
+                        }
+                        &mapped[..needed]
+                    };
+                    on_output(out_idx, slice, storage_type)
+                },
+            )?;
+
+            let calls = vec![1u64; stage_ns.len()];
+            let records = build_stage_profile_records(
+                &self.plan,
+                &calls,
+                &stage_ns,
+                &stage_ns,
+                Some(timing_source),
+            );
+            Ok(records)
+        }
+
         fn dispatch_and_sync_profiled(&self) -> Result<(Vec<f64>, &'static str)> {
             let mut state = self.lock_state();
             let _cpu_guard = self.lock_cpu_adapter();
@@ -2554,6 +2657,26 @@ mod imp {
 
         /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
         pub fn execute_raw_bytes(&self, _inputs: &[&[u8]]) -> Result<Vec<u8>> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_raw_bytes_profiled_all(
+            &self,
+            _inputs: &[&[u8]],
+        ) -> Result<(Vec<Vec<u8>>, Vec<OpProfileRecord>)> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_raw_bytes_profiled_with<F>(
+            &self,
+            _inputs: &[&[u8]],
+            _on_output: F,
+        ) -> Result<Vec<OpProfileRecord>>
+        where
+            F: FnMut(usize, &[u8], crate::codegen::WgslStorageType) -> Result<()>,
+        {
             Err(missing_feature_error())
         }
 

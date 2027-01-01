@@ -1,25 +1,30 @@
 //! Opt-in `castforge serve` HTTP server runner backed by [`CastForgeSession`] and
 //! `castforge-serving`.
 
+use crate::cli::output::{status_eprintln, verbose_eprintln};
 use crate::codegen::sidecar_path_for_lib;
-use crate::ffi::{CastForgeDType, CastForgeSession};
+use crate::ffi::{CastForgeDType, CastForgeSession, CompiledExecutionWorkspace};
 use anyhow::{Context, Result};
 use castforge_serving::{
     ApiKeyVerifier, CASTFORGE_PLATFORM, HttpServer, HttpServerConfig, InferenceBackend,
-    KServeDataType, LoadedModelVersion, ModelControlMode, ModelLoader, ModelMetadataResponse,
-    ModelRegistry, ServingError, ServingResult, TensorMetadata, validate_decoded_model_name,
-    validate_version_dir_name,
+    KServeDataType, LoadedModelVersion, ModelControlMode, ModelFingerprint, ModelLoader,
+    ModelMetadataResponse, ModelRegistry, ServingError, ServingResult, TensorMetadata,
+    VersionFingerprint, validate_decoded_model_name, validate_version_dir_name,
 };
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const _: fn() = || {
+    fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<CastForgeSession>();
+    assert_send::<CompiledExecutionWorkspace>();
+    assert_send_sync::<SessionInferenceBackend>();
 };
 
 static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -53,11 +58,56 @@ mod unix_signals {
     }
 }
 
+const MAX_DEFAULT_WORKSPACE_POOL_CAPACITY: usize = 64;
+
+fn default_workspace_pool_capacity() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, MAX_DEFAULT_WORKSPACE_POOL_CAPACITY)
+}
+
+fn lock_workspace_pool(
+    pool: &Mutex<Vec<CompiledExecutionWorkspace>>,
+) -> MutexGuard<'_, Vec<CompiledExecutionWorkspace>> {
+    pool.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct PooledWorkspaceGuard<'a> {
+    pool: &'a Mutex<Vec<CompiledExecutionWorkspace>>,
+    capacity: usize,
+    workspace: Option<CompiledExecutionWorkspace>,
+}
+
+impl Drop for PooledWorkspaceGuard<'_> {
+    fn drop(&mut self) {
+        let Some(workspace) = self.workspace.take() else {
+            return;
+        };
+        if self.capacity == 0 || std::thread::panicking() {
+            return;
+        }
+        let mut rejected = None;
+        {
+            let mut pool = lock_workspace_pool(self.pool);
+            if pool.len() < self.capacity {
+                pool.push(workspace);
+            } else {
+                rejected = Some(workspace);
+            }
+        }
+        drop(rejected);
+    }
+}
+
 /// [`InferenceBackend`] adapter sharing a single compiled [`CastForgeSession`] across HTTP worker
-/// threads.
+/// threads with a bounded pool of reusable [`CompiledExecutionWorkspace`] instances.
 pub struct SessionInferenceBackend {
     session: Arc<CastForgeSession>,
     metadata: ModelMetadataResponse,
+    workspace_pool: Mutex<Vec<CompiledExecutionWorkspace>>,
+    workspace_pool_capacity: usize,
+    created_workspaces: AtomicUsize,
 }
 
 fn castforge_dtype_to_kserve(dtype: CastForgeDType) -> Result<KServeDataType> {
@@ -128,7 +178,58 @@ impl SessionInferenceBackend {
             inputs,
             outputs,
         };
-        Ok(Self { session, metadata })
+        let workspace_pool_capacity = default_workspace_pool_capacity();
+        Ok(Self {
+            session,
+            metadata,
+            workspace_pool: Mutex::new(Vec::with_capacity(workspace_pool_capacity)),
+            workspace_pool_capacity,
+            created_workspaces: AtomicUsize::new(0),
+        })
+    }
+
+    /// Configures the maximum number of [`CompiledExecutionWorkspace`] instances retained in this
+    /// backend's pool.
+    pub fn with_workspace_pool_capacity(mut self, capacity: usize) -> Self {
+        self.workspace_pool_capacity = capacity;
+        let mut pool = lock_workspace_pool(&self.workspace_pool);
+        if pool.len() > capacity {
+            pool.truncate(capacity);
+        }
+        drop(pool);
+        self
+    }
+
+    /// Returns the maximum number of workspaces retained in this backend's pool.
+    pub fn workspace_pool_capacity(&self) -> usize {
+        self.workspace_pool_capacity
+    }
+
+    /// Returns the number of idle workspaces currently stored in this backend's pool.
+    pub fn pooled_workspace_count(&self) -> usize {
+        lock_workspace_pool(&self.workspace_pool).len()
+    }
+
+    /// Returns the total number of workspaces created by this backend over its lifetime.
+    pub fn created_workspace_count(&self) -> usize {
+        self.created_workspaces.load(Ordering::Relaxed)
+    }
+
+    fn checkout_workspace(&self) -> Result<PooledWorkspaceGuard<'_>, String> {
+        let existing = lock_workspace_pool(&self.workspace_pool).pop();
+        let workspace = match existing {
+            Some(ws) => ws,
+            None => {
+                let ws = self.session.create_compiled_workspace()?;
+                self.created_workspaces.fetch_add(1, Ordering::Relaxed);
+                ws
+            }
+        };
+        Ok(PooledWorkspaceGuard {
+            pool: &self.workspace_pool,
+            capacity: self.workspace_pool_capacity,
+            workspace: Some(workspace),
+        })
     }
 }
 
@@ -136,6 +237,7 @@ impl SessionInferenceBackend {
 /// and verifying every `.castforge.json` sidecar via [`CastForgeSession::from_precompiled_lib`].
 pub struct FilesystemModelLoader {
     repo_root: PathBuf,
+    workspace_pool_capacity: usize,
 }
 
 impl FilesystemModelLoader {
@@ -155,7 +257,14 @@ impl FilesystemModelLoader {
         }
         Ok(Self {
             repo_root: canonical,
+            workspace_pool_capacity: default_workspace_pool_capacity(),
         })
+    }
+
+    /// Configures the per-model-version workspace pool capacity used for loaded backends.
+    pub fn with_workspace_pool_capacity(mut self, capacity: usize) -> Self {
+        self.workspace_pool_capacity = capacity;
+        self
     }
 
     fn ensure_within_repo(&self, path: &Path) -> ServingResult<PathBuf> {
@@ -555,6 +664,7 @@ impl ModelLoader for FilesystemModelLoader {
                 model_name.to_string(),
                 version.clone(),
             )
+            .map(|backend| backend.with_workspace_pool_capacity(self.workspace_pool_capacity))
             .map_err(|e| {
                 let raw = format!("{e:#}");
                 eprintln!(
@@ -577,6 +687,96 @@ impl ModelLoader for FilesystemModelLoader {
         }
         Ok(loaded)
     }
+
+    fn discover_model_fingerprints(&self) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+        let mut out = BTreeMap::new();
+        for model_name in self.list_top_level_model_names()? {
+            let model_dir = self.repo_root.join(&model_name);
+            let Ok(canonical_model_dir) = self.ensure_within_repo(&model_dir) else {
+                continue;
+            };
+            if !canonical_model_dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&canonical_model_dir) else {
+                continue;
+            };
+            let mut versions = Vec::new();
+            for entry in entries.flatten() {
+                let Some(ver_name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if !validate_version_dir_name(&ver_name) {
+                    continue;
+                }
+                let Ok(ver_dir) = self.ensure_within_repo(&entry.path()) else {
+                    continue;
+                };
+                if !ver_dir.is_dir() {
+                    continue;
+                }
+                let mut so_files = Vec::new();
+                if let Ok(files) = std::fs::read_dir(&ver_dir) {
+                    for f in files.flatten() {
+                        let path = f.path();
+                        if path.extension().and_then(|ext| ext.to_str()) == Some("so")
+                            && let Ok(canonical_so) = self.ensure_within_repo(&path)
+                            && canonical_so.is_file()
+                        {
+                            so_files.push(canonical_so);
+                        }
+                    }
+                }
+                so_files.sort();
+                let fp = if so_files.len() == 1 {
+                    let so_path = &so_files[0];
+                    let artifact_name = so_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let so_meta = std::fs::metadata(so_path).ok();
+                    let artifact_len = so_meta.as_ref().map(std::fs::Metadata::len);
+                    let artifact_modified = so_meta.and_then(|m| m.modified().ok());
+                    let sidecar = sidecar_path_for_lib(so_path);
+                    let (sidecar_len, sidecar_modified) = if sidecar.exists()
+                        && let Ok(canonical_sidecar) = self.ensure_within_repo(&sidecar)
+                        && let Ok(sidecar_meta) = std::fs::metadata(&canonical_sidecar)
+                    {
+                        (Some(sidecar_meta.len()), sidecar_meta.modified().ok())
+                    } else {
+                        (None, None)
+                    };
+                    VersionFingerprint {
+                        version: ver_name,
+                        artifact_name,
+                        artifact_len,
+                        artifact_modified,
+                        sidecar_len,
+                        sidecar_modified,
+                    }
+                } else {
+                    VersionFingerprint {
+                        version: ver_name,
+                        artifact_name: String::new(),
+                        artifact_len: None,
+                        artifact_modified: None,
+                        sidecar_len: None,
+                        sidecar_modified: None,
+                    }
+                };
+                versions.push(fp);
+            }
+            versions.sort_by(|a, b| {
+                a.version
+                    .parse::<u64>()
+                    .unwrap_or(0)
+                    .cmp(&b.version.parse::<u64>().unwrap_or(0))
+            });
+            out.insert(model_name, ModelFingerprint { versions });
+        }
+        Ok(out)
+    }
 }
 
 impl InferenceBackend for SessionInferenceBackend {
@@ -585,7 +785,20 @@ impl InferenceBackend for SessionInferenceBackend {
     }
 
     fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
-        self.session.run_typed_bytes(inputs)
+        let mut guard = self.checkout_workspace()?;
+        let Some(workspace) = guard.workspace.as_mut() else {
+            return Err("checked-out execution workspace missing".to_string());
+        };
+        self.session.run_typed_with_workspace(inputs, workspace)?;
+        let num_outputs = workspace.num_outputs();
+        let mut outputs = Vec::with_capacity(num_outputs);
+        for idx in 0..num_outputs {
+            let bytes = workspace.output_bytes(idx).ok_or_else(|| {
+                format!("Workspace output index {idx} out of bounds for {num_outputs} output(s)")
+            })?;
+            outputs.push(bytes.to_vec());
+        }
+        Ok(outputs)
     }
 }
 
@@ -601,8 +814,10 @@ pub struct ServeOptions<'a> {
     pub model_repository: Option<&'a Path>,
     /// Optional explicit path to the `.castforge.json` metadata sidecar (single-model mode only).
     pub metadata: Option<&'a Path>,
-    /// Model repository lifecycle control mode (`none` or `explicit`).
+    /// Model repository lifecycle control mode (`none`, `explicit`, or `poll`).
     pub model_control_mode: ModelControlMode,
+    /// Repository polling interval in seconds when `model_control_mode == ModelControlMode::Poll`.
+    pub repository_poll_secs: u64,
     /// Exit immediately at startup if any model in `--model-repository` fails to load.
     pub exit_on_error: bool,
     /// Bind host address (default `"127.0.0.1"`).
@@ -830,6 +1045,7 @@ fn format_repository_startup_banner(
     addr: std::net::SocketAddr,
     worker_count: usize,
     control_mode: ModelControlMode,
+    poll_interval_secs: Option<u64>,
     auth: Option<&LoadedApiKeyAuth>,
 ) -> String {
     let auth_clause = format_auth_clause(auth);
@@ -842,12 +1058,94 @@ fn format_repository_startup_banner(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let poll_clause = match poll_interval_secs {
+        Some(secs) if control_mode == ModelControlMode::Poll => {
+            format!(", poll-interval: {secs}s")
+        }
+        _ => String::new(),
+    };
     format!(
         "CastForge serving {} model(s) ({model_list}) on http://{addr} \
-         (workers: {worker_count}, control-mode: {}, {auth_clause})",
+         (workers: {worker_count}, control-mode: {}{poll_clause}, {auth_clause})",
         loaded.len(),
         control_mode.as_str(),
     )
+}
+
+struct RepositoryPollerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for RepositoryPollerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        msg
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.as_str()
+    } else {
+        "unknown panic payload"
+    }
+}
+
+fn spawn_repository_poller(
+    registry: Arc<ModelRegistry>,
+    poll_interval: Duration,
+) -> Result<RepositoryPollerGuard> {
+    const SLEEP_SLICE: Duration = Duration::from_millis(50);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
+        .name("castforge-repo-poller".to_string())
+        .spawn(move || {
+            let mut next_poll = std::time::Instant::now() + poll_interval;
+            while !thread_stop.load(Ordering::Acquire) && !SIGNAL_SHUTDOWN.load(Ordering::Acquire) {
+                let now = std::time::Instant::now();
+                if now >= next_poll {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        registry.reconcile_repository()
+                    })) {
+                        Ok(Ok(report)) => {
+                            for name in &report.loaded {
+                                eprintln!("castforge-serve: poll loaded model `{name}`");
+                            }
+                            for name in &report.unloaded {
+                                eprintln!("castforge-serve: poll unloaded model `{name}`");
+                            }
+                            for (name, err) in &report.failed {
+                                eprintln!("Warning: poll failed to load model `{name}`: {err}");
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            eprintln!("Warning: repository poll failed: {err}");
+                        }
+                        Err(payload) => {
+                            eprintln!(
+                                "Warning: repository poll panicked: {}",
+                                panic_payload_message(payload.as_ref())
+                            );
+                        }
+                    }
+                    next_poll = std::time::Instant::now() + poll_interval;
+                } else {
+                    let remaining = next_poll.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(SLEEP_SLICE));
+                }
+            }
+        })
+        .context("Failed to spawn repository polling thread")?;
+    Ok(RepositoryPollerGuard {
+        stop,
+        handle: Some(handle),
+    })
 }
 
 /// Loads either a single precompiled `.so` artifact or a multi-model repository directory with
@@ -864,11 +1162,20 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         (None, Some(_)) if opts.metadata.is_some() => {
             anyhow::bail!("--metadata cannot be used with --model-repository");
         }
-        (Some(_), None) if opts.model_control_mode == ModelControlMode::Explicit => {
-            anyhow::bail!("--model-control-mode explicit requires --model-repository");
+        (Some(_), None) if opts.model_control_mode != ModelControlMode::None => {
+            anyhow::bail!(
+                "--model-control-mode {} requires --model-repository",
+                opts.model_control_mode.as_str()
+            );
         }
         (Some(_), None) if opts.exit_on_error => {
             anyhow::bail!("--exit-on-error requires --model-repository");
+        }
+        (None, Some(_))
+            if opts.model_control_mode == ModelControlMode::Poll
+                && opts.repository_poll_secs == 0 =>
+        {
+            anyhow::bail!("--repository-poll-secs must be >= 1");
         }
         _ => {}
     }
@@ -887,14 +1194,14 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     )?;
 
     if !opts.api_keys.is_empty() {
-        eprintln!(
+        status_eprintln!(
             "Warning: --api-key arguments can appear in process listings; prefer \
              --api-key-file or {API_KEY_ENV_VAR} in production."
         );
     }
 
     if loaded_auth.is_none() && !is_loopback_host(opts.host) {
-        eprintln!(
+        status_eprintln!(
             "Warning: binding CastForge HTTP server to non-loopback host `{}` without API key \
              authentication; set --api-key, --api-key-file, or {API_KEY_ENV_VAR} to protect \
              /v2/models/* and /v2/repository/* endpoints.",
@@ -902,7 +1209,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         );
     }
     if opts.metrics_enabled && !is_loopback_host(opts.host) {
-        eprintln!(
+        status_eprintln!(
             "Notice: Prometheus /metrics is exposed without authentication on non-loopback host \
              `{}`; restrict access via firewall/reverse proxy or pass --metrics=false.",
             opts.host
@@ -912,6 +1219,12 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
     let config = build_http_server_config(opts, api_key_verifier)?;
     let worker_count = config.workers;
+    verbose_eprintln!(
+        "[castforge:verbose] serve: bind={}:{}, workers={}",
+        opts.host,
+        opts.port,
+        worker_count,
+    );
     if opts.model_repository.is_some() && config.max_batch_size.is_some() {
         anyhow::bail!(
             "--max-batch-size is not supported with --model-repository; use single-model --model \
@@ -919,38 +1232,56 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         );
     }
     if config.max_batch_size.is_some() {
-        eprintln!(
+        status_eprintln!(
             "Notice: precompiled SessionInferenceBackend executes dynamic batches sequentially \
              per item (default infer_batch)."
         );
     }
 
-    let (server, banner) = if let Some(repo_dir) = opts.model_repository {
-        let loader = Arc::new(FilesystemModelLoader::new(repo_dir)?);
+    let (server, banner, poll_registry) = if let Some(repo_dir) = opts.model_repository {
+        let loader = Arc::new(
+            FilesystemModelLoader::new(repo_dir)?.with_workspace_pool_capacity(worker_count),
+        );
         let registry = Arc::new(ModelRegistry::with_repository(
             opts.model_control_mode,
             Arc::clone(&loader) as Arc<dyn ModelLoader>,
         ));
-        let model_names = loader
-            .list_top_level_model_names()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        for name in model_names {
-            match loader.load_model(&name) {
-                Ok(versions) => {
-                    for loaded in versions {
-                        registry
-                            .register(&name, loaded.version, loaded.backend)
-                            .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    }
+        if opts.model_control_mode == ModelControlMode::Poll {
+            let report = registry
+                .reconcile_repository()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for (name, err) in &report.failed {
+                status_eprintln!("Warning: failed to load model `{name}` at startup: {err}");
+                if opts.exit_on_error {
+                    anyhow::bail!(
+                        "failed to load model `{name}` at startup with --exit-on-error: {err}"
+                    );
                 }
-                Err(err) => {
-                    eprintln!("Warning: failed to load model `{name}` at startup: {err}");
-                    registry.record_unavailable(&name, err.message());
-                    if opts.exit_on_error {
-                        anyhow::bail!(
-                            "failed to load model `{name}` at startup with --exit-on-error: {}",
-                            err.message()
+            }
+        } else {
+            let model_names = loader
+                .list_top_level_model_names()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            for name in model_names {
+                match loader.load_model(&name) {
+                    Ok(versions) => {
+                        for loaded in versions {
+                            registry
+                                .register(&name, loaded.version, loaded.backend)
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        }
+                    }
+                    Err(err) => {
+                        status_eprintln!(
+                            "Warning: failed to load model `{name}` at startup: {err}"
                         );
+                        registry.record_unavailable(&name, err.message());
+                        if opts.exit_on_error {
+                            anyhow::bail!(
+                                "failed to load model `{name}` at startup with --exit-on-error: {}",
+                                err.message()
+                            );
+                        }
                     }
                 }
             }
@@ -959,10 +1290,13 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         if opts.model_control_mode == ModelControlMode::None && summary.is_empty() {
             anyhow::bail!(
                 "no models loaded from repository `{}` in `none` control mode \
-                 (start with `--model-control-mode explicit` to serve an empty repository)",
+                 (start with `--model-control-mode explicit` or `poll` to serve an empty \
+                 repository)",
                 repo_dir.display()
             );
         }
+        let poll_registry =
+            (opts.model_control_mode == ModelControlMode::Poll).then(|| Arc::clone(&registry));
         let server = HttpServer::bind_registry(config, registry)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("Failed to start CastForge HTTP inference server")?;
@@ -971,9 +1305,10 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             server.local_addr(),
             worker_count,
             opts.model_control_mode,
+            Some(opts.repository_poll_secs),
             loaded_auth.as_ref(),
         );
-        (server, banner)
+        (server, banner, poll_registry)
     } else {
         let model_path = opts
             .model
@@ -988,7 +1323,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             })?;
         let session = Arc::new(session);
         let model_name = session.function_name().to_string();
-        let backend = Arc::new(SessionInferenceBackend::new(session)?);
+        let backend = Arc::new(
+            SessionInferenceBackend::new(session)?.with_workspace_pool_capacity(worker_count),
+        );
         if config.max_batch_size.is_some() {
             validate_session_dynamic_batching(backend.metadata())?;
         }
@@ -1001,7 +1338,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             worker_count,
             loaded_auth.as_ref(),
         );
-        (server, banner)
+        (server, banner, None)
     };
 
     #[cfg(unix)]
@@ -1009,12 +1346,21 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     #[cfg(not(unix))]
     SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
 
+    let _poll_guard = match poll_registry {
+        Some(registry) => Some(spawn_repository_poller(
+            registry,
+            Duration::from_secs(opts.repository_poll_secs),
+        )?),
+        None => None,
+    };
+
     println!("{banner}");
     let _ = std::io::stdout().flush();
 
     server
         .serve_until(|| SIGNAL_SHUTDOWN.load(Ordering::Acquire))
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+
     Ok(())
 }
 
@@ -1207,6 +1553,7 @@ mod tests {
             model: Some(model_path),
             model_repository: None,
             model_control_mode: ModelControlMode::None,
+            repository_poll_secs: 15,
             exit_on_error: false,
             metadata: None,
             host: "127.0.0.1",
@@ -1296,6 +1643,7 @@ mod tests {
             model: Some(Path::new("dummy.so")),
             model_repository: None,
             model_control_mode: ModelControlMode::None,
+            repository_poll_secs: 15,
             exit_on_error: true,
             metadata: None,
             host: "127.0.0.1",
@@ -1434,5 +1782,227 @@ mod tests {
         assert!(capped.contains("(load_failed)"));
         assert!(capped.ends_with("..."));
         assert!(capped.len() < 340);
+    }
+
+    #[test]
+    fn test_pooled_workspace_guard_drops_workspace_on_panic() {
+        use std::ffi::{CString, c_char};
+
+        let mlir = CString::new(
+            "module @m {\n\
+               func.func @add_f32(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 func.return %s : tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir cstring");
+        let cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("cfg cstring");
+        let mut sess_ptr: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            crate::ffi::castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess_ptr,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "castforge_session_create failed");
+        let session = Arc::new(unsafe { *Box::from_raw(sess_ptr) });
+        let backend = SessionInferenceBackend::new(session)
+            .expect("create SessionInferenceBackend")
+            .with_workspace_pool_capacity(2);
+
+        // Normal checkout + drop returns the workspace to the pool.
+        {
+            let _guard = backend.checkout_workspace().expect("checkout workspace");
+            assert_eq!(backend.created_workspace_count(), 1);
+            assert_eq!(backend.pooled_workspace_count(), 0);
+        }
+        assert_eq!(backend.pooled_workspace_count(), 1);
+
+        // Unwinding panic while holding the guard drops the workspace instead of recycling it.
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = backend
+                .checkout_workspace()
+                .expect("checkout pooled workspace");
+            assert_eq!(backend.pooled_workspace_count(), 0);
+            panic!("simulated execution panic");
+        }));
+        assert!(panic_result.is_err());
+        assert_eq!(backend.created_workspace_count(), 1);
+        assert_eq!(backend.pooled_workspace_count(), 0);
+
+        // Next checkout creates a fresh workspace and recycles it on normal drop.
+        {
+            let _guard = backend
+                .checkout_workspace()
+                .expect("checkout fresh workspace");
+            assert_eq!(backend.created_workspace_count(), 2);
+            assert_eq!(backend.pooled_workspace_count(), 0);
+        }
+        assert_eq!(backend.pooled_workspace_count(), 1);
+    }
+
+    #[test]
+    fn test_poll_mode_validation_banner_and_filesystem_fingerprints() {
+        let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().expect("parse addr");
+        let loaded = vec![("alpha".to_string(), vec!["1".to_string()])];
+        let poll_banner = format_repository_startup_banner(
+            &loaded,
+            addr,
+            2,
+            ModelControlMode::Poll,
+            Some(15),
+            None,
+        );
+        assert!(
+            poll_banner.contains("control-mode: poll, poll-interval: 15s"),
+            "expected poll interval in banner, got: {poll_banner}"
+        );
+        let none_banner = format_repository_startup_banner(
+            &loaded,
+            addr,
+            2,
+            ModelControlMode::None,
+            Some(15),
+            None,
+        );
+        assert!(
+            !none_banner.contains("poll-interval"),
+            "unexpected poll interval in none banner: {none_banner}"
+        );
+
+        // --model with poll control mode must be rejected.
+        let poll_single_opts = ServeOptions {
+            model: Some(Path::new("dummy.so")),
+            model_repository: None,
+            model_control_mode: ModelControlMode::Poll,
+            repository_poll_secs: 15,
+            exit_on_error: false,
+            metadata: None,
+            host: "127.0.0.1",
+            port: 0,
+            workers: Some(1),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: false,
+            max_batch_size: None,
+            max_batch_delay_us: None,
+            preferred_batch_sizes: &[],
+        };
+        let err = run_serve(&poll_single_opts).expect_err("poll with --model must fail");
+        assert!(
+            err.to_string()
+                .contains("--model-control-mode poll requires --model-repository"),
+            "unexpected error: {err}"
+        );
+
+        // --repository-poll-secs 0 in poll mode must be rejected.
+        let zero_poll_opts = ServeOptions {
+            model: None,
+            model_repository: Some(Path::new(".")),
+            repository_poll_secs: 0,
+            ..poll_single_opts
+        };
+        let err = run_serve(&zero_poll_opts).expect_err("poll secs 0 must fail");
+        assert!(
+            err.to_string().contains("--repository-poll-secs"),
+            "unexpected error: {err}"
+        );
+
+        // FilesystemModelLoader::discover_model_fingerprints detects sizes and sidecar changes.
+        let dir =
+            std::env::temp_dir().join(format!("castforge_poll_fp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ver_dir = dir.join("demo/1");
+        std::fs::create_dir_all(&ver_dir).expect("create ver dir");
+        let so_path = ver_dir.join("libdemo.so");
+        let sidecar_path = sidecar_path_for_lib(&so_path);
+        std::fs::write(&so_path, b"fake-so-v1").expect("write so");
+        std::fs::write(&sidecar_path, b"{\"ok\":true}").expect("write sidecar");
+
+        let loader = FilesystemModelLoader::new(&dir).expect("create loader");
+        let fp1 = loader.discover_model_fingerprints().expect("fp1");
+        assert_eq!(fp1.len(), 1);
+        let demo_fp1 = fp1.get("demo").expect("demo fp");
+        assert_eq!(demo_fp1.versions.len(), 1);
+        assert_eq!(demo_fp1.versions[0].version, "1");
+        assert_eq!(demo_fp1.versions[0].artifact_len, Some(10));
+        assert_eq!(demo_fp1.versions[0].sidecar_len, Some(11));
+
+        // Modifying sidecar changes the fingerprint.
+        std::fs::write(&sidecar_path, b"{\"ok\":true,\"v\":2}").expect("update sidecar");
+        let fp2 = loader.discover_model_fingerprints().expect("fp2");
+        assert_ne!(fp1.get("demo"), fp2.get("demo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_repository_poller_catches_panics_and_joins_on_guard_drop() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PanickingOnceLoader {
+            calls: AtomicUsize,
+        }
+
+        impl ModelLoader for PanickingOnceLoader {
+            fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+                Ok(Vec::new())
+            }
+
+            fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+                Err(ServingError::not_found(format!(
+                    "model `{model_name}` not found"
+                )))
+            }
+
+            fn discover_model_fingerprints(
+                &self,
+            ) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    panic!("simulated poller panic");
+                }
+                Ok(BTreeMap::new())
+            }
+        }
+
+        SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
+        let loader = Arc::new(PanickingOnceLoader {
+            calls: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        ));
+
+        let guard =
+            spawn_repository_poller(registry, Duration::from_millis(20)).expect("spawn poller");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while loader.calls.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            loader.calls.load(Ordering::SeqCst) >= 2,
+            "poller thread must survive a panic in reconcile_repository and continue polling"
+        );
+
+        let drop_start = std::time::Instant::now();
+        drop(guard);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "RepositoryPollerGuard::drop must stop and join promptly"
+        );
     }
 }

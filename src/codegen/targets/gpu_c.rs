@@ -469,6 +469,7 @@ struct HostLauncherSpec {
     memcpy_h2d: &'static str,
     memset_fn: &'static str,
     success_code: &'static str,
+    invalid_value_code: &'static str,
     free_call_prefix: &'static str,
     prof_guard: &'static str,
     prof_header: &'static str,
@@ -527,6 +528,7 @@ const CUDA_SPEC: GpuDialectSpec = GpuDialectSpec {
         memcpy_h2d: "cudaMemcpyHostToDevice",
         memset_fn: "cudaMemset",
         success_code: "cudaSuccess",
+        invalid_value_code: "cudaErrorInvalidValue",
         free_call_prefix: "cudaFree",
         prof_guard: "CASTFORGE_ENABLE_NVTX",
         prof_header: "#include <nvToolsExt.h>",
@@ -566,6 +568,7 @@ const HIP_SPEC: GpuDialectSpec = GpuDialectSpec {
         memcpy_h2d: "hipMemcpyHostToDevice",
         memset_fn: "hipMemset",
         success_code: "hipSuccess",
+        invalid_value_code: "hipErrorInvalidValue",
         free_call_prefix: "(void)hipFree",
         prof_guard: "CASTFORGE_ENABLE_ROCTX",
         prof_header: "#include <roctx.h>",
@@ -924,6 +927,7 @@ fn emit_host_const_upload(
     kernel_name: &str,
     idx: usize,
     hc: &HostConstBuf<'_>,
+    consts_ptr: &str,
     dialect: LoopDialect,
     launcher: &HostLauncherSpec,
 ) -> Result<()> {
@@ -937,7 +941,7 @@ fn emit_host_const_upload(
             let arr_name = host_const_array_name(kernel_name, idx);
             writeln!(
                 out,
-                "    cf_err = {}(cf_consts + {off}u, {arr_name}, sizeof({arr_name}), {});",
+                "    cf_err = {}({consts_ptr} + {off}u, {arr_name}, sizeof({arr_name}), {});",
                 launcher.memcpy_fn, launcher.memcpy_h2d
             )?;
             writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
@@ -951,7 +955,7 @@ fn emit_host_const_upload(
         {
             writeln!(
                 out,
-                "    cf_err = {}(cf_consts + {off}u, 0, {}u * sizeof({ty}));",
+                "    cf_err = {}({consts_ptr} + {off}u, 0, {}u * sizeof({ty}));",
                 launcher.memset_fn, hc.len
             )?;
             writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
@@ -959,17 +963,17 @@ fn emit_host_const_upload(
             writeln!(out, "    }}")?;
         }
         ConstFillValues::Splat { value, len } => {
-            emit_host_splat_upload(out, off, *len, ty, launcher, |buf| {
+            emit_host_splat_upload(out, consts_ptr, off, *len, ty, launcher, |buf| {
                 write_const_elem_lit(buf, Some(*value), None, None, hc.dtype, dialect)
             })?;
         }
         ConstFillValues::SplatF64 { value, len } => {
-            emit_host_splat_upload(out, off, *len, ty, launcher, |buf| {
+            emit_host_splat_upload(out, consts_ptr, off, *len, ty, launcher, |buf| {
                 write_const_elem_lit(buf, None, Some(*value), None, hc.dtype, dialect)
             })?;
         }
         ConstFillValues::SplatInt { value, len } => {
-            emit_host_splat_upload(out, off, *len, ty, launcher, |buf| {
+            emit_host_splat_upload(out, consts_ptr, off, *len, ty, launcher, |buf| {
                 write_const_elem_lit(buf, None, None, Some(*value), hc.dtype, dialect)
             })?;
         }
@@ -979,6 +983,7 @@ fn emit_host_const_upload(
 
 fn emit_host_splat_upload<F>(
     out: &mut String,
+    consts_ptr: &str,
     byte_offset: usize,
     len: usize,
     ty: &str,
@@ -1000,7 +1005,7 @@ where
         writeln!(out, "; }}")?;
         writeln!(
             out,
-            "        cf_err = {}(cf_consts + {byte_offset}u, _cf_splat, sizeof(_cf_splat), {});",
+            "        cf_err = {}({consts_ptr} + {byte_offset}u, _cf_splat, sizeof(_cf_splat), {});",
             launcher.memcpy_fn, launcher.memcpy_h2d
         )?;
         writeln!(out, "        if (cf_err != {}) {{", launcher.success_code)?;
@@ -1025,7 +1030,7 @@ where
         )?;
         writeln!(
             out,
-            "            cf_err = {}(cf_consts + {byte_offset}u + _off * sizeof({ty}), \
+            "            cf_err = {}({consts_ptr} + {byte_offset}u + _off * sizeof({ty}), \
              _cf_splat, _cnt * sizeof({ty}), {});",
             launcher.memcpy_fn, launcher.memcpy_h2d
         )?;
@@ -1079,9 +1084,11 @@ fn emit_host_launcher(
             format!("const {ty}* {n}")
         })
         .collect();
+    let mut host_arg_names: Vec<&str> = kernel.params.iter().map(|(n, _)| n.as_str()).collect();
     for (out_name, _) in &kernel.outputs {
         let out_ty = target_type_name(kernel.buffer_dtype(out_name), spec.dialect);
         host_params.push(format!("{out_ty}* {out_name}"));
+        host_arg_names.push(out_name.as_str());
     }
 
     let mut dev_allocs: Vec<(String, String, String)> = Vec::new();
@@ -1108,41 +1115,137 @@ fn emit_host_launcher(
         ));
     }
 
+    let prefix = format!("{}_{}", kernel.name, spec.kernel_suffix);
+    let handle_struct = format!("{prefix}_handle");
+    let handle_type = format!("{prefix}_handle_t");
+
+    writeln!(out, "typedef struct {handle_struct} {{")?;
+    if dev_allocs.is_empty() {
+        writeln!(out, "    int _cf_unused;")?;
+    } else {
+        for (name, ty, _) in &dev_allocs {
+            writeln!(out, "    {ty}* {name};")?;
+        }
+    }
+    writeln!(out, "}} {handle_type};\n")?;
+
+    // Persistent handle destroy: frees all device allocations in reverse order.
     writeln!(
         out,
-        "extern \"C\" {} {}_{}_launch({}) {{",
-        launcher.error_type,
-        kernel.name,
-        spec.kernel_suffix,
-        host_params.join(", ")
+        "extern \"C\" void {prefix}_destroy({handle_type}* handle) {{"
+    )?;
+    if dev_allocs.is_empty() {
+        writeln!(out, "    (void)handle;")?;
+    } else {
+        writeln!(out, "    if (!handle) {{")?;
+        writeln!(out, "        return;")?;
+        writeln!(out, "    }}")?;
+        for (name, ty, _) in dev_allocs.iter().rev() {
+            writeln!(out, "    {ty}* {name} = handle->{name};")?;
+            writeln!(out, "    handle->{name} = nullptr;")?;
+            writeln!(
+                out,
+                "    if ({name}) {}({name});",
+                launcher.free_call_prefix
+            )?;
+        }
+    }
+    writeln!(out, "}}\n")?;
+
+    // Persistent handle create: allocates device buffers once and uploads host constants once.
+    writeln!(
+        out,
+        "extern \"C\" {} {prefix}_create({handle_type}* handle) {{",
+        launcher.error_type
     )?;
     writeln!(
         out,
         "    {} cf_err = {};",
         launcher.error_type, launcher.success_code
     )?;
-    for (name, ty, _) in &dev_allocs {
-        writeln!(out, "    {ty}* {name} = nullptr;")?;
+    writeln!(out, "    if (!handle) {{")?;
+    writeln!(out, "        return {};", launcher.invalid_value_code)?;
+    writeln!(out, "    }}")?;
+    if dev_allocs.is_empty() {
+        writeln!(out, "    handle->_cf_unused = 0;")?;
+        writeln!(out, "    return cf_err;")?;
+    } else {
+        for (name, ty, _) in &dev_allocs {
+            writeln!(out, "    {ty}* {name} = nullptr;")?;
+        }
+        for (name, _, size_expr) in &dev_allocs {
+            writeln!(
+                out,
+                "    cf_err = {}((void**)&{name}, {size_expr});",
+                launcher.malloc_fn
+            )?;
+            writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
+            writeln!(out, "        goto cf_cleanup;")?;
+            writeln!(out, "    }}")?;
+        }
+        for (idx, hc) in gpu_plan.host_consts.iter().enumerate() {
+            emit_host_const_upload(
+                out,
+                &kernel.name,
+                idx,
+                hc,
+                "cf_consts",
+                spec.dialect,
+                launcher,
+            )?;
+        }
+        for (name, _, _) in &dev_allocs {
+            writeln!(out, "    handle->{name} = {name};")?;
+        }
+        writeln!(out, "    return cf_err;")?;
+        writeln!(out, "cf_cleanup:")?;
+        for (name, _, _) in &dev_allocs {
+            writeln!(out, "    handle->{name} = {name};")?;
+        }
+        writeln!(out, "    {prefix}_destroy(handle);")?;
+        writeln!(out, "    return cf_err;")?;
     }
-    for (name, _, size_expr) in &dev_allocs {
-        writeln!(
-            out,
-            "    cf_err = {}((void**)&{name}, {size_expr});",
-            launcher.malloc_fn
-        )?;
-        writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
-        writeln!(out, "        goto cf_cleanup;")?;
+    writeln!(out, "}}\n")?;
+
+    // Persistent handle run: steady-state execution with zero malloc/memcpy/free calls.
+    writeln!(
+        out,
+        "// Steady-state execution using a persistent handle (zero alloc/copy/free)."
+    )?;
+    writeln!(
+        out,
+        "// Not thread-safe on the same handle: kernels mutate device scratch buffers"
+    )?;
+    writeln!(
+        out,
+        "// (e.g. cf_arena / non-arena workspaces); synchronize or use one handle per stream."
+    )?;
+    let run_sig_params = if host_params.is_empty() {
+        format!("{handle_type}* handle")
+    } else {
+        format!("{handle_type}* handle, {}", host_params.join(", "))
+    };
+    writeln!(
+        out,
+        "extern \"C\" {} {prefix}_run({run_sig_params}) {{",
+        launcher.error_type
+    )?;
+    writeln!(
+        out,
+        "    {} cf_err = {};",
+        launcher.error_type, launcher.success_code
+    )?;
+    writeln!(out, "    if (!handle) {{")?;
+    writeln!(out, "        return {};", launcher.invalid_value_code)?;
+    writeln!(out, "    }}")?;
+    for (name, ty, _) in &dev_allocs {
+        writeln!(out, "    {ty}* {name} = handle->{name};")?;
+        writeln!(out, "    if (!{name}) {{")?;
+        writeln!(out, "        return {};", launcher.invalid_value_code)?;
         writeln!(out, "    }}")?;
     }
-    for (idx, hc) in gpu_plan.host_consts.iter().enumerate() {
-        emit_host_const_upload(out, &kernel.name, idx, hc, spec.dialect, launcher)?;
-    }
 
-    let scoped = !dev_allocs.is_empty();
-    let pad = if scoped { "        " } else { "    " };
-    if scoped {
-        writeln!(out, "    {{")?;
-    }
+    let pad = "    ";
     if !prof_labels.is_empty() {
         let range_label = format!("{}:{}", kernel.name, prof_labels.join("+"));
         writeln!(out, "#ifdef {}", launcher.prof_guard)?;
@@ -1183,8 +1286,14 @@ fn emit_host_launcher(
             for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
                 let fn_name =
                     stage_kernel_name(&kernel.name, spec.kernel_suffix, s_idx, total_stages);
-                let stage_elems = stage.extent.max(1);
-                let grid = format!("({stage_elems}u + threads - 1u) / threads");
+                let stage_elems = u32::try_from(stage.extent.max(1)).map_err(|_| {
+                    anyhow::anyhow!(
+                        "GPU stage {s_idx} extent {} overflows u32 in kernel `{}`",
+                        stage.extent,
+                        kernel.name
+                    )
+                })?;
+                let grid = format!("({stage_elems}u - 1u) / threads + 1u");
                 let stage_args = stage.referenced_bufs.join(", ");
                 emit_launch(out, &stage_pad, &fn_name, &grid, &stage_args)?;
                 writeln!(
@@ -1198,24 +1307,36 @@ fn emit_host_launcher(
             writeln!(out, "{pad}}} while (0);")?;
         } else if let Some(stage) = gpu_plan.stages.first() {
             let fn_name = stage_kernel_name(&kernel.name, spec.kernel_suffix, 0, total_stages);
-            let stage_elems = stage.extent.max(1);
-            let grid = format!("({stage_elems}u + threads - 1u) / threads");
+            let stage_elems = u32::try_from(stage.extent.max(1)).map_err(|_| {
+                anyhow::anyhow!(
+                    "GPU stage 0 extent {} overflows u32 in kernel `{}`",
+                    stage.extent,
+                    kernel.name
+                )
+            })?;
+            let grid = format!("({stage_elems}u - 1u) / threads + 1u");
             let stage_args = stage.referenced_bufs.join(", ");
             emit_launch(out, pad, &fn_name, &grid, &stage_args)?;
         }
     } else {
-        let total = kernel
+        let total_raw = kernel
             .outputs
             .iter()
             .map(|(_, l)| *l)
             .max()
             .unwrap_or(1)
             .max(1);
+        let total = u32::try_from(total_raw).map_err(|_| {
+            anyhow::anyhow!(
+                "GPU launch extent {total_raw} overflows u32 in kernel `{}`",
+                kernel.name
+            )
+        })?;
         writeln!(
             out,
-            "{pad}const unsigned int blocks = ({total}u + threads - 1u) / threads;"
+            "{pad}const unsigned int blocks = ({total}u - 1u) / threads + 1u;"
         )?;
-        let fn_name = format!("{}_{}_kernel", kernel.name, spec.kernel_suffix);
+        let fn_name = format!("{prefix}_kernel");
         let single_args: Vec<&str> = kernel
             .params
             .iter()
@@ -1229,17 +1350,32 @@ fn emit_host_launcher(
         writeln!(out, "{pad}{}();", launcher.prof_pop_fn)?;
         writeln!(out, "#endif")?;
     }
-    if scoped {
-        writeln!(out, "    }}")?;
-        writeln!(out, "cf_cleanup:")?;
-        for (name, _, _) in dev_allocs.iter().rev() {
-            writeln!(
-                out,
-                "    if ({name}) {}({name});",
-                launcher.free_call_prefix
-            )?;
-        }
-    }
+    writeln!(out, "    return cf_err;")?;
+    writeln!(out, "}}\n")?;
+
+    // Compatibility single-call wrapper delegating to create, run, and destroy.
+    writeln!(
+        out,
+        "extern \"C\" {} {prefix}_launch({}) {{",
+        launcher.error_type,
+        host_params.join(", ")
+    )?;
+    writeln!(out, "    {handle_type} cf_handle = {{}};")?;
+    writeln!(
+        out,
+        "    {} cf_err = {prefix}_create(&cf_handle);",
+        launcher.error_type
+    )?;
+    writeln!(out, "    if (cf_err != {}) {{", launcher.success_code)?;
+    writeln!(out, "        return cf_err;")?;
+    writeln!(out, "    }}")?;
+    let run_call_args = if host_arg_names.is_empty() {
+        "&cf_handle".to_string()
+    } else {
+        format!("&cf_handle, {}", host_arg_names.join(", "))
+    };
+    writeln!(out, "    cf_err = {prefix}_run({run_call_args});")?;
+    writeln!(out, "    {prefix}_destroy(&cf_handle);")?;
     writeln!(out, "    return cf_err;")?;
     writeln!(out, "}}\n")?;
     Ok(())
@@ -1327,4 +1463,110 @@ pub fn emit_opencl_from_loop_ir_with_config(
         config.dense_const_fast_threshold,
         &OPENCL_SPEC,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    #[test]
+    fn split_gpu_stages_reports_collapsed_extents_for_conv2d_and_matmul() {
+        let cfg = TargetConfig::default();
+
+        // Batch-1 4D NHWC conv2d: 1x6x5x3 conv 3x3x3x4 -> 1x4x3x4 (extent = 48, not 1)
+        let conv_b1 = parse_mlir(
+            r#"
+module @conv_b1 {
+  func.func @forward(%x: tensor<1x6x5x3xf32>, %w: tensor<3x3x3x4xf32>) -> tensor<1x4x3x4xf32> {
+    %y = stablehlo.convolution %x, %w
+      : (tensor<1x6x5x3xf32>, tensor<3x3x3x4xf32>) -> tensor<1x4x3x4xf32>
+    func.return %y : tensor<1x4x3x4xf32>
+  }
+}
+"#,
+        )
+        .expect("parse conv_b1");
+        let conv_b1_loop = try_lower_to_loop_ir(&conv_b1, &cfg).expect("lower conv_b1");
+        let conv_b1_plan = split_gpu_stages(&conv_b1_loop.kernels[0]);
+        assert_eq!(conv_b1_plan.stages.len(), 1);
+        assert_eq!(
+            conv_b1_plan.stages[0].extent, 48,
+            "batch-1 conv2d must launch batch*h_out*w_out*c_out threads, not 1"
+        );
+
+        // Multi-batch 4D NHWC conv2d: 2x5x4x2 conv 3x3x2x5 -> 2x3x2x5 (extent = 60)
+        let conv_b2 = parse_mlir(
+            r#"
+module @conv_b2 {
+  func.func @forward(%x: tensor<2x5x4x2xf32>, %w: tensor<3x3x2x5xf32>) -> tensor<2x3x2x5xf32> {
+    %y = stablehlo.convolution %x, %w
+      : (tensor<2x5x4x2xf32>, tensor<3x3x2x5xf32>) -> tensor<2x3x2x5xf32>
+    func.return %y : tensor<2x3x2x5xf32>
+  }
+}
+"#,
+        )
+        .expect("parse conv_b2");
+        let conv_b2_loop = try_lower_to_loop_ir(&conv_b2, &cfg).expect("lower conv_b2");
+        let conv_b2_plan = split_gpu_stages(&conv_b2_loop.kernels[0]);
+        assert_eq!(conv_b2_plan.stages.len(), 1);
+        assert_eq!(conv_b2_plan.stages[0].extent, 60);
+
+        // 2D GEMV (m == 1): 1x8 @ 8x16 -> 1x16 (extent = 16, not 1)
+        let gemv = parse_mlir(
+            r#"
+module @gemv {
+  func.func @forward(%a: tensor<1x8xf32>, %b: tensor<8x16xf32>) -> tensor<1x16xf32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<1x8xf32>, tensor<8x16xf32>) -> tensor<1x16xf32>
+    func.return %c : tensor<1x16xf32>
+  }
+}
+"#,
+        )
+        .expect("parse gemv");
+        let gemv_loop = try_lower_to_loop_ir(&gemv, &cfg).expect("lower gemv");
+        let gemv_plan = split_gpu_stages(&gemv_loop.kernels[0]);
+        assert_eq!(gemv_plan.stages.len(), 1);
+        assert_eq!(
+            gemv_plan.stages[0].extent, 16,
+            "GEMV (m==1) must launch m*n threads, not 1"
+        );
+
+        // Batched matmul (batch == 1 and batch == 3):
+        let bmm_b1 = parse_mlir(
+            r#"
+module @bmm_b1 {
+  func.func @forward(%a: tensor<1x4x8xf32>, %b: tensor<1x8x6xf32>) -> tensor<1x4x6xf32> {
+    %c = stablehlo.dot_general %a, %b, batching_dims = [0] x [0], contracting_dims = [2] x [1]
+      : (tensor<1x4x8xf32>, tensor<1x8x6xf32>) -> tensor<1x4x6xf32>
+    func.return %c : tensor<1x4x6xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bmm_b1");
+        let bmm_b1_loop = try_lower_to_loop_ir(&bmm_b1, &cfg).expect("lower bmm_b1");
+        let bmm_b1_plan = split_gpu_stages(&bmm_b1_loop.kernels[0]);
+        assert_eq!(bmm_b1_plan.stages.len(), 1);
+        assert_eq!(bmm_b1_plan.stages[0].extent, 24);
+
+        let bmm_b3 = parse_mlir(
+            r#"
+module @bmm_b3 {
+  func.func @forward(%a: tensor<3x4x8xf32>, %b: tensor<3x8x6xf32>) -> tensor<3x4x6xf32> {
+    %c = stablehlo.dot_general %a, %b, batching_dims = [0] x [0], contracting_dims = [2] x [1]
+      : (tensor<3x4x8xf32>, tensor<3x8x6xf32>) -> tensor<3x4x6xf32>
+    func.return %c : tensor<3x4x6xf32>
+  }
+}
+"#,
+        )
+        .expect("parse bmm_b3");
+        let bmm_b3_loop = try_lower_to_loop_ir(&bmm_b3, &cfg).expect("lower bmm_b3");
+        let bmm_b3_plan = split_gpu_stages(&bmm_b3_loop.kernels[0]);
+        assert_eq!(bmm_b3_plan.stages.len(), 1);
+        assert_eq!(bmm_b3_plan.stages[0].extent, 72);
+    }
 }

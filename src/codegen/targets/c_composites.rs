@@ -6,16 +6,16 @@ use super::c::{
 };
 use crate::codegen::config::{ArchProfileSpec, target_catalog};
 use crate::codegen::targets::loop_emit::{
-    LoopDialect, emit_c_family_loop_stmt_with_threshold, emit_half_conversion_helpers,
-    estimate_loop_module_output_capacity, stmts_use_dense_const_fill, stmts_use_heap_alloc,
-    target_type_name,
+    C99LoopEmitOptions, LoopDialect, emit_c_family_loop_stmt_with_options,
+    emit_half_conversion_helpers, estimate_loop_module_output_capacity, stmts_use_dense_const_fill,
+    stmts_use_heap_alloc, target_type_name,
 };
 use crate::codegen::{
-    CodegenTarget, DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams, FusedGatedMlpParams,
-    LoopDType, QMatmulParams, STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, create_secure_temp_dir,
-    format_c_f32, fused_attention_params, fused_gated_mlp_params, generate_code_with_config,
-    lower_to_loop_ir, norm_params, parse_fused_loop_chain_steps, qmatmul_params,
-    resolve_fused_loop_args, run_command_with_timeout, sanitize_ident, value_ident,
+    CodegenTarget, FusedAttentionParams, FusedGatedMlpParams, LoopDType, QMatmulParams,
+    STACK_ARENA_MAX_ELEMS, SimdIsa, TargetConfig, create_secure_temp_dir, format_c_f32,
+    fused_attention_params, fused_gated_mlp_params, generate_code_with_config, lower_to_loop_ir,
+    norm_params, parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
+    run_command_with_timeout, sanitize_ident, value_ident,
 };
 use crate::ir::{Attribute, LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
@@ -111,7 +111,7 @@ pub(super) fn emit_c_fused_attention(
                 writeln!(out, "{ind}    free({prev});")?;
             }
             if heap_arena {
-                writeln!(out, "{ind}    free(arena);")?;
+                writeln!(out, "{ind}    if (cf_arena_owned) free(arena);")?;
             }
             writeln!(out, "{ind}    return;")?;
             writeln!(out, "{ind}}}")?;
@@ -956,6 +956,42 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
             args.push(format!("{out_ty} {out_name}[{out_len}]"));
         }
         writeln!(out, "void {}({});", kernel.name, args.join(", "))?;
+        if !kernel.is_private {
+            let arena_elems = module
+                .functions()
+                .into_iter()
+                .find(|&fid| {
+                    sanitize_ident(
+                        module.ops[fid]
+                            .attributes
+                            .get("sym_name")
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("forward"),
+                    ) == kernel.name
+                })
+                .and_then(|fid| {
+                    super::c::required_function_arena_f32_len(module, fid, &TargetConfig::default())
+                        .ok()
+                })
+                .unwrap_or_else(|| {
+                    if kernel.arena_len > 0 && !kernel.arena_offsets.is_empty() {
+                        kernel.arena_len
+                    } else {
+                        0
+                    }
+                });
+            let ws_const = format!("{}_WORKSPACE_F32_ELEMS", kernel.name.to_ascii_uppercase());
+            writeln!(out, "#define {ws_const} ((size_t){arena_elems}ULL)")?;
+            let mut ws_args = args;
+            ws_args.push("float* arena".to_string());
+            ws_args.push("size_t arena_elems".to_string());
+            writeln!(
+                out,
+                "void {}_with_workspace({});",
+                kernel.name,
+                ws_args.join(", ")
+            )?;
+        }
     }
 
     writeln!(out, "\n#ifdef __cplusplus")?;
@@ -2158,14 +2194,13 @@ fn compile_shared_lib_cached_inner(
 
 /// Emits portable C99 source code from a lowered [`LoopModule`].
 pub fn emit_c_from_loop_ir(loop_mod: &LoopModule) -> Result<String> {
-    emit_c_from_loop_ir_with_threshold(loop_mod, DEFAULT_DENSE_CONST_FAST_THRESHOLD)
+    emit_c_from_loop_ir_with_config(loop_mod, &TargetConfig::default())
 }
 
-/// Emits portable C99 source code from a lowered [`LoopModule`] with a custom dense-constant
-/// fast emission threshold.
-pub(crate) fn emit_c_from_loop_ir_with_threshold(
+/// Emits portable C99 source code from a lowered [`LoopModule`] parameterized by [`TargetConfig`].
+pub fn emit_c_from_loop_ir_with_config(
     loop_mod: &LoopModule,
-    dense_const_fast_threshold: usize,
+    config: &TargetConfig,
 ) -> Result<String> {
     let need_f16 = loop_mod
         .kernels
@@ -2175,7 +2210,6 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
         .kernels
         .iter()
         .any(|k| k.uses_dtype(LoopDType::BF16));
-    let need_stdint = loop_mod.kernels.iter().any(|k| k.uses_int_or_half_types());
     let need_bool = loop_mod
         .kernels
         .iter()
@@ -2184,25 +2218,47 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
         .kernels
         .iter()
         .any(|k| stmts_use_dense_const_fill(&k.body));
+    let c99_opts = C99LoopEmitOptions {
+        enable_openmp: config.uses_openmp_parallel(),
+    };
     let mut out = String::with_capacity(estimate_loop_module_output_capacity(loop_mod));
     writeln!(out, "/* Auto-generated by CastForge C99 LoopIR Backend */")?;
     writeln!(out, "#include <math.h>")?;
+    writeln!(out, "#include <stddef.h>")?;
+    writeln!(out, "#include <stdint.h>")?;
     if need_bool {
         writeln!(out, "#include <stdbool.h>")?;
     }
-    if need_stdint {
-        writeln!(out, "#include <stdint.h>")?;
-    }
+    writeln!(out, "#include <stdint.h>")?;
     if need_f16 || need_bf16 || need_memcpy {
         writeln!(out, "#include <string.h>")?;
     }
     if loop_mod
         .kernels
         .iter()
-        .any(|k| k.arena_len > 65_536 || stmts_use_heap_alloc(&k.body))
+        .any(|k| k.arena_len > STACK_ARENA_MAX_ELEMS || stmts_use_heap_alloc(&k.body))
     {
         writeln!(out, "#include <stdlib.h>")?;
     }
+    writeln!(out, "#ifdef _OPENMP")?;
+    writeln!(out, "#include <omp.h>")?;
+    writeln!(
+        out,
+        "static inline int cf_resolve_num_threads(int32_t requested) {{"
+    )?;
+    writeln!(out, "    if (requested > 0) return (int)requested;")?;
+    writeln!(out, "    int n = omp_get_max_threads();")?;
+    writeln!(out, "    return n > 0 ? n : 1;")?;
+    writeln!(out, "}}")?;
+    writeln!(out, "#else")?;
+    writeln!(
+        out,
+        "static inline int cf_resolve_num_threads(int32_t requested) {{"
+    )?;
+    writeln!(out, "    (void)requested;")?;
+    writeln!(out, "    return 1;")?;
+    writeln!(out, "}}")?;
+    writeln!(out, "#endif")?;
     writeln!(out)?;
     emit_half_conversion_helpers(&mut out, LoopDialect::C99, need_f16, need_bf16)?;
     super::loop_emit::emit_round_ties_even_helpers(&mut out, LoopDialect::C99, loop_mod)?;
@@ -2213,35 +2269,79 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
         .chain(loop_mod.kernels.iter().filter(|k| !k.is_private))
         .collect();
     for kernel in ordered {
-        let mut sig: Vec<String> = kernel
-            .params
-            .iter()
-            .map(|(n, len)| {
-                let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
-                format!("const {ty} {n}[{len}]")
-            })
-            .collect();
-        for (out_name, out_len) in &kernel.outputs {
+        let mut sig: Vec<String> = Vec::with_capacity(kernel.params.len() + kernel.outputs.len());
+        let mut param_names: Vec<String> =
+            Vec::with_capacity(kernel.params.len() + kernel.outputs.len());
+        for (n, _) in &kernel.params {
+            let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
+            sig.push(format!("const {ty}* restrict {n}"));
+            param_names.push(n.clone());
+        }
+        for (out_name, _) in &kernel.outputs {
             let out_ty = target_type_name(kernel.buffer_dtype(out_name), LoopDialect::C99);
-            sig.push(format!("{out_ty} {out_name}[{out_len}]"));
+            sig.push(format!("{out_ty}* restrict {out_name}"));
+            param_names.push(out_name.clone());
         }
         let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
         let prefix = if kernel.is_private { "static " } else { "" };
-        writeln!(out, "{prefix}void {}({}) {{", kernel.name, sig.join(", "))?;
+        let mut impl_sig = sig.clone();
+        impl_sig.push("int32_t cf_requested_threads".to_string());
+        impl_sig.push("float* cf_ext_arena".to_string());
+        impl_sig.push("size_t cf_ext_arena_elems".to_string());
         let mut heap_allocs = Vec::new();
         let use_arena = kernel.arena_len > 0 && !kernel.arena_offsets.is_empty();
-        if use_arena {
-            if kernel.arena_len > 65_536 {
-                writeln!(
-                    out,
-                    "    float* cf_arena = (float*)calloc({}u, sizeof(float));",
-                    kernel.arena_len
-                )?;
-                writeln!(out, "    if (!cf_arena) return;")?;
-                heap_allocs.push("cf_arena".to_string());
-            } else {
-                writeln!(out, "    float cf_arena[{}] = {{0}};", kernel.arena_len)?;
-            }
+        let arena_elems = if use_arena { kernel.arena_len } else { 0 };
+        let heap_arena = use_arena && kernel.arena_len > STACK_ARENA_MAX_ELEMS;
+        let stack_arena = use_arena && !heap_arena;
+        if stack_arena {
+            let mut kernel_sig = sig.clone();
+            kernel_sig.push("int32_t cf_requested_threads".to_string());
+            kernel_sig.push("float* cf_arena_ptr".to_string());
+            writeln!(
+                out,
+                "static void {}__cf_kernel({}) {{",
+                kernel.name,
+                kernel_sig.join(", ")
+            )?;
+            writeln!(
+                out,
+                "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
+            )?;
+            writeln!(out, "    (void)cf_num_threads;")?;
+            writeln!(out, "    (void)cf_arena_ptr;")?;
+        } else {
+            writeln!(
+                out,
+                "static void {}__cf_impl({}) {{",
+                kernel.name,
+                impl_sig.join(", ")
+            )?;
+            writeln!(
+                out,
+                "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
+            )?;
+            writeln!(out, "    (void)cf_num_threads;")?;
+            writeln!(out, "    (void)cf_ext_arena;")?;
+            writeln!(out, "    (void)cf_ext_arena_elems;")?;
+        }
+        if heap_arena {
+            writeln!(out, "    int cf_arena_owned = 0;")?;
+            writeln!(out, "    float* cf_arena_ptr = NULL;")?;
+            writeln!(
+                out,
+                "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) {{",
+                kernel.arena_len
+            )?;
+            writeln!(out, "        cf_arena_ptr = cf_ext_arena;")?;
+            writeln!(out, "    }} else {{")?;
+            writeln!(
+                out,
+                "        cf_arena_ptr = (float*)calloc({}u, sizeof(float));",
+                kernel.arena_len
+            )?;
+            writeln!(out, "        if (!cf_arena_ptr) return;")?;
+            writeln!(out, "        cf_arena_owned = 1;")?;
+            writeln!(out, "    }}")?;
         }
         for stmt in &kernel.body {
             if use_arena
@@ -2249,10 +2349,10 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
                 && !kernel.is_output_buffer(name)
                 && let Some(&off) = kernel.arena_offsets.get(name)
             {
-                writeln!(out, "    float* {name} = cf_arena + {off};")?;
+                writeln!(out, "    float* {name} = cf_arena_ptr + {off};")?;
                 continue;
             }
-            emit_c_family_loop_stmt_with_threshold(
+            emit_c_family_loop_stmt_with_options(
                 &mut out,
                 stmt,
                 &out_names,
@@ -2263,15 +2363,108 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
                 false,
                 &kernel.buffer_dtypes,
                 Some(&mut heap_allocs),
-                dense_const_fast_threshold,
+                config.dense_const_fast_threshold,
+                c99_opts,
             )?;
         }
         for name in heap_allocs {
             writeln!(out, "    free({name});")?;
         }
+        if heap_arena {
+            writeln!(out, "    if (cf_arena_owned) free(cf_arena_ptr);")?;
+        }
         writeln!(out, "}}\n")?;
+
+        if stack_arena {
+            let mut fallback_params = sig.clone();
+            fallback_params.push("int32_t cf_requested_threads".to_string());
+            let mut fallback_call = param_names.clone();
+            fallback_call.push("cf_requested_threads".to_string());
+            fallback_call.push("cf_arena".to_string());
+            writeln!(out, "#if defined(__GNUC__) || defined(__clang__)")?;
+            writeln!(out, "__attribute__((noinline))")?;
+            writeln!(out, "#endif")?;
+            writeln!(
+                out,
+                "static void {}__cf_stack_fallback({}) {{",
+                kernel.name,
+                fallback_params.join(", ")
+            )?;
+            writeln!(out, "    float cf_arena[{}];", kernel.arena_len)?;
+            writeln!(
+                out,
+                "    {}__cf_kernel({});",
+                kernel.name,
+                fallback_call.join(", ")
+            )?;
+            writeln!(out, "}}\n")?;
+
+            let mut ext_call = param_names.clone();
+            ext_call.push("cf_requested_threads".to_string());
+            ext_call.push("cf_ext_arena".to_string());
+            let mut fallback_invoke = param_names.clone();
+            fallback_invoke.push("cf_requested_threads".to_string());
+            writeln!(
+                out,
+                "static void {}__cf_impl({}) {{",
+                kernel.name,
+                impl_sig.join(", ")
+            )?;
+            writeln!(
+                out,
+                "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) {{",
+                kernel.arena_len
+            )?;
+            writeln!(
+                out,
+                "        {}__cf_kernel({});",
+                kernel.name,
+                ext_call.join(", ")
+            )?;
+            writeln!(out, "        return;")?;
+            writeln!(out, "    }}")?;
+            writeln!(
+                out,
+                "    {}__cf_stack_fallback({});",
+                kernel.name,
+                fallback_invoke.join(", ")
+            )?;
+            writeln!(out, "}}\n")?;
+        }
+
+        let mut legacy_call = param_names.clone();
+        legacy_call.push("0".to_string());
+        legacy_call.push("NULL".to_string());
+        legacy_call.push("0".to_string());
+        writeln!(out, "{prefix}void {}({}) {{", kernel.name, sig.join(", "))?;
+        writeln!(
+            out,
+            "    {}__cf_impl({});",
+            kernel.name,
+            legacy_call.join(", ")
+        )?;
+        writeln!(out, "}}\n")?;
+
         if !kernel.is_private {
-            let mut call_args = Vec::with_capacity(kernel.params.len() + kernel.outputs.len());
+            let ws_const = format!("{}_WORKSPACE_F32_ELEMS", kernel.name.to_ascii_uppercase());
+            writeln!(out, "#define {ws_const} ((size_t){arena_elems}ULL)\n")?;
+            let mut ws_sig = sig;
+            ws_sig.push("float* arena".to_string());
+            ws_sig.push("size_t arena_elems".to_string());
+            let mut ws_call = param_names;
+            ws_call.push("0".to_string());
+            ws_call.push("arena".to_string());
+            ws_call.push("arena_elems".to_string());
+            writeln!(
+                out,
+                "void {}_with_workspace({}) {{",
+                kernel.name,
+                ws_sig.join(", ")
+            )?;
+            writeln!(out, "    {}__cf_impl({});", kernel.name, ws_call.join(", "))?;
+            writeln!(out, "}}\n")?;
+
+            let mut call_args = Vec::with_capacity(kernel.params.len() + kernel.outputs.len() + 3);
             for (idx, (n, _)) in kernel.params.iter().enumerate() {
                 let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
                 call_args.push(format!("(const {ty}*)inputs[{idx}]"));
@@ -2280,15 +2473,24 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
                 let ty = target_type_name(kernel.buffer_dtype(n), LoopDialect::C99);
                 call_args.push(format!("({ty}*)outputs[{idx}]"));
             }
+            call_args.push("intra_op_num_threads".to_string());
+            call_args.push("arena".to_string());
+            call_args.push("arena_elems".to_string());
             writeln!(
                 out,
                 "void {}__cf_session_entry(\
-                 const void* const* inputs, void* const* outputs) {{",
+                 const void* const* inputs, void* const* outputs, \
+                 int32_t intra_op_num_threads, float* arena, size_t arena_elems) {{",
                 kernel.name
             )?;
             writeln!(out, "    (void)inputs;")?;
             writeln!(out, "    (void)outputs;")?;
-            writeln!(out, "    {}({});", kernel.name, call_args.join(", "))?;
+            writeln!(
+                out,
+                "    {}__cf_impl({});",
+                kernel.name,
+                call_args.join(", ")
+            )?;
             writeln!(out, "}}\n")?;
         }
     }

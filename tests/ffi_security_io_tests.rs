@@ -532,7 +532,8 @@ fn test_lazy_splats_end_to_end_ffi_passes_and_loop_lowering() {
     );
     assert_eq!(module.tensor_store.materialized_bytes(), 0);
     let c_code = castforge::codegen::emit_c_module(&module).unwrap();
-    assert!(c_code.contains("calloc(16777216, sizeof(float))"));
+    assert!(c_code.contains("WORKSPACE_F32_ELEMS ((size_t)167772160ULL)"));
+    assert!(c_code.contains("calloc(167772160, sizeof(float))"));
     let rust_code = castforge::codegen::emit_rust_module(&module).unwrap();
     assert!(rust_code.contains("vec![0.0_f32; 16777216]"));
 
