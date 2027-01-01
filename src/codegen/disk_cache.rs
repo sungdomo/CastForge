@@ -3193,7 +3193,7 @@ pub struct ArtifactTensorSpec {
 
 /// Compiled-kernel session entry-point ABI version (`__cf_session_entry`) recorded in
 /// [`ArtifactMetadata::session_abi_version`].
-pub const ARTIFACT_SESSION_ABI_VERSION: u32 = 3;
+pub const ARTIFACT_SESSION_ABI_VERSION: u32 = 4;
 
 fn default_legacy_session_abi_version() -> u32 {
     1
@@ -3228,6 +3228,10 @@ pub struct ArtifactMetadata {
     /// default when OpenMP is enabled, or `Some(1)` when single-threaded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intra_op_num_threads: Option<usize>,
+    /// Required caller-owned activation arena capacity in `f32` elements (session ABI v4+;
+    /// defaults to `0` for legacy sidecars or kernels without an activation arena).
+    #[serde(default)]
+    pub arena_f32_len: usize,
 }
 
 impl ArtifactMetadata {
@@ -3242,10 +3246,14 @@ impl ArtifactMetadata {
                 self.abi_version
             ));
         }
-        if !matches!(self.session_abi_version, 2 | ARTIFACT_SESSION_ABI_VERSION) {
+        if !matches!(
+            self.session_abi_version,
+            2 | 3 | ARTIFACT_SESSION_ABI_VERSION
+        ) {
             return Err(format!(
                 "Unsupported compiled session ABI version `{}` \
-                 (runtime supports session ABI versions `2` and `{ARTIFACT_SESSION_ABI_VERSION}`); \
+                 (runtime supports session ABI versions `2`, `3`, and \
+                 `{ARTIFACT_SESSION_ABI_VERSION}`); \
                  rebuild the artifact with `castforge codegen -t lib`",
                 self.session_abi_version
             ));

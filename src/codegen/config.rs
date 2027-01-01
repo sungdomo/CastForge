@@ -352,6 +352,8 @@ pub(crate) fn is_codegen_reserved_word(s: &str) -> bool {
     matches!(
         s,
         "arena"
+            | "arena_elems"
+            | "workspace"
             | "out_buf"
             | "output_0"
             | "idx"
@@ -1471,6 +1473,8 @@ mod tests {
         assert_eq!(sanitize_ident("for"), "v_for");
         assert_eq!(sanitize_ident("gen"), "v_gen");
         assert_eq!(sanitize_ident("arena"), "v_arena");
+        assert_eq!(sanitize_ident("arena_elems"), "v_arena_elems");
+        assert_eq!(sanitize_ident("workspace"), "v_workspace");
         let kw_src = concat!(
             "module @kw_ident {\n",
             "  func.func @forward(%for: tensor<4xf32>, %gen: tensor<4xf32>) -> tensor<4xf32> {\n",

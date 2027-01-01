@@ -878,6 +878,7 @@ struct CompiledNativeLib {
     handle: *mut c_void,
     fn_ptr: *mut c_void,
     session_abi_version: u32,
+    arena_f32_len: usize,
     temp_dir: Option<PathBuf>,
     op_profiler: Option<CompiledOpProfiler>,
 }
@@ -909,6 +910,7 @@ impl CompiledNativeLib {
         temp_dir: Option<PathBuf>,
         uses_openmp: bool,
         session_abi_version: u32,
+        arena_f32_len: usize,
         op_profile_meta: Vec<OpProfileMeta>,
     ) -> Result<Self, String> {
         let resolved_path = if let Ok(canon) = std::fs::canonicalize(lib_path) {
@@ -1009,6 +1011,7 @@ impl CompiledNativeLib {
             handle,
             fn_ptr,
             session_abi_version,
+            arena_f32_len,
             temp_dir,
             op_profiler,
         })
@@ -1020,6 +1023,7 @@ impl CompiledNativeLib {
         symbol_name: &str,
         uses_openmp: bool,
         session_abi_version: u32,
+        arena_f32_len: usize,
         op_profile_meta: Vec<OpProfileMeta>,
     ) -> Result<Self, String> {
         use std::io::Write as _;
@@ -1044,6 +1048,7 @@ impl CompiledNativeLib {
             Some(temp_dir),
             uses_openmp,
             session_abi_version,
+            arena_f32_len,
             op_profile_meta,
         )
     }
@@ -1054,6 +1059,7 @@ impl CompiledNativeLib {
         _symbol_name: &str,
         _uses_openmp: bool,
         _session_abi_version: u32,
+        _arena_f32_len: usize,
         _op_profile_meta: Vec<OpProfileMeta>,
     ) -> Result<Self, String> {
         Err("Compiled native session execution is only supported on Unix/Linux hosts".to_string())
@@ -1108,6 +1114,7 @@ impl CompiledNativeLib {
         input_ptrs: &[*const c_void],
         output_ptrs: &[*mut c_void],
         intra_op_num_threads: i32,
+        arena: Option<&mut [f32]>,
     ) {
         // Hold a shared read lock on the DSO's C99 profiler lock whenever this `.so` was
         // compiled with `profile_ops` and this thread is not already holding the exclusive write
@@ -1129,14 +1136,39 @@ impl CompiledNativeLib {
         } else {
             output_ptrs.as_ptr()
         };
-        if self.session_abi_version == 2 {
-            let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void) =
-                unsafe { std::mem::transmute(self.fn_ptr) };
-            unsafe { f(in_ptr, out_ptr) };
-        } else {
-            let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void, i32) =
-                unsafe { std::mem::transmute(self.fn_ptr) };
-            unsafe { f(in_ptr, out_ptr, intra_op_num_threads) };
+        match self.session_abi_version {
+            2 => {
+                let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void) =
+                    unsafe { std::mem::transmute(self.fn_ptr) };
+                unsafe { f(in_ptr, out_ptr) };
+            }
+            3 => {
+                let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void, i32) =
+                    unsafe { std::mem::transmute(self.fn_ptr) };
+                unsafe { f(in_ptr, out_ptr, intra_op_num_threads) };
+            }
+            _ => {
+                let (arena_ptr, arena_elems) = match arena {
+                    Some(buf) if !buf.is_empty() => (buf.as_mut_ptr(), buf.len()),
+                    _ => (std::ptr::null_mut(), 0usize),
+                };
+                let f: unsafe extern "C" fn(
+                    *const *const c_void,
+                    *const *mut c_void,
+                    i32,
+                    *mut f32,
+                    usize,
+                ) = unsafe { std::mem::transmute(self.fn_ptr) };
+                unsafe {
+                    f(
+                        in_ptr,
+                        out_ptr,
+                        intra_op_num_threads,
+                        arena_ptr,
+                        arena_elems,
+                    )
+                };
+            }
         }
     }
 }
@@ -1154,13 +1186,49 @@ unsafe fn last_dlerror() -> String {
 
 type ValidatedCompiledInput<'a> = (&'a [u8], &'a [i64], CastForgeDType);
 
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct AlignedArenaBlock([f32; 16]);
+
+struct AlignedF32Arena {
+    blocks: Vec<AlignedArenaBlock>,
+    len: usize,
+}
+
+impl AlignedF32Arena {
+    fn new(len: usize) -> Self {
+        let blocks = if len == 0 {
+            Vec::new()
+        } else {
+            vec![AlignedArenaBlock([0.0_f32; 16]); len.div_ceil(16)]
+        };
+        Self { blocks, len }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            // SAFETY: `self.blocks` has at least `self.len.div_ceil(16) * 16 >= self.len`
+            // contiguous initialized `f32` elements aligned to 64 bytes (a multiple of 4).
+            unsafe {
+                std::slice::from_raw_parts_mut(self.blocks.as_mut_ptr().cast::<f32>(), self.len)
+            }
+        }
+    }
+}
+
 /// Caller-owned reusable execution buffers for repeated compiled [`CastForgeSession`]
 /// invocations.
 ///
 /// Created once via [`CastForgeSession::create_compiled_workspace`] and passed to
 /// [`CastForgeSession::run_typed_with_workspace`] so steady-state invocations reuse aligned
-/// output buffers, staging buffers, and kernel pointer arrays without reallocating or
-/// zero-filling outputs on every call.
+/// output buffers, staging buffers, pointer arrays, and the activation arena without reallocating
+/// on every call.
 pub struct CompiledExecutionWorkspace {
     input_sigs: Vec<WorkspaceTensorSig>,
     output_sigs: Vec<WorkspaceTensorSig>,
@@ -1173,6 +1241,7 @@ pub struct CompiledExecutionWorkspace {
     output_bytes_scratch: Vec<Vec<u8>>,
     dummy_outs: Vec<u64>,
     output_ptrs: Vec<*mut c_void>,
+    activation_arena: AlignedF32Arena,
 }
 
 // SAFETY: `CompiledExecutionWorkspace` exclusively owns all backing buffers (`Vec<u8>`,
@@ -1214,6 +1283,11 @@ impl CompiledExecutionWorkspace {
     /// Returns the number of output tensors configured in this workspace.
     pub fn num_outputs(&self) -> usize {
         self.outputs.len()
+    }
+
+    /// Returns the pre-allocated activation arena capacity in `f32` elements.
+    pub fn arena_f32_len(&self) -> usize {
+        self.activation_arena.len()
     }
 
     /// Returns the element dtype for output tensor `index`, or `None` if out of bounds.
@@ -1379,6 +1453,7 @@ impl CastForgeSession {
             &entry_sym,
             meta.openmp_enabled,
             meta.session_abi_version,
+            meta.arena_f32_len,
             Vec::new(),
         )?;
         let inputs = meta
@@ -1457,6 +1532,14 @@ impl CastForgeSession {
     /// Returns the effective intra-op thread count configured for this session.
     pub fn intra_op_num_threads(&self) -> Option<usize> {
         self.intra_op_num_threads
+    }
+
+    /// Returns the required caller-owned activation arena capacity in `f32` elements for this
+    /// compiled session, or `0` when no activation arena is required.
+    pub fn arena_f32_len(&self) -> usize {
+        self.compiled_lib
+            .as_ref()
+            .map_or(0, |lib| lib.arena_f32_len)
     }
 
     /// Returns `(name, shape, num_elements)` for each session input tensor.
@@ -1539,9 +1622,10 @@ impl CastForgeSession {
     /// buffers, input staging buffers, and pointer arrays matching this compiled session's
     /// signature.
     pub fn create_compiled_workspace(&self) -> Result<CompiledExecutionWorkspace, String> {
-        if self.compiled_lib.is_none() {
-            return Err("Compiled native library is not loaded".to_string());
-        }
+        let lib = self
+            .compiled_lib
+            .as_ref()
+            .ok_or_else(|| "Compiled native library is not loaded".to_string())?;
         if self.outputs.is_empty() {
             return Err("Compiled session has no output specification".to_string());
         }
@@ -1599,6 +1683,7 @@ impl CastForgeSession {
             output_bytes_scratch,
             dummy_outs: vec![0u64; self.outputs.len()],
             output_ptrs: Vec::with_capacity(self.outputs.len()),
+            activation_arena: AlignedF32Arena::new(lib.arena_f32_len),
         })
     }
 
@@ -1658,6 +1743,15 @@ impl CastForgeSession {
                 ));
             }
         }
+        let required_arena = self.arena_f32_len();
+        if workspace.activation_arena.len() < required_arena {
+            return Err(format!(
+                "Workspace activation arena capacity mismatch for `@{}`: expected at least \
+                 {required_arena} f32 element(s), got {}",
+                self.function_name,
+                workspace.activation_arena.len()
+            ));
+        }
         Ok(())
     }
 
@@ -1716,14 +1810,16 @@ impl CastForgeSession {
                 .push(out.as_kernel_ptr(dummy));
         }
 
-        // SAFETY: `workspace.input_ptrs` and `workspace.output_ptrs` point to aligned,
-        // non-overlapping buffers whose byte lengths match the compiled kernel signature
-        // validated against `self.inputs` and `self.outputs`.
+        // SAFETY: `workspace.input_ptrs`, `workspace.output_ptrs`, and
+        // `workspace.activation_arena` point to aligned, non-overlapping buffers whose lengths
+        // match the compiled kernel signature validated against `self.inputs`, `self.outputs`,
+        // and `lib.arena_f32_len`.
         unsafe {
             lib.invoke(
                 &ptr_guard.workspace.input_ptrs,
                 &ptr_guard.workspace.output_ptrs,
                 self.effective_runtime_num_threads_i32(),
+                Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
             );
         }
         drop(ptr_guard);
@@ -1988,6 +2084,7 @@ impl CastForgeSession {
                 &input_ptrs,
                 &[out_ptr],
                 self.effective_runtime_num_threads_i32(),
+                None,
             );
         }
         Ok(out_f32)
@@ -2004,6 +2101,12 @@ pub fn build_artifact_metadata(
     let (fn_id, function_name) = resolve_target_func(module, fn_opt)?;
     let (inputs, outputs) = extract_function_specs(module, fn_id)?;
     validate_compiled_specs(&inputs, &outputs)?;
+    let arena_f32_len = crate::codegen::targets::required_function_arena_f32_len(
+        module,
+        fn_id,
+        &TargetConfig::default(),
+    )
+    .map_err(|e| e.to_string())?;
     let host_triple = target_triple
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2023,6 +2126,7 @@ pub fn build_artifact_metadata(
             .collect(),
         openmp_enabled: false,
         intra_op_num_threads: None,
+        arena_f32_len,
     })
 }
 
@@ -2084,7 +2188,7 @@ fn invoke_compiled_raw_with_lib(
     // byte lengths match the compiled kernel signature validated against `validated_inputs` and
     // `outputs`.
     unsafe {
-        lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads);
+        lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads, None);
     }
 
     Ok(prepared_outputs
@@ -2332,6 +2436,10 @@ fn compile_and_load_native_lib(
     cache_dir: Option<&Path>,
     no_cache: bool,
 ) -> Result<(CompiledNativeLib, bool), String> {
+    let (fn_id, _) = resolve_target_func(module, Some(function_name))?;
+    let arena_f32_len =
+        crate::codegen::targets::required_function_arena_f32_len(module, fn_id, target_cfg)
+            .map_err(|e| e.to_string())?;
     let (artifact, cache_origin) = crate::codegen::targets::compile_shared_lib_cached_for_session(
         module, target_cfg, cache_dir, no_cache,
     )
@@ -2365,6 +2473,7 @@ fn compile_and_load_native_lib(
         &sym,
         openmp_enabled,
         crate::codegen::ARTIFACT_SESSION_ABI_VERSION,
+        arena_f32_len,
         op_profile_meta.clone(),
     ) {
         Ok(lib) => Ok((lib, openmp_enabled)),
@@ -2406,6 +2515,7 @@ fn compile_and_load_native_lib(
                         &sym,
                         fresh_omp,
                         crate::codegen::ARTIFACT_SESSION_ABI_VERSION,
+                        arena_f32_len,
                         op_profile_meta,
                     )?,
                     fresh_omp,
@@ -4133,6 +4243,7 @@ fn invoke_compiled_into_with_lib(
                 &input_ptrs[..num_inputs],
                 &output_ptrs[..num_outputs],
                 intra_op_num_threads,
+                None,
             );
         }
     } else {
@@ -4185,7 +4296,7 @@ fn invoke_compiled_into_with_lib(
         // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
         // match the validated compiled kernel signature.
         unsafe {
-            lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads);
+            lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads, None);
         }
     }
 
@@ -9561,6 +9672,7 @@ mod tests {
             }],
             openmp_enabled: false,
             intra_op_num_threads: Some(1),
+            arena_f32_len: 0,
         };
         let sidecar = sidecar_path_for_lib(&lib_path);
         std::fs::write(
@@ -11466,6 +11578,7 @@ mod tests {
                 None,
                 false,
                 lib1.session_abi_version,
+                lib1.arena_f32_len,
                 Vec::new(),
             )
             .expect("second dlopen of same .so"),

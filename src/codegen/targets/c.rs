@@ -16,12 +16,12 @@ use crate::codegen::{
     MatmulEpilogue, MemoryPlan, ModuleMemoryPlanSummary, ReduceWindowGeneralPlan,
     ReduceWindowNchwPool2dPlan, ReduceWindowPlan, ReduceWindowReducer, ReduceWindowSpec,
     STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig, broadcast_in_dim_index_expr,
-    build_module_function_memory_plans, collect_module_profiled_ops, compute_strides,
-    concatenate_plan, conv2d_params, dot_general_plan, estimate_module_output_capacity,
-    format_c_f32, fused_attention_params, gather_index_plan, im2col_params, is_profiled_codegen_op,
-    matmul_dims_ex, norm_params, packed_rhs_index_expr, parse_matmul_epilogue,
-    reduce_non_trailing_index_expr, reduce_window_plan, reverse_index_expr, rowwise_shape,
-    sanitize_ident, scatter_update_kind, slice_plan, tensor_len, tensor_shape_dims,
+    build_function_memory_plan, build_module_function_memory_plans, collect_module_profiled_ops,
+    compute_strides, concatenate_plan, conv2d_params, dot_general_plan,
+    estimate_module_output_capacity, format_c_f32, fused_attention_params, gather_index_plan,
+    im2col_params, is_profiled_codegen_op, matmul_dims_ex, norm_params, packed_rhs_index_expr,
+    parse_matmul_epilogue, reduce_non_trailing_index_expr, reduce_window_plan, reverse_index_expr,
+    rowwise_shape, sanitize_ident, scatter_update_kind, slice_plan, tensor_len, tensor_shape_dims,
     transpose_nd_index_expr, value_ident, write_c_f32, write_c_f32_hex_array,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
@@ -29,6 +29,102 @@ use crate::stablehlo::StableHloOp;
 use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::fmt::Write;
+
+/// Planned `f32` activation workspace layout for a direct C99 function, extending
+/// [`MemoryPlan`] with folded large splat constants and non-arena temporaries so steady-state
+/// calls perform zero secondary `calloc` allocations.
+struct DirectFuncWorkspaceLayout {
+    total_arena_elems: usize,
+    total_workspace_bytes: usize,
+    extra_offsets: HashMap<ValueId, usize>,
+}
+
+impl DirectFuncWorkspaceLayout {
+    fn build(module: &Module, fn_op_id: OpId, plan: &MemoryPlan) -> Self {
+        let mut cursor = plan.arena_f32_len();
+        let mut extra_offsets = HashMap::new();
+        let fn_op = &module.ops[fn_op_id];
+        if let Some(&reg_id) = fn_op.regions.first()
+            && let Some(&blk_id) = module.regions[reg_id].blocks.first()
+        {
+            for &op_id in &module.blocks[blk_id].ops {
+                let op = &module.ops[op_id];
+                let Some(&res_val) = op.results.first() else {
+                    continue;
+                };
+                let res_len = tensor_len(module, res_val);
+                if op.is_op("stablehlo", "constant") {
+                    let is_quant = module.values[res_val]
+                        .ty
+                        .as_tensor()
+                        .is_some_and(|t| matches!(t.dtype, DType::QuantUniform { .. }));
+                    if res_len > MAX_INLINE_CONST_ELEMS
+                        && !is_quant
+                        && op
+                            .attributes
+                            .get("value")
+                            .and_then(|a| module.tensor_store.resolve_f32_splat(a))
+                            .is_some()
+                    {
+                        extra_offsets.insert(res_val, cursor);
+                        cursor = cursor.saturating_add(res_len);
+                    }
+                    continue;
+                }
+                let has_arena_slot = plan
+                    .allocation_for(res_val)
+                    .is_some_and(|a| a.arena_slot.is_some() && a.arena_offset.is_some());
+                if !has_arena_slot && res_len > STACK_ARENA_MAX_ELEMS {
+                    extra_offsets.insert(res_val, cursor);
+                    cursor = cursor.saturating_add(res_len);
+                }
+            }
+        }
+        let total_workspace_bytes = plan
+            .arena_workspace_bytes
+            .max(cursor.saturating_mul(size_of::<f32>()));
+        Self {
+            total_arena_elems: cursor,
+            total_workspace_bytes,
+            extra_offsets,
+        }
+    }
+}
+
+/// Computes the required caller-owned `f32` activation arena capacity for `fn_op_id` in
+/// `module`, matching the exact layout emitted by C99 codegen (direct or Loop-IR).
+pub(crate) fn required_function_arena_f32_len(
+    module: &Module,
+    fn_op_id: OpId,
+    base_cfg: &TargetConfig,
+) -> Result<usize> {
+    if crate::codegen::module_has_native_non_f32_signature(module) {
+        let mod_cfg = base_cfg.with_module_attributes(module);
+        let loop_mod = crate::codegen::try_lower_to_loop_ir(module, &mod_cfg)?;
+        let fn_name = sanitize_ident(
+            module.ops[fn_op_id]
+                .attributes
+                .get("sym_name")
+                .and_then(|a| a.as_str())
+                .unwrap_or("forward"),
+        );
+        let elems = loop_mod
+            .kernels
+            .iter()
+            .find(|k| k.name == fn_name)
+            .map_or(0, |k| {
+                if k.arena_len > 0 && !k.arena_offsets.is_empty() {
+                    k.arena_len
+                } else {
+                    0
+                }
+            });
+        return Ok(elems);
+    }
+    let plan = build_function_memory_plan(module, fn_op_id);
+    let layout = DirectFuncWorkspaceLayout::build(module, fn_op_id, &plan);
+    Ok(layout.total_arena_elems)
+}
 
 /// Portable C99 Code Generator (`CodegenTarget::C`)
 pub fn emit_c_module(module: &Module) -> Result<String> {
@@ -634,9 +730,14 @@ pub(crate) fn emit_c_module_with_config_verified(
         reusable_slot_count,
         saved_activation_bytes,
     } = build_module_function_memory_plans(module, &funcs);
+    let fn_layouts: Vec<DirectFuncWorkspaceLayout> = funcs
+        .iter()
+        .zip(&fn_plans)
+        .map(|(&fn_op_id, fn_plan)| DirectFuncWorkspaceLayout::build(module, fn_op_id, fn_plan))
+        .collect();
     let mut out = String::with_capacity(estimate_module_output_capacity(module));
-    let needs_stdlib = funcs.iter().zip(&fn_plans).any(|(&fn_op_id, fn_plan)| {
-        if fn_plan.arena_f32_len() > STACK_ARENA_MAX_ELEMS {
+    let needs_stdlib = funcs.iter().zip(&fn_layouts).any(|(&fn_op_id, fn_layout)| {
+        if fn_layout.total_arena_elems > STACK_ARENA_MAX_ELEMS {
             return true;
         }
         let fn_op = &module.ops[fn_op_id];
@@ -645,22 +746,11 @@ pub(crate) fn emit_c_module_with_config_verified(
         {
             return module.blocks[blk_id].ops.iter().any(|&op_id| {
                 let op = &module.ops[op_id];
-                op.results.first().is_some_and(|&rv| {
-                    if op.is_op("stablehlo", "constant") {
-                        return tensor_len(module, rv) > MAX_INLINE_CONST_ELEMS;
-                    }
-                    if is_fused_attention_op(op)
+                op.results.first().is_some_and(|&_rv| {
+                    is_fused_attention_op(op)
                         && fused_attention_params(module, op, op.operands[0], op.operands[2], None)
                             .d_v
                             > STACK_ARENA_MAX_ELEMS
-                    {
-                        return true;
-                    }
-                    fn_plan
-                        .allocation_for(rv)
-                        .and_then(|a| a.arena_slot)
-                        .is_none()
-                        && tensor_len(module, rv) > STACK_ARENA_MAX_ELEMS
                 })
             });
         }
@@ -692,10 +782,13 @@ pub(crate) fn emit_c_module_with_config_verified(
     if needs_stdlib {
         writeln!(
             out,
-            "#include <stdint.h>\n#include <stdlib.h>\n#include <math.h>"
+            "#include <stddef.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <math.h>"
         )?;
     } else {
-        writeln!(out, "#include <stdint.h>\n#include <math.h>")?;
+        writeln!(
+            out,
+            "#include <stddef.h>\n#include <stdint.h>\n#include <math.h>"
+        )?;
     }
     writeln!(out, "#ifdef _OPENMP")?;
     writeln!(out, "#include <omp.h>")?;
@@ -1122,6 +1215,8 @@ pub(crate) fn emit_c_module_with_config_verified(
                 }
                 let mut impl_proto_params = proto_params.clone();
                 impl_proto_params.push("int32_t cf_requested_threads".to_string());
+                impl_proto_params.push("float* cf_ext_arena".to_string());
+                impl_proto_params.push("size_t cf_ext_arena_elems".to_string());
                 writeln!(
                     out,
                     "static void {fn_name}__cf_impl({});",
@@ -1139,11 +1234,12 @@ pub(crate) fn emit_c_module_with_config_verified(
     }
 
     let mut prof_slot = 0usize;
-    for (&fn_op_id, fn_plan) in funcs.iter().zip(&fn_plans) {
+    for ((&fn_op_id, fn_plan), fn_layout) in funcs.iter().zip(&fn_plans).zip(&fn_layouts) {
         emit_c_func(
             module,
             fn_op_id,
             fn_plan,
+            fn_layout,
             base_cfg,
             &mut prof_slot,
             &mut out,
@@ -1264,6 +1360,7 @@ fn emit_c_func(
     module: &Module,
     fn_op_id: OpId,
     plan: &MemoryPlan,
+    layout: &DirectFuncWorkspaceLayout,
     config: &TargetConfig,
     prof_slot: &mut usize,
     out: &mut String,
@@ -1308,37 +1405,65 @@ fn emit_c_func(
         }
     }
 
+    let arena_elems = layout.total_arena_elems;
+    let heap_arena = arena_elems > STACK_ARENA_MAX_ELEMS;
+    let stack_arena = !heap_arena && arena_elems > 0;
+
     let mut impl_params = params.clone();
     impl_params.push("int32_t cf_requested_threads".to_string());
-    writeln!(
-        out,
-        "static void {fn_name}__cf_impl({}) {{",
-        impl_params.join(", ")
-    )?;
-    writeln!(
-        out,
-        "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
-    )?;
-    writeln!(out, "    (void)cf_num_threads;")?;
+    impl_params.push("float* cf_ext_arena".to_string());
+    impl_params.push("size_t cf_ext_arena_elems".to_string());
 
-    let arena_elems = plan.arena_f32_len();
-    let heap_arena = arena_elems > STACK_ARENA_MAX_ELEMS;
-    if heap_arena {
+    if stack_arena {
+        let mut kernel_params = params.clone();
+        kernel_params.push("int32_t cf_requested_threads".to_string());
+        kernel_params.push("float* arena".to_string());
         writeln!(
             out,
-            "    float* arena = (float*)calloc({arena_elems}, sizeof(float)); \
-             /* {} B heap activation workspace */",
-            plan.arena_workspace_bytes
+            "static void {fn_name}__cf_kernel({}) {{",
+            kernel_params.join(", ")
         )?;
-        writeln!(out, "    if (!arena) return;")?;
-    } else if arena_elems > 0 {
         writeln!(
             out,
-            "    float arena[{arena_elems}]; /* {} B shared activation workspace */",
-            plan.arena_workspace_bytes
+            "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
         )?;
+        writeln!(out, "    (void)cf_num_threads;")?;
+        writeln!(out, "    (void)arena;")?;
+    } else {
+        writeln!(
+            out,
+            "static void {fn_name}__cf_impl({}) {{",
+            impl_params.join(", ")
+        )?;
+        writeln!(
+            out,
+            "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
+        )?;
+        writeln!(out, "    (void)cf_num_threads;")?;
+        writeln!(out, "    (void)cf_ext_arena;")?;
+        writeln!(out, "    (void)cf_ext_arena_elems;")?;
     }
-    let mut heap_temps: Vec<String> = Vec::new();
+
+    if heap_arena {
+        writeln!(out, "    int cf_arena_owned = 0;")?;
+        writeln!(out, "    float* arena = NULL;")?;
+        writeln!(
+            out,
+            "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){arena_elems}ULL) {{"
+        )?;
+        writeln!(out, "        arena = cf_ext_arena;")?;
+        writeln!(out, "    }} else {{")?;
+        writeln!(
+            out,
+            "        arena = (float*)calloc({arena_elems}, sizeof(float)); \
+             /* {} B heap activation workspace */",
+            layout.total_workspace_bytes
+        )?;
+        writeln!(out, "        if (!arena) return;")?;
+        writeln!(out, "        cf_arena_owned = 1;")?;
+        writeln!(out, "    }}")?;
+    }
+    let heap_temps: Vec<String> = Vec::new();
     if config.profile_ops {
         writeln!(out, "    struct timespec __castforge_t0, __castforge_t1;")?;
     }
@@ -1412,28 +1537,19 @@ fn emit_c_func(
                 if !matches!(t_ty.dtype, DType::QuantUniform { .. })
                     && let Some(splat) =
                         val_attr.and_then(|a| module.tensor_store.resolve_f32_splat(a))
+                    && let Some(&elem_off) = layout.extra_offsets.get(&res_val)
                 {
+                    let s = format_c_f32(splat);
                     writeln!(
                         out,
-                        "    float* {res_name} = (float*)calloc({res_len}, sizeof(float));"
+                        "    /* [arena:splat] {res_name}: offset {} B ({res_len} elems) */",
+                        elem_off.saturating_mul(4)
                     )?;
-                    writeln!(out, "    if (!{res_name}) {{")?;
-                    for prev in heap_temps.iter().rev() {
-                        writeln!(out, "        free({prev});")?;
-                    }
-                    if heap_arena {
-                        writeln!(out, "        free(arena);")?;
-                    }
-                    writeln!(out, "        return;")?;
-                    writeln!(out, "    }}")?;
-                    if splat != 0.0 || splat.is_sign_negative() {
-                        let s = format_c_f32(splat);
-                        writeln!(
-                            out,
-                            "    for (int i = 0; i < {res_len}; ++i) {res_name}[i] = {s};"
-                        )?;
-                    }
-                    heap_temps.push(res_name.clone());
+                    writeln!(out, "    float* const {res_name} = &arena[{elem_off}];")?;
+                    writeln!(
+                        out,
+                        "    for (size_t i = 0; i < (size_t){res_len}ULL; ++i) {res_name}[i] = {s};"
+                    )?;
                     continue;
                 }
                 bail!(
@@ -1487,21 +1603,13 @@ fn emit_c_func(
                 alloc.first_def, alloc.last_use
             )?;
             writeln!(out, "    float* const {res_name} = &arena[{elem_off}];")?;
-        } else if res_len > STACK_ARENA_MAX_ELEMS {
+        } else if let Some(&elem_off) = layout.extra_offsets.get(&res_val) {
             writeln!(
                 out,
-                "    float* {res_name} = (float*)calloc({res_len}, sizeof(float));"
+                "    /* [arena:temp] {res_name}: offset {} B ({res_len} elems) */",
+                elem_off.saturating_mul(4)
             )?;
-            writeln!(out, "    if (!{res_name}) {{")?;
-            for prev in heap_temps.iter().rev() {
-                writeln!(out, "        free({prev});")?;
-            }
-            if heap_arena {
-                writeln!(out, "        free(arena);")?;
-            }
-            writeln!(out, "        return;")?;
-            writeln!(out, "    }}")?;
-            heap_temps.push(res_name.clone());
+            writeln!(out, "    float* const {res_name} = &arena[{elem_off}];")?;
         } else {
             writeln!(out, "    float {res_name}[{res_len}];")?;
         }
@@ -1602,6 +1710,8 @@ fn emit_c_func(
             call_args.push(res_name.clone());
             if is_module_callee {
                 call_args.push("cf_requested_threads".to_string());
+                call_args.push("NULL".to_string());
+                call_args.push("0".to_string());
                 writeln!(out, "    {callee}__cf_impl({});", call_args.join(", "))?;
             } else {
                 writeln!(out, "    {callee}({});", call_args.join(", "))?;
@@ -1640,10 +1750,66 @@ fn emit_c_func(
         writeln!(out, "    free({temp});")?;
     }
     if heap_arena {
-        writeln!(out, "    free(arena);")?;
+        writeln!(out, "    if (cf_arena_owned) free(arena);")?;
     }
     writeln!(out, "}}")?;
-    let mut wrapper_call_args = param_names;
+    if stack_arena {
+        let mut fallback_params = params.clone();
+        fallback_params.push("int32_t cf_requested_threads".to_string());
+        let mut fallback_call_args = param_names.clone();
+        fallback_call_args.push("cf_requested_threads".to_string());
+        fallback_call_args.push("arena".to_string());
+        writeln!(out, "\n#if defined(__GNUC__) || defined(__clang__)")?;
+        writeln!(out, "__attribute__((noinline))")?;
+        writeln!(out, "#endif")?;
+        writeln!(
+            out,
+            "static void {fn_name}__cf_stack_fallback({}) {{",
+            fallback_params.join(", ")
+        )?;
+        writeln!(
+            out,
+            "    float arena[{arena_elems}]; /* {} B shared activation workspace */",
+            layout.total_workspace_bytes
+        )?;
+        writeln!(
+            out,
+            "    {fn_name}__cf_kernel({});",
+            fallback_call_args.join(", ")
+        )?;
+        writeln!(out, "}}")?;
+
+        let mut ext_call_args = param_names.clone();
+        ext_call_args.push("cf_requested_threads".to_string());
+        ext_call_args.push("cf_ext_arena".to_string());
+        let mut fb_args = param_names.clone();
+        fb_args.push("cf_requested_threads".to_string());
+        writeln!(
+            out,
+            "\nstatic void {fn_name}__cf_impl({}) {{",
+            impl_params.join(", ")
+        )?;
+        writeln!(
+            out,
+            "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){arena_elems}ULL) {{"
+        )?;
+        writeln!(
+            out,
+            "        {fn_name}__cf_kernel({});",
+            ext_call_args.join(", ")
+        )?;
+        writeln!(out, "        return;")?;
+        writeln!(out, "    }}")?;
+        writeln!(
+            out,
+            "    {fn_name}__cf_stack_fallback({});",
+            fb_args.join(", ")
+        )?;
+        writeln!(out, "}}")?;
+    }
+    let mut wrapper_call_args = param_names.clone();
+    wrapper_call_args.push("0".to_string());
+    wrapper_call_args.push("NULL".to_string());
     wrapper_call_args.push("0".to_string());
     writeln!(out, "\nvoid {fn_name}({}) {{", params.join(", "))?;
     writeln!(
@@ -1653,7 +1819,23 @@ fn emit_c_func(
     )?;
     writeln!(out, "}}")?;
     if !is_private {
-        let mut call_args = Vec::with_capacity(block.arguments.len() + num_outputs + 1);
+        let ws_const = format!("{}_WORKSPACE_F32_ELEMS", fn_name.to_ascii_uppercase());
+        writeln!(out, "\n#define {ws_const} ((size_t){arena_elems}ULL)")?;
+        let mut ws_params = params;
+        ws_params.push("float* arena".to_string());
+        ws_params.push("size_t arena_elems".to_string());
+        let mut ws_call_args = param_names;
+        ws_call_args.push("0".to_string());
+        ws_call_args.push("arena".to_string());
+        ws_call_args.push("arena_elems".to_string());
+        writeln!(
+            out,
+            "\nvoid {fn_name}_with_workspace({}) {{",
+            ws_params.join(", ")
+        )?;
+        writeln!(out, "    {fn_name}__cf_impl({});", ws_call_args.join(", "))?;
+        writeln!(out, "}}")?;
+        let mut call_args = Vec::with_capacity(block.arguments.len() + num_outputs + 3);
         for i in 0..block.arguments.len() {
             call_args.push(format!("(const float*)inputs[{i}]"));
         }
@@ -1661,10 +1843,13 @@ fn emit_c_func(
             call_args.push(format!("(float*)outputs[{i}]"));
         }
         call_args.push("intra_op_num_threads".to_string());
+        call_args.push("arena".to_string());
+        call_args.push("arena_elems".to_string());
         writeln!(
             out,
             "\nvoid {fn_name}__cf_session_entry(\
-             const void* const* inputs, void* const* outputs, int32_t intra_op_num_threads) {{"
+             const void* const* inputs, void* const* outputs, \
+             int32_t intra_op_num_threads, float* arena, size_t arena_elems) {{"
         )?;
         writeln!(out, "    (void)inputs;")?;
         writeln!(out, "    (void)outputs;")?;
@@ -4503,7 +4688,9 @@ module @omp_threads_test {
             "runtime parallel pragma mismatch:\n{legacy_code}"
         );
         assert!(legacy_code.contains("#ifdef _OPENMP\n#include <omp.h>"));
-        assert!(legacy_code.contains("int32_t intra_op_num_threads)"));
+        assert!(
+            legacy_code.contains("int32_t intra_op_num_threads, float* arena, size_t arena_elems)")
+        );
         assert!(!legacy_code.contains("num_threads(4)"));
 
         assert!(validate_thread_count(0).is_err());

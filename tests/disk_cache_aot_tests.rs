@@ -817,6 +817,7 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
         }],
         openmp_enabled: false,
         intra_op_num_threads: None,
+        arena_f32_len: 0,
     };
     let sidecar = sidecar_path_for_lib(&fake_so);
     fs::write(&sidecar, serde_json::to_string(&meta).expect("json")).expect("write sidecar");
@@ -2074,7 +2075,7 @@ fn bench_compute_artifact_cache_key_llama_8l_external_weights() {
 fn test_abi_version_1_rejected_before_dlopen() {
     assert_eq!(CASTFORGE_ABI_VERSION, 1);
     assert_eq!(castforge::ffi::castforge_abi_version(), 1);
-    assert_eq!(castforge::codegen::ARTIFACT_SESSION_ABI_VERSION, 3);
+    assert_eq!(castforge::codegen::ARTIFACT_SESSION_ABI_VERSION, 4);
 
     let dir = fresh_temp_dir("abi_v1_reject");
     let _cleanup = DirCleanup(dir.clone());
@@ -2100,13 +2101,14 @@ fn test_abi_version_1_rejected_before_dlopen() {
         }],
         openmp_enabled: false,
         intra_op_num_threads: Some(1),
+        arena_f32_len: 0,
     };
     let val_err = legacy_meta
         .validate_for_runtime()
         .expect_err("legacy session ABI v1 metadata must fail validation");
     assert!(
         val_err.contains("session ABI version `1`")
-            && val_err.contains("session ABI versions `2` and `3`"),
+            && val_err.contains("session ABI versions `2`, `3`, and `4`"),
         "unexpected session ABI v1 error: {val_err}"
     );
 
