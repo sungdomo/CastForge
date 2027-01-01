@@ -33,7 +33,11 @@ pub fn emit_c_module(module: &Module) -> Result<String> {
     emit_c_module_with_config(module, &TargetConfig::default())
 }
 
-fn write_omp_parallel_for(out: &mut String, config: &TargetConfig, collapse_2: bool) -> Result<()> {
+pub(super) fn write_omp_parallel_for(
+    out: &mut String,
+    config: &TargetConfig,
+    collapse_2: bool,
+) -> Result<()> {
     if !config.uses_openmp_parallel() {
         return Ok(());
     }
@@ -3402,7 +3406,7 @@ fn emit_c_hlo_op(
             } else if name == "castforge.fused_attention" && inputs.len() >= 3 {
                 emit_c_fused_attention(
                     module, op, inputs[0], inputs[1], inputs[2], res_name, res_len, names, counter,
-                    heap_temps, heap_arena, out,
+                    heap_temps, heap_arena, config, out,
                 )?;
             } else if name == "castforge.fused_loop_chain" {
                 let steps_str = op
@@ -3414,13 +3418,17 @@ fn emit_c_hlo_op(
                     module, &inputs, res_name, res_len, steps_str, names, counter, out,
                 )?;
             } else if name == "castforge.fused_qmatmul" && inputs.len() >= 2 {
-                emit_c_qmatmul(module, op, &inputs, res_name, res_len, names, counter, out)?;
+                emit_c_qmatmul(
+                    module, op, &inputs, res_name, res_len, names, counter, config, out,
+                )?;
             } else if name == "castforge.fused_residual_rmsnorm" && inputs.len() >= 2 {
                 emit_c_residual_rmsnorm(
-                    module, op, &inputs, res_name, res_len, names, counter, out,
+                    module, op, &inputs, res_name, res_len, names, counter, config, out,
                 )?;
             } else if name == "castforge.fused_layernorm" && !inputs.is_empty() {
-                emit_c_layernorm(module, op, &inputs, res_name, res_len, names, counter, out)?;
+                emit_c_layernorm(
+                    module, op, &inputs, res_name, res_len, names, counter, config, out,
+                )?;
             } else if name == "castforge.fused_gelu" && !inputs.is_empty() {
                 ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
@@ -3456,7 +3464,8 @@ fn emit_c_hlo_op(
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_gated_mlp" && inputs.len() == 2 {
                 emit_c_gated_mlp(
-                    module, op, inputs[0], inputs[1], res_name, res_len, names, counter, out,
+                    module, op, inputs[0], inputs[1], res_name, res_len, names, counter, config,
+                    out,
                 )?;
             } else if name == "castforge.fused_map_reduce" && inputs.len() >= 2 {
                 ensure_positive_i32_extent(&name, "result extent", res_len)?;
@@ -4252,69 +4261,139 @@ fn emit_c_hlo_op(
                 let g = groups.min(ic.max(1)).min(oc.max(1)).max(1);
                 let ic_g = w_ic.max(1).min((ic / g).max(1));
                 let oc_g = (oc / g).max(1);
+                let raw_co_tile = if config.tile_n > 0 { config.tile_n } else { 64 };
+                let co_tile = if g > 1 {
+                    raw_co_tile.min(oc_g).clamp(1, 256)
+                } else {
+                    raw_co_tile.min(oc).clamp(1, 256)
+                };
+                ensure_positive_i32_extent("stablehlo.convolution", "co tile", co_tile)?;
+                write_omp_parallel_for(out, config, true)?;
                 writeln!(out, "    for (int b = 0; b < {b_sz}; ++b) {{")?;
                 writeln!(out, "        for (int oy = 0; oy < {oh}; ++oy) {{")?;
                 writeln!(out, "            for (int ox = 0; ox < {ow}; ++ox) {{")?;
-                writeln!(out, "                for (int co = 0; co < {oc}; ++co) {{")?;
-                if g > 1 {
-                    writeln!(out, "                    int grp = co / {oc_g};")?;
-                }
-                writeln!(out, "                    float acc = 0.0f;")?;
-                writeln!(
-                    out,
-                    "                    for (int ky = 0; ky < {kh}; ++ky) {{"
-                )?;
-                writeln!(
-                    out,
-                    "                        int iy = oy * {sh} + ky * {dh} - ({ph});"
-                )?;
-                writeln!(out, "                        if (iy >= 0 && iy < {ih}) {{")?;
-                writeln!(
-                    out,
-                    "                            for (int kx = 0; kx < {kw}; ++kx) {{"
-                )?;
-                writeln!(
-                    out,
-                    "                                int ix = ox * {sw} + kx * {dw} - ({pw});"
-                )?;
-                writeln!(
-                    out,
-                    "                                if (ix >= 0 && ix < {iw}) {{"
-                )?;
-                if g > 1 {
+                let ci_bound = if g > 1 { ic_g } else { ic };
+                let in_grp_off = if g > 1 {
+                    format!(" + grp * {ic_g}")
+                } else {
+                    String::new()
+                };
+                let even_groups = g > 1 && g.checked_mul(oc_g) == Some(oc);
+                let tile_ind = if even_groups {
+                    "                    "
+                } else {
+                    "                "
+                };
+                if even_groups {
                     writeln!(
                         out,
-                        "                                    for (int ci = 0; ci < {ic_g}; ++ci) {{"
+                        "                for (int grp = 0; grp < {g}; ++grp) {{"
+                    )?;
+                    writeln!(out, "{tile_ind}int g_co_base = grp * {oc_g};")?;
+                    writeln!(
+                        out,
+                        "{tile_ind}for (int co0 = 0; co0 < {oc_g}; co0 += {co_tile}) {{"
                     )?;
                     writeln!(
                         out,
-                        "                                        acc += \
-                         {a}[((b * {ih} + iy) * {iw} + ix) * {ic} + grp * {ic_g} + ci] * \
-                         {b}[((ky * {kw} + kx) * {w_ic} + ci) * {oc} + co];"
+                        "{tile_ind}    int co_end = ({oc_g} - co0 < {co_tile}) \
+                         ? {oc_g} : (co0 + {co_tile});"
                     )?;
+                    writeln!(out, "{tile_ind}    int co_base = g_co_base + co0;")?;
+                    writeln!(out, "{tile_ind}    int co_len = co_end - co0;")?;
+                } else if g > 1 {
+                    writeln!(out, "{tile_ind}for (int co0 = 0; co0 < {oc}; ) {{")?;
+                    writeln!(out, "{tile_ind}    int grp = co0 / {oc_g};")?;
+                    writeln!(out, "{tile_ind}    int grp_end = (grp + 1) * {oc_g};")?;
+                    writeln!(out, "{tile_ind}    if (grp_end > {oc}) grp_end = {oc};")?;
+                    writeln!(
+                        out,
+                        "{tile_ind}    int co_end = (grp_end - co0 < {co_tile}) \
+                         ? grp_end : (co0 + {co_tile});"
+                    )?;
+                    writeln!(out, "{tile_ind}    int co_base = co0;")?;
+                    writeln!(out, "{tile_ind}    int co_len = co_end - co0;")?;
                 } else {
                     writeln!(
                         out,
-                        "                                    for (int ci = 0; ci < {ic}; ++ci) {{"
+                        "{tile_ind}for (int co0 = 0; co0 < {oc}; co0 += {co_tile}) {{"
                     )?;
                     writeln!(
                         out,
-                        "                                        acc += \
-                         {a}[((b * {ih} + iy) * {iw} + ix) * {ic} + ci] * \
-                         {b}[((ky * {kw} + kx) * {w_ic} + ci) * {oc} + co];"
+                        "{tile_ind}    int co_end = ({oc} - co0 < {co_tile}) \
+                         ? {oc} : (co0 + {co_tile});"
                     )?;
+                    writeln!(out, "{tile_ind}    int co_base = co0;")?;
+                    writeln!(out, "{tile_ind}    int co_len = co_end - co0;")?;
                 }
-                writeln!(out, "                                    }}")?;
-                writeln!(out, "                                }}")?;
-                writeln!(out, "                            }}")?;
-                writeln!(out, "                        }}")?;
-                writeln!(out, "                    }}")?;
+                writeln!(out, "{tile_ind}    float acc_tile[{co_tile}];")?;
                 writeln!(
                     out,
-                    "                    {res_name}[((b * {oh} + oy) * {ow} + ox) * {oc} + co] \
-                     = acc;"
+                    "{tile_ind}    for (int ct = 0; ct < co_len; ++ct) acc_tile[ct] = 0.0f;"
                 )?;
-                writeln!(out, "                }}")?;
+                writeln!(out, "{tile_ind}    for (int ky = 0; ky < {kh}; ++ky) {{")?;
+                writeln!(
+                    out,
+                    "{tile_ind}        int iy = oy * {sh} + ky * {dh} - ({ph});"
+                )?;
+                writeln!(out, "{tile_ind}        if (iy >= 0 && iy < {ih}) {{")?;
+                writeln!(
+                    out,
+                    "{tile_ind}            for (int kx = 0; kx < {kw}; ++kx) {{"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}                int ix = ox * {sw} + kx * {dw} - ({pw});"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}                if (ix >= 0 && ix < {iw}) {{"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}                    int in_base = \
+                     ((b * {ih} + iy) * {iw} + ix) * {ic}{in_grp_off};"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}                    for (int ci = 0; ci < {ci_bound}; ++ci) {{"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}                        float in_val = {a}[in_base + ci];"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}                        int w_base = \
+                     ((ky * {kw} + kx) * {w_ic} + ci) * {oc} + co_base;"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}                        for (int ct = 0; ct < co_len; ++ct) \
+                     acc_tile[ct] += in_val * {b}[w_base + ct];"
+                )?;
+                writeln!(out, "{tile_ind}                    }}")?;
+                writeln!(out, "{tile_ind}                }}")?;
+                writeln!(out, "{tile_ind}            }}")?;
+                writeln!(out, "{tile_ind}        }}")?;
+                writeln!(out, "{tile_ind}    }}")?;
+                writeln!(
+                    out,
+                    "{tile_ind}    int out_base = \
+                     ((b * {oh} + oy) * {ow} + ox) * {oc} + co_base;"
+                )?;
+                writeln!(
+                    out,
+                    "{tile_ind}    for (int ct = 0; ct < co_len; ++ct) \
+                     {res_name}[out_base + ct] = acc_tile[ct];"
+                )?;
+                if g > 1 && !even_groups {
+                    writeln!(out, "{tile_ind}    co0 = co_end;")?;
+                }
+                writeln!(out, "{tile_ind}}}")?;
+                if even_groups {
+                    writeln!(out, "                }}")?;
+                }
                 writeln!(out, "            }}")?;
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
