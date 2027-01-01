@@ -326,7 +326,9 @@ int32_t castforge_session_end_profiling(
 
 /**
  * Serializes session metadata (target function name, execution mode, and input/output tensor
- * names, shapes, dtypes, and byte sizes) as JSON into `*out_metadata_json`.
+ * names, integer `shape` arrays, `symbolic_shape` arrays with integer extents / symbolic names /
+ * `null` for unnamed dynamic dimensions, `dim_params` arrays with symbolic names or `null`,
+ * dtypes, and byte sizes) as JSON into `*out_metadata_json`.
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_metadata(

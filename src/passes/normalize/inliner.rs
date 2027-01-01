@@ -1,6 +1,6 @@
 //! Submodule `inliner` of `normalize_ir`.
 
-use crate::ir::{Attribute, BlockId, BlockRewriter, Module, OpId, Type, ValueDef, ValueId};
+use crate::ir::{Attribute, BlockId, BlockRewriter, Module, OpDesc, OpId, Type, ValueDef, ValueId};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use smallvec::{SmallVec, smallvec};
@@ -318,13 +318,15 @@ impl Pass for InlineCallsPass {
                     let cloned_id = rewriter.create_and_insert_before(
                         module,
                         call_op_id,
-                        src_op.name.clone(),
-                        mapped_operands,
-                        res_types,
-                        src_op.attributes.clone(),
-                        cloned_regions,
-                        src_op.custom_syntax,
-                        src_op.location.clone(),
+                        OpDesc {
+                            name: src_op.name.clone(),
+                            operands: mapped_operands,
+                            result_types: res_types,
+                            attributes: src_op.attributes.clone(),
+                            regions: cloned_regions,
+                            custom_syntax: src_op.custom_syntax,
+                            location: src_op.location.clone(),
+                        },
                     );
                     for (&old_res, &new_res) in src_op
                         .results

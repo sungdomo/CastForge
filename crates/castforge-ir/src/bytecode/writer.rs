@@ -132,8 +132,8 @@ impl ScopedValueMap {
         }
     }
 
-    fn get(&self, id: &ValueId) -> Option<u64> {
-        self.map.get(id).copied()
+    fn get(&self, id: ValueId) -> Option<u64> {
+        self.map.get(&id).copied()
     }
 
     fn define(&mut self, id: ValueId) -> u64 {
@@ -923,7 +923,7 @@ impl<'a> MlirBytecodeWriter<'a> {
             encode_varint(op.operands.len() as u64, out);
             for &operand_id in &op.operands {
                 let vid = val_map
-                    .get(&operand_id)
+                    .get(operand_id)
                     .ok_or_else(|| BytecodeError::EncodeError {
                         message: format!(
                             "undefined SSA operand in operation `{}`",
@@ -1550,24 +1550,21 @@ mod tests {
         );
         let c_op = module.add_operation(
             fn_blk,
-            crate::OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(Some("w".to_string()), Type::Tensor(ty.clone()))],
-            c_attrs,
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                result_types: vec![(Some("w".to_string()), Type::Tensor(ty.clone()))],
+                attributes: c_attrs,
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "constant"))
+            },
         );
         let c_val = module.ops[c_op].results[0];
         module.add_operation(
             fn_blk,
-            crate::OpName::new("func", "return"),
-            smallvec::smallvec![c_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![c_val],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "return"))
+            },
         );
         let fn_reg = module.create_region(vec![fn_blk]);
         let mut fn_attrs = IndexMap::new();
@@ -1585,13 +1582,12 @@ mod tests {
         let root_blk = module.body_block();
         module.add_operation(
             root_blk,
-            crate::OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![fn_reg],
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                attributes: fn_attrs,
+                regions: vec![fn_reg],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "func"))
+            },
         );
 
         // Policy: Auto (default) emits the 16-byte resource blob.
@@ -1685,24 +1681,21 @@ mod tests {
         );
         let c_op = module.add_operation(
             fn_blk,
-            crate::OpName::new("arith", "constant"),
-            SmallVec::new(),
-            vec![(Some("c".to_string()), Type::Tensor(ty.clone()))],
-            c_attrs,
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                result_types: vec![(Some("c".to_string()), Type::Tensor(ty.clone()))],
+                attributes: c_attrs,
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("arith", "constant"))
+            },
         );
         let c_val = module.ops[c_op].results[0];
         module.add_operation(
             fn_blk,
-            crate::OpName::new("func", "return"),
-            smallvec::smallvec![c_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![c_val],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "return"))
+            },
         );
         let fn_reg = module.create_region(vec![fn_blk]);
         let mut fn_attrs = IndexMap::new();
@@ -1717,13 +1710,12 @@ mod tests {
         let root_blk = module.body_block();
         module.add_operation(
             root_blk,
-            crate::OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![fn_reg],
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                attributes: fn_attrs,
+                regions: vec![fn_reg],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "func"))
+            },
         );
 
         let bc = write_mlir_bytecode(&module).expect("encode oversized i1 module");
@@ -1823,24 +1815,21 @@ mod tests {
         );
         let c_op = module.add_operation(
             fn_blk,
-            crate::OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(Some("w".to_string()), Type::Tensor(ty.clone()))],
-            c_attrs,
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                result_types: vec![(Some("w".to_string()), Type::Tensor(ty.clone()))],
+                attributes: c_attrs,
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "constant"))
+            },
         );
         let c_val = module.ops[c_op].results[0];
         module.add_operation(
             fn_blk,
-            crate::OpName::new("func", "return"),
-            smallvec::smallvec![c_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![c_val],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "return"))
+            },
         );
         let fn_reg = module.create_region(vec![fn_blk]);
         let mut fn_attrs = IndexMap::new();
@@ -1858,13 +1847,12 @@ mod tests {
         let root_blk = module.body_block();
         module.add_operation(
             root_blk,
-            crate::OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![fn_reg],
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                attributes: fn_attrs,
+                regions: vec![fn_reg],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "func"))
+            },
         );
 
         let (bc, report) = write_mlir_bytecode_with_report(
@@ -1904,106 +1892,95 @@ mod tests {
         let inner_blk = module.create_block(None);
         let inner_add = module.add_operation(
             inner_blk,
-            crate::OpName::new("stablehlo", "add"),
-            smallvec::smallvec![x_arg, x_arg],
-            vec![(Some("inner_sum".to_string()), ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![x_arg, x_arg],
+                result_types: vec![(Some("inner_sum".to_string()), ty.clone())],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "add"))
+            },
         );
         let inner_val = module.ops[inner_add].results[0];
         module.add_operation(
             inner_blk,
-            crate::OpName::new("stablehlo", "return"),
-            smallvec::smallvec![inner_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![inner_val],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "return"))
+            },
         );
         let inner_reg = module.create_region(vec![inner_blk]);
 
         let then_blk = module.create_block(None);
         let nested_if = module.add_operation(
             then_blk,
-            crate::OpName::new("stablehlo", "if"),
-            smallvec::smallvec![pred_arg],
-            vec![(Some("nested_res".to_string()), ty.clone())],
-            IndexMap::new(),
-            vec![inner_reg],
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![pred_arg],
+                result_types: vec![(Some("nested_res".to_string()), ty.clone())],
+                regions: vec![inner_reg],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "if"))
+            },
         );
         let nested_res = module.ops[nested_if].results[0];
         module.add_operation(
             then_blk,
-            crate::OpName::new("stablehlo", "return"),
-            smallvec::smallvec![nested_res],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![nested_res],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "return"))
+            },
         );
         let then_reg = module.create_region(vec![then_blk]);
 
         let else_blk = module.create_block(None);
         let else_mul = module.add_operation(
             else_blk,
-            crate::OpName::new("stablehlo", "multiply"),
-            smallvec::smallvec![x_arg, x_arg],
-            vec![(Some("else_prod".to_string()), ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![x_arg, x_arg],
+                result_types: vec![(Some("else_prod".to_string()), ty.clone())],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "multiply"))
+            },
         );
         let else_val = module.ops[else_mul].results[0];
         module.add_operation(
             else_blk,
-            crate::OpName::new("stablehlo", "return"),
-            smallvec::smallvec![else_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![else_val],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "return"))
+            },
         );
         let else_reg = module.create_region(vec![else_blk]);
 
         let outer_if = module.add_operation(
             fn_blk,
-            crate::OpName::new("stablehlo", "if"),
-            smallvec::smallvec![pred_arg],
-            vec![(Some("if_res".to_string()), ty.clone())],
-            IndexMap::new(),
-            vec![then_reg, else_reg],
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![pred_arg],
+                result_types: vec![(Some("if_res".to_string()), ty.clone())],
+                regions: vec![then_reg, else_reg],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "if"))
+            },
         );
         let if_res = module.ops[outer_if].results[0];
         let final_add = module.add_operation(
             fn_blk,
-            crate::OpName::new("stablehlo", "add"),
-            smallvec::smallvec![if_res, x_arg],
-            vec![(Some("out".to_string()), ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![if_res, x_arg],
+                result_types: vec![(Some("out".to_string()), ty.clone())],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("stablehlo", "add"))
+            },
         );
         let out_val = module.ops[final_add].results[0];
         module.add_operation(
             fn_blk,
-            crate::OpName::new("func", "return"),
-            smallvec::smallvec![out_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![out_val],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "return"))
+            },
         );
 
         let fn_reg = module.create_region(vec![fn_blk]);
@@ -2025,13 +2002,12 @@ mod tests {
         let root_blk = module.body_block();
         module.add_operation(
             root_blk,
-            crate::OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![fn_reg],
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                attributes: fn_attrs,
+                regions: vec![fn_reg],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "func"))
+            },
         );
 
         // Verify ScopedValueMap rollback on inserted + shadowed keys directly.
@@ -2042,16 +2018,16 @@ mod tests {
         assert_eq!(svm.define(inner_val), 2);
         // Shadow existing key `x_arg`.
         assert_eq!(svm.define(x_arg), 3);
-        assert_eq!(svm.get(&x_arg), Some(3));
+        assert_eq!(svm.get(x_arg), Some(3));
         let m2 = svm.push_scope();
         assert_eq!(svm.define(else_val), 3);
         svm.pop_scope(m2);
-        assert_eq!(svm.get(&else_val), None);
-        assert_eq!(svm.get(&x_arg), Some(3));
+        assert_eq!(svm.get(else_val), None);
+        assert_eq!(svm.get(x_arg), Some(3));
         svm.pop_scope(m1);
-        assert_eq!(svm.get(&inner_val), None);
-        assert_eq!(svm.get(&x_arg), Some(1));
-        assert_eq!(svm.get(&pred_arg), Some(0));
+        assert_eq!(svm.get(inner_val), None);
+        assert_eq!(svm.get(x_arg), Some(1));
+        assert_eq!(svm.get(pred_arg), Some(0));
 
         // Round-trip nested non-isolated regions across all bytecode versions.
         for ver in MIN_BYTECODE_VERSION..=MAX_BYTECODE_VERSION {
@@ -2422,26 +2398,23 @@ mod tests {
             );
             let op = module.add_operation(
                 fn_blk,
-                crate::OpName::new("stablehlo", "constant"),
-                SmallVec::new(),
-                vec![(Some((*key).to_string()), Type::Tensor(ty.clone()))],
-                attrs,
-                Vec::new(),
-                false,
-                Location::Unknown,
+                crate::OpDesc {
+                    result_types: vec![(Some((*key).to_string()), Type::Tensor(ty.clone()))],
+                    attributes: attrs,
+                    custom_syntax: false,
+                    ..crate::OpDesc::new(crate::OpName::new("stablehlo", "constant"))
+                },
             );
             last_val = Some(module.ops[op].results[0]);
         }
         let ret_val = last_val.expect("at least one constant");
         module.add_operation(
             fn_blk,
-            crate::OpName::new("func", "return"),
-            smallvec::smallvec![ret_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                operands: smallvec::smallvec![ret_val],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "return"))
+            },
         );
         let fn_reg = module.create_region(vec![fn_blk]);
         let mut fn_attrs = IndexMap::new();
@@ -2459,13 +2432,12 @@ mod tests {
         let root_blk = module.body_block();
         module.add_operation(
             root_blk,
-            crate::OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![fn_reg],
-            false,
-            Location::Unknown,
+            crate::OpDesc {
+                attributes: fn_attrs,
+                regions: vec![fn_reg],
+                custom_syntax: false,
+                ..crate::OpDesc::new(crate::OpName::new("func", "func"))
+            },
         );
 
         let (bc, report) = write_mlir_bytecode_with_report(

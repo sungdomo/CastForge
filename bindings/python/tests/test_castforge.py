@@ -3254,6 +3254,127 @@ module @i64_id_mod {
         with self.assertRaisesRegex(CastForgeError, "profile_file_prefix"):
             self.cf.create_session(ADD_MLIR, enable_profiling=True, profile_file_prefix="   ")
 
+    def test_session_metadata_symbolic_dims_and_tensor_spec(self) -> None:
+        # 1. Mixed static, unnamed dynamic, and named symbolic dimensions.
+        mixed_mlir = (
+            "module @py_mixed_dims {\n"
+            "  func.func @forward(%a: tensor<batchx?x4xf32>, %b: tensor<batchx?x4xf32>) "
+            "-> tensor<batchx?x4xf32> {\n"
+            "    %c = stablehlo.add %a, %b : tensor<batchx?x4xf32>\n"
+            "    func.return %c : tensor<batchx?x4xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(
+            mixed_mlir, execution_mode="interpreter", client=self.cf
+        ) as mixed_sess:
+            for spec in (*mixed_sess.get_inputs(), *mixed_sess.get_outputs()):
+                self.assertEqual(spec.shape, (-1, -1, 4))
+                self.assertEqual(spec.symbolic_shape, ("batch", None, 4))
+                self.assertEqual(spec.dim_params, ("batch", None, None))
+
+        # 2. Static dimensions.
+        static_mlir = (
+            "module @py_static_dims {\n"
+            "  func.func @forward(%x: tensor<2x3xf32>) -> tensor<2x3xf32> {\n"
+            "    %y = stablehlo.add %x, %x : tensor<2x3xf32>\n"
+            "    func.return %y : tensor<2x3xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(
+            static_mlir, execution_mode="interpreter", client=self.cf
+        ) as static_sess:
+            in_spec = static_sess.get_inputs()[0]
+            self.assertEqual(in_spec.shape, (2, 3))
+            self.assertEqual(in_spec.symbolic_shape, (2, 3))
+            self.assertEqual(in_spec.dim_params, (None, None))
+
+        # 3. Rank-0 scalar tensor.
+        scalar_mlir = (
+            "module @py_scalar_dims {\n"
+            "  func.func @forward(%x: tensor<f32>) -> tensor<f32> {\n"
+            "    %y = stablehlo.add %x, %x : tensor<f32>\n"
+            "    func.return %y : tensor<f32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(
+            scalar_mlir, execution_mode="interpreter", client=self.cf
+        ) as scalar_sess:
+            in_spec = scalar_sess.get_inputs()[0]
+            out_spec = scalar_sess.get_outputs()[0]
+            self.assertEqual(in_spec.shape, ())
+            self.assertEqual(in_spec.symbolic_shape, ())
+            self.assertEqual(in_spec.dim_params, ())
+            self.assertEqual(out_spec.shape, ())
+            self.assertEqual(out_spec.symbolic_shape, ())
+            self.assertEqual(out_spec.dim_params, ())
+
+        # 4. free_dim_overrides full and partial specialization.
+        sym_mlir = (
+            "module @py_sym_override_meta {\n"
+            "  func.func @add(%a: tensor<batchxseqx4xf32>, %b: tensor<batchxseqx4xf32>) "
+            "-> tensor<batchxseqx4xf32> {\n"
+            "    %c = stablehlo.add %a, %b : tensor<batchxseqx4xf32>\n"
+            "    func.return %c : tensor<batchxseqx4xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with InferenceSession(
+            sym_mlir,
+            execution_mode="compiled",
+            free_dim_overrides={"batch": 2, "seq": 3},
+            client=self.cf,
+        ) as full_sess:
+            for spec in (*full_sess.get_inputs(), *full_sess.get_outputs()):
+                self.assertEqual(spec.shape, (2, 3, 4))
+                self.assertEqual(spec.symbolic_shape, (2, 3, 4))
+                self.assertEqual(spec.dim_params, (None, None, None))
+
+        with InferenceSession(
+            sym_mlir,
+            execution_mode="interpreter",
+            free_dim_overrides={"batch": 2},
+            client=self.cf,
+        ) as partial_sess:
+            for spec in (*partial_sess.get_inputs(), *partial_sess.get_outputs()):
+                self.assertEqual(spec.shape, (2, -1, 4))
+                self.assertEqual(spec.symbolic_shape, (2, "seq", 4))
+                self.assertEqual(spec.dim_params, (None, "seq", None))
+
+        # 5. Positional TensorSpec constructor backwards compatibility and _parse_spec fallback.
+        legacy_pos = TensorSpec("%x", (2, 3), "f32", int(CastForgeDType.F32), 6, 24)
+        self.assertEqual(legacy_pos.symbolic_shape, ())
+        self.assertEqual(legacy_pos.dim_params, ())
+
+        fallback_spec = InferenceSession._parse_spec(
+            {
+                "name": "%x",
+                "shape": [-1, 4, -1],
+                "dtype": "f32",
+                "dtype_code": int(CastForgeDType.F32),
+                "num_elements": 0,
+                "byte_len": 0,
+            }
+        )
+        self.assertEqual(fallback_spec.shape, (-1, 4, -1))
+        self.assertEqual(fallback_spec.symbolic_shape, (None, 4, None))
+        self.assertEqual(fallback_spec.dim_params, (None, None, None))
+
+        scalar_fallback = InferenceSession._parse_spec(
+            {
+                "name": "%s",
+                "shape": [],
+                "dtype": "f32",
+                "dtype_code": int(CastForgeDType.F32),
+                "num_elements": 1,
+                "byte_len": 4,
+            }
+        )
+        self.assertEqual(scalar_fallback.symbolic_shape, ())
+        self.assertEqual(scalar_fallback.dim_params, ())
+
 
 def _current_test_host_triple() -> str:
     import platform
