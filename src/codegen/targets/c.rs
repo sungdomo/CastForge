@@ -12,14 +12,15 @@ use super::c_composites::{
 };
 use crate::codegen::{
     ConcatenateInput, DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS,
-    MatmulEpilogue, MemoryPlan, ReduceWindowGeneralPlan, ReduceWindowNchwPool2dPlan,
-    ReduceWindowPlan, ReduceWindowReducer, ReduceWindowSpec, STACK_ARENA_MAX_ELEMS, SimdIsa,
-    SlicePlan, TargetConfig, broadcast_in_dim_index_expr, build_function_memory_plan,
-    collect_module_profiled_ops, compute_strides, concatenate_plan, conv2d_params,
-    dot_general_plan, estimate_module_output_capacity, format_c_f32, fused_attention_params,
-    im2col_params, is_profiled_codegen_op, matmul_dims_ex, norm_params, packed_rhs_index_expr,
-    parse_matmul_epilogue, reduce_non_trailing_index_expr, reduce_window_plan, reverse_index_expr,
-    rowwise_shape, sanitize_ident, scatter_update_kind, slice_plan, tensor_len, tensor_shape_dims,
+    MatmulEpilogue, MemoryPlan, ModuleMemoryPlanSummary, ReduceWindowGeneralPlan,
+    ReduceWindowNchwPool2dPlan, ReduceWindowPlan, ReduceWindowReducer, ReduceWindowSpec,
+    STACK_ARENA_MAX_ELEMS, SimdIsa, SlicePlan, TargetConfig, broadcast_in_dim_index_expr,
+    build_module_function_memory_plans, collect_module_profiled_ops, compute_strides,
+    concatenate_plan, conv2d_params, dot_general_plan, estimate_module_output_capacity,
+    format_c_f32, fused_attention_params, gather_index_plan, im2col_params, is_profiled_codegen_op,
+    matmul_dims_ex, norm_params, packed_rhs_index_expr, parse_matmul_epilogue,
+    reduce_non_trailing_index_expr, reduce_window_plan, reverse_index_expr, rowwise_shape,
+    sanitize_ident, scatter_update_kind, slice_plan, tensor_len, tensor_shape_dims,
     transpose_nd_index_expr, value_ident, write_c_f32, write_c_f32_hex_array,
 };
 use crate::ir::{Attribute, DType, Module, OpId, ValueId};
@@ -196,6 +197,26 @@ fn validate_dot_general_extents(
         );
     }
     Ok(())
+}
+
+fn validate_rowwise_composite_extents(
+    module: &Module,
+    op_name: &str,
+    input: ValueId,
+    rows: usize,
+    cols: usize,
+    res_len: usize,
+) -> Result<usize> {
+    ensure_positive_i32_extent(op_name, "result extent", res_len)?;
+    let ext = checked_mul_i32(op_name, "rows * cols", rows, cols)?;
+    if ext > res_len {
+        bail!("{op_name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
+    }
+    let x_len = checked_tensor_len(module, input, op_name, "input length")?;
+    if x_len < ext {
+        bail!("{op_name}: input length {x_len} < required {ext}");
+    }
+    Ok(ext)
 }
 
 fn is_fused_attention_op(op: &crate::ir::Operation) -> bool {
@@ -603,23 +624,14 @@ pub(crate) fn emit_c_module_with_config_verified(
         );
     }
     let funcs = module.functions();
-    let fn_plans: Vec<MemoryPlan> = funcs
-        .iter()
-        .map(|&fn_op_id| build_function_memory_plan(module, fn_op_id))
-        .collect();
-    let mut total_constant_bytes = 0usize;
-    let mut total_activation_bytes = 0usize;
-    let mut naive_activation_bytes = 0usize;
-    let mut reusable_slot_count = 0usize;
-    for fn_plan in &fn_plans {
-        total_constant_bytes = total_constant_bytes.saturating_add(fn_plan.total_constant_bytes);
-        total_activation_bytes =
-            total_activation_bytes.saturating_add(fn_plan.total_activation_bytes);
-        naive_activation_bytes =
-            naive_activation_bytes.saturating_add(fn_plan.naive_activation_bytes);
-        reusable_slot_count = reusable_slot_count.saturating_add(fn_plan.reusable_slot_count);
-    }
-    let saved_activation_bytes = naive_activation_bytes.saturating_sub(total_activation_bytes);
+    let ModuleMemoryPlanSummary {
+        fn_plans,
+        total_constant_bytes,
+        total_activation_bytes,
+        naive_activation_bytes,
+        reusable_slot_count,
+        saved_activation_bytes,
+    } = build_module_function_memory_plans(module, &funcs);
     let mut out = String::with_capacity(estimate_module_output_capacity(module));
     let needs_stdlib = funcs.iter().zip(&fn_plans).any(|(&fn_op_id, fn_plan)| {
         if fn_plan.arena_f32_len() > STACK_ARENA_MAX_ELEMS {
@@ -1879,103 +1891,38 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else {
-                if tbl_len == 0 {
-                    bail!("stablehlo.gather: operand table cannot be empty for non-empty result");
-                }
-                if !spec.start_index_map.is_empty() && idx_len == 0 {
-                    bail!("stablehlo.gather: start_indices cannot be empty");
-                }
-                let need_si = !spec.start_index_map.is_empty();
-                let mut used_res_dims = vec![false; spec.result_shape.len()];
-                if need_si {
-                    for &rd in &spec.result_batch_dims {
-                        used_res_dims[rd] = true;
-                    }
-                }
-                for plan in &spec.operand_dim_plans {
-                    if let Some(rd) = plan.batch_result_dim {
-                        used_res_dims[rd] = true;
-                    }
-                    if let Some(rd) = plan.offset_result_dim {
-                        used_res_dims[rd] = true;
-                    }
-                }
-
+                let gather_plan = gather_index_plan(&spec, tbl_len, idx_len)?;
                 writeln!(out, "    for (int i = 0; i < {res_len}; ++i) {{")?;
-                for (r, &used) in used_res_dims.iter().enumerate() {
-                    if !used {
-                        continue;
-                    }
-                    let stride = spec.result_strides[r];
-                    let dim = spec.result_shape[r];
-                    let expr = if stride == 1 && r == 0 {
-                        "i".to_string()
-                    } else if stride == 1 {
-                        format!("i % {dim}")
-                    } else if r == 0 {
-                        format!("i / {stride}")
-                    } else {
-                        format!("(i / {stride}) % {dim}")
-                    };
-                    writeln!(out, "        int c_{r} = {expr};")?;
+                for coord in &gather_plan.result_coords {
+                    let expr = coord.index_expr("");
+                    writeln!(out, "        int c_{} = {expr};", coord.res_dim)?;
                 }
-                if need_si {
-                    let mut si_terms = Vec::new();
-                    for (&rd, &sd) in spec.result_batch_dims.iter().zip(spec.si_batch_dims.iter()) {
-                        let s = spec.start_indices_strides[sd];
-                        if s == 1 {
-                            si_terms.push(format!("c_{rd}"));
-                        } else {
-                            si_terms.push(format!("c_{rd} * {s}"));
-                        }
-                    }
-                    let si_base = if si_terms.is_empty() {
-                        "0".to_string()
-                    } else {
-                        si_terms.join(" + ")
-                    };
+                if gather_plan.need_si {
+                    let si_base = gather_plan.si_base_expr("0", "");
                     writeln!(out, "        int si_base = {si_base};")?;
                 }
-                let ivd_stride = if spec.index_vector_dim == spec.start_indices_shape.len() {
-                    0
-                } else {
-                    spec.start_indices_strides[spec.index_vector_dim]
-                };
                 writeln!(out, "        int op_idx = 0;")?;
-                for (d, plan) in spec.operand_dim_plans.iter().enumerate() {
-                    let mut parts = Vec::new();
-                    if let Some(rd) = plan.batch_result_dim {
-                        parts.push(format!("c_{rd}"));
-                    }
-                    if let Some((j, max_start)) = plan.start_index_pos {
-                        let off = j * ivd_stride;
-                        let si_expr = if off == 0 {
-                            "si_base".to_string()
-                        } else {
-                            format!("si_base + {off}")
-                        };
+                for dim_term in &gather_plan.operand_dims {
+                    if let Some(si) = dim_term.start_index {
+                        let si_expr = si.si_index_expr("");
+                        let j = si.index_pos;
+                        let max_start = si.max_start;
                         writeln!(out, "        int s_{j} = (int)roundf({idx}[{si_expr}]);")?;
                         writeln!(
                             out,
                             "        if (s_{j} < 0) s_{j} = 0;\n        \
                              if (s_{j} > {max_start}) s_{j} = {max_start};"
                         )?;
-                        parts.push(format!("s_{j}"));
                     }
-                    if let Some(rd) = plan.offset_result_dim {
-                        parts.push(format!("c_{rd}"));
-                    }
-                    if !parts.is_empty() {
-                        let coord = if parts.len() == 1 {
-                            parts[0].clone()
-                        } else {
-                            format!("({})", parts.join(" + "))
-                        };
-                        let stride = spec.operand_strides[d];
-                        if stride == 1 {
+                    if let Some(coord) = dim_term.coord_expr() {
+                        if dim_term.operand_stride == 1 {
                             writeln!(out, "        op_idx += {coord};")?;
                         } else {
-                            writeln!(out, "        op_idx += {coord} * {stride};")?;
+                            writeln!(
+                                out,
+                                "        op_idx += {coord} * {};",
+                                dim_term.operand_stride
+                            )?;
                         }
                     }
                 }
@@ -3245,16 +3192,8 @@ fn emit_c_hlo_op(
                 writeln!(out, "        }}")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_softmax" && !inputs.is_empty() {
-                ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let (rows, cols) = rowwise_shape(module, inputs[0], res_len);
-                let ext = checked_mul_i32(&name, "rows * cols", rows, cols)?;
-                if ext > res_len {
-                    bail!("{name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
-                }
-                let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
-                if x_len < ext {
-                    bail!("{name}: input length {x_len} < required {ext}");
-                }
+                validate_rowwise_composite_extents(module, &name, inputs[0], rows, cols, res_len)?;
                 let x = value_ident(module, inputs[0], names, counter);
                 writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
                 writeln!(out, "        float max_v = {x}[r * {cols}];")?;
@@ -3279,16 +3218,10 @@ fn emit_c_hlo_op(
                 )?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_rmsnorm" && !inputs.is_empty() {
-                ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let (rows, cols, eps) = norm_params(module, op, inputs[0], res_len);
-                let ext = checked_mul_i32(&name, "rows * cols", rows, cols)?;
-                if ext > res_len {
-                    bail!("{name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
-                }
-                let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
-                if x_len < ext {
-                    bail!("{name}: input length {x_len} < required {ext}");
-                }
+                let ext = validate_rowwise_composite_extents(
+                    module, &name, inputs[0], rows, cols, res_len,
+                )?;
                 let x = value_ident(module, inputs[0], names, counter);
                 writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
                 writeln!(out, "        float sq = 0.0f;")?;
@@ -3491,16 +3424,8 @@ fn emit_c_hlo_op(
                 writeln!(out, "        {res_name}[o] = acc;")?;
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_log_softmax" && !inputs.is_empty() {
-                ensure_positive_i32_extent(&name, "result extent", res_len)?;
                 let (rows, cols) = rowwise_shape(module, inputs[0], res_len);
-                let ext = checked_mul_i32(&name, "rows * cols", rows, cols)?;
-                if ext > res_len {
-                    bail!("{name}: loop extent {ext} ({rows}x{cols}) > result length {res_len}");
-                }
-                let x_len = checked_tensor_len(module, inputs[0], &name, "input length")?;
-                if x_len < ext {
-                    bail!("{name}: input length {x_len} < required {ext}");
-                }
+                validate_rowwise_composite_extents(module, &name, inputs[0], rows, cols, res_len)?;
                 let x = value_ident(module, inputs[0], names, counter);
                 writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
                 writeln!(out, "        float max_v = {x}[r * {cols}];")?;
