@@ -3714,6 +3714,20 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
 </style>
 </head>
 <body>
+<div
+  id="vizStatusAnnouncer"
+  class="sr-only"
+  role="status"
+  aria-live="polite"
+  aria-atomic="true"
+></div>
+<div
+  id="vizAlertAnnouncer"
+  class="sr-only"
+  role="alert"
+  aria-live="assertive"
+  aria-atomic="true"
+></div>
 <header>
   <h1>CastForge Pass Timeline &amp; IR Debugger</h1>
   <div class="controls" id="timelineControls">
@@ -3938,12 +3952,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         >
           <span class="search-banner-msg">
             <span class="search-banner-dot" aria-hidden="true"></span>
-            <span
-              id="searchZeroMatchText"
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-            ></span>
+            <span id="searchZeroMatchText"></span>
           </span>
           <span class="search-banner-actions">
             <kbd class="search-banner-kbd" aria-hidden="true">Esc</kbd>
@@ -3978,13 +3987,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
               stroke-linejoin="round"
             />
           </svg>
-          <span
-            class="export-toast-msg"
-            id="exportToastMsg"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-          ></span>
+          <span class="export-toast-msg" id="exportToastMsg"></span>
           <button
             id="exportToastClose"
             type="button"
@@ -4111,13 +4114,6 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
               class="mini-btn"
               title="Copy active MLIR text to clipboard"
             >Copy</button>
-            <span
-              id="copyMlirStatus"
-              class="sr-only"
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-            ></span>
             <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
               Show Diff
             </button>
@@ -4361,6 +4357,44 @@ function setStatusText(el, text) {{
   }}
 }}
 
+let statusAnnouncerTimer = null;
+let alertAnnouncerTimer = null;
+
+function announceLiveRegion(elementId, message, timerGetter, timerSetter) {{
+  const el = document.getElementById(elementId);
+  const prev = timerGetter();
+  if (prev !== null) {{
+    clearTimeout(prev);
+    timerSetter(null);
+  }}
+  if (!el) return;
+  const text = typeof message === 'string' ? message.trim() : '';
+  el.textContent = '';
+  if (!text) return;
+  timerSetter(setTimeout(() => {{
+    timerSetter(null);
+    el.textContent = text;
+  }}, 10));
+}}
+
+function announceStatus(message) {{
+  announceLiveRegion(
+    'vizStatusAnnouncer',
+    message,
+    () => statusAnnouncerTimer,
+    (t) => {{ statusAnnouncerTimer = t; }}
+  );
+}}
+
+function announceAlert(message) {{
+  announceLiveRegion(
+    'vizAlertAnnouncer',
+    message,
+    () => alertAnnouncerTimer,
+    (t) => {{ alertAnnouncerTimer = t; }}
+  );
+}}
+
 function formatGraphMatchCount(filteredCount, totalCount, activeIdx, matchCount, hasQuery) {{
   if (hasQuery) {{
     if (!matchCount || matchCount <= 0) return '0 / 0';
@@ -4401,6 +4435,9 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
   if (banner) banner.hidden = !show;
   if (vp) vp.classList.toggle('has-search-banner', show);
   if (show && textEl) {{
+    const noun = renderedCount === 1 ? 'node is' : 'nodes are';
+    const suffix = ` \u2014 all ${{renderedCount}} ${{noun}} dimmed.`;
+    const message = `No matches for "${{rawQuery}}"${{suffix}}`;
     const applyText = () => {{
       textEl.textContent = '';
       textEl.appendChild(document.createTextNode('No matches for '));
@@ -4408,10 +4445,8 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
       qSpan.className = 'search-banner-query';
       qSpan.textContent = `"${{rawQuery}}"`;
       textEl.appendChild(qSpan);
-      const noun = renderedCount === 1 ? 'node is' : 'nodes are';
-      textEl.appendChild(
-        document.createTextNode(` \u2014 all ${{renderedCount}} ${{noun}} dimmed.`)
-      );
+      textEl.appendChild(document.createTextNode(suffix));
+      announceStatus(message);
     }};
     if (debounce) {{
       zeroMatchBannerTimer = setTimeout(() => {{
@@ -4923,7 +4958,6 @@ function getActiveMlirCopyText() {{
 
 function showCopyFeedback(ok) {{
   const btn = document.getElementById('copyMlirBtn');
-  const statusEl = document.getElementById('copyMlirStatus');
   if (copyFeedbackTimer !== null) {{
     clearTimeout(copyFeedbackTimer);
     copyFeedbackTimer = null;
@@ -4932,15 +4966,7 @@ function showCopyFeedback(ok) {{
     btn.textContent = ok ? 'Copied' : 'Copy failed';
     btn.classList.toggle('copied', ok);
   }}
-  if (statusEl) {{
-    statusEl.textContent = '';
-    setTimeout(() => {{
-      setStatusText(
-        statusEl,
-        ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR'
-      );
-    }}, 10);
-  }}
+  announceStatus(ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR');
   copyFeedbackTimer = setTimeout(() => {{
     copyFeedbackTimer = null;
     if (btn) {{
@@ -8168,13 +8194,15 @@ function showExportToast(formatLabel, nodeCount, labelCount, triggerBtnId) {{
   }}
   const nodeWord = nodeCount === 1 ? 'node' : 'nodes';
   const labelWord = labelCount === 1 ? 'label' : 'labels';
-  msgEl.textContent = `Exported clean ${{formatLabel}} \u00b7 `
+  const message = `Exported clean ${{formatLabel}} \u00b7 `
     + `${{nodeCount}} ${{nodeWord}} \u00b7 ${{labelCount}} ${{labelWord}}`;
+  msgEl.textContent = message;
   ['exportSvgBtn', 'exportPngBtn'].forEach(id => {{
     const btn = document.getElementById(id);
     if (btn) btn.classList.toggle('is-exported', id === triggerBtnId);
   }});
   toast.hidden = false;
+  announceStatus(message);
   exportToastTimer = setTimeout(hideExportToast, 4000);
 }}
 
@@ -9839,7 +9867,8 @@ mod tests {
             "resetBtn.addEventListener('click', () => resetCodePaneWidth());",
             r#"id="wrapToggleBtn""#,
             r#"id="copyMlirBtn""#,
-            r#"id="copyMlirStatus""#,
+            r#"id="vizStatusAnnouncer""#,
+            "announceStatus(ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR');",
             "function setMlirWrap(enabled)",
             "function copyActiveMlir()",
             "diffBtn.textContent = 'Show Diff';",
@@ -10026,10 +10055,48 @@ mod tests {
             .and_then(|rest| rest.split('>').next())
             .expect("#searchZeroMatchText element must exist");
         assert!(
-            text_open.contains("role=\"status\"")
-                && text_open.contains("aria-live=\"polite\"")
-                && text_open.contains("aria-atomic=\"true\""),
-            "#searchZeroMatchText must own polite atomic status live region"
+            !text_open.contains("role=\"status\"")
+                && !text_open.contains("aria-live=")
+                && !text_open.contains("aria-atomic="),
+            "#searchZeroMatchText inside [hidden] banner must not own a live region"
+        );
+        let body_prefix = html
+            .split("<body>")
+            .nth(1)
+            .and_then(|rest| rest.split("<header>").next())
+            .expect("document root between <body> and <header> must exist");
+        assert!(
+            !body_prefix.contains("hidden"),
+            "root live region announcers must not be inside any [hidden] container"
+        );
+        let status_open = body_prefix
+            .split(r#"id="vizStatusAnnouncer""#)
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("#vizStatusAnnouncer must be mounted at document root");
+        assert!(
+            status_open.contains(r#"class="sr-only""#)
+                && status_open.contains(r#"role="status""#)
+                && status_open.contains(r#"aria-live="polite""#)
+                && status_open.contains(r#"aria-atomic="true""#),
+            "#vizStatusAnnouncer must be a persistent .sr-only polite atomic status region"
+        );
+        let alert_open = body_prefix
+            .split(r#"id="vizAlertAnnouncer""#)
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("#vizAlertAnnouncer must be mounted at document root");
+        assert!(
+            alert_open.contains(r#"class="sr-only""#)
+                && alert_open.contains(r#"role="alert""#)
+                && alert_open.contains(r#"aria-live="assertive""#)
+                && alert_open.contains(r#"aria-atomic="true""#),
+            "#vizAlertAnnouncer must be a persistent .sr-only assertive atomic alert region"
+        );
+        assert!(
+            html.contains("function announceStatus(message)")
+                && html.contains("function announceAlert(message)"),
+            "rendered HTML must define announceStatus and announceAlert helpers"
         );
     }
 
@@ -10817,10 +10884,14 @@ mod tests {
             .and_then(|rest| rest.split('>').next())
             .expect("#exportToastMsg element must exist");
         assert!(
-            msg_open.contains("role=\"status\"")
-                && msg_open.contains("aria-live=\"polite\"")
-                && msg_open.contains("aria-atomic=\"true\""),
-            "#exportToastMsg must own polite atomic status live region"
+            !msg_open.contains("role=\"status\"")
+                && !msg_open.contains("aria-live=")
+                && !msg_open.contains("aria-atomic="),
+            "#exportToastMsg inside [hidden] toast must not own a live region"
+        );
+        assert!(
+            html.contains("toast.hidden = false;\n  announceStatus(message);"),
+            "showExportToast must announce via shared announceStatus helper"
         );
         let close_rule = html
             .split("  .export-toast-close {")
