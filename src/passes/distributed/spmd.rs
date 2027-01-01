@@ -9,7 +9,7 @@
 
 use super::autodiff::*;
 use crate::ir::{
-    Attribute, BlockId, BlockRewriter, Location, Module, OpId, OpName, Operation, ValueDef, ValueId,
+    Attribute, BlockId, BlockRewriter, Module, OpDesc, OpId, OpName, Operation, ValueDef, ValueId,
 };
 use crate::passes::{Pass, PassResult, insert_op_before};
 use anyhow::Result;
@@ -373,13 +373,14 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                     let ar_id = rewriter.create_and_insert_after(
                         module,
                         op_id,
-                        l_name,
-                        SmallVec::from_slice(&[add_res]),
-                        vec![(Some("ar_coalesced".to_string()), out_ty)],
-                        ar_attrs,
-                        Vec::new(),
-                        l_custom_syntax,
-                        op_loc,
+                        OpDesc {
+                            operands: SmallVec::from_slice(&[add_res]),
+                            result_types: vec![(Some("ar_coalesced".to_string()), out_ty)],
+                            attributes: ar_attrs,
+                            custom_syntax: l_custom_syntax,
+                            location: op_loc,
+                            ..OpDesc::new(l_name)
+                        },
                     );
                     let ar_res = module.ops[ar_id].results[0];
 
@@ -462,13 +463,12 @@ fn insert_all_reduce_after(
     let ar_op_id = rewriter.create_and_insert_after(
         module,
         after_op,
-        OpName::new("stablehlo", "composite"),
-        SmallVec::from_slice(&[src_val]),
-        vec![(None, out_ty)],
-        attrs,
-        Vec::new(),
-        true,
-        Location::Unknown,
+        OpDesc {
+            operands: SmallVec::from_slice(&[src_val]),
+            result_types: vec![(None, out_ty)],
+            attributes: attrs,
+            ..OpDesc::new(OpName::new("stablehlo", "composite"))
+        },
     );
     let ar_val = module.ops[ar_op_id].results[0];
 

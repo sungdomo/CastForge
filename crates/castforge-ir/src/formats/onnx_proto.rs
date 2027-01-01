@@ -1112,16 +1112,6 @@ pub(crate) fn validate_static_dims(dims: &[i64], context: &str) -> Result<usize>
     usize::try_from(prod).map_err(|_| anyhow!("ONNX {context} element count overflows usize"))
 }
 
-/// Decodes an [`OnnxTensorProto`] into a CastForge [`TensorEntry`] plus optional small-integer
-/// values (for shape/axis/split inference when the tensor is `I64` or `I32`).
-#[cfg(test)]
-pub(crate) fn decode_tensor_entry(
-    tensor: &OnnxTensorProto,
-    store_key: String,
-) -> Result<(TensorEntry, Option<Vec<i64>>)> {
-    decode_tensor_entry_with_base_dir(tensor, store_key, None)
-}
-
 /// Decodes an [`OnnxTensorProto`] with an optional canonicalized base directory for resolving
 /// `TensorProto.data_location == EXTERNAL` sidecar weight files into lazy
 /// [`TensorBacking::ExternalFile`] slices.
@@ -2045,17 +2035,6 @@ pub(crate) fn encode_model_proto_to_writer<W: Write>(
     write_model_proto(model, &mut w)
 }
 
-/// Encodes an [`OnnxModelProto`] into standard binary ONNX protobuf v3 bytes using a single
-/// pre-sized buffer.
-#[cfg(test)]
-pub(crate) fn encode_model_proto(model: &OnnxModelProto<'_>) -> Vec<u8> {
-    let total_len = encoded_model_proto_len(model);
-    let mut buf = Vec::with_capacity(total_len);
-    let _ = encode_model_proto_to_writer(model, &mut buf);
-    debug_assert_eq!(buf.len(), total_len);
-    buf
-}
-
 fn write_model_proto<W: Write>(
     model: &OnnxModelProto<'_>,
     w: &mut WireWriter<W>,
@@ -2258,6 +2237,21 @@ fn write_value_info<W: Write>(
 mod tests {
     use super::*;
     use crate::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
+
+    fn decode_tensor_entry(
+        tensor: &OnnxTensorProto,
+        store_key: String,
+    ) -> Result<(TensorEntry, Option<Vec<i64>>)> {
+        decode_tensor_entry_with_base_dir(tensor, store_key, None)
+    }
+
+    fn encode_model_proto(model: &OnnxModelProto<'_>) -> Vec<u8> {
+        let total_len = encoded_model_proto_len(model);
+        let mut buf = Vec::with_capacity(total_len);
+        let _ = encode_model_proto_to_writer(model, &mut buf);
+        debug_assert_eq!(buf.len(), total_len);
+        buf
+    }
 
     fn enc_varint(buf: &mut Vec<u8>, mut val: u64) {
         loop {

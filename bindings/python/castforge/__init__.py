@@ -55,6 +55,8 @@ class TensorSpec:
     dtype_code: int
     num_elements: int
     byte_len: int
+    symbolic_shape: tuple[int | str | None, ...] = ()
+    dim_params: tuple[str | None, ...] = ()
 
 
 class _CTensor(ctypes.Structure):
@@ -1936,13 +1938,55 @@ class InferenceSession:
 
     @staticmethod
     def _parse_spec(raw: Mapping[str, Any]) -> TensorSpec:
+        shape = tuple(int(d) for d in raw["shape"])
+
+        raw_dim_params = raw.get("dim_params")
+        parsed_dim_params: tuple[str | None, ...] | None = None
+        if raw_dim_params is not None:
+            params_list: list[str | None] = []
+            for entry in raw_dim_params:
+                if entry is None or isinstance(entry, str):
+                    params_list.append(entry)
+                else:
+                    raise CastForgeError(
+                        f"Invalid dim_params entry `{entry!r}` in session metadata"
+                    )
+            parsed_dim_params = tuple(params_list)
+
+        raw_symbolic_shape = raw.get("symbolic_shape")
+        if raw_symbolic_shape is not None:
+            sym_list: list[int | str | None] = []
+            for entry in raw_symbolic_shape:
+                if entry is None or isinstance(entry, str):
+                    sym_list.append(entry)
+                elif isinstance(entry, int) and not isinstance(entry, bool):
+                    sym_list.append(entry)
+                else:
+                    raise CastForgeError(
+                        f"Invalid symbolic_shape entry `{entry!r}` in session metadata"
+                    )
+            symbolic_shape: tuple[int | str | None, ...] = tuple(sym_list)
+        elif parsed_dim_params is not None and len(parsed_dim_params) == len(shape):
+            symbolic_shape = tuple(
+                d if d >= 0 else param for d, param in zip(shape, parsed_dim_params, strict=True)
+            )
+        else:
+            symbolic_shape = tuple(d if d >= 0 else None for d in shape)
+
+        if parsed_dim_params is not None:
+            dim_params = parsed_dim_params
+        else:
+            dim_params = tuple(d if isinstance(d, str) else None for d in symbolic_shape)
+
         return TensorSpec(
             name=str(raw["name"]),
-            shape=tuple(int(d) for d in raw["shape"]),
+            shape=shape,
             dtype=str(raw["dtype"]),
             dtype_code=int(raw["dtype_code"]),
             num_elements=int(raw["num_elements"]),
             byte_len=int(raw["byte_len"]),
+            symbolic_shape=symbolic_shape,
+            dim_params=dim_params,
         )
 
     def _fetch_metadata(self) -> dict[str, Any]:

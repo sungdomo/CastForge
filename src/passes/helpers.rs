@@ -14,13 +14,12 @@ pub(crate) fn insert_op_before(
     let op_id = module.insert_operation_before(
         block_id,
         before_op,
-        name,
-        smallvec::SmallVec::from_slice(operands),
-        vec![(None, out_ty)],
-        attrs,
-        Vec::new(),
-        true,
-        crate::ir::Location::Unknown,
+        crate::ir::OpDesc {
+            operands: smallvec::SmallVec::from_slice(operands),
+            result_types: vec![(None, out_ty)],
+            attributes: attrs,
+            ..crate::ir::OpDesc::new(name)
+        },
     );
     module.ops[op_id].results[0]
 }
@@ -40,13 +39,12 @@ pub(crate) fn rewriter_insert_op_before(
     let op_id = rewriter.create_and_insert_before(
         module,
         before_op,
-        name,
-        smallvec::SmallVec::from_slice(operands),
-        vec![(None, out_ty)],
-        attrs,
-        Vec::new(),
-        true,
-        crate::ir::Location::Unknown,
+        crate::ir::OpDesc {
+            operands: smallvec::SmallVec::from_slice(operands),
+            result_types: vec![(None, out_ty)],
+            attributes: attrs,
+            ..crate::ir::OpDesc::new(name)
+        },
     );
     module.ops[op_id].results[0]
 }
