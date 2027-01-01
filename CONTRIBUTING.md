@@ -93,12 +93,13 @@ Every pull request is validated against strict repository checks:
     `examples/weight_surgery_trace.html` from `examples/weight_surgery.mlir` must match the tracked
     file with zero `diff -u` output, and its single embedded `<script>` block must pass
     `node --check` (warns locally if `node` is missing; enforced via `--strict` in CI).
-13. **C99 Header Lint, C FFI (Shared/Static + `pkg-config`), C99 Example & Python SDK**:
+13. **C99 Header Lint, C FFI (Shared/Static + `pkg-config` + CMake), C99 Example & Python SDK**:
     `cc -fsyntax-only -Wall -Wextra -Werror -std=c99` on `include/castforge.h`,
     `cargo build --locked -p castforge-capi`, compiling and running `examples/c_embed.c` linked
-    dynamically (`-lcastforge`) and statically (`libcastforge.a -lpthread -ldl -lm`), validating
-    and compiling against rendered `castforge.pc` via `pkg-config` (warns locally if missing; fails
-    under `--strict` or `CI`), the Python FFI smoke test, and
+    dynamically (`-lcastforge`) and statically (`libcastforge.a -lpthread -ldl -lm`), staging and
+    relocating a prefix via `scripts/package-capi-prefix.sh` to verify `pkg-config` and CMake
+    (`CastForge::castforge` and `CastForge::castforge_static`) consumers (warns locally if missing;
+    fails under `--strict` or `CI`), the Python FFI smoke test, and
     `python3 -m unittest discover -s bindings/python/tests -v` must pass.
 14. **Python Wheel Packaging Verification**:
     `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel`

@@ -4416,3 +4416,103 @@ void add_vec__cf_session_entry(const void *const *ins, void *const *outs) {
         );
     }
 }
+
+#[cfg(all(unix, feature = "cli"))]
+#[test]
+fn test_cli_cache_clear_prune_status_reject_symlink_and_unsafe_roots() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = fresh_temp_dir("cli_cache_unsafe_roots");
+    let _cleanup = DirCleanup(dir.clone());
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // 1. Symlinked cache root must be rejected by clear, prune, and status with canary intact.
+    let victim_clear = dir.join("victim_clear");
+    let victim_prune = dir.join("victim_prune");
+    fs::create_dir(&victim_clear).expect("create victim_clear");
+    fs::create_dir(&victim_prune).expect("create victim_prune");
+    fs::set_permissions(&victim_clear, fs::Permissions::from_mode(0o700))
+        .expect("chmod 0o700 victim_clear");
+    fs::set_permissions(&victim_prune, fs::Permissions::from_mode(0o700))
+        .expect("chmod 0o700 victim_prune");
+
+    let canary_clear = victim_clear.join("libcanary_clear.so");
+    let canary_prune = victim_prune.join("libcanary_prune.so");
+    fs::write(&canary_clear, b"inert-canary-so-clear\n").expect("write canary_clear");
+    fs::write(&canary_prune, b"inert-canary-so-prune\n").expect("write canary_prune");
+
+    let link_clear = dir.join("cache_link_clear");
+    let link_prune = dir.join("cache_link_prune");
+    std::os::unix::fs::symlink(&victim_clear, &link_clear).expect("symlink clear");
+    std::os::unix::fs::symlink(&victim_prune, &link_prune).expect("symlink prune");
+
+    for (subcmd, link_path, canary_path) in [
+        ("status", &link_clear, &canary_clear),
+        ("clear", &link_clear, &canary_clear),
+        ("prune", &link_prune, &canary_prune),
+    ] {
+        let out = Command::new(bin)
+            .args(["cache", subcmd, "--cache-dir"])
+            .arg(link_path)
+            .output()
+            .expect("run cache subcmd on symlink");
+        assert!(
+            !out.status.success(),
+            "cache {subcmd} must fail on symlinked --cache-dir"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("non-directory or symlinked"),
+            "cache {subcmd} unexpected stderr: {stderr}"
+        );
+        assert!(
+            canary_path.is_file(),
+            "cache {subcmd} must preserve canary file in symlink target"
+        );
+    }
+
+    // Also verify via CASTFORGE_CACHE_DIR env var.
+    let env_clear = Command::new(bin)
+        .args(["cache", "clear"])
+        .env("CASTFORGE_CACHE_DIR", &link_clear)
+        .env_remove("CASTFORGE_NO_CACHE")
+        .output()
+        .expect("run cache clear via env");
+    assert!(
+        !env_clear.status.success(),
+        "cache clear must fail when CASTFORGE_CACHE_DIR is a symlink"
+    );
+    assert!(
+        canary_clear.is_file(),
+        "canary must survive CASTFORGE_CACHE_DIR symlink clear"
+    );
+
+    // 2. Group/world-writable cache directory must be rejected with chmod 700 guidance.
+    let writable_dir = dir.join("writable_775");
+    fs::create_dir(&writable_dir).expect("create writable_775");
+    let writable_canary = writable_dir.join("libcanary_writable.so");
+    fs::write(&writable_canary, b"inert-canary-writable\n").expect("write writable_canary");
+    fs::set_permissions(&writable_dir, fs::Permissions::from_mode(0o775))
+        .expect("chmod 0o775 writable_775");
+
+    for subcmd in ["status", "clear", "prune"] {
+        let out = Command::new(bin)
+            .args(["cache", subcmd, "--cache-dir"])
+            .arg(&writable_dir)
+            .output()
+            .expect("run cache subcmd on 0o775 dir");
+        assert!(
+            !out.status.success(),
+            "cache {subcmd} must fail on group-writable cache dir"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("group- or world-writable") && stderr.contains("chmod 700"),
+            "cache {subcmd} unexpected 0o775 stderr: {stderr}"
+        );
+        assert!(
+            writable_canary.is_file(),
+            "cache {subcmd} must preserve canary in 0o775 dir"
+        );
+    }
+}

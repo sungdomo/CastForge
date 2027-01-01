@@ -6,7 +6,7 @@ use crate::codegen::{
     generate_synthetic_inputs, inspect_module, validate_thread_count, validate_workgroup_size,
 };
 use crate::ir::{
-    GgmlType, GgufExportOptions, GgufExportPreset, Module, OpId, collect_module_tensors,
+    ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset, Module, OpId,
     detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_options,
     export_onnx_binary_file, export_onnx_file, import_gguf_bytes, import_gguf_file,
     import_hf_config_json, import_hf_model_dir, import_onnx_bytes, import_onnx_file,
@@ -909,9 +909,8 @@ unsafe fn export_model_inner(
             None => export_gguf_file(&module, out_path).map_err(|e| e.to_string())?,
         },
         "safetensors" | "st" => {
-            let store = collect_module_tensors(&module);
-            store
-                .save_safetensors_file(out_path)
+            let view = ExportTensorView::from_module(&module);
+            view.save_safetensors_file(out_path)
                 .map_err(|e| e.to_string())?;
         }
         "onnx" | "onnx-bytes" => {

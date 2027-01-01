@@ -2555,6 +2555,7 @@ let selectedEdgePresent = false;
 let hoveredEdgeKey = null;
 const edgeOverlayObstacleBoxes = new Map();
 let showEdgeLabels = true;
+let lastEdgeLabelBelowMinZoom = null;
 let hoveredMlirNodeId = null;
 let focusedMlirNodeId = null;
 let diffChangeEls = [];
@@ -4728,7 +4729,10 @@ function applyViewportTransform() {
   if (lbl) {
     lbl.textContent = `${Math.round(zoomScale * 100)}%`;
   }
-  updateEdgeLabelVisibility();
+  const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;
+  if (showEdgeLabels && belowMinZoom !== lastEdgeLabelBelowMinZoom) {
+    updateEdgeLabelVisibility();
+  }
 }
 
 function zoomAroundPoint(nextScale, viewX, viewY) {
@@ -5206,6 +5210,7 @@ function renderEdgeOverlays() {
     ? (prevFocusedEdge.dataset.edgeKey || '')
     : '';
   edgeOverlayObstacleBoxes.clear();
+  lastEdgeLabelBelowMinZoom = null;
   const defaultEdgeColor = resolveDefaultEdgeColor();
   const bodies = document.querySelectorAll('#canvasContent .fn-body');
   bodies.forEach((body, idx) => {
@@ -5479,6 +5484,8 @@ function rectsOverlap(a, b, pad) {
 }
 
 function updateEdgeLabelVisibility() {
+  const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;
+  lastEdgeLabelBelowMinZoom = showEdgeLabels ? belowMinZoom : null;
   const labelOverlays = document.querySelectorAll('#canvasContent svg.edge-label-overlay');
   labelOverlays.forEach(svg => {
     const labels = Array.from(svg.querySelectorAll('g.edge-label'));
@@ -5486,7 +5493,7 @@ function updateEdgeLabelVisibility() {
       labels.forEach(lbl => lbl.classList.add('is-hidden'));
       return;
     }
-    if (zoomScale < EDGE_LABEL_MIN_ZOOM) {
+    if (belowMinZoom) {
       labels.forEach(lbl => {
         lbl.classList.toggle('is-hidden', !isEdgeLabelPriority(lbl));
       });

@@ -4230,3 +4230,524 @@ module @two_untiled_gemms {
         );
     }
 }
+
+#[test]
+fn test_c99_composites_and_conv2d_openmp_tiling_and_blocked_softmax() {
+    use castforge::codegen::{
+        CodegenTarget, TargetConfig, generate_code_with_config, jit_execute_and_benchmark,
+    };
+
+    let mut par_tiled = TargetConfig::default().with_parallel(true);
+    par_tiled.tile_m = 4;
+    par_tiled.tile_n = 8;
+    par_tiled.tile_k = 4;
+    let par_untiled = TargetConfig::default().with_parallel(true);
+    let seq_cfg = TargetConfig::default();
+
+    // 1. fused_attention (seq_kv = 80 > 64 -> 2 KV tiles, plus mask and k_transposed = true)
+    let attn_mlir = r#"
+module @attn_blocked {
+  func.func @forward(
+    %q: tensor<6x8xf32>,
+    %k: tensor<80x8xf32>,
+    %v: tensor<80x10xf32>,
+    %m: tensor<6x80xf32>
+  ) -> tensor<6x10xf32> {
+    %o = stablehlo.composite %q, %k, %v, %m
+      {name = "castforge.fused_attention", scale = 0.25 : f32, k_transposed = true}
+      : (tensor<6x8xf32>, tensor<80x8xf32>, tensor<80x10xf32>, tensor<6x80xf32>)
+      -> tensor<6x10xf32>
+    func.return %o : tensor<6x10xf32>
+  }
+}
+"#;
+    let attn_mod = parse_mlir(attn_mlir).expect("parse attn_blocked");
+    let attn_seq =
+        generate_code_with_config(&attn_mod, CodegenTarget::C, &seq_cfg).expect("emit attn seq");
+    let attn_par =
+        generate_code_with_config(&attn_mod, CodegenTarget::C, &par_tiled).expect("emit attn par");
+    assert!(!attn_seq.contains("#pragma omp parallel for"));
+    assert!(attn_par.contains("#pragma omp parallel for schedule(static)"));
+    assert!(attn_par.contains("float s_tile[64];"));
+    assert!(attn_par.contains("for (int c0 = 0; c0 < 80; c0 += 64)"));
+    assert!(attn_par.contains("if (c0 > 0) {"));
+    assert!(attn_par.contains("o_acc[d] *= alpha;"));
+    for cfg in [&seq_cfg, &par_tiled] {
+        let res = jit_execute_and_benchmark(&attn_mod, CodegenTarget::C, cfg, 1, 2)
+            .expect("jit attn_blocked");
+        assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+    }
+
+    // 2. fused_qmatmul (unpacked m->k->n vs packed_rhs m->n->k, tiled and untiled)
+    let qmm_unpacked_mlir = r#"
+module @qmm_unpacked {
+  func.func @forward(
+    %a: tensor<7x9xf32>, %w: tensor<9x11xf32>, %b: tensor<11xf32>
+  ) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %a, %w, %b
+      {name = "castforge.fused_qmatmul", scale = 0.25 : f32,
+       zero_point = 1 : i64, epilogue = "bias_gelu"}
+      : (tensor<7x9xf32>, tensor<9x11xf32>, tensor<11xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let qmm_u_mod = parse_mlir(qmm_unpacked_mlir).expect("parse qmm_unpacked");
+    let qmm_u_seq =
+        generate_code_with_config(&qmm_u_mod, CodegenTarget::C, &seq_cfg).expect("emit qmm_u seq");
+    let qmm_u_par = generate_code_with_config(&qmm_u_mod, CodegenTarget::C, &par_tiled)
+        .expect("emit qmm_u par");
+    assert!(!qmm_u_seq.contains("#pragma omp parallel for"));
+    assert!(qmm_u_par.contains("#pragma omp parallel for collapse(2)"));
+    assert!(qmm_u_par.contains("for (int m0 = 0; m0 < 7; m0 += 4)"));
+    assert!(qmm_u_par.contains("for (int n0 = 0; n0 < 11; n0 += 8)"));
+    assert!(qmm_u_par.contains("for (int k0 = 0; k0 < 9; k0 += 4)"));
+    // Unpacked inner loop must be k -> n for unit-stride weight access [k * 11 + n].
+    let k_pos = qmm_u_par
+        .find("for (int k = k0; k < k_end; ++k)")
+        .expect("k loop");
+    let n_pos = qmm_u_par[k_pos..]
+        .find("for (int n = n0; n < n_end; ++n)")
+        .expect("inner n loop");
+    assert!(n_pos > 0 && qmm_u_par.contains("[k * 11 + n]"));
+    for (label, cfg) in [
+        ("seq", &seq_cfg),
+        ("par_untiled", &par_untiled),
+        ("par_tiled", &par_tiled),
+    ] {
+        let code =
+            generate_code_with_config(&qmm_u_mod, CodegenTarget::C, cfg).expect("emit qmm_u");
+        let pid = std::process::id();
+        let harness = format!(
+            "#include <stdio.h>\n{code}\n\
+             int main(void) {{\n\
+               float a[63], w[99], b[11], o[77];\n\
+               for (int i = 0; i < 63; ++i) a[i] = (float)(i % 7 - 3) * 0.25f;\n\
+               for (int i = 0; i < 99; ++i) w[i] = (float)(i % 9 - 4);\n\
+               for (int i = 0; i < 11; ++i) b[i] = (float)(i - 5) * 0.1f;\n\
+               forward(a, w, b, o);\n\
+               for (int i = 0; i < 77; ++i) printf(\"%.6f \", o[i]);\n\
+               return 0;\n\
+             }}\n"
+        );
+        let c_file = std::env::temp_dir().join(format!("cf_qmm_u_{label}_{pid}.c"));
+        let bin_file = std::env::temp_dir().join(format!("cf_qmm_u_{label}_{pid}.out"));
+        std::fs::write(&c_file, harness).expect("write qmm_u c");
+        let mut cmd = std::process::Command::new("cc");
+        cmd.args(["-std=c99", "-O2", "-Wall", "-Werror"]);
+        if cfg.uses_openmp_parallel() {
+            cmd.arg("-fopenmp");
+        }
+        let comp = cmd
+            .args([
+                "-o",
+                bin_file.to_str().expect("bin"),
+                c_file.to_str().expect("c"),
+                "-lm",
+            ])
+            .output()
+            .expect("cc qmm_u");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "qmm_u {label} cc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = std::process::Command::new(&bin_file)
+            .output()
+            .expect("run qmm_u");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "qmm_u {label} run failed");
+        let actual: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse qmm_u float"))
+            .collect();
+        assert_eq!(actual.len(), 77);
+        for m in 0..7 {
+            for n in 0..11 {
+                let mut acc = 0.0_f32;
+                for k in 0..9 {
+                    let av = ((m * 9 + k) % 7) as f32 * 0.25 - 0.75;
+                    let wv = (((k * 11 + n) % 9) as i32 - 4 - 1) as f32 * 0.25;
+                    acc += av * wv;
+                }
+                let q = acc + (n as f32 - 5.0) * 0.1;
+                let exp =
+                    0.5 * q * (1.0 + (0.797_884_6_f32 * (q + 0.044715_f32 * q * q * q)).tanh());
+                assert!(
+                    (actual[m * 11 + n] - exp).abs() < 1e-4,
+                    "qmm_u {label} [{m},{n}]: actual={} exp={exp}",
+                    actual[m * 11 + n]
+                );
+            }
+        }
+    }
+
+    let qmm_packed_mlir = r#"
+module @qmm_packed {
+  func.func @forward(
+    %a: tensor<7x9xf32>, %w: tensor<11x9xf32>, %b: tensor<11xf32>
+  ) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %a, %w, %b
+      {name = "castforge.fused_qmatmul", scale = 0.25 : f32,
+       zero_point = 1 : i64, packed_rhs = true, epilogue = "bias_relu"}
+      : (tensor<7x9xf32>, tensor<11x9xf32>, tensor<11xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let qmm_p_mod = parse_mlir(qmm_packed_mlir).expect("parse qmm_packed");
+    let qmm_p_par = generate_code_with_config(&qmm_p_mod, CodegenTarget::C, &par_tiled)
+        .expect("emit qmm_p par");
+    let p_n_pos = qmm_p_par
+        .find("for (int n = n0; n < n_end; ++n)")
+        .expect("n loop");
+    assert!(
+        qmm_p_par[p_n_pos..].contains("for (int k = k0; k < k_end; ++k)")
+            && qmm_p_par.contains("[n * 9 + k]")
+    );
+    for (label, cfg) in [
+        ("seq", &seq_cfg),
+        ("par_untiled", &par_untiled),
+        ("par_tiled", &par_tiled),
+    ] {
+        let code =
+            generate_code_with_config(&qmm_p_mod, CodegenTarget::C, cfg).expect("emit qmm_p");
+        let pid = std::process::id();
+        let harness = format!(
+            "#include <stdio.h>\n{code}\n\
+             int main(void) {{\n\
+               float a[63], w[99], b[11], o[77];\n\
+               for (int i = 0; i < 63; ++i) a[i] = (float)(i % 7 - 3) * 0.25f;\n\
+               for (int i = 0; i < 99; ++i) w[i] = (float)(i % 9 - 4);\n\
+               for (int i = 0; i < 11; ++i) b[i] = (float)(i - 5) * 0.1f;\n\
+               forward(a, w, b, o);\n\
+               for (int i = 0; i < 77; ++i) printf(\"%.6f \", o[i]);\n\
+               return 0;\n\
+             }}\n"
+        );
+        let c_file = std::env::temp_dir().join(format!("cf_qmm_p_{label}_{pid}.c"));
+        let bin_file = std::env::temp_dir().join(format!("cf_qmm_p_{label}_{pid}.out"));
+        std::fs::write(&c_file, harness).expect("write qmm_p c");
+        let mut cmd = std::process::Command::new("cc");
+        cmd.args(["-std=c99", "-O2", "-Wall", "-Werror"]);
+        if cfg.uses_openmp_parallel() {
+            cmd.arg("-fopenmp");
+        }
+        let comp = cmd
+            .args([
+                "-o",
+                bin_file.to_str().expect("bin"),
+                c_file.to_str().expect("c"),
+                "-lm",
+            ])
+            .output()
+            .expect("cc qmm_p");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "qmm_p {label} cc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = std::process::Command::new(&bin_file)
+            .output()
+            .expect("run qmm_p");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "qmm_p {label} run failed");
+        let actual: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse qmm_p float"))
+            .collect();
+        assert_eq!(actual.len(), 77);
+        for m in 0..7 {
+            for n in 0..11 {
+                let mut acc = 0.0_f32;
+                for k in 0..9 {
+                    let av = ((m * 9 + k) % 7) as f32 * 0.25 - 0.75;
+                    let wv = (((n * 9 + k) % 9) as i32 - 4 - 1) as f32 * 0.25;
+                    acc += av * wv;
+                }
+                let exp = (acc + (n as f32 - 5.0) * 0.1).max(0.0);
+                assert!(
+                    (actual[m * 11 + n] - exp).abs() < 1e-4,
+                    "qmm_p {label} [{m},{n}]: actual={} exp={exp}",
+                    actual[m * 11 + n]
+                );
+            }
+        }
+    }
+
+    // 3. fused_gated_mlp (unpacked m->k->n vs packed_rhs m->n->k, swiglu and geglu)
+    let mlp_unpacked_mlir = r#"
+module @mlp_unpacked {
+  func.func @forward(%x: tensor<7x9xf32>, %w: tensor<9x22xf32>) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %x, %w
+      {name = "castforge.fused_gated_mlp", activation = "swiglu"}
+      : (tensor<7x9xf32>, tensor<9x22xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let mlp_u_mod = parse_mlir(mlp_unpacked_mlir).expect("parse mlp_unpacked");
+    let mlp_u_seq =
+        generate_code_with_config(&mlp_u_mod, CodegenTarget::C, &seq_cfg).expect("emit mlp_u seq");
+    let mlp_u_par = generate_code_with_config(&mlp_u_mod, CodegenTarget::C, &par_tiled)
+        .expect("emit mlp_u par");
+    assert!(!mlp_u_seq.contains("#pragma omp parallel for"));
+    assert!(mlp_u_par.contains("#pragma omp parallel for collapse(2)"));
+    assert!(mlp_u_par.contains("for (int m0 = 0; m0 < 7; m0 += 4)"));
+    assert!(mlp_u_par.contains("for (int n0 = 0; n0 < 11; n0 += 8)"));
+    let mk_pos = mlp_u_par
+        .find("for (int k = k0; k < k_end; ++k)")
+        .expect("mlp k loop");
+    assert!(
+        mlp_u_par[mk_pos..].contains("for (int n = n0; n < n_end; ++n)")
+            && mlp_u_par.contains("[k * 22 + n]")
+    );
+    for cfg in [&seq_cfg, &par_untiled, &par_tiled] {
+        let res = jit_execute_and_benchmark(&mlp_u_mod, CodegenTarget::C, cfg, 1, 2)
+            .expect("jit mlp_unpacked");
+        assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+    }
+
+    let mlp_packed_mlir = r#"
+module @mlp_packed {
+  func.func @forward(%x: tensor<7x9xf32>, %w: tensor<22x9xf32>) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %x, %w
+      {name = "castforge.fused_gated_mlp", activation = "geglu", packed_rhs = true}
+      : (tensor<7x9xf32>, tensor<22x9xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let mlp_p_mod = parse_mlir(mlp_packed_mlir).expect("parse mlp_packed");
+    let mlp_p_par = generate_code_with_config(&mlp_p_mod, CodegenTarget::C, &par_tiled)
+        .expect("emit mlp_p par");
+    let mp_n_pos = mlp_p_par
+        .find("for (int n = n0; n < n_end; ++n)")
+        .expect("mlp n loop");
+    assert!(
+        mlp_p_par[mp_n_pos..].contains("for (int k = k0; k < k_end; ++k)")
+            && mlp_p_par.contains("[n * 9 + k]")
+    );
+    for cfg in [&seq_cfg, &par_untiled, &par_tiled] {
+        let res = jit_execute_and_benchmark(&mlp_p_mod, CodegenTarget::C, cfg, 1, 2)
+            .expect("jit mlp_packed");
+        assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+    }
+
+    // 4. fused_residual_rmsnorm & fused_layernorm
+    let rms_mlir = r#"
+module @rms_omp {
+  func.func @forward(
+    %x: tensor<16x32xf32>, %r: tensor<16x32xf32>, %w: tensor<32xf32>
+  ) -> tensor<16x32xf32> {
+    %o = stablehlo.composite %x, %r, %w
+      {name = "castforge.fused_residual_rmsnorm", epsilon = 1.0e-5 : f32}
+      : (tensor<16x32xf32>, tensor<16x32xf32>, tensor<32xf32>) -> tensor<16x32xf32>
+    func.return %o : tensor<16x32xf32>
+  }
+}
+"#;
+    let rms_mod = parse_mlir(rms_mlir).expect("parse rms_omp");
+    let rms_seq =
+        generate_code_with_config(&rms_mod, CodegenTarget::C, &seq_cfg).expect("emit rms seq");
+    let rms_par =
+        generate_code_with_config(&rms_mod, CodegenTarget::C, &par_tiled).expect("emit rms par");
+    assert!(!rms_seq.contains("#pragma omp parallel for"));
+    assert!(rms_par.contains("#pragma omp parallel for schedule(static)"));
+    let res = jit_execute_and_benchmark(&rms_mod, CodegenTarget::C, &par_tiled, 1, 2)
+        .expect("jit rms_omp");
+    assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+
+    let ln_mlir = r#"
+module @ln_omp {
+  func.func @forward(
+    %x: tensor<16x32xf32>, %g: tensor<32xf32>, %b: tensor<32xf32>
+  ) -> tensor<16x32xf32> {
+    %o = stablehlo.composite %x, %g, %b
+      {name = "castforge.fused_layernorm", epsilon = 1.0e-5 : f32}
+      : (tensor<16x32xf32>, tensor<32xf32>, tensor<32xf32>) -> tensor<16x32xf32>
+    func.return %o : tensor<16x32xf32>
+  }
+}
+"#;
+    let ln_mod = parse_mlir(ln_mlir).expect("parse ln_omp");
+    let ln_seq =
+        generate_code_with_config(&ln_mod, CodegenTarget::C, &seq_cfg).expect("emit ln seq");
+    let ln_par =
+        generate_code_with_config(&ln_mod, CodegenTarget::C, &par_tiled).expect("emit ln par");
+    assert!(!ln_seq.contains("#pragma omp parallel for"));
+    assert!(ln_par.contains("#pragma omp parallel for schedule(static)"));
+    let res =
+        jit_execute_and_benchmark(&ln_mod, CodegenTarget::C, &par_tiled, 1, 2).expect("jit ln_omp");
+    assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+
+    // 5. 4D NHWC stablehlo.convolution (standard and grouped)
+    let conv_std_mlir = r#"
+module @conv_std_omp {
+  func.func @forward(
+    %x: tensor<2x6x6x5xf32>, %w: tensor<3x3x5x13xf32>
+  ) -> tensor<2x4x4x13xf32> {
+    %y = "stablehlo.convolution"(%x, %w) {
+      window_strides = array<i64: 1, 1>,
+      padding = array<i64: 0, 0, 0, 0>
+    } : (tensor<2x6x6x5xf32>, tensor<3x3x5x13xf32>) -> tensor<2x4x4x13xf32>
+    func.return %y : tensor<2x4x4x13xf32>
+  }
+}
+"#;
+    let conv_std_mod = parse_mlir(conv_std_mlir).expect("parse conv_std_omp");
+    let conv_seq = generate_code_with_config(&conv_std_mod, CodegenTarget::C, &seq_cfg)
+        .expect("emit conv seq");
+    let conv_par = generate_code_with_config(&conv_std_mod, CodegenTarget::C, &par_tiled)
+        .expect("emit conv par");
+    assert!(!conv_seq.contains("#pragma omp parallel for"));
+    assert!(conv_par.contains("#pragma omp parallel for collapse(2)"));
+    assert!(conv_par.contains("for (int co0 = 0; co0 < 13; co0 += 8)"));
+    assert!(conv_par.contains("acc_tile[ct] += in_val * "));
+    assert!(conv_par.contains("[w_base + ct];"));
+    for cfg in [&seq_cfg, &par_tiled] {
+        let res = jit_execute_and_benchmark(&conv_std_mod, CodegenTarget::C, cfg, 1, 2)
+            .expect("jit conv_std_omp");
+        assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+    }
+
+    let conv_grp_mlir = r#"
+module @conv_grp_omp {
+  func.func @forward(
+    %x: tensor<2x5x5x6xf32>, %w: tensor<3x3x3x10xf32>
+  ) -> tensor<2x5x5x10xf32> {
+    %y = "stablehlo.convolution"(%x, %w) {
+      window_strides = array<i64: 1, 1>,
+      padding = array<i64: 1, 1, 1, 1>,
+      feature_group_count = 2 : i64
+    } : (tensor<2x5x5x6xf32>, tensor<3x3x3x10xf32>) -> tensor<2x5x5x10xf32>
+    func.return %y : tensor<2x5x5x10xf32>
+  }
+}
+"#;
+    let conv_grp_mod = parse_mlir(conv_grp_mlir).expect("parse conv_grp_omp");
+    let res = jit_execute_and_benchmark(&conv_grp_mod, CodegenTarget::C, &par_tiled, 1, 2)
+        .expect("jit conv_grp_omp");
+    assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+}
+
+#[test]
+fn test_c99_fused_attention_openmp_per_thread_heap_o_acc() {
+    use castforge::codegen::{CodegenTarget, TargetConfig, generate_code_with_config};
+    use std::process::Command;
+
+    let large_mlir = concat!(
+        "module @large_attn_omp {\n",
+        "  func.func @forward(\n",
+        "    %q: tensor<4x2xf32>, %k: tensor<2x4xf32>, %v: tensor<4x70000xf32>\n",
+        "  ) -> tensor<4x70000xf32> {\n",
+        "    %o = stablehlo.composite %q, %k, %v\n",
+        "      {name = \"castforge.fused_attention\", scale = 0.5 : f32}\n",
+        "      : (tensor<4x2xf32>, tensor<2x4xf32>, tensor<4x70000xf32>)\n",
+        "      -> tensor<4x70000xf32>\n",
+        "    func.return %o : tensor<4x70000xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let large_mod = parse_mlir(large_mlir).expect("parse large_attn_omp");
+    let cfg = TargetConfig::default().with_parallel(true);
+    let c_code =
+        generate_code_with_config(&large_mod, CodegenTarget::C, &cfg).expect("emit large_attn_omp");
+    let omp_pos = c_code
+        .find("#pragma omp parallel for schedule(static)")
+        .expect("omp pragma");
+    let loop_pos = c_code[omp_pos..]
+        .find("for (int r = 0; r < 4; ++r) {")
+        .expect("r loop");
+    let after_loop = &c_code[omp_pos + loop_pos..];
+    assert!(after_loop.contains("float* o_acc = (float*)calloc(70000, sizeof(float));"));
+    assert!(after_loop.contains("if (o_acc) {"));
+    assert!(after_loop.contains("free(o_acc);"));
+    let loop_end = after_loop.find("free(arena);").unwrap_or(after_loop.len());
+    assert!(
+        !after_loop[..loop_end].contains("return;"),
+        "OpenMP structured block must not contain early return"
+    );
+
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let q: Vec<f32> = (0..8).map(|i| (i as f32 - 3.5) * 0.4).collect();
+        let k: Vec<f32> = (0..8).map(|i| (i as f32 - 2.0) * 0.3).collect();
+        let mut v = vec![0.0_f32; 4 * 70_000];
+        for row in 0..4 {
+            for d in 0..70_000 {
+                v[row * 70_000 + d] = (row as f32 + 1.0) + (d % 7) as f32 * 0.25;
+            }
+        }
+        let expected = &evaluate_module(&large_mod, &[q, k, v]).expect("eval large_attn_omp")[0];
+        let pid = std::process::id();
+        let harness = format!(
+            "#include <stdio.h>\n{c_code}\n\
+             int main(void) {{\n\
+               float q[8];\n\
+               float k[8];\n\
+               for (int i = 0; i < 8; ++i) {{\n\
+                 q[i] = ((float)i - 3.5f) * 0.4f;\n\
+                 k[i] = ((float)i - 2.0f) * 0.3f;\n\
+               }}\n\
+               float* v = (float*)calloc(280000, sizeof(float));\n\
+               float* out = (float*)calloc(280000, sizeof(float));\n\
+               if (!v || !out) return 1;\n\
+               for (int r = 0; r < 4; ++r) {{\n\
+                 for (int d = 0; d < 70000; ++d) {{\n\
+                   v[r * 70000 + d] = (float)(r + 1) + (float)(d % 7) * 0.25f;\n\
+                 }}\n\
+               }}\n\
+               forward(q, k, v, out);\n\
+               printf(\"%.5f %.5f %.5f %.5f\\n\",\n\
+                      out[0], out[69999], out[140000], out[279999]);\n\
+               free(v);\n\
+               free(out);\n\
+               return 0;\n\
+             }}\n"
+        );
+        let c_file = std::env::temp_dir().join(format!("cf_attn_omp_heap_{pid}.c"));
+        let bin_file = std::env::temp_dir().join(format!("cf_attn_omp_heap_{pid}.out"));
+        std::fs::write(&c_file, harness).expect("write attn omp c");
+        let comp = Command::new("cc")
+            .args([
+                "-std=c99",
+                "-O2",
+                "-fopenmp",
+                "-Wall",
+                "-Werror",
+                "-o",
+                bin_file.to_str().expect("bin"),
+                c_file.to_str().expect("c"),
+                "-lm",
+            ])
+            .output()
+            .expect("cc attn omp");
+        let _ = std::fs::remove_file(&c_file);
+        assert!(
+            comp.status.success(),
+            "large_attn_omp cc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run attn omp");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "large_attn_omp binary failed");
+        let nums: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse float"))
+            .collect();
+        assert_eq!(nums.len(), 4);
+        for (actual, exp) in [
+            (nums[0], expected[0]),
+            (nums[1], expected[69_999]),
+            (nums[2], expected[140_000]),
+            (nums[3], expected[279_999]),
+        ] {
+            assert!(
+                (actual - exp).abs() < 1e-3,
+                "omp heap mismatch: actual={actual}, expected={exp}"
+            );
+        }
+    }
+}
