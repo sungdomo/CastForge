@@ -10287,6 +10287,325 @@ fn test_export_in_place_save_weights_preserves_lazy_shards_during_export() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn run_cli_capture(args: &[&str]) -> (bool, String, String) {
+    let out = run_cli(args, None);
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+fn extract_float_attr(mlir: &str, key: &str) -> Option<f64> {
+    let needle = format!("{key} = ");
+    let start = mlir.find(&needle)? + needle.len();
+    let rest = &mlir[start..];
+    let end = rest.find([',', '}', ' ', '\n', '\r']).unwrap_or(rest.len());
+    rest[..end].trim().parse::<f64>().ok()
+}
+
+#[test]
+fn test_cli_opt_calibration_data_ptq_observers_and_smoothquant() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let dir = unique_tmp_path("ptq_calibration_e2e", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir_src = r#"
+module @ptq_cal {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<[[1.0, 0.5, -0.5, 0.25],
+                                   [0.25, -1.0, 0.5, 0.75],
+                                   [-0.5, 0.75, 1.0, -0.25],
+                                   [0.5, -0.25, 0.25, 1.0]]> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+
+    let small_npy = dir.join("batch_small.npy");
+    fs::write(
+        &small_npy,
+        make_npy_f32(
+            &[2, 4],
+            &[0.5, -0.5, 1.0, -1.0, 0.25, -0.25, 0.5, -0.5],
+            false,
+        ),
+    )
+    .expect("write small npy");
+
+    let large_npy = dir.join("batch_large.npy");
+    fs::write(
+        &large_npy,
+        make_npy_f32(
+            &[2, 4],
+            &[5.0, -5.0, 10.0, -10.0, 2.5, -2.5, 5.0, -5.0],
+            false,
+        ),
+    )
+    .expect("write large npy");
+
+    // 1. Different calibration magnitudes produce different data-dependent lhs_scale values.
+    let (ok_s, out_s, err_s) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        small_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=minmax}",
+    ]);
+    assert!(ok_s, "small calibration failed: {err_s}");
+    assert!(
+        out_s.contains("calibration_observer = \"minmax\""),
+        "{out_s}"
+    );
+    assert!(out_s.contains("calibration_samples = 1"), "{out_s}");
+    let scale_small = extract_float_attr(&out_s, "lhs_scale").expect("small lhs_scale");
+
+    let (ok_l, out_l, err_l) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        large_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=minmax}",
+    ]);
+    assert!(ok_l, "large calibration failed: {err_l}");
+    let scale_large = extract_float_attr(&out_l, "lhs_scale").expect("large lhs_scale");
+    assert!(
+        (scale_large / scale_small - 10.0).abs() < 1e-2,
+        "expected ~10x lhs_scale ratio, got small={scale_small}, large={scale_large}"
+    );
+
+    // 2. Directory with .npy + .safetensors batches, percentile & entropy observers, determinism.
+    let batch_dir = dir.join("batches");
+    fs::create_dir_all(&batch_dir).expect("create batch dir");
+    fs::write(
+        batch_dir.join("00_batch.npy"),
+        make_npy_f32(
+            &[2, 4],
+            &[1.0, -1.0, 0.5, -0.5, 0.75, -0.75, 0.25, 0.5],
+            false,
+        ),
+    )
+    .expect("write 00_batch.npy");
+    let mut st = TensorStore::new();
+    st.insert(TensorEntry::from_f32(
+        "x",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(4)], DType::F32),
+        vec![0.8, -0.8, 0.4, -0.4, 0.6, -0.6, 0.2, 50.0],
+    ));
+    st.save_safetensors_file(batch_dir.join("01_batch.safetensors"))
+        .expect("write 01_batch.safetensors");
+
+    let (ok_p1, out_p1, err_p1) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        batch_dir.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=percentile,percentile=90.0}",
+    ]);
+    assert!(ok_p1, "percentile calibration failed: {err_p1}");
+    assert!(
+        out_p1.contains("calibration_observer = \"percentile\""),
+        "{out_p1}"
+    );
+    assert!(out_p1.contains("calibration_samples = 2"), "{out_p1}");
+
+    let (ok_p2, out_p2, err_p2) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        batch_dir.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=percentile,percentile=90.0}",
+    ]);
+    assert!(ok_p2, "percentile repeat failed: {err_p2}");
+    assert_eq!(out_p1, out_p2, "calibration output must be deterministic");
+
+    let (ok_e, out_e, err_e) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        batch_dir.to_str().expect("utf8"),
+        "--passes=quantize(scheme=w8a8,bits=8,observer=entropy)",
+    ]);
+    assert!(ok_e, "entropy calibration failed: {err_e}");
+    assert!(
+        out_e.contains("calibration_observer = \"entropy\""),
+        "{out_e}"
+    );
+    assert!(out_e.contains("calibration_samples = 2"), "{out_e}");
+
+    // 3. SmoothQuant with real calibration data produces data-dependent scaling and attributes.
+    let (ok_sq1, out_sq1, err_sq1) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        small_npy.to_str().expect("utf8"),
+        "--passes=smooth-quantize{bits=8,alpha=0.5,observer=minmax}",
+    ]);
+    assert!(ok_sq1, "smooth-quantize small failed: {err_sq1}");
+    assert!(
+        out_sq1.contains("castforge.calibration_observer = \"minmax\""),
+        "{out_sq1}"
+    );
+    assert!(
+        out_sq1.contains("castforge.calibration_samples = 1"),
+        "{out_sq1}"
+    );
+
+    let (ok_sq2, out_sq2, err_sq2) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        large_npy.to_str().expect("utf8"),
+        "--passes=smooth-quantize{bits=8,alpha=0.5,observer=minmax}",
+    ]);
+    assert!(ok_sq2, "smooth-quantize large failed: {err_sq2}");
+    assert_ne!(
+        out_sq1, out_sq2,
+        "SmoothQuant output must reflect observed activation magnitudes"
+    );
+
+    // 4. Backward-compatible fallback without --calibration-data emits warning and succeeds,
+    //    while `-q`/`--quiet` suppresses the fallback warning on stderr.
+    let (ok_fb, out_fb, err_fb) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8,samples=4)",
+    ]);
+    assert!(ok_fb, "synthetic fallback failed: {err_fb}");
+    assert!(
+        err_fb.contains("synthetic"),
+        "expected synthetic fallback warning on stderr, got: {err_fb}"
+    );
+    assert!(
+        out_fb.contains("calibration_observer = \"synthetic\""),
+        "{out_fb}"
+    );
+
+    for pass_spec in [
+        "calibrate-quantize(bits=8,samples=4)",
+        "smooth-quantize(bits=8,alpha=0.5)",
+    ] {
+        let (ok_q, _out_q, err_q) = run_cli_capture(&[
+            "opt",
+            mlir_path.to_str().expect("utf8"),
+            "-q",
+            &format!("--passes={pass_spec}"),
+        ]);
+        assert!(ok_q, "quiet fallback failed for {pass_spec}: {err_q}");
+        assert!(
+            !err_q.contains("[castforge:warn]"),
+            "expected `-q` to suppress fallback warning for {pass_spec}, got: {err_q}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_opt_calibration_data_error_handling() {
+    let dir = unique_tmp_path("ptq_calibration_err", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir_src = r#"
+module @ptq_err {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+
+    // 1. Missing path
+    let missing_path = dir.join("does_not_exist.npy");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        missing_path.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(!ok, "expected failure on missing calibration path");
+    assert!(
+        err.contains("does not exist") || err.contains("unreadable"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Empty directory
+    let empty_dir = dir.join("empty");
+    fs::create_dir_all(&empty_dir).expect("create empty dir");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        empty_dir.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(!ok, "expected failure on empty calibration directory");
+    assert!(
+        err.contains("contains no .npy or .safetensors"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Mismatched tensor shape
+    let bad_shape_npy = dir.join("bad_shape.npy");
+    fs::write(&bad_shape_npy, make_npy_f32(&[3, 4], &[1.0; 12], false))
+        .expect("write bad shape npy");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        bad_shape_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(
+        !ok,
+        "expected failure on mismatched calibration tensor shape"
+    );
+    assert!(
+        err.contains("mismatch"),
+        "expected shape/element mismatch diagnostic, got: {err}"
+    );
+
+    // 4. Dynamic input shape diagnostic
+    let dyn_mlir = r#"
+module @ptq_dyn {
+  func.func @main(%x: tensor<?x4xf32>) -> tensor<?x4xf32> {
+    %w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<?x4xf32>, tensor<4x4xf32>) -> tensor<?x4xf32>
+    func.return %y : tensor<?x4xf32>
+  }
+}
+"#;
+    let dyn_mlir_path = dir.join("dyn.mlir");
+    fs::write(&dyn_mlir_path, dyn_mlir).expect("write dyn mlir");
+    let good_npy = dir.join("good.npy");
+    fs::write(&good_npy, make_npy_f32(&[2, 4], &[1.0; 8], false)).expect("write good npy");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        dyn_mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        good_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(!ok, "expected failure on dynamic input shape");
+    assert!(
+        err.contains("dynamic input shapes"),
+        "expected dynamic shape diagnostic, got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn test_cli_six_core_commands_load_external_models_and_reject_split_input() {
     use castforge::ir::{
