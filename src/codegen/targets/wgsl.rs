@@ -2336,10 +2336,16 @@ impl OverwriteAnalyzer {
                         continue;
                     }
                     let step_eff = (*step).max(1);
+                    let shadows_active = self.active_loops.iter().any(|(v, _)| v == var);
                     let valid_unit_loop = *lower == 0
                         && step_eff == 1
-                        && top_level_extent.is_none_or(|ext| *upper <= ext);
-                    let mut inner_slices = local_slices.clone();
+                        && top_level_extent.is_none_or(|ext| *upper <= ext)
+                        && !shadows_active;
+                    let mut inner_slices = if shadows_active {
+                        HashMap::new()
+                    } else {
+                        local_slices.clone()
+                    };
                     let body_refs: Vec<&LoopStmt> = body.iter().collect();
                     if valid_unit_loop {
                         self.active_loops.push((var.clone(), *upper));
@@ -3008,5 +3014,95 @@ module @multi_stage {
             emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(zero_kernel), 64)
                 .expect("emit zero-sized WGSL");
         assert!(zero_compiled.kernels[0].bindings[0].needs_zero_init);
+    }
+
+    #[test]
+    fn shadowed_loop_variable_marks_needs_zero_init_true() {
+        // 1. Nested loop shadowing outer variable `i` with partial inner write.
+        let shadowed_write_kernel = LoopKernel {
+            name: "shadowed_write".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 4,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![LoopStmt::For {
+                    var: "i".to_string(),
+                    lower: 0,
+                    upper: 2,
+                    step: 1,
+                    parallel: false,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::load("x", IndexExpr::var("i")),
+                    }],
+                }],
+            }],
+        };
+        let shadowed_write_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(shadowed_write_kernel), 64)
+                .expect("emit shadowed write WGSL");
+        assert!(shadowed_write_compiled.kernels[0].bindings[1].needs_zero_init);
+
+        // 2. Outer loop writes `out[i]`, then shadowed inner loop reads `out[i]`.
+        let shadowed_read_kernel = LoopKernel {
+            name: "shadowed_read".to_string(),
+            params: vec![("x".to_string(), 4)],
+            outputs: vec![("out".to_string(), 4)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::For {
+                var: "i".to_string(),
+                lower: 0,
+                upper: 4,
+                step: 1,
+                parallel: true,
+                vectorized: false,
+                unroll: 1,
+                body: vec![
+                    LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::load("x", IndexExpr::var("i")),
+                    },
+                    LoopStmt::For {
+                        var: "i".to_string(),
+                        lower: 0,
+                        upper: 2,
+                        step: 1,
+                        parallel: false,
+                        vectorized: false,
+                        unroll: 1,
+                        body: vec![LoopStmt::Assign {
+                            dst: "out".to_string(),
+                            index: IndexExpr::var("i"),
+                            expr: LoopExpr::binary(
+                                BinaryLoopOp::Add,
+                                LoopExpr::load("out", IndexExpr::var("i")),
+                                LoopExpr::f32(1.0),
+                            ),
+                        }],
+                    },
+                ],
+            }],
+        };
+        let shadowed_read_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(shadowed_read_kernel), 64)
+                .expect("emit shadowed read WGSL");
+        assert!(shadowed_read_compiled.kernels[0].bindings[1].needs_zero_init);
     }
 }
