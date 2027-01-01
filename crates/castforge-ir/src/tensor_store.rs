@@ -1862,116 +1862,115 @@ impl TensorStore {
                 let Some(entry) = self.get(key) else {
                     return Ok(None);
                 };
-                match &entry.backing {
-                    TensorBacking::F32Data(vals) => Ok(Some(Cow::Borrowed(vals.as_slice()))),
-                    TensorBacking::SplatF32(val) => {
-                        let byte_len = expected_len.saturating_mul(size_of::<f32>());
-                        if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > self.max_bytes {
-                            return Err(TensorResolveError::BudgetExceeded {
-                                key: key.clone(),
-                                expected_len,
-                                requested_bytes: byte_len,
-                                max_bytes: self.max_bytes,
-                                max_elements: MAX_INLINE_DENSE_ELEMENTS,
-                            });
-                        }
-                        Ok(Some(Cow::Owned(vec![*val; expected_len.max(1)])))
-                    }
-                    TensorBacking::QuantizedI8 {
-                        data,
-                        scale,
-                        zero_point,
-                    } => Ok(Some(Cow::Owned(
-                        data.iter()
-                            .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
-                            .collect(),
-                    ))),
-                    TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
-                        GgmlBlockStorage::InMemory(bytes) => {
-                            crate::formats::gguf::decode_ggml_blocks(
-                                bytes,
-                                expected_len,
-                                *ggml_type,
-                            )
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .map_err(|e| {
-                                TensorResolveError::GgmlDecode {
-                                    key: key.clone(),
-                                    ggml_type: *ggml_type,
-                                    message: e.to_string(),
-                                }
-                            })
-                        }
-                        GgmlBlockStorage::ExternalFile {
-                            path,
-                            offset,
-                            length,
-                        } => {
-                            let slice = Self::read_external_slice(path, *offset, *length).map_err(
-                                |source| TensorResolveError::ExternalIo {
-                                    key: key.clone(),
-                                    path: path.clone(),
-                                    offset: *offset,
-                                    length: *length,
-                                    source,
-                                },
-                            )?;
-                            crate::formats::gguf::decode_ggml_blocks(
-                                &slice,
-                                expected_len,
-                                *ggml_type,
-                            )
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .map_err(|e| {
-                                TensorResolveError::GgmlDecode {
-                                    key: key.clone(),
-                                    ggml_type: *ggml_type,
-                                    message: e.to_string(),
-                                }
-                            })
-                        }
-                    },
-                    TensorBacking::InMemory(bytes) => {
-                        Self::decode_raw_bytes_to_f32(bytes, &entry.ty.dtype, expected_len)
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
-                                key: key.clone(),
-                                dtype: entry.ty.dtype.to_string(),
-                                expected_len,
-                                actual_bytes: bytes.len(),
-                                reason: "byte length or dtype is incompatible with f32 decoding"
-                                    .to_string(),
-                            })
-                    }
-                    TensorBacking::ExternalFile {
-                        path,
-                        offset,
-                        length,
-                    } => {
-                        let slice = Self::read_external_slice(path, *offset, *length).map_err(
-                            |source| TensorResolveError::ExternalIo {
-                                key: key.clone(),
+                Self::try_resolve_entry_f32_cow(key, entry, expected_len, self.max_bytes)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn try_resolve_entry_f32_cow<'a>(
+        key: &str,
+        entry: &'a TensorEntry,
+        expected_len: usize,
+        max_bytes: usize,
+    ) -> Result<Option<Cow<'a, [f32]>>, TensorResolveError> {
+        match &entry.backing {
+            TensorBacking::F32Data(vals) => Ok(Some(Cow::Borrowed(vals.as_slice()))),
+            TensorBacking::SplatF32(val) => {
+                let byte_len = expected_len.saturating_mul(size_of::<f32>());
+                if expected_len > MAX_INLINE_DENSE_ELEMENTS || byte_len > max_bytes {
+                    return Err(TensorResolveError::BudgetExceeded {
+                        key: key.to_string(),
+                        expected_len,
+                        requested_bytes: byte_len,
+                        max_bytes,
+                        max_elements: MAX_INLINE_DENSE_ELEMENTS,
+                    });
+                }
+                Ok(Some(Cow::Owned(vec![*val; expected_len.max(1)])))
+            }
+            TensorBacking::QuantizedI8 {
+                data,
+                scale,
+                zero_point,
+            } => Ok(Some(Cow::Owned(
+                data.iter()
+                    .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
+                    .collect(),
+            ))),
+            TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
+                GgmlBlockStorage::InMemory(bytes) => {
+                    crate::formats::gguf::decode_ggml_blocks(bytes, expected_len, *ggml_type)
+                        .map(|vals| Some(Cow::Owned(vals)))
+                        .map_err(|e| TensorResolveError::GgmlDecode {
+                            key: key.to_string(),
+                            ggml_type: *ggml_type,
+                            message: e.to_string(),
+                        })
+                }
+                GgmlBlockStorage::ExternalFile {
+                    path,
+                    offset,
+                    length,
+                } => {
+                    let slice =
+                        Self::read_external_slice(path, *offset, *length).map_err(|source| {
+                            TensorResolveError::ExternalIo {
+                                key: key.to_string(),
                                 path: path.clone(),
                                 offset: *offset,
                                 length: *length,
                                 source,
-                            },
-                        )?;
-                        Self::decode_raw_bytes_to_f32(&slice, &entry.ty.dtype, expected_len)
-                            .map(|vals| Some(Cow::Owned(vals)))
-                            .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
-                                key: key.clone(),
-                                dtype: entry.ty.dtype.to_string(),
-                                expected_len,
-                                actual_bytes: slice.len(),
-                                reason: "byte length or dtype is incompatible with f32 decoding"
-                                    .to_string(),
-                            })
-                    }
-                    TensorBacking::Symbolic => Ok(None),
+                            }
+                        })?;
+                    crate::formats::gguf::decode_ggml_blocks(&slice, expected_len, *ggml_type)
+                        .map(|vals| Some(Cow::Owned(vals)))
+                        .map_err(|e| TensorResolveError::GgmlDecode {
+                            key: key.to_string(),
+                            ggml_type: *ggml_type,
+                            message: e.to_string(),
+                        })
                 }
+            },
+            TensorBacking::InMemory(bytes) => {
+                Self::decode_raw_bytes_to_f32(bytes, &entry.ty.dtype, expected_len)
+                    .map(|vals| Some(Cow::Owned(vals)))
+                    .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
+                        key: key.to_string(),
+                        dtype: entry.ty.dtype.to_string(),
+                        expected_len,
+                        actual_bytes: bytes.len(),
+                        reason: "byte length or dtype is incompatible with f32 decoding"
+                            .to_string(),
+                    })
             }
-            _ => Ok(None),
+            TensorBacking::ExternalFile {
+                path,
+                offset,
+                length,
+            } => {
+                let slice =
+                    Self::read_external_slice(path, *offset, *length).map_err(|source| {
+                        TensorResolveError::ExternalIo {
+                            key: key.to_string(),
+                            path: path.clone(),
+                            offset: *offset,
+                            length: *length,
+                            source,
+                        }
+                    })?;
+                Self::decode_raw_bytes_to_f32(&slice, &entry.ty.dtype, expected_len)
+                    .map(|vals| Some(Cow::Owned(vals)))
+                    .ok_or_else(|| TensorResolveError::RawDecodeMismatch {
+                        key: key.to_string(),
+                        dtype: entry.ty.dtype.to_string(),
+                        expected_len,
+                        actual_bytes: slice.len(),
+                        reason: "byte length or dtype is incompatible with f32 decoding"
+                            .to_string(),
+                    })
+            }
+            TensorBacking::Symbolic => Ok(None),
         }
     }
 
@@ -2263,10 +2262,10 @@ impl TensorStore {
     }
 
     fn plan_safetensors_entry<'a>(
-        &self,
         name: &'a str,
         entry: &'a TensorEntry,
         accumulated_bytes: usize,
+        max_bytes: usize,
     ) -> Result<Option<PlannedSafetensorsEntry<'a>>, std::io::Error> {
         use std::io;
         let shape: Vec<usize> = entry
@@ -2348,14 +2347,13 @@ impl TensorStore {
                     )
                 })?;
                 if count > MAX_INLINE_DENSE_ELEMENTS
-                    || accumulated_bytes.saturating_add(needed_bytes) > self.max_bytes
+                    || accumulated_bytes.saturating_add(needed_bytes) > max_bytes
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::OutOfMemory,
                         format!(
                             "Splat tensor `{name}` ({needed_bytes} bytes) exceeds \
-                             TensorStore serialization budget ({} bytes)",
-                            self.max_bytes
+                             TensorStore serialization budget ({max_bytes} bytes)"
                         ),
                     ));
                 }
@@ -2390,11 +2388,15 @@ impl TensorStore {
         }))
     }
 
-    fn plan_safetensors_layout(&self) -> Result<SafetensorsLayoutPlan<'_>, std::io::Error> {
-        let mut planned = Vec::with_capacity(self.entries.len());
+    fn plan_safetensors_layout_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
+    ) -> Result<SafetensorsLayoutPlan<'a>, std::io::Error> {
+        let mut planned = Vec::with_capacity(len_hint);
         let mut accumulated = 0usize;
-        for (name, entry) in self.entries.as_ref() {
-            if let Some(item) = self.plan_safetensors_entry(name, entry, accumulated)? {
+        for (name, entry) in entries {
+            if let Some(item) = Self::plan_safetensors_entry(name, entry, accumulated, max_bytes)? {
                 accumulated = accumulated.saturating_add(item.byte_len);
                 planned.push(item);
             }
@@ -2402,10 +2404,11 @@ impl TensorStore {
         build_safetensors_layout_plan(planned)
     }
 
-    fn plan_safetensors_shards(
-        &self,
+    fn plan_safetensors_shards_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        max_bytes: usize,
         max_shard_size: u64,
-    ) -> Result<(Vec<SafetensorsLayoutPlan<'_>>, u64, usize), std::io::Error> {
+    ) -> Result<(Vec<SafetensorsLayoutPlan<'a>>, u64, usize), std::io::Error> {
         use std::io;
         if max_shard_size == 0 {
             return Err(io::Error::new(
@@ -2421,8 +2424,9 @@ impl TensorStore {
         let mut accumulated = 0usize;
         let mut tensor_count = 0usize;
 
-        for (name, entry) in self.entries.as_ref() {
-            let Some(item) = self.plan_safetensors_entry(name, entry, accumulated)? else {
+        for (name, entry) in entries {
+            let Some(item) = Self::plan_safetensors_entry(name, entry, accumulated, max_bytes)?
+            else {
                 continue;
             };
             let item_bytes = item.byte_len as u64;
@@ -2541,23 +2545,40 @@ impl TensorStore {
         Ok(())
     }
 
+    pub(crate) fn write_safetensors_from_iter<'a, W: std::io::Write>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
+        writer: &mut W,
+    ) -> Result<(), std::io::Error> {
+        let plan = Self::plan_safetensors_layout_from_iter(entries, len_hint, max_bytes)?;
+        Self::write_safetensors_plan(&plan, writer)
+    }
+
+    pub(crate) fn to_safetensors_bytes_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        let plan = Self::plan_safetensors_layout_from_iter(entries, len_hint, max_bytes)?;
+        let mut out = Vec::with_capacity(plan.total_bytes);
+        Self::write_safetensors_plan(&plan, &mut out)?;
+        Ok(out)
+    }
+
     /// Stream all non-symbolic tensors in `TensorStore` directly into `writer` in binary
     /// `.safetensors` format using a two-pass layout-then-stream pipeline.
     pub fn write_safetensors<W: std::io::Write>(
         &self,
         writer: &mut W,
     ) -> Result<(), std::io::Error> {
-        let plan = self.plan_safetensors_layout()?;
-        Self::write_safetensors_plan(&plan, writer)
+        Self::write_safetensors_from_iter(self.iter(), self.entries.len(), self.max_bytes, writer)
     }
 
     /// Serialize all non-symbolic tensors in `TensorStore` into the binary `.safetensors` format
     /// using a single pre-sized output allocation.
     pub fn to_safetensors_bytes(&self) -> Result<Vec<u8>, std::io::Error> {
-        let plan = self.plan_safetensors_layout()?;
-        let mut out = Vec::with_capacity(plan.total_bytes);
-        Self::write_safetensors_plan(&plan, &mut out)?;
-        Ok(out)
+        Self::to_safetensors_bytes_from_iter(self.iter(), self.entries.len(), self.max_bytes)
     }
 
     /// Construct a `TensorStore` from a `.safetensors` byte slice.
@@ -2567,74 +2588,63 @@ impl TensorStore {
         Ok(store)
     }
 
+    fn load_safetensors_f16_like(
+        &mut self,
+        name: String,
+        shape: Vec<Dim>,
+        slice: &[u8],
+        dtype: DType,
+        dtype_label: &str,
+        decode_bits: fn(u16) -> f32,
+    ) -> Result<(), std::io::Error> {
+        use std::io;
+        let out_bytes = (slice.len() / 2).checked_mul(4).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!("Decoded {dtype_label} tensor `{name}` size overflows usize"),
+            )
+        })?;
+        let old_bytes = self
+            .entries
+            .get(&name)
+            .map_or(0, |e| e.backing.materialized_bytes());
+        let used = self.materialized_bytes();
+        if used.saturating_sub(old_bytes).saturating_add(out_bytes) > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "TensorStore memory budget exceeded loading {dtype_label} `{name}` \
+                     ({out_bytes} B > {} B remaining)",
+                    self.remaining_bytes().saturating_add(old_bytes)
+                ),
+            ));
+        }
+        let vals: Vec<f32> = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| decode_bits(u16::from_le_bytes([c[0], c[1]])))
+            .collect();
+        let ty = TensorType::new(shape, dtype);
+        self.try_insert(TensorEntry::from_f32(name, ty, vals))
+            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        Ok(())
+    }
+
     /// Load tensors from a `.safetensors` byte slice into this `TensorStore`.
     pub fn load_safetensors_bytes(&mut self, bytes: &[u8]) -> Result<usize, std::io::Error> {
         use std::io;
-        const MAX_HEADER_LEN: usize = 100 * 1024 * 1024;
-        if bytes.len() < 8 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Safetensors buffer shorter than 8-byte header length",
-            ));
-        }
-        let header_len_u64 = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let header_len = usize::try_from(header_len_u64).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Safetensors header length overflows usize",
-            )
-        })?;
-        if header_len > MAX_HEADER_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Safetensors header length {header_len} exceeds 100 MiB limit"),
-            ));
-        }
-        let data_start = 8usize.checked_add(header_len).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Safetensors header offset overflow",
-            )
-        })?;
-        if bytes.len() < data_start {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Safetensors buffer truncated inside JSON header",
-            ));
-        }
-
-        let header_slice = &bytes[8..data_start];
-        let body_slice = &bytes[data_start..];
-
-        let raw_map = parse_safetensors_header_map(header_slice)?;
-
+        let (header_slice, body_slice) = split_safetensors_buffer(bytes)?;
+        let pending = parse_validated_safetensors_entries(header_slice, body_slice.len() as u64)?;
         let mut loaded = 0usize;
-        let mut seen_ranges: Vec<(usize, usize, String)> = Vec::new();
-        let mut pending = Vec::new();
-        for (name, val) in raw_map {
-            if name == "__metadata__" {
-                continue;
-            }
-            let hdr: SafeTensorEntryHeader = serde_json::from_value(val)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let [start, end] = hdr.data_offsets;
-            if end > body_slice.len() || start > end {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("Invalid data_offsets [{start}, {end}] for tensor `{name}`"),
-                ));
-            }
-            if start < end {
-                seen_ranges.push((start, end, name.clone()));
-            }
-            let shape =
-                validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, end - start)?;
-            pending.push((name, hdr, shape, start, end));
-        }
-        check_no_overlapping_ranges(&mut seen_ranges)?;
-        for (name, hdr, shape, start, end) in pending {
+        for ValidatedSafeTensorEntry {
+            name,
+            header: hdr,
+            shape,
+            start,
+            end,
+        } in pending
+        {
             let slice = &body_slice[start..end];
 
             match hdr.dtype.as_str() {
@@ -2651,88 +2661,32 @@ impl TensorStore {
                     loaded += 1;
                 }
                 "F16" => {
-                    let out_bytes = (slice.len() / 2).checked_mul(4).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            format!("Decoded F16 tensor `{name}` size overflows usize"),
-                        )
-                    })?;
-                    let old_bytes = self
-                        .entries
-                        .get(&name)
-                        .map_or(0, |e| e.backing.materialized_bytes());
-                    let used = self.materialized_bytes();
-                    if used.saturating_sub(old_bytes).saturating_add(out_bytes) > self.max_bytes {
-                        return Err(io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            format!(
-                                "TensorStore memory budget exceeded loading F16 `{name}` \
-                                 ({out_bytes} B > {} B remaining)",
-                                self.remaining_bytes().saturating_add(old_bytes)
-                            ),
-                        ));
-                    }
-                    let vals: Vec<f32> = slice
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                        .collect();
-                    let ty = TensorType::new(shape, DType::F16);
-                    self.try_insert(TensorEntry::from_f32(name, ty, vals))
-                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                    self.load_safetensors_f16_like(
+                        name,
+                        shape,
+                        slice,
+                        DType::F16,
+                        "F16",
+                        f16_bits_to_f32,
+                    )?;
                     loaded += 1;
                 }
                 "BF16" => {
-                    let out_bytes = (slice.len() / 2).checked_mul(4).ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            format!("Decoded BF16 tensor `{name}` size overflows usize"),
-                        )
-                    })?;
-                    let old_bytes = self
-                        .entries
-                        .get(&name)
-                        .map_or(0, |e| e.backing.materialized_bytes());
-                    let used = self.materialized_bytes();
-                    if used.saturating_sub(old_bytes).saturating_add(out_bytes) > self.max_bytes {
-                        return Err(io::Error::new(
-                            io::ErrorKind::OutOfMemory,
-                            format!(
-                                "TensorStore memory budget exceeded loading BF16 `{name}` \
-                                 ({out_bytes} B > {} B remaining)",
-                                self.remaining_bytes().saturating_add(old_bytes)
-                            ),
-                        ));
-                    }
-                    let vals: Vec<f32> = slice
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|c| bf16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                        .collect();
-                    let ty = TensorType::new(shape, DType::BF16);
-                    self.try_insert(TensorEntry::from_f32(name, ty, vals))
-                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                    self.load_safetensors_f16_like(
+                        name,
+                        shape,
+                        slice,
+                        DType::BF16,
+                        "BF16",
+                        bf16_bits_to_f32,
+                    )?;
                     loaded += 1;
                 }
                 "I8" => {
                     let q_data: Vec<i8> = slice.iter().map(|&b| b as i8).collect();
                     let scale = hdr.scale.unwrap_or(1.0);
                     let zp = hdr.zero_point.unwrap_or(0);
-                    let dtype = if hdr.scale.is_some() {
-                        DType::QuantUniform {
-                            storage_type: Box::new(DType::I8),
-                            expressed_type: Box::new(DType::F32),
-                            scale: format!("{scale:.6}")
-                                .trim_end_matches('0')
-                                .trim_end_matches('.')
-                                .to_string(),
-                            zero_point: zp,
-                        }
-                    } else {
-                        DType::I8
-                    };
+                    let dtype = resolve_safetensors_dtype(&hdr)?;
                     let ty = TensorType::new(shape, dtype);
                     self.try_insert(TensorEntry {
                         name,
@@ -2747,7 +2701,7 @@ impl TensorStore {
                     loaded += 1;
                 }
                 _ => {
-                    let parsed_dtype = parse_safetensors_dtype(&hdr.dtype)?;
+                    let parsed_dtype = resolve_safetensors_dtype(&hdr)?;
                     let ty = TensorType::new(shape, parsed_dtype);
                     self.try_insert(TensorEntry {
                         name,
@@ -2762,16 +2716,15 @@ impl TensorStore {
         Ok(loaded)
     }
 
-    /// Save this `TensorStore` to a `.safetensors` file on disk by streaming directly through a
-    /// buffered sibling temp file and atomically renaming into place so in-place overwrites of
-    /// lazy-backed files and Pass 2 errors never truncate or corrupt `path`.
-    pub fn save_safetensors_file(
-        &self,
+    pub(crate) fn save_safetensors_file_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        len_hint: usize,
+        max_bytes: usize,
         path: impl AsRef<std::path::Path>,
     ) -> Result<(), std::io::Error> {
         use std::io::Write;
         let path_ref = path.as_ref();
-        let plan = self.plan_safetensors_layout()?;
+        let plan = Self::plan_safetensors_layout_from_iter(entries, len_hint, max_bytes)?;
         let (tmp_file, mut guard) = SiblingTempFile::create(path_ref)?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
         Self::write_safetensors_plan(&plan, &mut writer)?;
@@ -2783,21 +2736,19 @@ impl TensorStore {
         guard.commit(path_ref)
     }
 
-    /// Save this `TensorStore` to disk as either a single `.safetensors` file or a sharded
-    /// HuggingFace SafeTensors checkpoint (`<stem>-00001-of-NNNNN.safetensors` plus
-    /// `<stem>.safetensors.index.json`).
-    ///
-    /// When `path` is an index manifest path (`*.safetensors.index.json`), numbered shard file(s)
-    /// and the index manifest are always written. Otherwise, when all non-symbolic tensors fit in
-    /// one shard under `options.max_shard_size`, a single `.safetensors` file is written directly
-    /// to `path` without unnecessary sharding; when tensors exceed `options.max_shard_size`,
-    /// numbered shard files and a sibling `<stem>.safetensors.index.json` manifest are written.
-    ///
-    /// All shard files are streamed through sibling temporary files and committed before the index
-    /// manifest is committed, keeping peak RAM bounded for lazy `TensorBacking::ExternalFile`
-    /// weights and ensuring a failed write never leaves a manifest pointing to missing shards.
-    pub fn save_safetensors_sharded(
+    /// Save this `TensorStore` to a `.safetensors` file on disk by streaming directly through a
+    /// buffered sibling temp file and atomically renaming into place so in-place overwrites of
+    /// lazy-backed files and Pass 2 errors never truncate or corrupt `path`.
+    pub fn save_safetensors_file(
         &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), std::io::Error> {
+        Self::save_safetensors_file_from_iter(self.iter(), self.entries.len(), self.max_bytes, path)
+    }
+
+    pub(crate) fn save_safetensors_sharded_from_iter<'a>(
+        entries: impl Iterator<Item = (&'a String, &'a TensorEntry)>,
+        max_bytes: usize,
         path: impl AsRef<std::path::Path>,
         options: SafetensorsShardOptions,
     ) -> Result<SafetensorsSaveReport, std::io::Error> {
@@ -2805,7 +2756,7 @@ impl TensorStore {
         let path_ref = path.as_ref();
         let is_index_output = Self::is_safetensors_index_path(path_ref);
         let (shard_plans, total_size, tensor_count) =
-            self.plan_safetensors_shards(options.max_shard_size)?;
+            Self::plan_safetensors_shards_from_iter(entries, max_bytes, options.max_shard_size)?;
 
         if !is_index_output && shard_plans.len() <= 1 {
             let single_plan = match shard_plans.into_iter().next() {
@@ -2936,6 +2887,27 @@ impl TensorStore {
         })
     }
 
+    /// Save this `TensorStore` to disk as either a single `.safetensors` file or a sharded
+    /// HuggingFace SafeTensors checkpoint (`<stem>-00001-of-NNNNN.safetensors` plus
+    /// `<stem>.safetensors.index.json`).
+    ///
+    /// When `path` is an index manifest path (`*.safetensors.index.json`), numbered shard file(s)
+    /// and the index manifest are always written. Otherwise, when all non-symbolic tensors fit in
+    /// one shard under `options.max_shard_size`, a single `.safetensors` file is written directly
+    /// to `path` without unnecessary sharding; when tensors exceed `options.max_shard_size`,
+    /// numbered shard files and a sibling `<stem>.safetensors.index.json` manifest are written.
+    ///
+    /// All shard files are streamed through sibling temporary files and committed before the index
+    /// manifest is committed, keeping peak RAM bounded for lazy `TensorBacking::ExternalFile`
+    /// weights and ensuring a failed write never leaves a manifest pointing to missing shards.
+    pub fn save_safetensors_sharded(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        options: SafetensorsShardOptions,
+    ) -> Result<SafetensorsSaveReport, std::io::Error> {
+        Self::save_safetensors_sharded_from_iter(self.iter(), self.max_bytes, path, options)
+    }
+
     /// Load a `.safetensors` file from disk into this `TensorStore`.
     pub fn load_safetensors_file(
         &mut self,
@@ -2964,7 +2936,7 @@ impl TensorStore {
         let mut len_buf = [0u8; 8];
         file.read_exact(&mut len_buf)?;
         let header_len = u64::from_le_bytes(len_buf);
-        if header_len > 100 * 1024 * 1024 || 8 + header_len > file_len {
+        if header_len > MAX_SAFETENSORS_HEADER_LEN as u64 || 8 + header_len > file_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid or truncated Safetensors header length",
@@ -2978,17 +2950,16 @@ impl TensorStore {
                 "Safetensors header offset overflow",
             )
         })?;
-        let raw_map = parse_safetensors_header_map(&header_bytes)?;
-
-        let mut seen_ranges: Vec<(usize, usize, String)> = Vec::new();
-        let mut pending = Vec::new();
-        for (name, val) in raw_map {
-            if name == "__metadata__" {
-                continue;
-            }
-            let hdr: SafeTensorEntryHeader = serde_json::from_value(val)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let [start, end] = hdr.data_offsets;
+        let entries = parse_validated_safetensors_entries(&header_bytes, file_len - data_base)?;
+        let mut pending = Vec::with_capacity(entries.len());
+        for ValidatedSafeTensorEntry {
+            name,
+            header: hdr,
+            shape,
+            start,
+            end,
+        } in entries
+        {
             let abs_start = data_base.checked_add(start as u64).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -3001,35 +2972,15 @@ impl TensorStore {
                     format!("Offset overflow for tensor `{name}`"),
                 )
             })?;
-            if start > end || abs_end > file_len {
+            if abs_end > file_len {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!("Out-of-bounds data_offsets for tensor `{name}`"),
                 ));
             }
-            if start < end {
-                seen_ranges.push((start, end, name.clone()));
-            }
-            let dtype = if hdr.dtype.as_str() == "I8"
-                && let Some(scale) = hdr.scale
-            {
-                DType::QuantUniform {
-                    storage_type: Box::new(DType::I8),
-                    expressed_type: Box::new(DType::F32),
-                    scale: format!("{scale:.6}")
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_string(),
-                    zero_point: hdr.zero_point.unwrap_or(0),
-                }
-            } else {
-                parse_safetensors_dtype(&hdr.dtype)?
-            };
-            let shape =
-                validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, end - start)?;
+            let dtype = resolve_safetensors_dtype(&hdr)?;
             pending.push((name, shape, dtype, abs_start, (end - start) as u64));
         }
-        check_no_overlapping_ranges(&mut seen_ranges)?;
         let count = pending.len();
         for (name, shape, dtype, abs_start, len) in pending {
             self.insert(TensorEntry {
@@ -3610,6 +3561,108 @@ pub struct LoadedTypedTensor {
 
 const MAX_SAFETENSORS_HEADER_LEN: usize = 100 * 1024 * 1024;
 
+struct ValidatedSafeTensorEntry {
+    name: String,
+    header: SafeTensorEntryHeader,
+    shape: Vec<Dim>,
+    start: usize,
+    end: usize,
+}
+
+fn split_safetensors_buffer(bytes: &[u8]) -> std::io::Result<(&[u8], &[u8])> {
+    use std::io;
+    if bytes.len() < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Safetensors buffer shorter than 8-byte header length",
+        ));
+    }
+    let header_len_u64 = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]);
+    let header_len = usize::try_from(header_len_u64).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Safetensors header length overflows usize",
+        )
+    })?;
+    if header_len > MAX_SAFETENSORS_HEADER_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Safetensors header length {header_len} exceeds 100 MiB limit"),
+        ));
+    }
+    let data_start = 8usize.checked_add(header_len).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Safetensors header offset overflow",
+        )
+    })?;
+    if bytes.len() < data_start {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Safetensors buffer truncated inside JSON header",
+        ));
+    }
+    Ok((&bytes[8..data_start], &bytes[data_start..]))
+}
+
+fn parse_validated_safetensors_entries(
+    header_slice: &[u8],
+    payload_len: u64,
+) -> std::io::Result<Vec<ValidatedSafeTensorEntry>> {
+    use std::io;
+    let raw_map = parse_safetensors_header_map(header_slice)?;
+    let mut seen_ranges: Vec<(usize, usize, String)> = Vec::new();
+    let mut pending = Vec::new();
+    for (name, val) in raw_map {
+        if name == "__metadata__" {
+            continue;
+        }
+        let header: SafeTensorEntryHeader = serde_json::from_value(val)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let [start, end] = header.data_offsets;
+        if end as u64 > payload_len || start > end {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("Invalid data_offsets [{start}, {end}] for tensor `{name}`"),
+            ));
+        }
+        if start < end {
+            seen_ranges.push((start, end, name.clone()));
+        }
+        let shape =
+            validate_safetensors_shape_and_bytes(&name, &header.shape, &header.dtype, end - start)?;
+        pending.push(ValidatedSafeTensorEntry {
+            name,
+            header,
+            shape,
+            start,
+            end,
+        });
+    }
+    check_no_overlapping_ranges(&mut seen_ranges)?;
+    Ok(pending)
+}
+
+fn resolve_safetensors_dtype(hdr: &SafeTensorEntryHeader) -> std::io::Result<DType> {
+    if hdr.dtype == "I8"
+        && let Some(scale) = hdr.scale
+    {
+        Ok(DType::QuantUniform {
+            storage_type: Box::new(DType::I8),
+            expressed_type: Box::new(DType::F32),
+            scale: format!("{scale:.6}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string(),
+            zero_point: hdr.zero_point.unwrap_or(0),
+        })
+    } else {
+        parse_safetensors_dtype(&hdr.dtype)
+    }
+}
+
 fn read_bounded_tensor_file(
     path: &std::path::Path,
     max_file_bytes: u64,
@@ -3659,81 +3712,21 @@ pub fn load_safetensors_typed_bytes(
     bytes: &[u8],
 ) -> Result<Vec<LoadedTypedTensor>, std::io::Error> {
     use std::io;
-    if bytes.len() < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "Safetensors buffer shorter than 8-byte header length",
-        ));
-    }
-    let header_len_u64 = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let header_len = usize::try_from(header_len_u64).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Safetensors header length overflows usize",
-        )
-    })?;
-    if header_len > MAX_SAFETENSORS_HEADER_LEN {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Safetensors header length {header_len} exceeds 100 MiB limit"),
-        ));
-    }
-    let data_start = 8usize.checked_add(header_len).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Safetensors header offset overflow",
-        )
-    })?;
-    if bytes.len() < data_start {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "Safetensors buffer truncated inside JSON header",
-        ));
-    }
-
-    let header_slice = &bytes[8..data_start];
-    let body_slice = &bytes[data_start..];
-    let raw_map = parse_safetensors_header_map(header_slice)?;
-
-    let mut seen_ranges: Vec<(usize, usize, String)> = Vec::new();
-    let mut pending = Vec::new();
+    let (header_slice, body_slice) = split_safetensors_buffer(bytes)?;
+    let entries = parse_validated_safetensors_entries(header_slice, body_slice.len() as u64)?;
+    let mut pending = Vec::with_capacity(entries.len());
     let mut total_payload_bytes: usize = 0;
 
-    for (name, val) in raw_map {
-        if name == "__metadata__" {
-            continue;
-        }
-        let hdr: SafeTensorEntryHeader = serde_json::from_value(val)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let [start, end] = hdr.data_offsets;
-        if end > body_slice.len() || start > end {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("Invalid data_offsets [{start}, {end}] for tensor `{name}`"),
-            ));
-        }
+    for ValidatedSafeTensorEntry {
+        name,
+        header: hdr,
+        start,
+        end,
+        ..
+    } in entries
+    {
         let byte_len = end - start;
-        if start < end {
-            seen_ranges.push((start, end, name.clone()));
-        }
-        let _ = validate_safetensors_shape_and_bytes(&name, &hdr.shape, &hdr.dtype, byte_len)?;
-        let dtype = if hdr.dtype == "I8" && hdr.scale.is_some() {
-            let scale = hdr.scale.unwrap_or(1.0);
-            let zp = hdr.zero_point.unwrap_or(0);
-            DType::QuantUniform {
-                storage_type: Box::new(DType::I8),
-                expressed_type: Box::new(DType::F32),
-                scale: format!("{scale:.6}")
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .to_string(),
-                zero_point: zp,
-            }
-        } else {
-            parse_safetensors_dtype(&hdr.dtype)?
-        };
+        let dtype = resolve_safetensors_dtype(&hdr)?;
         total_payload_bytes = total_payload_bytes.checked_add(byte_len).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -3751,7 +3744,6 @@ pub fn load_safetensors_typed_bytes(
         }
         pending.push((name, hdr.shape, dtype, start, end));
     }
-    check_no_overlapping_ranges(&mut seen_ranges)?;
 
     let mut out = Vec::with_capacity(pending.len());
     for (name, shape, dtype, start, end) in pending {
@@ -7642,5 +7634,236 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_raw_safetensors(header_json: &str, payload: &[u8]) -> Vec<u8> {
+        let header_bytes = header_json.as_bytes();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(header_bytes);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_safetensors_oversized_header_rejected_across_all_loaders() {
+        let oversized_len = (MAX_SAFETENSORS_HEADER_LEN as u64) + 1;
+        let mut bytes = Vec::with_capacity(16);
+        bytes.extend_from_slice(&oversized_len.to_le_bytes());
+        bytes.extend_from_slice(b"{}");
+
+        let mut eager = TensorStore::new();
+        let err_eager = eager
+            .load_safetensors_bytes(&bytes)
+            .expect_err("eager loader must reject >100 MiB header");
+        assert_eq!(err_eager.kind(), std::io::ErrorKind::InvalidData);
+
+        let err_typed = load_safetensors_typed_bytes(&bytes)
+            .expect_err("typed loader must reject >100 MiB header");
+        assert_eq!(err_typed.kind(), std::io::ErrorKind::InvalidData);
+
+        let path = std::env::temp_dir().join(format!(
+            "castforge_st_oversized_hdr_{}_{}.safetensors",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&path, &bytes).expect("write oversized header file");
+        let mut lazy = TensorStore::new();
+        let err_lazy = lazy
+            .load_safetensors_lazy_file(&path)
+            .expect_err("lazy loader must reject >100 MiB header");
+        assert_eq!(err_lazy.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_safetensors_overlapping_ranges_and_zero_len_across_all_loaders() {
+        let overlap_header = r#"{
+            "__metadata__": {"format": "pt"},
+            "a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+            "b": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]}
+        }"#;
+        let overlap_bytes = build_raw_safetensors(overlap_header, &[0u8; 12]);
+
+        let mut eager = TensorStore::new();
+        let err_eager = eager
+            .load_safetensors_bytes(&overlap_bytes)
+            .expect_err("eager loader must reject overlapping ranges");
+        assert_eq!(err_eager.kind(), std::io::ErrorKind::InvalidData);
+
+        let err_typed = load_safetensors_typed_bytes(&overlap_bytes)
+            .expect_err("typed loader must reject overlapping ranges");
+        assert_eq!(err_typed.kind(), std::io::ErrorKind::InvalidData);
+
+        let path = std::env::temp_dir().join(format!(
+            "castforge_st_overlap_{}_{}.safetensors",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&path, &overlap_bytes).expect("write overlap file");
+        let mut lazy = TensorStore::new();
+        let err_lazy = lazy
+            .load_safetensors_lazy_file(&path)
+            .expect_err("lazy loader must reject overlapping ranges");
+        assert_eq!(err_lazy.kind(), std::io::ErrorKind::InvalidData);
+
+        // Zero-length tensors sharing offset 0 must not trigger overlap errors.
+        let zero_header = r#"{
+            "__metadata__": {"format": "pt"},
+            "z1": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+            "z2": {"dtype": "F32", "shape": [0], "data_offsets": [0, 0]},
+            "w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}
+        }"#;
+        let zero_bytes = build_raw_safetensors(zero_header, &1.0f32.to_le_bytes());
+
+        let mut eager_ok = TensorStore::new();
+        assert_eq!(
+            eager_ok
+                .load_safetensors_bytes(&zero_bytes)
+                .expect("eager zero-len"),
+            3
+        );
+        let typed_ok = load_safetensors_typed_bytes(&zero_bytes).expect("typed zero-len");
+        assert_eq!(typed_ok.len(), 3);
+
+        std::fs::write(&path, &zero_bytes).expect("write zero-len file");
+        let mut lazy_ok = TensorStore::new();
+        assert_eq!(
+            lazy_ok
+                .load_safetensors_lazy_file(&path)
+                .expect("lazy zero-len"),
+            3
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_safetensors_i8_quant_scale_formatting_parity_across_all_loaders() {
+        let header = r#"{
+            "q_trim": {
+                "dtype": "I8",
+                "shape": [2],
+                "data_offsets": [0, 2],
+                "scale": 0.25,
+                "zero_point": -3
+            },
+            "q_int": {
+                "dtype": "I8",
+                "shape": [2],
+                "data_offsets": [2, 4],
+                "scale": 2.0
+            },
+            "plain_i8": {
+                "dtype": "I8",
+                "shape": [2],
+                "data_offsets": [4, 6]
+            }
+        }"#;
+        let bytes = build_raw_safetensors(header, &[1, 2, 3, 4, 5, 6]);
+
+        let expected_trim = DType::QuantUniform {
+            storage_type: Box::new(DType::I8),
+            expressed_type: Box::new(DType::F32),
+            scale: "0.25".to_string(),
+            zero_point: -3,
+        };
+        let expected_int = DType::QuantUniform {
+            storage_type: Box::new(DType::I8),
+            expressed_type: Box::new(DType::F32),
+            scale: "2".to_string(),
+            zero_point: 0,
+        };
+
+        let mut eager = TensorStore::new();
+        assert_eq!(
+            eager.load_safetensors_bytes(&bytes).expect("eager quant"),
+            3
+        );
+        assert_eq!(
+            eager.get("q_trim").expect("eager q_trim").ty.dtype,
+            expected_trim
+        );
+        assert_eq!(
+            eager.get("q_int").expect("eager q_int").ty.dtype,
+            expected_int
+        );
+        assert_eq!(
+            eager.get("plain_i8").expect("eager plain_i8").ty.dtype,
+            DType::I8
+        );
+
+        let typed = load_safetensors_typed_bytes(&bytes).expect("typed quant");
+        assert_eq!(typed.len(), 3);
+        assert_eq!(typed[0].dtype, expected_trim);
+        assert_eq!(typed[1].dtype, expected_int);
+        assert_eq!(typed[2].dtype, DType::I8);
+
+        let path = std::env::temp_dir().join(format!(
+            "castforge_st_quant_fmt_{}_{}.safetensors",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&path, &bytes).expect("write quant file");
+        let mut lazy = TensorStore::new();
+        assert_eq!(
+            lazy.load_safetensors_lazy_file(&path).expect("lazy quant"),
+            3
+        );
+        assert_eq!(
+            lazy.get("q_trim").expect("lazy q_trim").ty.dtype,
+            expected_trim
+        );
+        assert_eq!(
+            lazy.get("q_int").expect("lazy q_int").ty.dtype,
+            expected_int
+        );
+        assert_eq!(
+            lazy.get("plain_i8").expect("lazy plain_i8").ty.dtype,
+            DType::I8
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_safetensors_f16_and_bf16_memory_budget_rejection() {
+        // 4 elements of F16/BF16 decode to 4 * 4 = 16 bytes in TensorStore.
+        let payload = [0u8; 8];
+        for dtype in ["F16", "BF16"] {
+            let header =
+                format!(r#"{{"w": {{"dtype": "{dtype}", "shape": [4], "data_offsets": [0, 8]}}}}"#);
+            let bytes = build_raw_safetensors(&header, &payload);
+
+            // Budget of 12 B must reject 16 B decoded tensor with OutOfMemory.
+            let mut tight = TensorStore::with_max_bytes(12);
+            let err = tight
+                .load_safetensors_bytes(&bytes)
+                .expect_err("tight budget must reject decoded 16-bit float tensor");
+            assert_eq!(err.kind(), std::io::ErrorKind::OutOfMemory);
+            assert!(
+                err.to_string().contains(dtype),
+                "error message should mention {dtype}: {err}"
+            );
+
+            // Exact budget of 16 B must accept initial load and overwrite of same tensor.
+            let mut exact = TensorStore::with_max_bytes(16);
+            assert_eq!(
+                exact
+                    .load_safetensors_bytes(&bytes)
+                    .expect("exact budget initial load"),
+                1
+            );
+            assert_eq!(
+                exact
+                    .load_safetensors_bytes(&bytes)
+                    .expect("exact budget overwrite"),
+                1
+            );
+        }
     }
 }

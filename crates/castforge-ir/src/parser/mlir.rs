@@ -414,6 +414,13 @@ pub(crate) fn parse_attribute_value(val_str: &str) -> Attribute {
         .unwrap_or_else(|_| Attribute::Opaque(val_str.to_string()))
 }
 
+struct OpTailOptions<'a> {
+    colon_context: &'a str,
+    region_depth: Option<usize>,
+    is_custom: bool,
+    omit_empty_terminator_results: bool,
+}
+
 struct ParserCursor<'a, 's> {
     src: &'a str,
     tokens: Vec<Token<'a>>,
@@ -1322,13 +1329,29 @@ impl<'a, 's> ParserCursor<'a, 's> {
             && op_name.name == "reduce"
             && self.matches(&TokenKind::LParen)
         {
-            return self.parse_reduce_short_op(module, block, lhs_names, op_start_sp, depth);
+            return self.parse_reduce_like_short_op(
+                module,
+                block,
+                lhs_names,
+                "reduce",
+                true,
+                op_start_sp,
+                depth,
+            );
         }
         if op_name.dialect == "stablehlo"
             && op_name.name == "reduce_window"
             && self.matches(&TokenKind::LParen)
         {
-            return self.parse_reduce_window_short_op(module, block, lhs_names, op_start_sp, depth);
+            return self.parse_reduce_like_short_op(
+                module,
+                block,
+                lhs_names,
+                "reduce_window",
+                false,
+                op_start_sp,
+                depth,
+            );
         }
         if op_name.dialect == "stablehlo"
             && op_name.name == "convolution"
@@ -1450,34 +1473,23 @@ impl<'a, 's> ParserCursor<'a, 's> {
         } else {
             IndexMap::new()
         };
-        self.expect(&TokenKind::Colon, "`:` type signature in `func.call`")?;
-        let parsed_ty = self.parse_type_inner(0)?;
-        let loc = self
-            .try_parse_trailing_loc()?
-            .unwrap_or_else(|| self.default_loc(op_start_sp));
-
-        let result_types = match parsed_ty {
-            Type::Function { results, .. } => results,
-            other => vec![other],
-        };
-        let named_results: Vec<(Option<String>, Type)> = result_types
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (lhs_names.get(i).cloned(), t))
-            .collect();
         attrs.insert("callee".to_string(), Attribute::SymbolRef(callee));
-        let op_id = module.add_operation(
+        self.finalize_op_tail(
+            module,
             block,
+            lhs_names,
             OpName::new("func", "call"),
             operands,
-            named_results,
             attrs,
             Vec::new(),
-            true,
-            loc,
-        );
-        self.bind_results(module, op_id, lhs_names);
-        Ok(())
+            op_start_sp,
+            OpTailOptions {
+                colon_context: "`:` type signature in `func.call`",
+                region_depth: None,
+                is_custom: true,
+                omit_empty_terminator_results: false,
+            },
+        )
     }
 
     fn parse_constant_op(
@@ -1664,123 +1676,18 @@ impl<'a, 's> ParserCursor<'a, 's> {
         Ok(())
     }
 
-    fn parse_reduce_short_op(
+    #[allow(clippy::too_many_arguments)]
+    fn parse_reduce_like_short_op(
         &mut self,
         module: &mut Module,
         block: BlockId,
         lhs_names: Vec<String>,
+        op_name: &str,
+        parse_across_dimensions: bool,
         op_start_sp: Span,
         depth: usize,
     ) -> Result<(), ParseError> {
-        let open_sp = self.expect(&TokenKind::LParen, "`(` in `stablehlo.reduce`")?;
-        let in_sp = self.span();
-        let in_name = match self.cur().kind {
-            TokenKind::PercentId(s) => {
-                self.bump();
-                s
-            }
-            _ => return Err(self.syntax_err(in_sp, "Expected `%input` in `stablehlo.reduce`")),
-        };
-        let in_val = self.lookup_ssa(in_name, in_sp)?;
-        self.expect(&TokenKind::BareId("init"), "`init` in `stablehlo.reduce`")?;
-        self.expect(&TokenKind::Colon, "`:` after `init` in `stablehlo.reduce`")?;
-        let init_sp = self.span();
-        let init_name = match self.cur().kind {
-            TokenKind::PercentId(s) => {
-                self.bump();
-                s
-            }
-            _ => return Err(self.syntax_err(init_sp, "Expected `%init` in `stablehlo.reduce`")),
-        };
-        let init_val = self.lookup_ssa(init_name, init_sp)?;
-        if !self.eat(&TokenKind::RParen) {
-            return Err(self.syntax_err(open_sp, "Unclosed `(` in `stablehlo.reduce`"));
-        }
-
-        let mut attrs = IndexMap::new();
-        if self.eat(&TokenKind::BareId("applies")) {
-            let red_sp = self.span();
-            let reducer = match self.cur().kind {
-                TokenKind::BareId(s) => {
-                    self.bump();
-                    s.to_string()
-                }
-                _ => {
-                    return Err(self.syntax_err(red_sp, "Expected reducer op after `applies`"));
-                }
-            };
-            attrs.insert("reducer".to_string(), Attribute::String(reducer));
-            self.expect(
-                &TokenKind::BareId("across"),
-                "`across` in `stablehlo.reduce`",
-            )?;
-            self.expect(
-                &TokenKind::BareId("dimensions"),
-                "`dimensions` in `stablehlo.reduce`",
-            )?;
-            self.expect(&TokenKind::Equal, "`=` after `dimensions`")?;
-            let dims = self.parse_int_list()?;
-            attrs.insert("dimensions".to_string(), Attribute::DenseIntArray(dims));
-        }
-
-        if self.matches(&TokenKind::LBrace) {
-            for (k, v) in self.parse_attr_dict_inner(0)? {
-                attrs.insert(k, v);
-            }
-        }
-        self.expect(
-            &TokenKind::Colon,
-            "`:` type signature in `stablehlo.reduce`",
-        )?;
-        let parsed_ty = self.parse_type_inner(0)?;
-        let mut loc = self
-            .try_parse_trailing_loc()?
-            .unwrap_or_else(|| self.default_loc(op_start_sp));
-
-        let mut regions = Vec::new();
-        while self.matches(&TokenKind::LBrace) {
-            regions.push(self.parse_region(module, None, false, depth + 1)?);
-        }
-        if let Some(post_loc) = self.try_parse_trailing_loc()? {
-            loc = post_loc;
-        }
-
-        let result_types = match parsed_ty {
-            Type::Function { results, .. } => results,
-            other => vec![other],
-        };
-        let named_results: Vec<(Option<String>, Type)> = result_types
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (lhs_names.get(i).cloned(), t))
-            .collect();
-
-        let mut operands = SmallVec::new();
-        operands.push(in_val);
-        operands.push(init_val);
-        let op_id = module.add_operation(
-            block,
-            OpName::new("stablehlo", "reduce"),
-            operands,
-            named_results,
-            attrs,
-            regions,
-            true,
-            loc,
-        );
-        self.bind_results(module, op_id, lhs_names);
-        Ok(())
-    }
-
-    fn parse_reduce_window_short_op(
-        &mut self,
-        module: &mut Module,
-        block: BlockId,
-        lhs_names: Vec<String>,
-        op_start_sp: Span,
-        depth: usize,
-    ) -> Result<(), ParseError> {
-        let open_sp = self.expect(&TokenKind::LParen, "`(` in `stablehlo.reduce_window`")?;
+        let open_sp = self.expect(&TokenKind::LParen, &format!("`(` in `stablehlo.{op_name}`"))?;
         let in_sp = self.span();
         let in_name = match self.cur().kind {
             TokenKind::PercentId(s) => {
@@ -1789,18 +1696,18 @@ impl<'a, 's> ParserCursor<'a, 's> {
             }
             _ => {
                 return Err(
-                    self.syntax_err(in_sp, "Expected `%input` in `stablehlo.reduce_window`")
+                    self.syntax_err(in_sp, format!("Expected `%input` in `stablehlo.{op_name}`"))
                 );
             }
         };
         let in_val = self.lookup_ssa(in_name, in_sp)?;
         self.expect(
             &TokenKind::BareId("init"),
-            "`init` in `stablehlo.reduce_window`",
+            &format!("`init` in `stablehlo.{op_name}`"),
         )?;
         self.expect(
             &TokenKind::Colon,
-            "`:` after `init` in `stablehlo.reduce_window`",
+            &format!("`:` after `init` in `stablehlo.{op_name}`"),
         )?;
         let init_sp = self.span();
         let init_name = match self.cur().kind {
@@ -1809,14 +1716,15 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 s
             }
             _ => {
-                return Err(
-                    self.syntax_err(init_sp, "Expected `%init` in `stablehlo.reduce_window`")
-                );
+                return Err(self.syntax_err(
+                    init_sp,
+                    format!("Expected `%init` in `stablehlo.{op_name}`"),
+                ));
             }
         };
         let init_val = self.lookup_ssa(init_name, init_sp)?;
         if !self.eat(&TokenKind::RParen) {
-            return Err(self.syntax_err(open_sp, "Unclosed `(` in `stablehlo.reduce_window`"));
+            return Err(self.syntax_err(open_sp, format!("Unclosed `(` in `stablehlo.{op_name}`")));
         }
 
         let mut attrs = IndexMap::new();
@@ -1832,6 +1740,19 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 }
             };
             attrs.insert("reducer".to_string(), Attribute::String(reducer));
+            if parse_across_dimensions {
+                self.expect(
+                    &TokenKind::BareId("across"),
+                    &format!("`across` in `stablehlo.{op_name}`"),
+                )?;
+                self.expect(
+                    &TokenKind::BareId("dimensions"),
+                    &format!("`dimensions` in `stablehlo.{op_name}`"),
+                )?;
+                self.expect(&TokenKind::Equal, "`=` after `dimensions`")?;
+                let dims = self.parse_int_list()?;
+                attrs.insert("dimensions".to_string(), Attribute::DenseIntArray(dims));
+            }
         }
 
         if self.matches(&TokenKind::LBrace) {
@@ -1839,48 +1760,27 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 attrs.insert(k, v);
             }
         }
-        self.expect(
-            &TokenKind::Colon,
-            "`:` type signature in `stablehlo.reduce_window`",
-        )?;
-        let parsed_ty = self.parse_type_inner(0)?;
-        let mut loc = self
-            .try_parse_trailing_loc()?
-            .unwrap_or_else(|| self.default_loc(op_start_sp));
-
-        let mut regions = Vec::new();
-        while self.matches(&TokenKind::LBrace) {
-            regions.push(self.parse_region(module, None, false, depth + 1)?);
-        }
-        if let Some(post_loc) = self.try_parse_trailing_loc()? {
-            loc = post_loc;
-        }
-
-        let result_types = match parsed_ty {
-            Type::Function { results, .. } => results,
-            other => vec![other],
-        };
-        let named_results: Vec<(Option<String>, Type)> = result_types
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (lhs_names.get(i).cloned(), t))
-            .collect();
 
         let mut operands = SmallVec::new();
         operands.push(in_val);
         operands.push(init_val);
-        let op_id = module.add_operation(
+        let colon_context = format!("`:` type signature in `stablehlo.{op_name}`");
+        self.finalize_op_tail(
+            module,
             block,
-            OpName::new("stablehlo", "reduce_window"),
+            lhs_names,
+            OpName::new("stablehlo", op_name),
             operands,
-            named_results,
             attrs,
-            regions,
-            true,
-            loc,
-        );
-        self.bind_results(module, op_id, lhs_names);
-        Ok(())
+            Vec::new(),
+            op_start_sp,
+            OpTailOptions {
+                colon_context: &colon_context,
+                region_depth: Some(depth),
+                is_custom: true,
+                omit_empty_terminator_results: false,
+            },
+        )
     }
 
     fn parse_generic_op(
@@ -2000,41 +1900,22 @@ impl<'a, 's> ParserCursor<'a, 's> {
         }
         normalize_generic_stablehlo_attrs(&op_name, &mut attrs);
 
-        self.expect(&TokenKind::Colon, "`:` type signature in generic op")?;
-        let fn_ty = self.parse_type_inner(0)?;
-        let mut loc = self
-            .try_parse_trailing_loc()?
-            .unwrap_or_else(|| self.default_loc(op_start_sp));
-
-        while self.matches(&TokenKind::LBrace) {
-            regions.push(self.parse_region(module, None, false, depth + 1)?);
-        }
-        if let Some(post_loc) = self.try_parse_trailing_loc()? {
-            loc = post_loc;
-        }
-
-        let result_types = match fn_ty {
-            Type::Function { results, .. } => results,
-            other => vec![other],
-        };
-        let named_results: Vec<(Option<String>, Type)> = result_types
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (lhs_names.get(i).cloned(), t))
-            .collect();
-
-        let op_id = module.add_operation(
+        self.finalize_op_tail(
+            module,
             block,
+            lhs_names,
             op_name,
             operands,
-            named_results,
             attrs,
             regions,
-            false,
-            loc,
-        );
-        self.bind_results(module, op_id, lhs_names);
-        Ok(())
+            op_start_sp,
+            OpTailOptions {
+                colon_context: "`:` type signature in generic op",
+                region_depth: Some(depth),
+                is_custom: false,
+                omit_empty_terminator_results: false,
+            },
+        )
     }
 
     fn parse_custom_op(
@@ -2049,25 +1930,16 @@ impl<'a, 's> ParserCursor<'a, 's> {
         let mut operands = SmallVec::new();
         let mut attrs = IndexMap::new();
 
-        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
-            let sp = self.span();
-            match self.cur().kind {
-                TokenKind::Comma => {
-                    self.bump();
-                }
-                TokenKind::LBrace => {
-                    for (k, v) in self.parse_attr_dict_inner(0)? {
-                        attrs.insert(k, v);
-                    }
-                }
+        self.parse_attr_clauses_until_colon(&mut attrs, |parser, attrs, sp| {
+            match parser.cur().kind {
                 TokenKind::PercentId(ssa) => {
-                    self.bump();
-                    operands.push(self.lookup_ssa(ssa, sp)?);
+                    parser.bump();
+                    operands.push(parser.lookup_ssa(ssa, sp)?);
                 }
                 TokenKind::BareId("dims") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `dims`")?;
-                    let nums = self.parse_int_list()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `dims`")?;
+                    let nums = parser.parse_int_list()?;
                     let key = if op_name.name == "transpose" {
                         "permutation"
                     } else {
@@ -2077,26 +1949,26 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 }
                 TokenKind::BareId(kw @ ("dimension" | "dim")) => {
                     let _ = kw;
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `dimension`/`dim`")?;
-                    let val = self.parse_signed_i64()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `dimension`/`dim`")?;
+                    let val = parser.parse_signed_i64()?;
                     // Only consume `: <scalar_dtype>` (e.g. `: i64`) when followed by `,`, `{`,
                     // or another `:` (preserving `: tensor<...>` as the operation's type!).
-                    if self.matches(&TokenKind::Colon)
-                        && let Some(next_tok) = self.peek(1)
+                    if parser.matches(&TokenKind::Colon)
+                        && let Some(next_tok) = parser.peek(1)
                         && matches!(
                             next_tok.kind,
                             TokenKind::BareId(s) if try_parse_dtype(s).is_some()
                         )
-                        && self.peek(2).is_some_and(|t2| {
+                        && parser.peek(2).is_some_and(|t2| {
                             matches!(
                                 t2.kind,
                                 TokenKind::Comma | TokenKind::LBrace | TokenKind::Colon
                             )
                         })
                     {
-                        self.bump();
-                        self.bump();
+                        parser.bump();
+                        parser.bump();
                     }
                     let key = if op_name.name == "concatenate" {
                         "dimension"
@@ -2106,11 +1978,11 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     attrs.insert(key.to_string(), Attribute::Int(val));
                 }
                 TokenKind::BareId("contracting_dims") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `contracting_dims`")?;
-                    let l_dims = self.parse_int_list()?;
-                    self.expect(&TokenKind::BareId("x"), "`x` between contracting dims")?;
-                    let r_dims = self.parse_int_list()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `contracting_dims`")?;
+                    let l_dims = parser.parse_int_list()?;
+                    parser.expect(&TokenKind::BareId("x"), "`x` between contracting dims")?;
+                    let r_dims = parser.parse_int_list()?;
                     if l_dims != [1] || r_dims != [0] {
                         attrs.insert(
                             "lhs_contracting_dimensions".to_string(),
@@ -2123,11 +1995,11 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     }
                 }
                 TokenKind::BareId("batching_dims") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `batching_dims`")?;
-                    let l_dims = self.parse_int_list()?;
-                    self.expect(&TokenKind::BareId("x"), "`x` between batching dims")?;
-                    let r_dims = self.parse_int_list()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `batching_dims`")?;
+                    let l_dims = parser.parse_int_list()?;
+                    parser.expect(&TokenKind::BareId("x"), "`x` between batching dims")?;
+                    let r_dims = parser.parse_int_list()?;
                     if !l_dims.is_empty() || !r_dims.is_empty() {
                         attrs.insert(
                             "lhs_batching_dimensions".to_string(),
@@ -2142,9 +2014,9 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 TokenKind::BareId("precision")
                     if matches!(op_name.name.as_str(), "dot_general" | "convolution") =>
                 {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `precision`")?;
-                    let precisions = self.parse_bare_id_list("precision")?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `precision`")?;
+                    let precisions = parser.parse_bare_id_list("precision")?;
                     attrs.insert(
                         "precision_config".to_string(),
                         Attribute::Array(precisions.into_iter().map(Attribute::String).collect()),
@@ -2157,7 +2029,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
                         "comparison_direction".to_string(),
                         Attribute::String(dir.to_string()),
                     );
-                    self.bump();
+                    parser.bump();
                 }
                 TokenKind::BareId(
                     cmp_ty @ ("FLOAT" | "SIGNED" | "UNSIGNED" | "TOTALORDER" | "NOTYPE"),
@@ -2166,52 +2038,108 @@ impl<'a, 's> ParserCursor<'a, 's> {
                         "comparison_type".to_string(),
                         Attribute::String(cmp_ty.to_string()),
                     );
-                    self.bump();
+                    parser.bump();
                 }
                 _ => {
-                    return Err(self.syntax_err(
+                    return Err(parser.syntax_err(
                         sp,
                         format!(
                             "Unexpected token `{}` before `:` in `{op_name}`",
-                            self.cur().slice(self.src)
+                            parser.cur().slice(parser.src)
                         ),
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
 
-        self.expect(
-            &TokenKind::Colon,
-            &format!("`:` type signature in operation `{op_name}`"),
-        )?;
+        let colon_context = format!("`:` type signature in operation `{op_name}`");
+        self.finalize_op_tail(
+            module,
+            block,
+            lhs_names,
+            op_name,
+            operands,
+            attrs,
+            Vec::new(),
+            op_start_sp,
+            OpTailOptions {
+                colon_context: &colon_context,
+                region_depth: Some(depth),
+                is_custom: true,
+                omit_empty_terminator_results: true,
+            },
+        )
+    }
+
+    fn parse_attr_clauses_until_colon<F>(
+        &mut self,
+        attrs: &mut IndexMap<String, Attribute>,
+        mut parse_clause: F,
+    ) -> Result<(), ParseError>
+    where
+        F: FnMut(&mut Self, &mut IndexMap<String, Attribute>, Span) -> Result<(), ParseError>,
+    {
+        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
+            let sp = self.span();
+            match self.cur().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::LBrace => {
+                    for (k, v) in self.parse_attr_dict_inner(0)? {
+                        attrs.insert(k, v);
+                    }
+                }
+                _ => parse_clause(self, attrs, sp)?,
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_op_tail(
+        &mut self,
+        module: &mut Module,
+        block: BlockId,
+        lhs_names: Vec<String>,
+        op_name: OpName,
+        operands: SmallVec<[ValueId; 4]>,
+        attrs: IndexMap<String, Attribute>,
+        mut regions: Vec<RegionId>,
+        op_start_sp: Span,
+        options: OpTailOptions<'_>,
+    ) -> Result<(), ParseError> {
+        self.expect(&TokenKind::Colon, options.colon_context)?;
         let parsed_ty = self.parse_type_inner(0)?;
         let mut loc = self
             .try_parse_trailing_loc()?
             .unwrap_or_else(|| self.default_loc(op_start_sp));
 
-        let mut regions = Vec::new();
-        while self.matches(&TokenKind::LBrace) {
-            regions.push(self.parse_region(module, None, false, depth + 1)?);
-        }
-        if let Some(post_loc) = self.try_parse_trailing_loc()? {
-            loc = post_loc;
+        if let Some(depth) = options.region_depth {
+            while self.matches(&TokenKind::LBrace) {
+                regions.push(self.parse_region(module, None, false, depth + 1)?);
+            }
+            if let Some(post_loc) = self.try_parse_trailing_loc()? {
+                loc = post_loc;
+            }
         }
 
         let is_terminator_op = matches!(op_name.name.as_str(), "return" | "yield");
-        let named_results: Vec<(Option<String>, Type)> = if lhs_names.is_empty() && is_terminator_op
-        {
-            Vec::new()
-        } else {
-            let result_types = match parsed_ty {
-                Type::Function { results, .. } => results,
-                other => vec![other],
+        let named_results: Vec<(Option<String>, Type)> =
+            if options.omit_empty_terminator_results && lhs_names.is_empty() && is_terminator_op {
+                Vec::new()
+            } else {
+                let result_types = match parsed_ty {
+                    Type::Function { results, .. } => results,
+                    other => vec![other],
+                };
+                result_types
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (lhs_names.get(i).cloned(), t))
+                    .collect()
             };
-            result_types
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| (lhs_names.get(i).cloned(), t))
-                .collect()
-        };
 
         let op_id = module.add_operation(
             block,
@@ -2220,7 +2148,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
             named_results,
             attrs,
             regions,
-            true,
+            options.is_custom,
             loc,
         );
         self.bind_results(module, op_id, lhs_names);
@@ -2238,35 +2166,23 @@ impl<'a, 's> ParserCursor<'a, 's> {
         attrs: IndexMap<String, Attribute>,
         op_start_sp: Span,
     ) -> Result<(), ParseError> {
-        self.expect(
-            &TokenKind::Colon,
-            &format!("`:` type signature in operation `{op_name}`"),
-        )?;
-        let parsed_ty = self.parse_type_inner(0)?;
-        let loc = self
-            .try_parse_trailing_loc()?
-            .unwrap_or_else(|| self.default_loc(op_start_sp));
-        let result_types = match parsed_ty {
-            Type::Function { results, .. } => results,
-            other => vec![other],
-        };
-        let named_results: Vec<(Option<String>, Type)> = result_types
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| (lhs_names.get(i).cloned(), t))
-            .collect();
-        let op_id = module.add_operation(
+        let colon_context = format!("`:` type signature in operation `{op_name}`");
+        self.finalize_op_tail(
+            module,
             block,
+            lhs_names,
             op_name,
             operands,
-            named_results,
             attrs,
             Vec::new(),
-            true,
-            loc,
-        );
-        self.bind_results(module, op_id, lhs_names);
-        Ok(())
+            op_start_sp,
+            OpTailOptions {
+                colon_context: &colon_context,
+                region_depth: None,
+                is_custom: true,
+                omit_empty_terminator_results: false,
+            },
+        )
     }
 
     fn parse_ssa_operand(&mut self, what: &str) -> Result<ValueId, ParseError> {
@@ -2401,34 +2317,25 @@ impl<'a, 's> ParserCursor<'a, 's> {
         let operands = self.parse_operand_list("`stablehlo.convolution`")?;
         let mut attrs = IndexMap::new();
 
-        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
-            let sp = self.span();
-            match self.cur().kind {
-                TokenKind::Comma => {
-                    self.bump();
-                }
-                TokenKind::LBrace => {
-                    for (k, v) in self.parse_attr_dict_inner(0)? {
-                        attrs.insert(k, v);
-                    }
-                }
+        self.parse_attr_clauses_until_colon(&mut attrs, |parser, attrs, sp| {
+            match parser.cur().kind {
                 TokenKind::BareId("dim_numbers") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `dim_numbers`")?;
-                    let lhs = self.parse_conv_dim_spec()?;
-                    self.expect(&TokenKind::BareId("x"), "`x` in `dim_numbers`")?;
-                    let rhs = self.parse_conv_dim_spec()?;
-                    self.expect(&TokenKind::Arrow, "`->` in `dim_numbers`")?;
-                    let out = self.parse_conv_dim_spec()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `dim_numbers`")?;
+                    let lhs = parser.parse_conv_dim_spec()?;
+                    parser.expect(&TokenKind::BareId("x"), "`x` in `dim_numbers`")?;
+                    let rhs = parser.parse_conv_dim_spec()?;
+                    parser.expect(&TokenKind::Arrow, "`->` in `dim_numbers`")?;
+                    let out = parser.parse_conv_dim_spec()?;
                     attrs.insert(
                         "dimension_numbers".to_string(),
                         Attribute::String(format!("{lhs}x{rhs}->{out}")),
                     );
                 }
                 TokenKind::BareId("window") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `window`")?;
-                    let win_map = self.parse_attr_dict_inner(0)?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `window`")?;
+                    let win_map = parser.parse_attr_dict_inner(0)?;
                     for (k, v) in win_map {
                         match k.as_str() {
                             "stride" => {
@@ -2455,32 +2362,33 @@ impl<'a, 's> ParserCursor<'a, 's> {
                 }
                 TokenKind::BareId(kw @ ("batch_group_count" | "feature_group_count")) => {
                     let key = kw.to_string();
-                    self.bump();
-                    self.expect(&TokenKind::Equal, &format!("`=` after `{key}`"))?;
-                    let val = self.parse_signed_i64()?;
-                    self.eat_optional_scalar_type_suffix();
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, &format!("`=` after `{key}`"))?;
+                    let val = parser.parse_signed_i64()?;
+                    parser.eat_optional_scalar_type_suffix();
                     attrs.insert(key, Attribute::Int(val));
                 }
                 TokenKind::BareId("precision") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `precision`")?;
-                    let precisions = self.parse_bare_id_list("precision")?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `precision`")?;
+                    let precisions = parser.parse_bare_id_list("precision")?;
                     attrs.insert(
                         "precision_config".to_string(),
                         Attribute::Array(precisions.into_iter().map(Attribute::String).collect()),
                     );
                 }
                 _ => {
-                    return Err(self.syntax_err(
+                    return Err(parser.syntax_err(
                         sp,
                         format!(
                             "Unexpected token `{}` in `stablehlo.convolution`",
-                            self.cur().slice(self.src)
+                            parser.cur().slice(parser.src)
                         ),
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
 
         self.finalize_simple_custom_op(
             module,
@@ -2572,55 +2480,47 @@ impl<'a, 's> ParserCursor<'a, 's> {
         operands.push(self.parse_ssa_operand("`stablehlo.pad`")?);
         let mut attrs = IndexMap::new();
 
-        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
-            let sp = self.span();
-            match self.cur().kind {
-                TokenKind::Comma => {
-                    self.bump();
-                }
-                TokenKind::LBrace => {
-                    for (k, v) in self.parse_attr_dict_inner(0)? {
-                        attrs.insert(k, v);
-                    }
-                }
+        self.parse_attr_clauses_until_colon(&mut attrs, |parser, attrs, sp| {
+            match parser.cur().kind {
                 TokenKind::BareId("low") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `low` in `stablehlo.pad`")?;
-                    let vals = self.parse_int_list()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `low` in `stablehlo.pad`")?;
+                    let vals = parser.parse_int_list()?;
                     attrs.insert(
                         "edge_padding_low".to_string(),
                         Attribute::DenseIntArray(vals),
                     );
                 }
                 TokenKind::BareId("high") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `high` in `stablehlo.pad`")?;
-                    let vals = self.parse_int_list()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `high` in `stablehlo.pad`")?;
+                    let vals = parser.parse_int_list()?;
                     attrs.insert(
                         "edge_padding_high".to_string(),
                         Attribute::DenseIntArray(vals),
                     );
                 }
                 TokenKind::BareId("interior") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `interior` in `stablehlo.pad`")?;
-                    let vals = self.parse_int_list()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `interior` in `stablehlo.pad`")?;
+                    let vals = parser.parse_int_list()?;
                     attrs.insert(
                         "interior_padding".to_string(),
                         Attribute::DenseIntArray(vals),
                     );
                 }
                 _ => {
-                    return Err(self.syntax_err(
+                    return Err(parser.syntax_err(
                         sp,
                         format!(
                             "Unexpected token `{}` in `stablehlo.pad`",
-                            self.cur().slice(self.src)
+                            parser.cur().slice(parser.src)
                         ),
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
 
         self.finalize_simple_custom_op(
             module,
@@ -2654,17 +2554,8 @@ impl<'a, 's> ParserCursor<'a, 's> {
         };
         let mut attrs = IndexMap::new();
 
-        while !self.at_eof() && !self.matches(&TokenKind::Colon) {
-            let sp = self.span();
-            match self.cur().kind {
-                TokenKind::Comma => {
-                    self.bump();
-                }
-                TokenKind::LBrace => {
-                    for (k, v) in self.parse_attr_dict_inner(0)? {
-                        attrs.insert(k, v);
-                    }
-                }
+        self.parse_attr_clauses_until_colon(&mut attrs, |parser, attrs, sp| {
+            match parser.cur().kind {
                 TokenKind::BareId(
                     kw @ ("offset_dims"
                     | "collapsed_slice_dims"
@@ -2674,37 +2565,37 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     | "slice_sizes"),
                 ) => {
                     let key = kw.to_string();
-                    self.bump();
-                    self.expect(&TokenKind::Equal, &format!("`=` after `{key}`"))?;
-                    let vals = self.parse_int_list_or_array_attr()?;
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, &format!("`=` after `{key}`"))?;
+                    let vals = parser.parse_int_list_or_array_attr()?;
                     attrs.insert(key, Attribute::DenseIntArray(vals));
                 }
                 TokenKind::BareId("index_vector_dim") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `index_vector_dim`")?;
-                    let val = self.parse_signed_i64()?;
-                    self.eat_optional_scalar_type_suffix();
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `index_vector_dim`")?;
+                    let val = parser.parse_signed_i64()?;
+                    parser.eat_optional_scalar_type_suffix();
                     attrs.insert("index_vector_dim".to_string(), Attribute::Int(val));
                 }
                 TokenKind::BareId("indices_are_sorted") => {
-                    self.bump();
-                    self.expect(&TokenKind::Equal, "`=` after `indices_are_sorted`")?;
-                    let b_sp = self.span();
-                    let val = match self.cur().kind {
+                    parser.bump();
+                    parser.expect(&TokenKind::Equal, "`=` after `indices_are_sorted`")?;
+                    let b_sp = parser.span();
+                    let val = match parser.cur().kind {
                         TokenKind::BareId("true") => {
-                            self.bump();
+                            parser.bump();
                             true
                         }
                         TokenKind::BareId("false") => {
-                            self.bump();
+                            parser.bump();
                             false
                         }
                         _ => {
-                            return Err(self.syntax_err(
+                            return Err(parser.syntax_err(
                                 b_sp,
                                 format!(
                                     "Expected boolean after `indices_are_sorted =`, found `{}`",
-                                    self.cur().slice(self.src)
+                                    parser.cur().slice(parser.src)
                                 ),
                             ));
                         }
@@ -2712,16 +2603,17 @@ impl<'a, 's> ParserCursor<'a, 's> {
                     attrs.insert("indices_are_sorted".to_string(), Attribute::Bool(val));
                 }
                 _ => {
-                    return Err(self.syntax_err(
+                    return Err(parser.syntax_err(
                         sp,
                         format!(
                             "Unexpected token `{}` in `stablehlo.gather`",
-                            self.cur().slice(self.src)
+                            parser.cur().slice(parser.src)
                         ),
                     ));
                 }
             }
-        }
+            Ok(())
+        })?;
 
         self.finalize_simple_custom_op(
             module,
@@ -4829,6 +4721,315 @@ mod tests {
                 line: 99,
                 col: 1,
             }
+        );
+    }
+
+    #[test]
+    fn test_reduce_and_reduce_window_short_syntax_regions_post_loc_and_errors() {
+        let src = concat!(
+            "module @red {\n",
+            "  func.func @main(\n",
+            "    %x: tensor<4x8xf32>,\n",
+            "    %init: tensor<f32>\n",
+            "  ) -> (tensor<4xf32>, tensor<2x4xf32>) {\n",
+            "    %r = stablehlo.reduce(%x init: %init)\n",
+            "      applies stablehlo.add across dimensions = [1]\n",
+            "      {tag = \"sum\"}\n",
+            "      : (tensor<4x8xf32>, tensor<f32>) -> tensor<4xf32> loc(\"pre.mlir\":1:1) {\n",
+            "      ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):\n",
+            "        %s = stablehlo.add %lhs, %rhs : tensor<f32>\n",
+            "        stablehlo.return %s : tensor<f32>\n",
+            "    } loc(\"post_reduce.mlir\":10:2)\n",
+            "    %rw = stablehlo.reduce_window(%x init: %init)\n",
+            "      applies stablehlo.maximum\n",
+            "      {window_dimensions = array<i64: 2, 2>}\n",
+            "      : (tensor<4x8xf32>, tensor<f32>) -> tensor<2x4xf32> {\n",
+            "      ^bb0(%a: tensor<f32>, %b: tensor<f32>):\n",
+            "        %m = stablehlo.maximum %a, %b : tensor<f32>\n",
+            "        stablehlo.return %m : tensor<f32>\n",
+            "    } loc(\"post_rw.mlir\":20:4)\n",
+            "    return %r, %rw : tensor<4xf32>, tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+
+        let module = parse_mlir(src).expect("parse reduce and reduce_window short forms");
+        let fn_id = module.functions()[0];
+        let blk = module.regions[module.ops[fn_id].regions[0]].blocks[0];
+        let ops = &module.blocks[blk].ops;
+
+        let red_op = &module.ops[ops[0]];
+        assert_eq!(red_op.name, OpName::new("stablehlo", "reduce"));
+        assert!(red_op.custom_syntax);
+        assert_eq!(red_op.operands.len(), 2);
+        assert_eq!(red_op.regions.len(), 1);
+        assert_eq!(
+            red_op.attributes.get("reducer"),
+            Some(&Attribute::String("stablehlo.add".to_string()))
+        );
+        assert_eq!(
+            red_op.attributes.get("dimensions"),
+            Some(&Attribute::DenseIntArray(vec![1]))
+        );
+        assert_eq!(
+            red_op.attributes.get("tag"),
+            Some(&Attribute::String("sum".to_string()))
+        );
+        assert_eq!(
+            red_op.location,
+            Location::FileLineCol {
+                file: "post_reduce.mlir".to_string(),
+                line: 10,
+                col: 2,
+            }
+        );
+
+        let rw_op = &module.ops[ops[1]];
+        assert_eq!(rw_op.name, OpName::new("stablehlo", "reduce_window"));
+        assert!(rw_op.custom_syntax);
+        assert_eq!(rw_op.operands.len(), 2);
+        assert_eq!(rw_op.regions.len(), 1);
+        assert_eq!(
+            rw_op.attributes.get("reducer"),
+            Some(&Attribute::String("stablehlo.maximum".to_string()))
+        );
+        assert!(!rw_op.attributes.contains_key("dimensions"));
+        assert_eq!(
+            rw_op.attributes.get("window_dimensions"),
+            Some(&Attribute::DenseIntArray(vec![2, 2]))
+        );
+        assert_eq!(
+            rw_op.location,
+            Location::FileLineCol {
+                file: "post_rw.mlir".to_string(),
+                line: 20,
+                col: 4,
+            }
+        );
+
+        let bad_reduce = concat!(
+            "module @bad_red {\n",
+            "  func.func @main(%x: tensor<4xf32>, %init: tensor<f32>) {\n",
+            "    %r = stablehlo.reduce(%x %init) : tensor<f32>\n",
+            "    return\n",
+            "  }\n",
+            "}\n",
+        );
+        let err = parse_mlir(bad_reduce).expect_err("missing init in reduce must fail");
+        assert!(
+            matches!(
+                err,
+                ParseError::Syntax { ref message, .. }
+                    if message.contains("`init` in `stablehlo.reduce`")
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        let bad_rw = concat!(
+            "module @bad_rw {\n",
+            "  func.func @main(%x: tensor<4xf32>, %init: tensor<f32>) {\n",
+            "    %r = stablehlo.reduce_window(%x init: %init) tensor<f32>\n",
+            "    return\n",
+            "  }\n",
+            "}\n",
+        );
+        let rw_err = parse_mlir(bad_rw).expect_err("missing colon in reduce_window must fail");
+        assert!(
+            matches!(
+                rw_err,
+                ParseError::Syntax { ref message, .. }
+                    if message.contains("`:` type signature in `stablehlo.reduce_window`")
+            ),
+            "unexpected error: {rw_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_op_tail_func_call_generic_ops_and_terminator_results() {
+        let src = concat!(
+            "module @tails {\n",
+            "  func.func @callee(%x: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {\n",
+            "    return %x, %x : tensor<4xf32>, tensor<4xf32>\n",
+            "  }\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c0, %c1 = func.call @callee(%x) {hint = \"fast\"}\n",
+            "      : (tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) loc(\"call.mlir\":7:3)\n",
+            "    %g = \"custom.with_regions\"(%c0) ({\n",
+            "      scf.yield %c0 : tensor<4xf32>\n",
+            "    }) : (tensor<4xf32>) -> tensor<4xf32> {\n",
+            "      \"custom.yield\"(%c1) : (tensor<4xf32>) -> tensor<4xf32>\n",
+            "      custom.return %c1 : tensor<4xf32>\n",
+            "    } loc(\"gen_post.mlir\":15:5)\n",
+            "    %y = scf.yield %g : tensor<4xf32>\n",
+            "    return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+
+        let module = parse_mlir(src).expect("parse func.call, generic ops, and terminators");
+        let main_id = module.functions()[1];
+        let blk = module.regions[module.ops[main_id].regions[0]].blocks[0];
+        let ops = &module.blocks[blk].ops;
+
+        // 1. func.call
+        let call_op = &module.ops[ops[0]];
+        assert_eq!(call_op.name, OpName::new("func", "call"));
+        assert!(call_op.custom_syntax);
+        assert!(call_op.regions.is_empty());
+        assert_eq!(call_op.results.len(), 2);
+        assert_eq!(
+            call_op.attributes.get("callee"),
+            Some(&Attribute::SymbolRef("callee".to_string()))
+        );
+        assert_eq!(
+            call_op.attributes.get("hint"),
+            Some(&Attribute::String("fast".to_string()))
+        );
+        assert_eq!(
+            call_op.location,
+            Location::FileLineCol {
+                file: "call.mlir".to_string(),
+                line: 7,
+                col: 3,
+            }
+        );
+
+        // 2. generic op preserves pre-colon region, parses post-colon region, post-region loc,
+        //    and sets custom_syntax = false
+        let gen_op = &module.ops[ops[1]];
+        assert_eq!(gen_op.name, OpName::new("custom", "with_regions"));
+        assert!(!gen_op.custom_syntax);
+        assert_eq!(gen_op.regions.len(), 2);
+        assert_eq!(
+            gen_op.location,
+            Location::FileLineCol {
+                file: "gen_post.mlir".to_string(),
+                line: 15,
+                col: 5,
+            }
+        );
+
+        // Custom scf.yield without LHS omits results
+        let r0_blk = module.regions[gen_op.regions[0]].blocks[0];
+        let custom_yield = &module.ops[module.blocks[r0_blk].ops[0]];
+        assert_eq!(custom_yield.name, OpName::new("scf", "yield"));
+        assert!(custom_yield.custom_syntax);
+        assert!(custom_yield.results.is_empty());
+
+        // Generic "custom.yield" without LHS does NOT omit results
+        let r1_blk = module.regions[gen_op.regions[1]].blocks[0];
+        let generic_yield = &module.ops[module.blocks[r1_blk].ops[0]];
+        assert_eq!(generic_yield.name, OpName::new("custom", "yield"));
+        assert!(!generic_yield.custom_syntax);
+        assert_eq!(generic_yield.results.len(), 1);
+
+        // Custom dialect return without LHS omits results
+        let custom_return = &module.ops[module.blocks[r1_blk].ops[1]];
+        assert_eq!(custom_return.name, OpName::new("custom", "return"));
+        assert!(custom_return.custom_syntax);
+        assert!(custom_return.results.is_empty());
+
+        // Custom scf.yield WITH LHS preserves its result
+        let bound_yield = &module.ops[ops[2]];
+        assert_eq!(bound_yield.name, OpName::new("scf", "yield"));
+        assert_eq!(bound_yield.results.len(), 1);
+    }
+
+    #[test]
+    fn test_attr_dict_merging_in_convolution_pad_and_gather() {
+        let src = concat!(
+            "module @attr_merge {\n",
+            "  func.func @main(\n",
+            "    %img: tensor<1x8x8x3xf32>,\n",
+            "    %flt: tensor<3x3x3x16xf32>,\n",
+            "    %pad_val: tensor<f32>,\n",
+            "    %tbl: tensor<8x4xf32>,\n",
+            "    %idx: tensor<2x1xi32>\n",
+            "  ) -> tensor<2x4xf32> {\n",
+            "    %conv = stablehlo.convolution(%img, %flt)\n",
+            "      {custom_conv = \"before\"},\n",
+            "      dim_numbers = [b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f],\n",
+            "      window = {stride = [1, 1], pad = [[1, 1], [1, 1]]},\n",
+            "      batch_group_count = 1 : i64,\n",
+            "      {feature_group_count = 1 : i64, custom_conv = \"after\"}\n",
+            "      : (tensor<1x8x8x3xf32>, tensor<3x3x3x16xf32>) -> tensor<1x8x8x16xf32>\n",
+            "    %pd = stablehlo.pad %tbl, %pad_val,\n",
+            "      {pad_note = \"pre\"},\n",
+            "      low = [1, 2], high = [1, 2], interior = [0, 0],\n",
+            "      {pad_extra = 42 : i64}\n",
+            "      : (tensor<8x4xf32>, tensor<f32>) -> tensor<10x8xf32>\n",
+            "    %g = stablehlo.gather %tbl, %idx,\n",
+            "      {gather_tag = \"v1\"},\n",
+            "      offset_dims = [1],\n",
+            "      collapsed_slice_dims = [0],\n",
+            "      start_index_map = [0],\n",
+            "      index_vector_dim = 1,\n",
+            "      slice_sizes = array<i64: 1, 4>,\n",
+            "      indices_are_sorted = true,\n",
+            "      {gather_tag = \"v2\"}\n",
+            "      : (tensor<8x4xf32>, tensor<2x1xi32>) -> tensor<2x4xf32>\n",
+            "    return %g : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+
+        let module = parse_mlir(src).expect("parse attr dict merging across custom ops");
+        let fn_id = module.functions()[0];
+        let blk = module.regions[module.ops[fn_id].regions[0]].blocks[0];
+        let ops = &module.blocks[blk].ops;
+
+        let conv_op = &module.ops[ops[0]];
+        assert_eq!(
+            conv_op.attributes.get("custom_conv"),
+            Some(&Attribute::String("after".to_string()))
+        );
+        assert_eq!(
+            conv_op.attributes.get("batch_group_count"),
+            Some(&Attribute::Int(1))
+        );
+        assert_eq!(
+            conv_op.attributes.get("feature_group_count"),
+            Some(&Attribute::Int(1))
+        );
+        assert_eq!(
+            conv_op.attributes.get("window_strides"),
+            Some(&Attribute::DenseIntArray(vec![1, 1]))
+        );
+
+        let pad_op = &module.ops[ops[1]];
+        assert_eq!(
+            pad_op.attributes.get("pad_note"),
+            Some(&Attribute::String("pre".to_string()))
+        );
+        assert_eq!(
+            pad_op.attributes.get("pad_extra"),
+            Some(&Attribute::Int(42))
+        );
+        assert_eq!(
+            pad_op.attributes.get("edge_padding_low"),
+            Some(&Attribute::DenseIntArray(vec![1, 2]))
+        );
+        assert_eq!(
+            pad_op.attributes.get("edge_padding_high"),
+            Some(&Attribute::DenseIntArray(vec![1, 2]))
+        );
+        assert_eq!(
+            pad_op.attributes.get("interior_padding"),
+            Some(&Attribute::DenseIntArray(vec![0, 0]))
+        );
+
+        let gather_op = &module.ops[ops[2]];
+        assert_eq!(
+            gather_op.attributes.get("gather_tag"),
+            Some(&Attribute::String("v2".to_string()))
+        );
+        assert_eq!(
+            gather_op.attributes.get("indices_are_sorted"),
+            Some(&Attribute::Bool(true))
+        );
+        assert_eq!(
+            gather_op.attributes.get("slice_sizes"),
+            Some(&Attribute::DenseIntArray(vec![1, 4]))
         );
     }
 }
