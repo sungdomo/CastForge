@@ -3878,8 +3878,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom out"
-                aria-keyshortcuts="- Control+- Meta+-"
-                title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="Control+- Meta+-"
+                title="Zoom out (Ctrl/Cmd + - or Ctrl/Cmd + scroll)"
               >&minus;</button>
               <span
                 id="zoomLevelLabel"
@@ -3892,24 +3892,24 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom in"
-                aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+="
-                title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="Control+Plus Control+= Meta+Plus Meta+="
+                title="Zoom in (Ctrl/Cmd + + or Ctrl/Cmd + scroll)"
               >+</button>
               <button
                 id="zoomFitBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Fit graph to view"
-                aria-keyshortcuts="Shift+1"
-                title="Fit graph to view (Shift+1)"
+                aria-keyshortcuts="Control+Shift+1 Meta+Shift+1"
+                title="Fit graph to view (Ctrl/Cmd + Shift + 1)"
               >Fit</button>
               <button
                 id="zoomResetBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Reset zoom and pan"
-                aria-keyshortcuts="0 Control+0 Meta+0 Backspace"
-                title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)"
+                aria-keyshortcuts="Control+0 Meta+0 Backspace"
+                title="Reset zoom and pan to 100% (Ctrl/Cmd + 0 or Backspace)"
               >Reset</button>
             </div>
             <button
@@ -6880,20 +6880,20 @@ function handleGraphZoomKey(e) {{
   if (isEventInTextInput(e)) return false;
   const key = String(e.key || '');
   const hasMod = Boolean(e.ctrlKey || e.metaKey);
-  if (key === '+' || key === '=') {{
+  if (hasMod && (key === '+' || key === '=')) {{
     e.preventDefault();
     e.stopPropagation();
     zoomByFactor(ZOOM_BUTTON_FACTOR);
     return true;
   }}
-  if (key === '-' && !e.shiftKey) {{
+  if (hasMod && key === '-' && !e.shiftKey) {{
     e.preventDefault();
     e.stopPropagation();
     zoomByFactor(1 / ZOOM_BUTTON_FACTOR);
     return true;
   }}
   if (
-    (key === '0' && !e.shiftKey)
+    (hasMod && key === '0' && !e.shiftKey)
     || (key === 'Backspace' && !hasMod && !e.shiftKey)
   ) {{
     e.preventDefault();
@@ -6902,7 +6902,7 @@ function handleGraphZoomKey(e) {{
     return true;
   }}
   if (
-    !hasMod
+    hasMod
     && e.shiftKey
     && (key === '!' || key === '1' || e.code === 'Digit1')
   ) {{
@@ -10611,8 +10611,8 @@ mod tests {
             "pointer-events: none;",
             "touch-action: pan-x pan-y;",
             r#"id="graphViewportHint""#,
-            r#"title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)""#,
-            r#"title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom out (Ctrl/Cmd + - or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom in (Ctrl/Cmd + + or Ctrl/Cmd + scroll)""#,
             "Ctrl/Cmd + scroll to zoom",
             "Scroll to pan",
             "if (e.ctrlKey || e.metaKey) {",
@@ -10944,14 +10944,14 @@ module @minimap_zoom_test {
         }]);
 
         for needle in [
-            r#"aria-keyshortcuts="- Control+- Meta+-""#,
-            r#"aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+=""#,
-            r#"aria-keyshortcuts="Shift+1""#,
-            r#"aria-keyshortcuts="0 Control+0 Meta+0 Backspace""#,
-            r#"title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)""#,
-            r#"title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)""#,
-            r#"title="Fit graph to view (Shift+1)""#,
-            r#"title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)""#,
+            r#"aria-keyshortcuts="Control+- Meta+-""#,
+            r#"aria-keyshortcuts="Control+Plus Control+= Meta+Plus Meta+=""#,
+            r#"aria-keyshortcuts="Control+Shift+1 Meta+Shift+1""#,
+            r#"aria-keyshortcuts="Control+0 Meta+0 Backspace""#,
+            r#"title="Zoom out (Ctrl/Cmd + - or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom in (Ctrl/Cmd + + or Ctrl/Cmd + scroll)""#,
+            r#"title="Fit graph to view (Ctrl/Cmd + Shift + 1)""#,
+            r#"title="Reset zoom and pan to 100% (Ctrl/Cmd + 0 or Backspace)""#,
             r#"id="graphMinimap""#,
             r#"id="minimapToggleBtn""#,
             r#"aria-expanded="true""#,
@@ -10969,6 +10969,9 @@ module @minimap_zoom_test {
             r#"id="minimapNodes""#,
             r#"id="minimapViewportRect""#,
             "function handleGraphZoomKey(e)",
+            "if (hasMod && (key === '+' || key === '=')) {",
+            "if (hasMod && key === '-' && !e.shiftKey) {",
+            "(hasMod && key === '0' && !e.shiftKey)",
             "function setMinimapCollapsed(collapsed, fromUser)",
             "function renderMinimap()",
             "function updateMinimapViewport()",
@@ -11001,6 +11004,11 @@ module @minimap_zoom_test {
         }
         for forbidden in [
             r#"aria-keyshortcuts="+ = Control++ Control+=""#,
+            r#"aria-keyshortcuts="- Control+- Meta+-""#,
+            r#"aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+=""#,
+            r#"aria-keyshortcuts="Shift+1""#,
+            r#"aria-keyshortcuts="0 Control+0 Meta+0 Backspace""#,
+            r#"title="Fit graph to view (Shift+1)""#,
             "handleGraphZoomKey(e, false)",
             r#"aria-label="Graph layout overview. Click or drag to pan.""#,
         ] {

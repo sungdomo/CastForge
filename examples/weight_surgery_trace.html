@@ -2427,8 +2427,8 @@
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom out"
-                aria-keyshortcuts="- Control+- Meta+-"
-                title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="Control+- Meta+-"
+                title="Zoom out (Ctrl/Cmd + - or Ctrl/Cmd + scroll)"
               >&minus;</button>
               <span
                 id="zoomLevelLabel"
@@ -2441,24 +2441,24 @@
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom in"
-                aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+="
-                title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="Control+Plus Control+= Meta+Plus Meta+="
+                title="Zoom in (Ctrl/Cmd + + or Ctrl/Cmd + scroll)"
               >+</button>
               <button
                 id="zoomFitBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Fit graph to view"
-                aria-keyshortcuts="Shift+1"
-                title="Fit graph to view (Shift+1)"
+                aria-keyshortcuts="Control+Shift+1 Meta+Shift+1"
+                title="Fit graph to view (Ctrl/Cmd + Shift + 1)"
               >Fit</button>
               <button
                 id="zoomResetBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Reset zoom and pan"
-                aria-keyshortcuts="0 Control+0 Meta+0 Backspace"
-                title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)"
+                aria-keyshortcuts="Control+0 Meta+0 Backspace"
+                title="Reset zoom and pan to 100% (Ctrl/Cmd + 0 or Backspace)"
               >Reset</button>
             </div>
             <button
@@ -5429,20 +5429,20 @@ function handleGraphZoomKey(e) {
   if (isEventInTextInput(e)) return false;
   const key = String(e.key || '');
   const hasMod = Boolean(e.ctrlKey || e.metaKey);
-  if (key === '+' || key === '=') {
+  if (hasMod && (key === '+' || key === '=')) {
     e.preventDefault();
     e.stopPropagation();
     zoomByFactor(ZOOM_BUTTON_FACTOR);
     return true;
   }
-  if (key === '-' && !e.shiftKey) {
+  if (hasMod && key === '-' && !e.shiftKey) {
     e.preventDefault();
     e.stopPropagation();
     zoomByFactor(1 / ZOOM_BUTTON_FACTOR);
     return true;
   }
   if (
-    (key === '0' && !e.shiftKey)
+    (hasMod && key === '0' && !e.shiftKey)
     || (key === 'Backspace' && !hasMod && !e.shiftKey)
   ) {
     e.preventDefault();
@@ -5451,7 +5451,7 @@ function handleGraphZoomKey(e) {
     return true;
   }
   if (
-    !hasMod
+    hasMod
     && e.shiftKey
     && (key === '!' || key === '1' || e.code === 'Digit1')
   ) {
