@@ -3,7 +3,8 @@ set -eu
 
 usage() {
   cat <<'EOF' >&2
-Usage: scripts/verify_python_wheel.sh [--auditwheel] [--wheel-dir DIR | DIR]
+Usage: scripts/verify_python_wheel.sh [--auditwheel] [--with-numpy] [--numpy-spec SPEC]
+                                      [--wheel-dir DIR | DIR]
 
 Build the CastForge Python wheel via bindings/python/_build_backend.py, optionally
 repair it with auditwheel, install it into a clean temporary virtual environment,
@@ -11,10 +12,12 @@ verify bundled libcastforge.so loading with CASTFORGE_LIB_PATH unset from outsid
 the repository, run a smoke check, and execute bindings/python/tests.
 
 Options:
-      --auditwheel      Repair the built wheel with `auditwheel repair` first.
-  -w, --wheel-dir DIR   Copy the verified .whl file into DIR (created if needed).
-      --output-dir DIR  Alias for --wheel-dir.
-  -h, --help            Show this help message.
+      --auditwheel       Repair the built wheel with `auditwheel repair` first.
+      --with-numpy       Run a second test pass with NumPy installed (0 skips allowed).
+      --numpy-spec SPEC  Pip requirement for --with-numpy (default: numpy==2.2.4).
+  -w, --wheel-dir DIR    Copy the verified .whl file into DIR (created if needed).
+      --output-dir DIR   Alias for --wheel-dir.
+  -h, --help             Show this help message.
 
 Environment:
   CASTFORGE_LIB_PATH         Optional path to libcastforge.so to bundle.
@@ -24,11 +27,26 @@ EOF
 
 wheel_dir=""
 use_auditwheel=0
+with_numpy=0
+numpy_spec="numpy==2.2.4"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --auditwheel)
       use_auditwheel=1
       shift
+      ;;
+    --with-numpy)
+      with_numpy=1
+      shift
+      ;;
+    --numpy-spec)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "Missing value for $1" >&2
+        usage
+        exit 2
+      fi
+      numpy_spec="$2"
+      shift 2
       ;;
     -w|--wheel-dir|--output-dir)
       if [ "$#" -lt 2 ]; then
@@ -200,6 +218,51 @@ PY
 
   "$venv_dir/bin/python" -m unittest discover -s "$repo_root/bindings/python/tests" -v
 )
+
+if [ "$with_numpy" -eq 1 ]; then
+  echo "==> Installing $numpy_spec into test virtual environment"
+  "$venv_dir/bin/pip" install "$numpy_spec"
+
+  echo "==> Running strict Python SDK tests with NumPy (0 skips allowed)"
+  (
+    cd "$tmp_dir"
+    unset CASTFORGE_LIB_PATH
+    "$venv_dir/bin/python" - "$venv_dir" "$repo_root/bindings/python/tests" <<'PY'
+from pathlib import Path
+import sys
+import unittest
+import numpy
+import castforge
+
+venv_root = Path(sys.argv[1]).resolve()
+tests_dir = sys.argv[2]
+pkg_file = Path(castforge.__file__).resolve()
+if not pkg_file.is_relative_to(venv_root):
+    raise AssertionError(
+        f"castforge.__file__ ({pkg_file}) is outside venv ({venv_root})"
+    )
+print(f"Verified NumPy {numpy.__version__} in {venv_root}")
+
+loader = unittest.TestLoader()
+suite = loader.discover(start_dir=tests_dir)
+if suite.countTestCases() == 0:
+    raise SystemExit(f"ERROR: No tests discovered in {tests_dir}")
+
+runner = unittest.TextTestRunner(verbosity=2)
+result = runner.run(suite)
+if result.skipped:
+    skipped_desc = ", ".join(
+        f"{test}: {reason}" for test, reason in result.skipped
+    )
+    raise SystemExit(
+        "ERROR: Expected 0 skipped tests with NumPy installed, "
+        f"got {len(result.skipped)}: {skipped_desc}"
+    )
+if not result.wasSuccessful():
+    raise SystemExit(1)
+PY
+  )
+fi
 
 if [ -n "$wheel_dir" ]; then
   mkdir -p "$wheel_dir"

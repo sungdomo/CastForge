@@ -1531,7 +1531,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }}
-  #graphViewport:focus-visible {{
+  #graphViewport:focus-visible,
+  #graphMinimapSvg:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }}
@@ -3713,6 +3714,20 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
 </style>
 </head>
 <body>
+<div
+  id="vizStatusAnnouncer"
+  class="sr-only"
+  role="status"
+  aria-live="polite"
+  aria-atomic="true"
+></div>
+<div
+  id="vizAlertAnnouncer"
+  class="sr-only"
+  role="alert"
+  aria-live="assertive"
+  aria-atomic="true"
+></div>
 <header>
   <h1>CastForge Pass Timeline &amp; IR Debugger</h1>
   <div class="controls" id="timelineControls">
@@ -3863,8 +3878,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom out"
-                aria-keyshortcuts="- Control+- Meta+-"
-                title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="Control+- Meta+-"
+                title="Zoom out (Ctrl/Cmd + - or Ctrl/Cmd + scroll)"
               >&minus;</button>
               <span
                 id="zoomLevelLabel"
@@ -3877,24 +3892,24 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom in"
-                aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+="
-                title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="Control+Plus Control+= Meta+Plus Meta+="
+                title="Zoom in (Ctrl/Cmd + + or Ctrl/Cmd + scroll)"
               >+</button>
               <button
                 id="zoomFitBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Fit graph to view"
-                aria-keyshortcuts="Shift+1"
-                title="Fit graph to view (Shift+1)"
+                aria-keyshortcuts="Control+Shift+1 Meta+Shift+1"
+                title="Fit graph to view (Ctrl/Cmd + Shift + 1)"
               >Fit</button>
               <button
                 id="zoomResetBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Reset zoom and pan"
-                aria-keyshortcuts="0 Control+0 Meta+0 Backspace"
-                title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)"
+                aria-keyshortcuts="Control+0 Meta+0 Backspace"
+                title="Reset zoom and pan to 100% (Ctrl/Cmd + 0 or Backspace)"
               >Reset</button>
             </div>
             <button
@@ -3937,12 +3952,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         >
           <span class="search-banner-msg">
             <span class="search-banner-dot" aria-hidden="true"></span>
-            <span
-              id="searchZeroMatchText"
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-            ></span>
+            <span id="searchZeroMatchText"></span>
           </span>
           <span class="search-banner-actions">
             <kbd class="search-banner-kbd" aria-hidden="true">Esc</kbd>
@@ -3977,13 +3987,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
               stroke-linejoin="round"
             />
           </svg>
-          <span
-            class="export-toast-msg"
-            id="exportToastMsg"
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-          ></span>
+          <span class="export-toast-msg" id="exportToastMsg"></span>
           <button
             id="exportToastClose"
             type="button"
@@ -4034,8 +4038,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
               id="graphMinimapSvg"
               class="graph-minimap-svg"
               viewBox="0 0 184 112"
-              role="img"
-              aria-label="Graph layout overview. Click or drag to pan."
+              role="application"
+              tabindex="0"
+              aria-roledescription="interactive minimap"
+              aria-label="Graph overview: click, drag, arrow keys, Page Up/Down, or Home to pan."
             >
               <g id="minimapNodes"></g>
               <rect
@@ -4108,13 +4114,6 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
               class="mini-btn"
               title="Copy active MLIR text to clipboard"
             >Copy</button>
-            <span
-              id="copyMlirStatus"
-              class="sr-only"
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-            ></span>
             <button id="diffToggleBtn" type="button" class="mini-btn" aria-pressed="false">
               Show Diff
             </button>
@@ -4358,6 +4357,44 @@ function setStatusText(el, text) {{
   }}
 }}
 
+let statusAnnouncerTimer = null;
+let alertAnnouncerTimer = null;
+
+function announceLiveRegion(elementId, message, timerGetter, timerSetter) {{
+  const el = document.getElementById(elementId);
+  const prev = timerGetter();
+  if (prev !== null) {{
+    clearTimeout(prev);
+    timerSetter(null);
+  }}
+  if (!el) return;
+  const text = typeof message === 'string' ? message.trim() : '';
+  el.textContent = '';
+  if (!text) return;
+  timerSetter(setTimeout(() => {{
+    timerSetter(null);
+    el.textContent = text;
+  }}, 10));
+}}
+
+function announceStatus(message) {{
+  announceLiveRegion(
+    'vizStatusAnnouncer',
+    message,
+    () => statusAnnouncerTimer,
+    (t) => {{ statusAnnouncerTimer = t; }}
+  );
+}}
+
+function announceAlert(message) {{
+  announceLiveRegion(
+    'vizAlertAnnouncer',
+    message,
+    () => alertAnnouncerTimer,
+    (t) => {{ alertAnnouncerTimer = t; }}
+  );
+}}
+
 function formatGraphMatchCount(filteredCount, totalCount, activeIdx, matchCount, hasQuery) {{
   if (hasQuery) {{
     if (!matchCount || matchCount <= 0) return '0 / 0';
@@ -4398,6 +4435,9 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
   if (banner) banner.hidden = !show;
   if (vp) vp.classList.toggle('has-search-banner', show);
   if (show && textEl) {{
+    const noun = renderedCount === 1 ? 'node is' : 'nodes are';
+    const suffix = ` \u2014 all ${{renderedCount}} ${{noun}} dimmed.`;
+    const message = `No matches for "${{rawQuery}}"${{suffix}}`;
     const applyText = () => {{
       textEl.textContent = '';
       textEl.appendChild(document.createTextNode('No matches for '));
@@ -4405,10 +4445,8 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
       qSpan.className = 'search-banner-query';
       qSpan.textContent = `"${{rawQuery}}"`;
       textEl.appendChild(qSpan);
-      const noun = renderedCount === 1 ? 'node is' : 'nodes are';
-      textEl.appendChild(
-        document.createTextNode(` \u2014 all ${{renderedCount}} ${{noun}} dimmed.`)
-      );
+      textEl.appendChild(document.createTextNode(suffix));
+      announceStatus(message);
     }};
     if (debounce) {{
       zeroMatchBannerTimer = setTimeout(() => {{
@@ -4920,7 +4958,6 @@ function getActiveMlirCopyText() {{
 
 function showCopyFeedback(ok) {{
   const btn = document.getElementById('copyMlirBtn');
-  const statusEl = document.getElementById('copyMlirStatus');
   if (copyFeedbackTimer !== null) {{
     clearTimeout(copyFeedbackTimer);
     copyFeedbackTimer = null;
@@ -4929,15 +4966,7 @@ function showCopyFeedback(ok) {{
     btn.textContent = ok ? 'Copied' : 'Copy failed';
     btn.classList.toggle('copied', ok);
   }}
-  if (statusEl) {{
-    statusEl.textContent = '';
-    setTimeout(() => {{
-      setStatusText(
-        statusEl,
-        ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR'
-      );
-    }}, 10);
-  }}
+  announceStatus(ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR');
   copyFeedbackTimer = setTimeout(() => {{
     copyFeedbackTimer = null;
     if (btn) {{
@@ -6508,33 +6537,104 @@ function panBy(dx, dy) {{
   applyViewportTransform();
 }}
 
+function getVisibleMinimapObstacle(pad) {{
+  const mm = document.getElementById('graphMinimap');
+  if (!mm) return null;
+  const style = window.getComputedStyle ? window.getComputedStyle(mm) : null;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) {{
+    return null;
+  }}
+  const rect = mm.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return {{
+    left: rect.left - pad,
+    right: rect.right + pad,
+    top: rect.top - pad,
+    bottom: rect.bottom + pad
+  }};
+}}
+
+function rectsIntersect(a, b) {{
+  return a.right > b.left && a.left < b.right
+    && a.bottom > b.top && a.top < b.bottom;
+}}
+
+function ensureRectInViewportSafeArea(vp, targetRect) {{
+  if (!vp || !targetRect) return;
+  const vpRect = vp.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0) return;
+  if (targetRect.width <= 0 || targetRect.height <= 0) return;
+  const margin = 24;
+  const safeLeft = vpRect.left + margin;
+  const safeRight = vpRect.right - margin;
+  const safeTop = vpRect.top + margin;
+  const safeBottom = vpRect.bottom - margin;
+  const outX = targetRect.left < safeLeft || targetRect.right > safeRight;
+  const outY = targetRect.top < safeTop || targetRect.bottom > safeBottom;
+  const minimapObs = getVisibleMinimapObstacle(12);
+  const hitsMinimap = Boolean(minimapObs && rectsIntersect(targetRect, minimapObs));
+  if (!outX && !outY && !hitsMinimap) return;
+
+  let dx = 0;
+  let dy = 0;
+  const targetCx = targetRect.left + targetRect.width / 2;
+  const targetCy = targetRect.top + targetRect.height / 2;
+  const vpCx = vpRect.left + vpRect.width / 2;
+  const vpCy = vpRect.top + vpRect.height / 2;
+  if (outX) {{
+    dx = targetRect.width > (safeRight - safeLeft)
+      ? safeLeft - targetRect.left
+      : vpCx - targetCx;
+  }}
+  if (outY) {{
+    dy = targetRect.height > (safeBottom - safeTop)
+      ? safeTop - targetRect.top
+      : vpCy - targetCy;
+  }}
+
+  if (minimapObs) {{
+    const nextRect = {{
+      left: targetRect.left + dx,
+      right: targetRect.right + dx,
+      top: targetRect.top + dy,
+      bottom: targetRect.bottom + dy
+    }};
+    if (rectsIntersect(nextRect, minimapObs)) {{
+      const shiftUp = minimapObs.top - nextRect.bottom;
+      const shiftLeft = minimapObs.left - nextRect.right;
+      const fitsUp = nextRect.top + shiftUp >= safeTop;
+      const fitsLeft = nextRect.left + shiftLeft >= safeLeft;
+      if (fitsUp && fitsLeft) {{
+        if (Math.abs(shiftUp) <= Math.abs(shiftLeft)) {{
+          dy += shiftUp;
+        }} else {{
+          dx += shiftLeft;
+        }}
+      }} else if (fitsUp) {{
+        dy += shiftUp;
+      }} else if (fitsLeft) {{
+        dx += shiftLeft;
+      }} else {{
+        dx = safeLeft - targetRect.left;
+        dy = safeTop - targetRect.top;
+      }}
+    }}
+  }}
+  if (dx === 0 && dy === 0) return;
+  panX += dx;
+  panY += dy;
+  applyViewportTransform();
+}}
+
 function ensureCardInViewport(card) {{
   const vp = document.getElementById('graphViewport');
   if (!vp || !card) return;
-  const vpRect = vp.getBoundingClientRect();
-  if (vpRect.width <= 0 || vpRect.height <= 0) return;
-  const cardRect = card.getBoundingClientRect();
-  if (cardRect.width <= 0 || cardRect.height <= 0) return;
-  const margin = 24;
-  const outX = cardRect.left < vpRect.left + margin
-    || cardRect.right > vpRect.right - margin;
-  const outY = cardRect.top < vpRect.top + margin
-    || cardRect.bottom > vpRect.bottom - margin;
-  if (!outX && !outY) return;
-  const cardCx = cardRect.left + cardRect.width / 2;
-  const cardCy = cardRect.top + cardRect.height / 2;
-  const vpCx = vpRect.left + vpRect.width / 2;
-  const vpCy = vpRect.top + vpRect.height / 2;
-  if (outX) panX += vpCx - cardCx;
-  if (outY) panY += vpCy - cardCy;
-  applyViewportTransform();
+  ensureRectInViewportSafeArea(vp, card.getBoundingClientRect());
 }}
 
 function ensureEdgeInViewport(edge) {{
   const vp = document.getElementById('graphViewport');
   if (!vp || !edge || isGraphOverlayActive()) return;
-  const vpRect = vp.getBoundingClientRect();
-  if (vpRect.width <= 0 || vpRect.height <= 0) return;
 
   let targetRect = null;
   const pill = findRenderedEdgeLabelByKey(makeEdgeKey(edge));
@@ -6566,19 +6666,7 @@ function ensureEdgeInViewport(edge) {{
       height: bottom - top
     }};
   }}
-  const margin = 24;
-  const outX = targetRect.left < vpRect.left + margin
-    || targetRect.right > vpRect.right - margin;
-  const outY = targetRect.top < vpRect.top + margin
-    || targetRect.bottom > vpRect.bottom - margin;
-  if (!outX && !outY) return;
-  const targetCx = targetRect.left + targetRect.width / 2;
-  const targetCy = targetRect.top + targetRect.height / 2;
-  const vpCx = vpRect.left + vpRect.width / 2;
-  const vpCy = vpRect.top + vpRect.height / 2;
-  if (outX) panX += vpCx - targetCx;
-  if (outY) panY += vpCy - targetCy;
-  applyViewportTransform();
+  ensureRectInViewportSafeArea(vp, targetRect);
 }}
 
 function setupViewportPanZoom() {{
@@ -6792,20 +6880,20 @@ function handleGraphZoomKey(e) {{
   if (isEventInTextInput(e)) return false;
   const key = String(e.key || '');
   const hasMod = Boolean(e.ctrlKey || e.metaKey);
-  if (key === '+' || key === '=') {{
+  if (hasMod && (key === '+' || key === '=')) {{
     e.preventDefault();
     e.stopPropagation();
     zoomByFactor(ZOOM_BUTTON_FACTOR);
     return true;
   }}
-  if (key === '-' && !e.shiftKey) {{
+  if (hasMod && key === '-' && !e.shiftKey) {{
     e.preventDefault();
     e.stopPropagation();
     zoomByFactor(1 / ZOOM_BUTTON_FACTOR);
     return true;
   }}
   if (
-    (key === '0' && !e.shiftKey)
+    (hasMod && key === '0' && !e.shiftKey)
     || (key === 'Backspace' && !hasMod && !e.shiftKey)
   ) {{
     e.preventDefault();
@@ -6814,7 +6902,7 @@ function handleGraphZoomKey(e) {{
     return true;
   }}
   if (
-    !hasMod
+    hasMod
     && e.shiftKey
     && (key === '!' || key === '1' || e.code === 'Digit1')
   ) {{
@@ -7027,6 +7115,42 @@ function setupMinimap() {{
     svg.addEventListener('pointerup', stopDrag);
     svg.addEventListener('pointercancel', stopDrag);
     svg.addEventListener('lostpointercapture', stopDrag);
+    svg.addEventListener('keydown', e => {{
+      if (isGraphOverlayActive() || !minimapState.hasNodes) return;
+      if (handleGraphZoomKey(e)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const step = e.shiftKey ? PAN_SHIFT_STEP_PX : PAN_STEP_PX;
+      const pageStep = e.shiftKey ? PAN_SHIFT_STEP_PX * 2 : PAN_SHIFT_STEP_PX;
+      if (e.key === 'ArrowLeft') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(step, 0);
+      }} else if (e.key === 'ArrowRight') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(-step, 0);
+      }} else if (e.key === 'ArrowUp') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, step);
+      }} else if (e.key === 'ArrowDown') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, -step);
+      }} else if (e.key === 'PageUp') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, pageStep);
+      }} else if (e.key === 'PageDown') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, -pageStep);
+      }} else if (e.key === 'Home') {{
+        e.preventDefault();
+        e.stopPropagation();
+        fitGraphToViewport();
+      }}
+    }});
   }}
   const vp = document.getElementById('graphViewport');
   if (vp) {{
@@ -8060,13 +8184,15 @@ function showExportToast(formatLabel, nodeCount, labelCount, triggerBtnId) {{
   if (!toast || !msgEl) return;
   const nodeWord = nodeCount === 1 ? 'node' : 'nodes';
   const labelWord = labelCount === 1 ? 'label' : 'labels';
-  msgEl.textContent = `Exported clean ${{formatLabel}} \u00b7 `
+  const message = `Exported clean ${{formatLabel}} \u00b7 `
     + `${{nodeCount}} ${{nodeWord}} \u00b7 ${{labelCount}} ${{labelWord}}`;
+  msgEl.textContent = message;
   ['exportSvgBtn', 'exportPngBtn'].forEach(id => {{
     const btn = document.getElementById(id);
     if (btn) btn.classList.toggle('is-exported', id === triggerBtnId);
   }});
   toast.hidden = false;
+  announceStatus(message);
 }}
 
 function exportGraphSvg() {{
@@ -9737,7 +9863,8 @@ mod tests {
             "resetBtn.addEventListener('click', () => resetCodePaneWidth());",
             r#"id="wrapToggleBtn""#,
             r#"id="copyMlirBtn""#,
-            r#"id="copyMlirStatus""#,
+            r#"id="vizStatusAnnouncer""#,
+            "announceStatus(ok ? 'Copied MLIR to clipboard' : 'Failed to copy MLIR');",
             "function setMlirWrap(enabled)",
             "function copyActiveMlir()",
             "diffBtn.textContent = 'Show Diff';",
@@ -9924,10 +10051,48 @@ mod tests {
             .and_then(|rest| rest.split('>').next())
             .expect("#searchZeroMatchText element must exist");
         assert!(
-            text_open.contains("role=\"status\"")
-                && text_open.contains("aria-live=\"polite\"")
-                && text_open.contains("aria-atomic=\"true\""),
-            "#searchZeroMatchText must own polite atomic status live region"
+            !text_open.contains("role=\"status\"")
+                && !text_open.contains("aria-live=")
+                && !text_open.contains("aria-atomic="),
+            "#searchZeroMatchText inside [hidden] banner must not own a live region"
+        );
+        let body_prefix = html
+            .split("<body>")
+            .nth(1)
+            .and_then(|rest| rest.split("<header>").next())
+            .expect("document root between <body> and <header> must exist");
+        assert!(
+            !body_prefix.contains("hidden"),
+            "root live region announcers must not be inside any [hidden] container"
+        );
+        let status_open = body_prefix
+            .split(r#"id="vizStatusAnnouncer""#)
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("#vizStatusAnnouncer must be mounted at document root");
+        assert!(
+            status_open.contains(r#"class="sr-only""#)
+                && status_open.contains(r#"role="status""#)
+                && status_open.contains(r#"aria-live="polite""#)
+                && status_open.contains(r#"aria-atomic="true""#),
+            "#vizStatusAnnouncer must be a persistent .sr-only polite atomic status region"
+        );
+        let alert_open = body_prefix
+            .split(r#"id="vizAlertAnnouncer""#)
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("#vizAlertAnnouncer must be mounted at document root");
+        assert!(
+            alert_open.contains(r#"class="sr-only""#)
+                && alert_open.contains(r#"role="alert""#)
+                && alert_open.contains(r#"aria-live="assertive""#)
+                && alert_open.contains(r#"aria-atomic="true""#),
+            "#vizAlertAnnouncer must be a persistent .sr-only assertive atomic alert region"
+        );
+        assert!(
+            html.contains("function announceStatus(message)")
+                && html.contains("function announceAlert(message)"),
+            "rendered HTML must define announceStatus and announceAlert helpers"
         );
     }
 
@@ -10442,8 +10607,8 @@ mod tests {
             "pointer-events: none;",
             "touch-action: pan-x pan-y;",
             r#"id="graphViewportHint""#,
-            r#"title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)""#,
-            r#"title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom out (Ctrl/Cmd + - or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom in (Ctrl/Cmd + + or Ctrl/Cmd + scroll)""#,
             "Ctrl/Cmd + scroll to zoom",
             "Scroll to pan",
             "if (e.ctrlKey || e.metaKey) {",
@@ -10718,10 +10883,14 @@ mod tests {
             .and_then(|rest| rest.split('>').next())
             .expect("#exportToastMsg element must exist");
         assert!(
-            msg_open.contains("role=\"status\"")
-                && msg_open.contains("aria-live=\"polite\"")
-                && msg_open.contains("aria-atomic=\"true\""),
-            "#exportToastMsg must own polite atomic status live region"
+            !msg_open.contains("role=\"status\"")
+                && !msg_open.contains("aria-live=")
+                && !msg_open.contains("aria-atomic="),
+            "#exportToastMsg inside [hidden] toast must not own a live region"
+        );
+        assert!(
+            html.contains("toast.hidden = false;\n  announceStatus(message);"),
+            "showExportToast must announce via shared announceStatus helper"
         );
         let close_rule = html
             .split("  .export-toast-close {")
@@ -10776,28 +10945,44 @@ module @minimap_zoom_test {
         }]);
 
         for needle in [
-            r#"aria-keyshortcuts="- Control+- Meta+-""#,
-            r#"aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+=""#,
-            r#"aria-keyshortcuts="Shift+1""#,
-            r#"aria-keyshortcuts="0 Control+0 Meta+0 Backspace""#,
-            r#"title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)""#,
-            r#"title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)""#,
-            r#"title="Fit graph to view (Shift+1)""#,
-            r#"title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)""#,
+            r#"aria-keyshortcuts="Control+- Meta+-""#,
+            r#"aria-keyshortcuts="Control+Plus Control+= Meta+Plus Meta+=""#,
+            r#"aria-keyshortcuts="Control+Shift+1 Meta+Shift+1""#,
+            r#"aria-keyshortcuts="Control+0 Meta+0 Backspace""#,
+            r#"title="Zoom out (Ctrl/Cmd + - or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom in (Ctrl/Cmd + + or Ctrl/Cmd + scroll)""#,
+            r#"title="Fit graph to view (Ctrl/Cmd + Shift + 1)""#,
+            r#"title="Reset zoom and pan to 100% (Ctrl/Cmd + 0 or Backspace)""#,
             r#"id="graphMinimap""#,
             r#"id="minimapToggleBtn""#,
             r#"aria-expanded="true""#,
             r#"aria-controls="graphMinimapBody""#,
             r#"id="graphMinimapBody""#,
             r#"id="graphMinimapSvg""#,
+            r#"role="application""#,
+            r#"tabindex="0""#,
+            r#"aria-roledescription="interactive minimap""#,
+            concat!(
+                r#"aria-label="Graph overview: click, drag, arrow keys, "#,
+                r#"Page Up/Down, or Home to pan.""#,
+            ),
+            "#graphMinimapSvg:focus-visible {",
             r#"id="minimapNodes""#,
             r#"id="minimapViewportRect""#,
             "function handleGraphZoomKey(e)",
+            "if (hasMod && (key === '+' || key === '=')) {",
+            "if (hasMod && key === '-' && !e.shiftKey) {",
+            "(hasMod && key === '0' && !e.shiftKey)",
             "function setMinimapCollapsed(collapsed, fromUser)",
             "function renderMinimap()",
             "function updateMinimapViewport()",
             "function updateMinimapHighlights()",
             "function setupMinimap()",
+            "svg.addEventListener('keydown', e => {",
+            "if (isGraphOverlayActive() || !minimapState.hasNodes) return;",
+            "} else if (e.key === 'PageUp') {",
+            "} else if (e.key === 'PageDown') {",
+            "} else if (e.key === 'Home') {",
             "if (e.target.closest('#graphMinimap')) return;",
             "if (handleGraphZoomKey(e)) return;",
             "const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));",
@@ -10805,6 +10990,12 @@ module @minimap_zoom_test {
             "vp.addEventListener('scroll', () => {",
             ".graph-viewport.minimap-collapsed .export-toast {",
             ".graph-viewport.minimap-collapsed .graph-viewport-hint {",
+            "function getVisibleMinimapObstacle(pad)",
+            "function ensureRectInViewportSafeArea(vp, targetRect)",
+            "const mm = document.getElementById('graphMinimap');",
+            "const minimapObs = getVisibleMinimapObstacle(12);",
+            "ensureRectInViewportSafeArea(vp, card.getBoundingClientRect());",
+            "ensureRectInViewportSafeArea(vp, targetRect);",
             "updateMinimapViewport();",
         ] {
             assert!(
@@ -10814,7 +11005,13 @@ module @minimap_zoom_test {
         }
         for forbidden in [
             r#"aria-keyshortcuts="+ = Control++ Control+=""#,
+            r#"aria-keyshortcuts="- Control+- Meta+-""#,
+            r#"aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+=""#,
+            r#"aria-keyshortcuts="Shift+1""#,
+            r#"aria-keyshortcuts="0 Control+0 Meta+0 Backspace""#,
+            r#"title="Fit graph to view (Shift+1)""#,
             "handleGraphZoomKey(e, false)",
+            r#"aria-label="Graph layout overview. Click or drag to pan.""#,
         ] {
             assert!(
                 !html.contains(forbidden),

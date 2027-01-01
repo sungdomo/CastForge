@@ -139,7 +139,7 @@ jobs:
       - name: Verify Python wheel packaging
         env:
           CASTFORGE_LIB_PATH: target/debug/libcastforge.so
-        run: ./scripts/verify_python_wheel.sh --auditwheel
+        run: ./scripts/verify_python_wheel.sh --auditwheel --with-numpy
 
   workflow-shell-lint:
     name: Workflow & Shell Lint
@@ -197,10 +197,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
-          command: check
-          arguments: --all-features --locked
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-deny
+      - name: Check advisories, licenses, bans, and sources (cargo-deny)
+        run: cargo deny --all-features --locked check
 
   wgsl-validate:
     name: Validate Generated WGSL Shaders (naga)

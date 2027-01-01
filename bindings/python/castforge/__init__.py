@@ -2391,6 +2391,8 @@ class InferenceSession:
                         "IOBinding; convert it first with `np.ascontiguousarray(arr)`"
                     )
                 arr = value
+            elif getattr(getattr(value, "flags", None), "c_contiguous", False):
+                arr = value
             else:
                 arr = np_mod.ascontiguousarray(value)
             dtype_name = str(arr.dtype.name)
