@@ -139,7 +139,7 @@ jobs:
       - name: Verify Python wheel packaging
         env:
           CASTFORGE_LIB_PATH: target/debug/libcastforge.so
-        run: ./scripts/verify_python_wheel.sh --auditwheel
+        run: ./scripts/verify_python_wheel.sh --auditwheel --with-numpy
 
   workflow-shell-lint:
     name: Workflow & Shell Lint

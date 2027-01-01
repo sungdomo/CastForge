@@ -54,14 +54,14 @@ Run the shared check script (also invoked by `.githooks/` and `.github/workflows
 ./scripts/check.sh --fuzz-only
 # - capi-python job (pass --skip-python-tests when verify_python_wheel.sh runs next):
 ./scripts/check.sh --capi-python --strict --skip-python-tests
-CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --with-numpy
 
-# Build C-ABI library and verify Python wheel packaging in a clean venv
+# Build C-ABI library and verify Python wheel packaging in a clean venv (+ strict NumPy pass)
 # Pass --auditwheel (requires auditwheel==6.8.2 & patchelf==0.19.3.0) to match CI & release repair
 cargo build --locked -p castforge-capi
-CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --with-numpy
 CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
-  ./scripts/verify_python_wheel.sh --auditwheel --wheel-dir wheelhouse
+  ./scripts/verify_python_wheel.sh --auditwheel --with-numpy --wheel-dir wheelhouse
 
 # Direct local tests/Clippy for default features, --no-default-features, and fuzz targets
 cargo test --locked
