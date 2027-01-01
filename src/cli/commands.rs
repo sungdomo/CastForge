@@ -14,6 +14,9 @@ use crate::cli::chain::{
     build_translator_chain_with_input, parse_codegen_target_strict, parse_loop_order_strict,
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
+use crate::cli::config::{
+    LoadedConfig, ProjectConfig, load_cli_config, resolve_config_cache_dir, resolve_config_device,
+};
 use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
 use crate::cli::{
@@ -67,25 +70,68 @@ use crate::passes::{
     run_external_command_on_mlir, run_external_command_on_mlir_with_options,
 };
 use anyhow::{Context, Result};
-use clap::{CommandFactory, Parser};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, CommandFactory, FromArgMatches};
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Parses CLI arguments and executes the requested `castforge` subcommand.
-pub fn run() -> Result<()> {
-    run_cli(Cli::parse())
+fn is_explicit_cli_arg(sub_matches: Option<&ArgMatches>, arg_id: &str) -> bool {
+    sub_matches.is_some_and(|m| m.value_source(arg_id) == Some(ValueSource::CommandLine))
 }
 
+fn inspect_input_disallows_ir_flags(input: Option<&PathBuf>) -> bool {
+    input.is_some_and(|p| {
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        lower.ends_with(".so")
+            || lower.ends_with(".castforge.json")
+            || lower.ends_with(".safetensors")
+            || TensorStore::is_safetensors_index_path(p)
+    })
+}
+
+/// Parses CLI arguments and executes the requested `castforge` subcommand.
+pub fn run() -> Result<()> {
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    let sub_matches = matches.subcommand().map(|(_, sub)| sub);
+    let cwd = std::env::current_dir().context("Failed to determine current working directory")?;
+    run_cli_with_matches(cli, sub_matches, &cwd)
+}
+
+#[cfg(all(test, not(feature = "serving")))]
 fn run_cli(cli: Cli) -> Result<()> {
+    let cwd = std::env::current_dir().context("Failed to determine current working directory")?;
+    run_cli_with_matches(cli, None, &cwd)
+}
+
+fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) -> Result<()> {
+    let allow_legacy_pipeline = matches!(cli.command, Commands::Opt(_));
+    let loaded_config = match load_cli_config(
+        cli.config.as_deref(),
+        cli.no_config,
+        cwd,
+        allow_legacy_pipeline,
+    ) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            if let Commands::Opt(ref args) = cli.command
+                && let Some(ref repro_path) = args.crash_reproducer
+            {
+                note_no_crash_reproducer(repro_path);
+            }
+            return Err(err);
+        }
+    };
+    let project_cfg: Option<&ProjectConfig> = loaded_config.project();
+
     match cli.command {
         Commands::Opt(args) => {
             let OptArgs {
                 input,
                 passes,
-                config,
                 output,
                 weights,
                 save_weights,
@@ -136,6 +182,40 @@ fn run_cli(cli: Cli) -> Result<()> {
                         output_split_marker,
                     },
             } = *args;
+            let legacy_pipeline = match &loaded_config {
+                LoadedConfig::LegacyPipeline { path, toml_str } => {
+                    Some((path.clone(), toml_str.clone()))
+                }
+                _ => None,
+            };
+            if legacy_pipeline.is_some() && passes.is_some() {
+                anyhow::bail!(
+                    "the argument '--config <PATH>' cannot be used with '--passes <PASSES>' \
+                     when loading a legacy pipeline configuration"
+                );
+            }
+            let (passes, weights, verify_shapes, tolerance) = if let Some(cfg) = project_cfg {
+                let passes =
+                    passes.or_else(|| cfg.opt.passes.clone().or_else(|| cfg.passes.clone()));
+                let weights =
+                    weights.or_else(|| cfg.opt.weights.clone().or_else(|| cfg.weights.clone()));
+                let verify_shapes = if is_explicit_cli_arg(sub_matches, "verify_shapes") {
+                    verify_shapes
+                } else {
+                    cfg.opt
+                        .verify_shapes
+                        .or(cfg.verify_shapes)
+                        .unwrap_or(verify_shapes)
+                };
+                let tolerance = tolerance.or_else(|| {
+                    (verify_numerics || bisect)
+                        .then(|| cfg.opt.tolerance.or(cfg.tolerance))
+                        .flatten()
+                });
+                (passes, weights, verify_shapes, tolerance)
+            } else {
+                (passes, weights, verify_shapes, tolerance)
+            };
             let show_stats = stats && !quiet;
             let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
             let emit_bytecode = emit_bytecode || inferred_mlirbc;
@@ -231,10 +311,9 @@ fn run_cli(cli: Cli) -> Result<()> {
                 _ => None,
             };
 
-            let pm_result = if let Some(ref cfg_path) = config {
-                fs::read_to_string(cfg_path)
-                    .with_context(|| format!("Failed to read config {}", cfg_path.display()))
-                    .and_then(|toml_str| PassManager::from_toml_str(&registry, &toml_str))
+            let pm_result = if let Some((ref cfg_path, ref toml_str)) = legacy_pipeline {
+                PassManager::from_toml_str(&registry, toml_str)
+                    .with_context(|| format!("Failed to parse config {}", cfg_path.display()))
             } else if let Some(ref spec) = passes {
                 PassManager::from_pipeline_str(&registry, spec)
             } else {
@@ -333,7 +412,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 verify_after_each_pass: pm.verify_after_each_pass,
                 max_iterations: pm.max_iterations.max(1),
                 failing_iteration: None,
-                config_path: config,
+                config_path: legacy_pipeline.map(|(path, _)| path),
                 weights_path: weights.clone(),
                 verify_shapes,
                 verify_numerics,
@@ -552,6 +631,47 @@ fn run_cli(cli: Cli) -> Result<()> {
                         output_split_marker,
                     },
             } = *args;
+            let (passes, weights, target, device, tolerance, threads) =
+                if let Some(cfg) = project_cfg {
+                    let threads = threads.or_else(|| {
+                        cfg.run
+                            .threads
+                            .or_else(|| artifact.is_some().then_some(cfg.threads).flatten())
+                    });
+                    if artifact.is_some() {
+                        (passes, weights, target, device, tolerance, threads)
+                    } else {
+                        let passes = passes
+                            .or_else(|| cfg.run.passes.clone().or_else(|| cfg.passes.clone()));
+                        let weights = weights
+                            .or_else(|| cfg.run.weights.clone().or_else(|| cfg.weights.clone()));
+                        let target = target.or_else(|| {
+                            cfg.run.target.clone().or_else(|| {
+                                cfg.target
+                                    .as_ref()
+                                    .filter(|t| t.trim().eq_ignore_ascii_case("wgsl"))
+                                    .cloned()
+                            })
+                        });
+                        let is_wgsl = target
+                            .as_deref()
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("wgsl"));
+                        let device = resolve_config_device(
+                            device,
+                            is_wgsl,
+                            cfg.run.device.as_ref(),
+                            cfg.device.as_ref(),
+                        );
+                        let tolerance = tolerance.or_else(|| {
+                            (passes.is_some() || bisect)
+                                .then(|| cfg.run.tolerance.or(cfg.tolerance))
+                                .flatten()
+                        });
+                        (passes, weights, target, device, tolerance, threads)
+                    }
+                } else {
+                    (passes, weights, target, device, tolerance, threads)
+                };
             let validated_threads = threads.map(validate_thread_count).transpose()?;
             if artifact.is_none()
                 && let Some(valid) = validated_threads
@@ -749,6 +869,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                     output_split_marker,
                 },
         } => {
+            let verify_shapes = if let Some(cfg) = project_cfg
+                && !is_explicit_cli_arg(sub_matches, "verify_shapes")
+            {
+                cfg.parse
+                    .verify_shapes
+                    .or(cfg.verify_shapes)
+                    .unwrap_or(verify_shapes)
+            } else {
+                verify_shapes
+            };
             let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
             let emit_bytecode = emit_bytecode || inferred_mlirbc;
             validate_emit_bytecode_flags(
@@ -863,6 +993,14 @@ fn run_cli(cli: Cli) -> Result<()> {
             weights,
             output,
         } => {
+            let (passes, weights) = if let Some(cfg) = project_cfg {
+                (
+                    passes.or_else(|| cfg.viz.passes.clone().or_else(|| cfg.passes.clone())),
+                    weights.or_else(|| cfg.viz.weights.clone().or_else(|| cfg.weights.clone())),
+                )
+            } else {
+                (passes, weights)
+            };
             let fmt = parse_viz_format_strict(&format)?;
             let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
@@ -970,9 +1108,41 @@ fn run_cli(cli: Cli) -> Result<()> {
                 free_dim_override,
                 strict_rewrites,
             } = *args;
+            let (target, passes, weights, arch, threads) = if let Some(cfg) = project_cfg {
+                let target = if is_explicit_cli_arg(sub_matches, "target") {
+                    target
+                } else {
+                    cfg.codegen
+                        .target
+                        .clone()
+                        .or_else(|| cfg.target.clone())
+                        .unwrap_or(target)
+                };
+                let passes =
+                    passes.or_else(|| cfg.codegen.passes.clone().or_else(|| cfg.passes.clone()));
+                let weights =
+                    weights.or_else(|| cfg.codegen.weights.clone().or_else(|| cfg.weights.clone()));
+                let arch = arch.or_else(|| cfg.codegen.arch.clone().or_else(|| cfg.arch.clone()));
+                let threads = threads.or(cfg.codegen.threads).or(cfg.threads);
+                (target, passes, weights, arch, threads)
+            } else {
+                (target, passes, weights, arch, threads)
+            };
             let target_lower = target.trim().to_ascii_lowercase();
             let is_lib_target =
                 matches!(target_lower.as_str(), "lib" | "shared-lib" | "so" | "dylib");
+            let cache_dir = if let Some(cfg) = project_cfg
+                && is_lib_target
+            {
+                resolve_config_cache_dir(
+                    cache_dir,
+                    no_cache,
+                    cfg.codegen.cache_dir.as_ref(),
+                    cfg.cache_dir.as_ref(),
+                )
+            } else {
+                cache_dir
+            };
             let native_emit_format = if is_lib_target {
                 let parsed_format = match emit_format.as_deref() {
                     Some(fmt) => NativeEmitFormat::try_parse(fmt)?,
@@ -1308,6 +1478,51 @@ fn run_cli(cli: Cli) -> Result<()> {
                 compare_metric,
                 max_regression,
             } = *args;
+            let (target, passes, weights, arch, threads, tolerance, cache_dir, device) =
+                if let Some(cfg) = project_cfg {
+                    let tolerance = if is_explicit_cli_arg(sub_matches, "tolerance") {
+                        tolerance
+                    } else {
+                        cfg.bench.tolerance.or(cfg.tolerance).unwrap_or(tolerance)
+                    };
+                    let threads = threads.or(cfg.bench.threads).or(cfg.threads);
+                    if artifact.is_some() {
+                        (
+                            target, passes, weights, arch, threads, tolerance, cache_dir, device,
+                        )
+                    } else {
+                        let target = target
+                            .or_else(|| cfg.bench.target.clone().or_else(|| cfg.target.clone()));
+                        let passes = passes
+                            .or_else(|| cfg.bench.passes.clone().or_else(|| cfg.passes.clone()));
+                        let weights = weights
+                            .or_else(|| cfg.bench.weights.clone().or_else(|| cfg.weights.clone()));
+                        let arch =
+                            arch.or_else(|| cfg.bench.arch.clone().or_else(|| cfg.arch.clone()));
+                        let cache_dir = resolve_config_cache_dir(
+                            cache_dir,
+                            no_cache,
+                            cfg.bench.cache_dir.as_ref(),
+                            cfg.cache_dir.as_ref(),
+                        );
+                        let is_wgsl = target
+                            .as_deref()
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("wgsl"));
+                        let device = resolve_config_device(
+                            device,
+                            is_wgsl,
+                            cfg.bench.device.as_ref(),
+                            cfg.device.as_ref(),
+                        );
+                        (
+                            target, passes, weights, arch, threads, tolerance, cache_dir, device,
+                        )
+                    }
+                } else {
+                    (
+                        target, passes, weights, arch, threads, tolerance, cache_dir, device,
+                    )
+                };
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
             }
@@ -1643,6 +1858,15 @@ fn run_cli(cli: Cli) -> Result<()> {
             json,
             output,
         } => {
+            let (passes, weights, arch) = if let Some(cfg) = project_cfg {
+                (
+                    passes.or_else(|| cfg.profile.passes.clone().or_else(|| cfg.passes.clone())),
+                    weights.or_else(|| cfg.profile.weights.clone().or_else(|| cfg.weights.clone())),
+                    arch.or_else(|| cfg.profile.arch.clone().or_else(|| cfg.arch.clone())),
+                )
+            } else {
+                (passes, weights, arch)
+            };
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let mut module = load_mlir_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
@@ -1706,6 +1930,38 @@ fn run_cli(cli: Cli) -> Result<()> {
                 cache_dir,
                 no_cache,
             } = *args;
+            let (passes, weights, arch, target, cache_dir, device) = if let Some(cfg) = project_cfg
+            {
+                let passes =
+                    passes.or_else(|| cfg.autotune.passes.clone().or_else(|| cfg.passes.clone()));
+                let weights = weights
+                    .or_else(|| cfg.autotune.weights.clone().or_else(|| cfg.weights.clone()));
+                let arch = arch.or_else(|| cfg.autotune.arch.clone().or_else(|| cfg.arch.clone()));
+                if bench_jit {
+                    let target = target
+                        .or_else(|| cfg.autotune.target.clone().or_else(|| cfg.target.clone()));
+                    let cache_dir = resolve_config_cache_dir(
+                        cache_dir,
+                        no_cache,
+                        cfg.autotune.cache_dir.as_ref(),
+                        cfg.cache_dir.as_ref(),
+                    );
+                    let is_wgsl = target
+                        .as_deref()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("wgsl"));
+                    let device = resolve_config_device(
+                        device,
+                        is_wgsl,
+                        cfg.autotune.device.as_ref(),
+                        cfg.device.as_ref(),
+                    );
+                    (passes, weights, arch, target, cache_dir, device)
+                } else {
+                    (passes, weights, arch, target, cache_dir, device)
+                }
+            } else {
+                (passes, weights, arch, target, cache_dir, device)
+            };
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let worker_jobs = match jobs {
                 Some(0) => anyhow::bail!("Invalid --jobs `0`: worker count must be >= 1"),
@@ -1816,6 +2072,17 @@ fn run_cli(cli: Cli) -> Result<()> {
                 max_tensors,
                 output,
             } = *args;
+            let (passes, weights) = if let Some(cfg) = project_cfg {
+                let passes = if second.is_none() {
+                    passes.or_else(|| cfg.passes.clone())
+                } else {
+                    passes
+                };
+                let weights = weights.or_else(|| cfg.weights.clone());
+                (passes, weights)
+            } else {
+                (passes, weights)
+            };
             let mut mod_a = load_any_module(input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
@@ -1901,6 +2168,16 @@ fn run_cli(cli: Cli) -> Result<()> {
             json,
             output,
         } => {
+            let (weights, passes) = if let Some(cfg) = project_cfg
+                && !inspect_input_disallows_ir_flags(input.as_ref())
+            {
+                (
+                    weights.or_else(|| cfg.weights.clone()),
+                    passes.or_else(|| cfg.passes.clone()),
+                )
+            } else {
+                (weights, passes)
+            };
             run_inspect(
                 input.as_ref(),
                 weights.as_ref(),
@@ -1928,6 +2205,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                     max_inline_resource_bytes,
                 },
         } => {
+            let passes = if let Some(cfg) = project_cfg {
+                passes.or_else(|| cfg.passes.clone())
+            } else {
+                passes
+            };
             let fmt = match format {
                 Some(f) => f,
                 None => detect_import_format(&input)?.to_string(),
@@ -2008,6 +2290,14 @@ fn run_cli(cli: Cli) -> Result<()> {
                 gguf_output_tensor_type,
                 max_shard_size,
             } = *args;
+            let (passes, weights) = if let Some(cfg) = project_cfg {
+                (
+                    passes.or_else(|| cfg.passes.clone()),
+                    weights.or_else(|| cfg.weights.clone()),
+                )
+            } else {
+                (passes, weights)
+            };
             let fmt = match format {
                 Some(f) => f,
                 None => detect_export_format(&output)?.to_string(),
@@ -2152,6 +2442,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             weights,
             output,
         } => {
+            let weights = if let Some(cfg) = project_cfg {
+                weights.or_else(|| cfg.weights.clone())
+            } else {
+                weights
+            };
             let registry = PassRegistry::with_builtin_passes();
             let (mut chain, first_in, last_out) = build_translator_chain_with_input(
                 &registry,
@@ -2225,6 +2520,14 @@ fn run_cli(cli: Cli) -> Result<()> {
                     bytecode_version,
                 },
         } => {
+            let (passes, weights) = if let Some(cfg) = project_cfg {
+                (
+                    passes.or_else(|| cfg.passes.clone()),
+                    weights.or_else(|| cfg.weights.clone()),
+                )
+            } else {
+                (passes, weights)
+            };
             let mut base = load_mlir_module(inputs.first())?;
             for path in inputs.iter().skip(1) {
                 let other = load_mlir_module(Some(path))?;
@@ -2445,7 +2748,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             run_list_targets(filter.as_deref(), json, output.as_ref())?;
         }
 
-        Commands::Cache(args) => {
+        Commands::Cache(mut args) => {
+            if let Some(cfg) = project_cfg {
+                args.cache_dir =
+                    resolve_config_cache_dir(args.cache_dir, false, None, cfg.cache_dir.as_ref());
+            }
             run_cache_command(args)?;
         }
 
@@ -2499,6 +2806,17 @@ fn run_cli(cli: Cli) -> Result<()> {
                         bytecode_version,
                     },
             } = *args;
+            let (weights, verify_shapes) = if let Some(cfg) = project_cfg {
+                let weights = weights.or_else(|| cfg.weights.clone());
+                let verify_shapes = if is_explicit_cli_arg(sub_matches, "verify_shapes") {
+                    verify_shapes
+                } else {
+                    cfg.verify_shapes.unwrap_or(verify_shapes)
+                };
+                (weights, verify_shapes)
+            } else {
+                (weights, verify_shapes)
+            };
             let module = load_mlir_module(input.as_ref())?;
             if let Some(ref weights_path) = weights {
                 if !weights_path.exists() {

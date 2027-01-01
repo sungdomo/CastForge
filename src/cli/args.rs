@@ -230,6 +230,20 @@ pub struct MlirPrintArgs {
     about = "Zero-C++ MLIR & StableHLO compiler in pure Rust with standalone CPU/GPU codegen"
 )]
 pub struct Cli {
+    /// Path to a project configuration TOML file (or legacy pipeline TOML for `opt`)
+    #[arg(
+        short = 'c',
+        long = "config",
+        global = true,
+        value_name = "PATH",
+        conflicts_with = "no_config"
+    )]
+    pub config: Option<PathBuf>,
+
+    /// Disable automatic upward discovery of project configuration files
+    #[arg(long = "no-config", global = true, conflicts_with = "config")]
+    pub no_config: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -244,10 +258,6 @@ pub struct OptArgs {
     /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
     #[arg(short = 'p', long = "passes", conflicts_with = "config")]
     pub passes: Option<String>,
-
-    /// Path to TOML pipeline configuration file
-    #[arg(short = 'c', long = "config", conflicts_with = "passes")]
-    pub config: Option<PathBuf>,
 
     /// Output MLIR file path (defaults to stdout)
     #[arg(short = 'o', long = "output")]
@@ -2227,5 +2237,54 @@ mod tests {
             Commands::Serve(args) => assert!(!args.metrics),
             _ => panic!("expected Commands::Serve"),
         }
+    }
+
+    #[test]
+    fn test_global_config_and_no_config_flags() {
+        let before = Cli::try_parse_from([
+            "castforge",
+            "--config",
+            "proj.toml",
+            "codegen",
+            "model.mlir",
+        ])
+        .expect("--config before subcommand");
+        assert_eq!(before.config, Some(PathBuf::from("proj.toml")));
+        assert!(!before.no_config);
+
+        let after = Cli::try_parse_from(["castforge", "bench", "model.mlir", "-c", "proj.toml"])
+            .expect("-c after subcommand");
+        assert_eq!(after.config, Some(PathBuf::from("proj.toml")));
+        assert!(!after.no_config);
+
+        let no_cfg = Cli::try_parse_from(["castforge", "profile", "model.mlir", "--no-config"])
+            .expect("--no-config after subcommand");
+        assert_eq!(no_cfg.config, None);
+        assert!(no_cfg.no_config);
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "--config",
+                "proj.toml",
+                "--no-config",
+                "opt",
+                "model.mlir",
+            ])
+            .is_err(),
+            "--config and --no-config before subcommand must conflict"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "opt",
+                "model.mlir",
+                "--config",
+                "proj.toml",
+                "--no-config",
+            ])
+            .is_err(),
+            "--config and --no-config after subcommand must conflict"
+        );
     }
 }

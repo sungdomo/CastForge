@@ -5,6 +5,7 @@ pub mod args;
 mod bench_compare;
 pub mod chain;
 pub mod commands;
+pub mod config;
 mod diagnostics;
 pub mod doctor;
 pub mod inspect;
@@ -22,6 +23,12 @@ pub use chain::{
     build_translator_chain_with_weights,
 };
 pub use commands::run;
+pub use config::{
+    AutotuneProjectConfig, BenchProjectConfig, CodegenProjectConfig, LoadedConfig,
+    LoadedProjectConfig, OptProjectConfig, PROJECT_CONFIG_FILENAMES, ParseProjectConfig,
+    ProfileProjectConfig, ProjectConfig, RunProjectConfig, VizProjectConfig,
+    discover_project_config, load_cli_config, load_explicit_config,
+};
 pub(crate) use diagnostics::{
     InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
     diagnostics_from_shape_errors, diagnostics_from_verify_error, load_mlir_module,

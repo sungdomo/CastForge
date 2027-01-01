@@ -10286,3 +10286,471 @@ fn test_export_in_place_save_weights_preserves_lazy_shards_during_export() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_project_config_upward_discovery_priority_and_relative_paths() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let root = unique_tmp_path("proj_cfg_discover", "dir");
+    let nested = root.join("packages").join("nested");
+    let weights_dir = root.join("weights");
+    fs::create_dir_all(&nested).expect("create nested dir");
+    fs::create_dir_all(&weights_dir).expect("create weights dir");
+
+    let mlir_path = root.join("model.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @cfg_demo {\n",
+            "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w = stablehlo.constant dense_resource<__w0> : tensor<4xf32>\n",
+            "    %dead = stablehlo.add %x, %x : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write model.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "__w0",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    let weights_file = weights_dir.join("model.safetensors");
+    store
+        .save_safetensors_file(&weights_file)
+        .expect("save weights");
+
+    // 1. pyproject.toml [tool.castforge] discovered from nested dir, with relative weights & cache.
+    fs::write(
+        root.join("pyproject.toml"),
+        concat!(
+            "[project]\n",
+            "name = \"demo\"\n\n",
+            "[tool.castforge]\n",
+            "passes = \"dce\"\n",
+            "weights = \"weights/model.safetensors\"\n",
+            "target = \"c\"\n",
+            "arch = \"h100\"\n",
+            "cache_dir = \".cf-cache-py\"\n\n",
+            "[tool.castforge.codegen]\n",
+            "target = \"wgsl\"\n",
+        ),
+    )
+    .expect("write pyproject.toml");
+
+    // `opt` from nested dir discovers pyproject.toml and runs `dce`.
+    let opt_out = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["opt", mlir_s])
+        .output()
+        .expect("run opt");
+    assert!(
+        opt_out.status.success(),
+        "opt failed: {}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    let opt_stdout = String::from_utf8_lossy(&opt_out.stdout);
+    assert!(
+        !opt_stdout.contains("%dead"),
+        "expected dce from pyproject.toml to remove %dead:\n{opt_stdout}"
+    );
+
+    // `run` from nested dir resolves relative `weights = "weights/model.safetensors"` against
+    // `root` (the config file directory), producing `[1,1,1,1] + [1,2,3,4] = [2,3,4,5]`.
+    let run_out = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["run", mlir_s, "--inputs", "1,1,1,1", "--json"])
+        .output()
+        .expect("run with relative weights");
+    assert!(
+        run_out.status.success(),
+        "run with relative weights failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        run_stdout.contains("2.0") && run_stdout.contains("5.0"),
+        "expected relative weights to be loaded from config dir:\n{run_stdout}"
+    );
+
+    // `codegen` from nested dir applies `target = "wgsl"`.
+    let cg_py = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen pyproject");
+    assert!(
+        cg_py.status.success(),
+        "codegen failed: {}",
+        String::from_utf8_lossy(&cg_py.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cg_py.stdout).contains("@compute"),
+        "expected WGSL output from pyproject.toml"
+    );
+
+    // `profile` from nested dir applies `arch = "h100"`.
+    let prof_py = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["profile", mlir_s, "--json"])
+        .output()
+        .expect("run profile pyproject");
+    assert!(
+        prof_py.status.success(),
+        "profile failed: {}",
+        String::from_utf8_lossy(&prof_py.stderr)
+    );
+    let prof_json: serde_json::Value =
+        serde_json::from_slice(&prof_py.stdout).expect("parse profile json");
+    assert!(
+        prof_json.get("optimized").is_some(),
+        "expected passes from pyproject.toml to trigger baseline+optimized profile"
+    );
+
+    // `cache dir` from nested dir resolves relative `cache_dir` against `root`, not `nested`.
+    let cache_py = Command::new(bin_path())
+        .current_dir(&nested)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .args(["cache", "dir"])
+        .output()
+        .expect("run cache dir");
+    assert!(
+        cache_py.status.success(),
+        "cache dir failed: {}",
+        String::from_utf8_lossy(&cache_py.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cache_py.stdout).trim(),
+        root.join(".cf-cache-py").display().to_string()
+    );
+
+    // 2. `.castforge.toml` takes precedence over `pyproject.toml` in the same directory.
+    fs::write(
+        root.join(".castforge.toml"),
+        "target = \"c\"\nweights = \"weights/model.safetensors\"\ncache_dir = \".cf-cache-dot\"\n",
+    )
+    .expect("write .castforge.toml");
+    let cg_dot = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen .castforge.toml");
+    assert!(
+        cg_dot.status.success(),
+        "codegen .castforge.toml failed: {}",
+        String::from_utf8_lossy(&cg_dot.stderr)
+    );
+    let cg_dot_out = String::from_utf8_lossy(&cg_dot.stdout);
+    assert!(
+        cg_dot_out.contains("#include") && !cg_dot_out.contains("@compute"),
+        "expected C codegen from .castforge.toml:\n{cg_dot_out}"
+    );
+
+    // 3. `castforge.toml` takes precedence over `.castforge.toml` in the same directory.
+    fs::write(
+        root.join("castforge.toml"),
+        "target = \"header\"\nweights = \"weights/model.safetensors\"\n\
+         cache_dir = \".cf-cache-plain\"\n",
+    )
+    .expect("write castforge.toml");
+    let cg_plain = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen castforge.toml");
+    assert!(
+        cg_plain.status.success(),
+        "codegen castforge.toml failed: {}",
+        String::from_utf8_lossy(&cg_plain.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cg_plain.stdout).contains("#ifndef"),
+        "expected C header from castforge.toml"
+    );
+
+    // 4. `--no-config` skips all config loading and restores built-in defaults (`rust`).
+    let cg_no_cfg = Command::new(bin_path())
+        .current_dir(&nested)
+        .args([
+            "codegen",
+            mlir_s,
+            "-w",
+            weights_file.to_str().expect("weights utf8"),
+            "--no-config",
+        ])
+        .output()
+        .expect("run codegen --no-config");
+    assert!(
+        cg_no_cfg.status.success(),
+        "codegen --no-config failed: {}",
+        String::from_utf8_lossy(&cg_no_cfg.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cg_no_cfg.stdout).contains("pub fn "),
+        "expected default Rust output with --no-config"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_precedence_cli_env_subcommand_and_bench() {
+    let root = unique_tmp_path("proj_cfg_prec", "dir");
+    let nested = root.join("sub");
+    fs::create_dir_all(&nested).expect("create sub dir");
+
+    let mlir_path = root.join("add.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @add_mod {\n",
+            "  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %dead = stablehlo.add %a, %a : tensor<4xf32>\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write add.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    fs::write(
+        root.join("castforge.toml"),
+        concat!(
+            "passes = \"dce\"\n",
+            "target = \"c\"\n",
+            "cache_dir = \".cfg-cache\"\n",
+            "tolerance = 0.05\n\n",
+            "[codegen]\n",
+            "target = \"wgsl\"\n\n",
+            "[bench]\n",
+            "target = \"c\"\n",
+            "tolerance = 0.02\n",
+        ),
+    )
+    .expect("write castforge.toml");
+
+    // 1. Subcommand table `[codegen]` beats top-level `target = "c"`.
+    let cg_sub = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen subcommand table");
+    assert!(cg_sub.status.success());
+    assert!(
+        String::from_utf8_lossy(&cg_sub.stdout).contains("@compute"),
+        "expected [codegen].target = wgsl to beat top-level target = c"
+    );
+
+    // 2. Explicit CLI `-t rust` (matching clap built-in default!) beats `[codegen].target`.
+    let cg_cli = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s, "-t", "rust"])
+        .output()
+        .expect("run codegen -t rust");
+    assert!(cg_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&cg_cli.stdout).contains("pub fn "),
+        "explicit `-t rust` must override [codegen].target = wgsl"
+    );
+
+    // 3. Env var `CASTFORGE_CACHE_DIR` beats config `cache_dir`; CLI `--cache-dir` beats env.
+    let env_cache = root.join("env-cache");
+    let cli_cache = root.join("cli-cache");
+    let cache_env = Command::new(bin_path())
+        .current_dir(&nested)
+        .env("CASTFORGE_CACHE_DIR", &env_cache)
+        .env_remove("CASTFORGE_NO_CACHE")
+        .args(["cache", "dir"])
+        .output()
+        .expect("run cache dir with env");
+    assert!(cache_env.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cache_env.stdout).trim(),
+        env_cache.display().to_string()
+    );
+
+    let cache_no_env = Command::new(bin_path())
+        .current_dir(&nested)
+        .env("CASTFORGE_NO_CACHE", "1")
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .args(["cache", "dir", "--json"])
+        .output()
+        .expect("run cache dir with CASTFORGE_NO_CACHE");
+    assert!(cache_no_env.status.success());
+    let cache_no_json: serde_json::Value =
+        serde_json::from_slice(&cache_no_env.stdout).expect("parse cache json");
+    assert_eq!(cache_no_json["configured"], serde_json::Value::Bool(false));
+
+    let cache_cli = Command::new(bin_path())
+        .current_dir(&nested)
+        .env("CASTFORGE_CACHE_DIR", &env_cache)
+        .env("CASTFORGE_NO_CACHE", "1")
+        .args([
+            "cache",
+            "dir",
+            "--cache-dir",
+            cli_cache.to_str().expect("cli_cache utf8"),
+        ])
+        .output()
+        .expect("run cache dir with cli override");
+    assert!(cache_cli.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cache_cli.stdout).trim(),
+        cli_cache.display().to_string()
+    );
+
+    // 4. `bench` from nested dir picks up `[bench].target = "c"` and `[bench].tolerance = 0.02`,
+    //    and explicit `--tolerance 1e-3` (matching clap default) overrides `[bench].tolerance`.
+    let bench_cfg = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["bench", mlir_s, "--warmup", "0", "--iters", "1", "--json"])
+        .output()
+        .expect("run bench with config");
+    assert!(
+        bench_cfg.status.success(),
+        "bench with config failed: {}",
+        String::from_utf8_lossy(&bench_cfg.stderr)
+    );
+    let bench_json: serde_json::Value =
+        serde_json::from_slice(&bench_cfg.stdout).expect("parse bench json");
+    assert_eq!(bench_json["target"].as_str(), Some("C"));
+
+    let bench_cli_tol = Command::new(bin_path())
+        .current_dir(&nested)
+        .args([
+            "bench",
+            mlir_s,
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+            "--tolerance",
+            "1e-3",
+            "--json",
+        ])
+        .output()
+        .expect("run bench with explicit default tolerance");
+    assert!(
+        bench_cli_tol.status.success(),
+        "bench with explicit tolerance failed: {}",
+        String::from_utf8_lossy(&bench_cli_tol.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_errors_and_legacy_opt_pipeline_compat() {
+    let root = unique_tmp_path("proj_cfg_err", "dir");
+    fs::create_dir_all(&root).expect("create root dir");
+
+    let mlir_path = root.join("simple.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @simple {\n",
+            "  func.func @forward(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    %dead = stablehlo.add %x, %x : tensor<2xf32>\n",
+            "    func.return %x : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write simple.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    // 1. Unknown field fails fast naming file path and invalid key.
+    let bad_cfg = root.join("bad_key.toml");
+    fs::write(&bad_cfg, "unknown_knob = 123\n").expect("write bad_key.toml");
+    let bad_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "--config",
+            bad_cfg.to_str().expect("bad_cfg utf8"),
+            "codegen",
+            mlir_s,
+        ])
+        .output()
+        .expect("run with unknown key");
+    assert!(!bad_out.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_err.contains("bad_key.toml"), "missing path: {bad_err}");
+    assert!(bad_err.contains("unknown_knob"), "missing key: {bad_err}");
+
+    // 2. Missing explicit `--config` path returns an error immediately.
+    let missing_cfg = root.join("missing.toml");
+    let miss_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "codegen",
+            mlir_s,
+            "--config",
+            missing_cfg.to_str().expect("missing utf8"),
+        ])
+        .output()
+        .expect("run with missing config");
+    assert!(!miss_out.status.success());
+    let miss_err = String::from_utf8_lossy(&miss_out.stderr);
+    assert!(
+        miss_err.contains("missing.toml"),
+        "missing path: {miss_err}"
+    );
+
+    // 3. Combining `--config` and `--no-config` fails (even across subcommand boundary).
+    let valid_cfg = root.join("castforge.toml");
+    fs::write(&valid_cfg, "target = \"c\"\n").expect("write castforge.toml");
+    let conflict_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "--config",
+            valid_cfg.to_str().expect("valid utf8"),
+            "codegen",
+            mlir_s,
+            "--no-config",
+        ])
+        .output()
+        .expect("run with --config and --no-config");
+    assert!(!conflict_out.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict_out.stderr);
+    assert!(
+        conflict_err.contains("--no-config"),
+        "expected --no-config conflict error: {conflict_err}"
+    );
+
+    // 4. Legacy `opt -c <pipeline.toml>` works even when `castforge.toml` exists in cwd.
+    let pipeline_cfg = root.join("pipeline.toml");
+    fs::write(
+        &pipeline_cfg,
+        "[settings]\nverify_after_each_pass = true\n\n[[pipeline]]\npass = \"dce\"\n",
+    )
+    .expect("write pipeline.toml");
+    let legacy_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "opt",
+            mlir_s,
+            "-c",
+            pipeline_cfg.to_str().expect("pipeline utf8"),
+        ])
+        .output()
+        .expect("run legacy opt -c pipeline.toml");
+    assert!(
+        legacy_out.status.success(),
+        "legacy opt -c failed: {}",
+        String::from_utf8_lossy(&legacy_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&legacy_out.stdout).contains("%dead"),
+        "expected legacy pipeline dce to run"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
