@@ -4,7 +4,7 @@ use crate::cli::args::VerifyDiagnosticsArg;
 use crate::cli::read_input_bytes;
 use crate::ir::{
     Location, Module, ParseError, ShapeVerifyError, VerifyError, is_mlir_bytecode, parse_mlir,
-    parse_mlir_bytecode, render_parse_error_with_line_offset, should_use_color,
+    parse_mlir_bytecode, render_parse_error_with_line_offset, should_use_color_for_choice,
 };
 use anyhow::{Context, Result};
 use std::io::IsTerminal;
@@ -120,7 +120,10 @@ pub(crate) fn parse_mlir_with_diagnostics_at_offset(
     line_offset: usize,
 ) -> Result<Module> {
     let label = source_label(input);
-    let use_color = should_use_color(std::io::stderr().is_terminal());
+    let use_color = should_use_color_for_choice(
+        crate::cli::output::color_choice(),
+        std::io::stderr().is_terminal(),
+    );
     parse_mlir(src).map_err(|err| {
         anyhow::anyhow!(
             "{}",

@@ -1,6 +1,7 @@
 //! Opt-in `castforge serve` HTTP server runner backed by [`CastForgeSession`] and
 //! `castforge-serving`.
 
+use crate::cli::output::{status_eprintln, verbose_eprintln};
 use crate::codegen::sidecar_path_for_lib;
 use crate::ffi::{CastForgeDType, CastForgeSession};
 use anyhow::{Context, Result};
@@ -160,14 +161,14 @@ impl FilesystemModelLoader {
 
     fn ensure_within_repo(&self, path: &Path) -> ServingResult<PathBuf> {
         let canonical = std::fs::canonicalize(path).map_err(|e| {
-            eprintln!(
+            status_eprintln!(
                 "castforge-serve: failed to resolve repository path `{}`: {e}",
                 path.display()
             );
             ServingError::invalid_arg("failed to resolve model repository entry")
         })?;
         if !canonical.starts_with(&self.repo_root) {
-            eprintln!(
+            status_eprintln!(
                 "castforge-serve: path `{}` escapes model repository root `{}`",
                 path.display(),
                 self.repo_root.display()
@@ -181,7 +182,7 @@ impl FilesystemModelLoader {
 
     fn list_top_level_model_names(&self) -> ServingResult<Vec<String>> {
         let entries = std::fs::read_dir(&self.repo_root).map_err(|e| {
-            eprintln!(
+            status_eprintln!(
                 "castforge-serve: failed to read model repository `{}`: {e}",
                 self.repo_root.display()
             );
@@ -190,7 +191,7 @@ impl FilesystemModelLoader {
         let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| {
-                eprintln!("castforge-serve: failed to read repository entry: {e}");
+                status_eprintln!("castforge-serve: failed to read repository entry: {e}");
                 ServingError::protocol("failed to read repository entry")
             })?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -226,7 +227,7 @@ impl FilesystemModelLoader {
         }
 
         let entries = std::fs::read_dir(&canonical_model_dir).map_err(|e| {
-            eprintln!(
+            status_eprintln!(
                 "castforge-serve: failed to read model directory `{}`: {e}",
                 canonical_model_dir.display()
             );
@@ -236,7 +237,9 @@ impl FilesystemModelLoader {
         let mut versions = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| {
-                eprintln!("castforge-serve: failed to read version entry for `{validated}`: {e}");
+                status_eprintln!(
+                    "castforge-serve: failed to read version entry for `{validated}`: {e}"
+                );
                 ServingError::invalid_arg(format!(
                     "failed to read version directory entry for `{validated}`"
                 ))
@@ -254,7 +257,7 @@ impl FilesystemModelLoader {
 
             let mut so_files = Vec::new();
             let files = std::fs::read_dir(&ver_dir).map_err(|e| {
-                eprintln!(
+                status_eprintln!(
                     "castforge-serve: failed to read version directory `{}`: {e}",
                     ver_dir.display()
                 );
@@ -264,7 +267,7 @@ impl FilesystemModelLoader {
             })?;
             for f in files {
                 let f = f.map_err(|e| {
-                    eprintln!(
+                    status_eprintln!(
                         "castforge-serve: failed to read artifact entry in `{}`: {e}",
                         ver_dir.display()
                     );
@@ -536,7 +539,7 @@ impl ModelLoader for FilesystemModelLoader {
         let mut loaded = Vec::with_capacity(versions.len());
         for (version, so_path) in versions {
             let session = CastForgeSession::from_precompiled_lib(&so_path, None).map_err(|e| {
-                eprintln!(
+                status_eprintln!(
                     "castforge-serve: failed to load `{model_name}` version `{version}` from \
                      `{}`: {e}",
                     so_path.display()
@@ -557,7 +560,7 @@ impl ModelLoader for FilesystemModelLoader {
             )
             .map_err(|e| {
                 let raw = format!("{e:#}");
-                eprintln!(
+                status_eprintln!(
                     "castforge-serve: failed to initialize backend for `{model_name}` version \
                      `{version}`: {raw}"
                 );
@@ -896,14 +899,14 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     )?;
 
     if !opts.api_keys.is_empty() {
-        eprintln!(
+        status_eprintln!(
             "Warning: --api-key arguments can appear in process listings; prefer \
              --api-key-file or {API_KEY_ENV_VAR} in production."
         );
     }
 
     if loaded_auth.is_none() && !is_loopback_host(opts.host) {
-        eprintln!(
+        status_eprintln!(
             "Warning: binding CastForge HTTP server to non-loopback host `{}` without API key \
              authentication; set --api-key, --api-key-file, or {API_KEY_ENV_VAR} to protect \
              /v2/models/* and /v2/repository/* endpoints.",
@@ -911,7 +914,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         );
     }
     if opts.metrics_enabled && !is_loopback_host(opts.host) {
-        eprintln!(
+        status_eprintln!(
             "Notice: Prometheus /metrics is exposed without authentication on non-loopback host \
              `{}`; restrict access via firewall/reverse proxy or pass --metrics=false.",
             opts.host
@@ -921,6 +924,12 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
     let config = build_http_server_config(opts, api_key_verifier)?;
     let worker_count = config.workers;
+    verbose_eprintln!(
+        "[castforge:verbose] serve: bind={}:{}, workers={}",
+        opts.host,
+        opts.port,
+        worker_count,
+    );
     if opts.model_repository.is_some() && config.max_batch_size.is_some() {
         anyhow::bail!(
             "--max-batch-size is not supported with --model-repository; use single-model --model \
@@ -928,7 +937,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         );
     }
     if config.max_batch_size.is_some() {
-        eprintln!(
+        status_eprintln!(
             "Notice: precompiled SessionInferenceBackend executes dynamic batches sequentially \
              per item (default infer_batch)."
         );
@@ -953,7 +962,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
                     }
                 }
                 Err(err) => {
-                    eprintln!("Warning: failed to load model `{name}` at startup: {err}");
+                    status_eprintln!("Warning: failed to load model `{name}` at startup: {err}");
                     registry.record_unavailable(&name, err.message());
                     if opts.exit_on_error {
                         anyhow::bail!(
