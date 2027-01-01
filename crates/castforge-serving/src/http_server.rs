@@ -1358,7 +1358,7 @@ fn run_batch_response_writer(
         let (response, force_close) = match completed.reply {
             Ok(outcome) => {
                 let resp = finalize_infer_response(
-                    outcome.outputs,
+                    &outcome.outputs,
                     metadata,
                     Some(metric_model),
                     parked.requested_version.as_deref(),
@@ -2034,7 +2034,7 @@ fn dispatch_request(
                         req.keep_alive,
                         conn_slot,
                         active_guard,
-                        backend,
+                        &backend,
                         batch_submitter,
                         Some(&model_name),
                         (!resolved_version.is_empty()).then_some(resolved_version.as_str()),
@@ -2390,7 +2390,7 @@ fn handle_infer_sync(
     };
     let compute_infer_dur = compute_start.elapsed();
     finalize_infer_response(
-        raw_outputs,
+        &raw_outputs,
         metadata,
         resolved_model_name,
         requested_version,
@@ -2415,7 +2415,7 @@ fn handle_infer_with_batching(
     req_keep_alive: bool,
     conn_slot: &mut Option<ActiveConnection>,
     active_guard: &mut Option<ActiveRequestGuard>,
-    backend: Arc<dyn InferenceBackend>,
+    backend: &Arc<dyn InferenceBackend>,
     batch_submitter: Option<&BatchSubmitter<ParkedBatchRequest>>,
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
@@ -2471,7 +2471,7 @@ fn handle_infer_with_batching(
         conn_buf,
         requests_served: conn.requests_served,
         req_keep_alive,
-        backend: Arc::clone(&backend),
+        backend: Arc::clone(backend),
         resolved_model_name: prepared.failure_recorder.metric_model.to_string(),
         requested_version: requested_version.map(str::to_owned),
         request_id: prepared.request_id,
@@ -2528,7 +2528,7 @@ fn handle_infer_with_batching(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_infer_response(
-    raw_outputs: Vec<Vec<u8>>,
+    raw_outputs: &[Vec<u8>],
     metadata: &ModelMetadataResponse,
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
@@ -8206,7 +8206,7 @@ mod tests {
         qf_handle.join().expect("join server").expect("clean exit");
 
         // Part C: ShuttingDown 503 increments server_error and model fail stats.
-        let closed_backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let closed_backend: Arc<dyn InferenceBackend> = Arc::new(DynamicBatchTestBackend::new(-1));
         let cfg = BatchCoordinatorConfig {
             max_batch_size: 2,
             max_batch_delay: Duration::ZERO,
@@ -8234,7 +8234,7 @@ mod tests {
             false,
             &mut conn_slot,
             &mut guard,
-            Arc::clone(&closed_backend) as Arc<dyn InferenceBackend>,
+            &closed_backend,
             Some(&closed_submitter),
             Some("dyn_model"),
             Some("1"),
@@ -8803,7 +8803,7 @@ mod tests {
                 false,
                 &mut conn_slot,
                 &mut active_guard,
-                Arc::clone(&backend),
+                &backend,
                 Some(&submitter),
                 Some(model_name),
                 Some("1"),

@@ -132,8 +132,8 @@ impl ScopedValueMap {
         }
     }
 
-    fn get(&self, id: &ValueId) -> Option<u64> {
-        self.map.get(id).copied()
+    fn get(&self, id: ValueId) -> Option<u64> {
+        self.map.get(&id).copied()
     }
 
     fn define(&mut self, id: ValueId) -> u64 {
@@ -923,7 +923,7 @@ impl<'a> MlirBytecodeWriter<'a> {
             encode_varint(op.operands.len() as u64, out);
             for &operand_id in &op.operands {
                 let vid = val_map
-                    .get(&operand_id)
+                    .get(operand_id)
                     .ok_or_else(|| BytecodeError::EncodeError {
                         message: format!(
                             "undefined SSA operand in operation `{}`",
@@ -2018,16 +2018,16 @@ mod tests {
         assert_eq!(svm.define(inner_val), 2);
         // Shadow existing key `x_arg`.
         assert_eq!(svm.define(x_arg), 3);
-        assert_eq!(svm.get(&x_arg), Some(3));
+        assert_eq!(svm.get(x_arg), Some(3));
         let m2 = svm.push_scope();
         assert_eq!(svm.define(else_val), 3);
         svm.pop_scope(m2);
-        assert_eq!(svm.get(&else_val), None);
-        assert_eq!(svm.get(&x_arg), Some(3));
+        assert_eq!(svm.get(else_val), None);
+        assert_eq!(svm.get(x_arg), Some(3));
         svm.pop_scope(m1);
-        assert_eq!(svm.get(&inner_val), None);
-        assert_eq!(svm.get(&x_arg), Some(1));
-        assert_eq!(svm.get(&pred_arg), Some(0));
+        assert_eq!(svm.get(inner_val), None);
+        assert_eq!(svm.get(x_arg), Some(1));
+        assert_eq!(svm.get(pred_arg), Some(0));
 
         // Round-trip nested non-isolated regions across all bytecode versions.
         for ver in MIN_BYTECODE_VERSION..=MAX_BYTECODE_VERSION {
