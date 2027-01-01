@@ -32,13 +32,13 @@ pub use doctor::{
     CompiledFeatures, DoctorCheck, DoctorOptions, DoctorReport, DoctorStatus, DoctorSummary,
     collect_doctor_report, format_doctor_json, format_doctor_text, run_doctor,
 };
-pub(crate) use inspect::load_any_module;
 pub use inspect::{
     ArchProfileInfo, ArchProfileSpec, ArtifactInspectionReport, ArtifactSha256Status,
     FunctionSummary, ModuleInspectionReport, TargetBackendInfo, TargetCatalog, TranslatorStageInfo,
     WeightTensorSummary, inspect_artifact_path, inspect_module, run_inspect, run_list_devices,
     run_list_targets, target_catalog,
 };
+pub(crate) use inspect::{is_external_model_path, load_any_module};
 #[cfg(test)]
 pub(crate) use io::open_exclusive_temp;
 pub(crate) use io::{atomic_write_bytes, read_input_bytes, write_text_output};
