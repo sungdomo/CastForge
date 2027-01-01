@@ -222,14 +222,60 @@ pub struct MlirPrintArgs {
     pub resources: ResourceEmitArgs,
 }
 
+/// CLI policy for controlling ANSI color escape codes in diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ColorChoiceArg {
+    /// Automatically detect color support from `NO_COLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`, and
+    /// terminal status (default).
+    #[default]
+    Auto,
+    /// Always emit ANSI color escape codes.
+    Always,
+    /// Never emit ANSI color escape codes.
+    Never,
+}
+
+impl From<ColorChoiceArg> for crate::ir::ColorChoice {
+    fn from(arg: ColorChoiceArg) -> Self {
+        match arg {
+            ColorChoiceArg::Auto => Self::Auto,
+            ColorChoiceArg::Always => Self::Always,
+            ColorChoiceArg::Never => Self::Never,
+        }
+    }
+}
+
 /// Top-level `castforge` command-line parser.
 #[derive(Parser)]
 #[command(
     name = "castforge",
     version,
-    about = "Zero-C++ MLIR & StableHLO compiler in pure Rust with standalone CPU/GPU codegen"
+    about = "Zero-C++ MLIR & StableHLO compiler in pure Rust with standalone CPU/GPU codegen",
+    group(
+        ArgGroup::new("verbosity")
+            .args(["quiet", "verbose"])
+            .multiple(false)
+    )
 )]
 pub struct Cli {
+    /// Control ANSI color output in diagnostics: auto, always, or never
+    #[arg(
+        long = "color",
+        value_name = "WHEN",
+        value_enum,
+        default_value_t = ColorChoiceArg::Auto,
+        global = true
+    )]
+    pub color: ColorChoiceArg,
+
+    /// Suppress non-fatal status and warning output on stderr
+    #[arg(short = 'q', long = "quiet", global = true, conflicts_with = "verbose")]
+    pub quiet: bool,
+
+    /// Emit additional verbose execution details on stderr
+    #[arg(short = 'v', long = "verbose", global = true, conflicts_with = "quiet")]
+    pub verbose: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -279,10 +325,6 @@ pub struct OptArgs {
         action = ArgAction::Set
     )]
     pub stats: bool,
-
-    /// Suppress pass statistics logging to stderr
-    #[arg(short = 'q', long = "quiet")]
-    pub quiet: bool,
 
     /// Verify numerical equivalence before vs. after optimization passes
     #[arg(long = "verify-numerics")]

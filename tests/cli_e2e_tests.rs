@@ -10607,6 +10607,241 @@ module @ptq_dyn {
 }
 
 #[test]
+fn test_cli_global_color_quiet_and_verbose_flags() {
+    let run_with_env = |args: &[&str], stdin_data: Option<&str>, envs: &[(&str, &str)]| -> Output {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("FORCE_COLOR");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn castforge binary");
+        if let Some(input) = stdin_data
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin
+                .write_all(input.as_bytes())
+                .expect("write stdin to castforge");
+        }
+        child.wait_with_output().expect("wait for castforge")
+    };
+
+    let bad_mlir = concat!(
+        "module @bad {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %x, %x, bogus : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let good_mlir = concat!(
+        "module @ok {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %z = stablehlo.constant dense<0.0> : tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %z : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // 1. --color always overrides piped stderr and NO_COLOR=1 (both before and after subcommand).
+    for argv in [
+        vec!["--color", "always", "opt", "-"],
+        vec!["opt", "-", "--color=always"],
+        vec!["canonicalize", "-", "--color", "always"],
+    ] {
+        let out = run_with_env(&argv, Some(bad_mlir), &[("NO_COLOR", "1")]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("\x1b["),
+            "expected ANSI color codes for {argv:?}, got:\n{stderr}"
+        );
+    }
+
+    // 2. --color never overrides CLICOLOR_FORCE=1 and FORCE_COLOR=1.
+    let never_out = run_with_env(
+        &["opt", "-", "--color", "never"],
+        Some(bad_mlir),
+        &[("CLICOLOR_FORCE", "1"), ("FORCE_COLOR", "1")],
+    );
+    assert!(!never_out.status.success());
+    let never_stderr = String::from_utf8_lossy(&never_out.stderr);
+    assert!(
+        !never_stderr.contains("\x1b["),
+        "expected no ANSI codes for --color never, got:\n{never_stderr}"
+    );
+
+    // 3. Auto mode respects CLICOLOR_FORCE / FORCE_COLOR and treats empty NO_COLOR="" as unset.
+    let force_out = run_with_env(
+        &["opt", "-"],
+        Some(bad_mlir),
+        &[("NO_COLOR", ""), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!force_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&force_out.stderr).contains("\x1b["),
+        "expected ANSI color with empty NO_COLOR and CLICOLOR_FORCE=1"
+    );
+
+    let no_color_out = run_with_env(
+        &["opt", "-"],
+        Some(bad_mlir),
+        &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!no_color_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&no_color_out.stderr).contains("\x1b["),
+        "expected non-empty NO_COLOR=1 to disable color in auto mode"
+    );
+
+    // 4. Global -q suppresses status stderr on chain & codegen, but keeps explicit dumps/errors.
+    let quiet_chain = run_with_env(
+        &["-q", "chain", "-", "-s", "parse-mlir | print-mlir"],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(quiet_chain.status.success());
+    assert!(
+        !String::from_utf8_lossy(&quiet_chain.stderr).contains("[castforge:chain]"),
+        "expected -q to suppress [castforge:chain], got:\n{}",
+        String::from_utf8_lossy(&quiet_chain.stderr)
+    );
+
+    let quiet_codegen = run_with_env(
+        &["codegen", "-", "-t", "rust", "--quiet"],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(quiet_codegen.status.success());
+    assert!(
+        !String::from_utf8_lossy(&quiet_codegen.stderr).contains("[castforge:codegen]"),
+        "expected --quiet to suppress [castforge:codegen], got:\n{}",
+        String::from_utf8_lossy(&quiet_codegen.stderr)
+    );
+
+    let quiet_explicit_dumps = run_with_env(
+        &[
+            "-q",
+            "opt",
+            "-",
+            "-p",
+            "dce",
+            "--dump-pass-pipeline",
+            "--pass-timing",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(quiet_explicit_dumps.status.success());
+    let dumps_stderr = String::from_utf8_lossy(&quiet_explicit_dumps.stderr);
+    assert!(
+        !dumps_stderr.contains("[castforge:pass]"),
+        "expected -q to suppress pass stats:\n{dumps_stderr}"
+    );
+    assert!(
+        dumps_stderr.contains("dce"),
+        "expected --dump-pass-pipeline / --pass-timing to remain visible under -q:\n{dumps_stderr}"
+    );
+
+    // 5. Global -v emits [castforge:verbose] on stderr without polluting stdout.
+    for argv in [
+        vec!["-v", "opt", "-", "-p", "dce"],
+        vec!["chain", "-", "-s", "parse-mlir | print-mlir", "--verbose"],
+        vec!["canonicalize", "-", "-v"],
+    ] {
+        let out = run_with_env(&argv, Some(good_mlir), &[]);
+        assert!(
+            out.status.success(),
+            "verbose {argv:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stderr.contains("[castforge:verbose]"),
+            "expected [castforge:verbose] on stderr for {argv:?}, got:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("[castforge:verbose]"),
+            "verbose logs must not pollute stdout for {argv:?}"
+        );
+    }
+
+    // 6. Conflicting -q and -v fails cleanly (same-level and split across subcommand).
+    for argv in [vec!["-q", "-v", "opt", "-"], vec!["-q", "opt", "-", "-v"]] {
+        let conflict = run_with_env(&argv, Some(good_mlir), &[]);
+        assert!(
+            !conflict.status.success(),
+            "expected failure for conflicting {argv:?}"
+        );
+    }
+
+    // 7. -q suppresses the autotune fallback [castforge:warn] warning during schedule resolution.
+    let empty_records = std::env::temp_dir().join(format!(
+        "castforge_cli_e2e_quiet_autotune_{}.jsonl",
+        std::process::id()
+    ));
+    fs::write(&empty_records, "").expect("write empty tuning records");
+    let empty_records_str = empty_records.to_string_lossy().into_owned();
+    let normal_fallback = run_with_env(
+        &[
+            "codegen",
+            "-",
+            "-t",
+            "rust",
+            "--tuning-records",
+            &empty_records_str,
+            "--autotune",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(
+        normal_fallback.status.success(),
+        "normal autotune fallback failed: {}",
+        String::from_utf8_lossy(&normal_fallback.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&normal_fallback.stderr).contains("[castforge:warn]"),
+        "expected [castforge:warn] without -q, got:\n{}",
+        String::from_utf8_lossy(&normal_fallback.stderr)
+    );
+    let quiet_fallback = run_with_env(
+        &[
+            "-q",
+            "codegen",
+            "-",
+            "-t",
+            "rust",
+            "--tuning-records",
+            &empty_records_str,
+            "--autotune",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(
+        quiet_fallback.status.success(),
+        "quiet autotune fallback failed: {}",
+        String::from_utf8_lossy(&quiet_fallback.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&quiet_fallback.stderr).contains("[castforge:warn]"),
+        "expected -q to suppress [castforge:warn], got:\n{}",
+        String::from_utf8_lossy(&quiet_fallback.stderr)
+    );
+    let _ = fs::remove_file(&empty_records);
+}
+
+#[test]
 fn test_cli_six_core_commands_load_external_models_and_reject_split_input() {
     use castforge::ir::{
         DType, Dim, TensorEntry, TensorStore, TensorType, export_gguf_file,

@@ -29,8 +29,9 @@ pub use bytecode::{
     write_mlir_bytecode_with_options, write_mlir_bytecode_with_report,
 };
 pub use diagnostic::{
-    render_parse_error, render_parse_error_with_color, render_parse_error_with_line_offset,
-    render_span_snippet, render_span_snippet_with_line_offset, should_use_color,
+    ColorChoice, render_parse_error, render_parse_error_with_color,
+    render_parse_error_with_line_offset, render_span_snippet, render_span_snippet_with_line_offset,
+    should_use_color, should_use_color_for_choice,
 };
 pub use formats::{
     DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, ExportTensorView,
