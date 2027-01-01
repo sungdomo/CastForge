@@ -2,8 +2,10 @@
 //! forward block traversal after transpose sinking.
 
 use super::ConvertLayoutPass;
-use crate::ir::{Attribute, BlockId, DType, Dim, Module, OpId, OpName, ValueDef, ValueId};
-use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, insert_op_before};
+use crate::ir::{
+    Attribute, BlockId, BlockRewriter, DType, Dim, Module, OpId, OpName, ValueDef, ValueId,
+};
+use crate::passes::{DeadCodeEliminationPass, Pass, PassResult, rewriter_insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -68,6 +70,7 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
 
     for block_id in blocks {
         let ops = module.block_ops(block_id);
+        let mut rewriter = BlockRewriter::new(module, block_id);
         let mut dead_ops: HashSet<OpId> = HashSet::new();
 
         for op_id in ops {
@@ -86,7 +89,7 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
                 } => {
                     if try_sink_transpose_through_elementwise(
                         module,
-                        block_id,
+                        &mut rewriter,
                         op_id,
                         operand,
                         &perm2,
@@ -469,12 +472,10 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
             }
         }
 
-        if !dead_ops.is_empty() {
-            module.retain_block_ops(block_id, |id| !dead_ops.contains(&id));
-            for dead_id in dead_ops {
-                module.remove_op_unlinked(dead_id);
-            }
+        for dead_id in dead_ops {
+            rewriter.mark_removed(dead_id);
         }
+        rewriter.apply(module);
     }
 
     if created > 0 || modified > 0 || removed > 0 {
@@ -488,7 +489,7 @@ pub(crate) fn fold_all_views_single_pass(module: &mut Module) -> Result<(usize, 
 #[allow(clippy::too_many_arguments)]
 fn try_sink_transpose_through_elementwise(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     op_id: OpId,
     elem_val: ValueId,
     perm: &[i64],
@@ -503,7 +504,7 @@ fn try_sink_transpose_through_elementwise(
     };
     if dead_ops.contains(&prod_op_id)
         || module.use_count(elem_val) != 1
-        || !module.blocks[block_id].ops.contains(&prod_op_id)
+        || !rewriter.contains_op(prod_op_id)
     {
         return false;
     }
@@ -533,7 +534,7 @@ fn try_sink_transpose_through_elementwise(
                 _ => trans_ty,
             };
             let tx = insert_folded_transpose_before(
-                module, block_id, op_id, x, perm, sunk_ty, dead_ops, created, modified,
+                module, rewriter, op_id, x, perm, sunk_ty, dead_ops, created, modified,
             );
             module.set_operands(op_id, SmallVec::from_slice(&[tx]));
             let op_mut = &mut module.ops[op_id];
@@ -556,7 +557,7 @@ fn try_sink_transpose_through_elementwise(
             let prod_custom_syntax = prod_op.custom_syntax;
             let tlhs = insert_folded_transpose_before(
                 module,
-                block_id,
+                rewriter,
                 op_id,
                 lhs,
                 perm,
@@ -569,7 +570,7 @@ fn try_sink_transpose_through_elementwise(
                 tlhs
             } else {
                 insert_folded_transpose_before(
-                    module, block_id, op_id, rhs, perm, trans_ty, dead_ops, created, modified,
+                    module, rewriter, op_id, rhs, perm, trans_ty, dead_ops, created, modified,
                 )
             };
             module.set_operands(op_id, SmallVec::from_slice(&[tlhs, trhs]));
@@ -589,7 +590,7 @@ fn try_sink_transpose_through_elementwise(
 #[allow(clippy::too_many_arguments)]
 fn insert_folded_transpose_before(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     before_op: OpId,
     input: ValueId,
     perm: &[i64],
@@ -627,7 +628,7 @@ fn insert_folded_transpose_before(
     }
 
     *created += 1;
-    insert_transpose_before(module, block_id, before_op, cur_input, &cur_perm, out_ty)
+    insert_transpose_before(module, rewriter, before_op, cur_input, &cur_perm, out_ty)
 }
 
 fn is_float_dtype(dt: &DType) -> bool {
@@ -664,7 +665,7 @@ fn is_lossless_intermediate(t0: &DType, t1: &DType, t2: &DType) -> bool {
 
 fn insert_transpose_before(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     before_op: OpId,
     input: ValueId,
     perm: &[i64],
@@ -675,9 +676,9 @@ fn insert_transpose_before(
         "permutation".to_string(),
         Attribute::DenseIntArray(perm.to_vec()),
     );
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "transpose"),
         &[input],
