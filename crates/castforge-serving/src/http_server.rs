@@ -2,8 +2,8 @@
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
 use crate::batcher::{
-    BatchCoordinatorConfig, BatchCoordinatorShared, BatchSubmitError, BatchSubmitter,
-    CompletedBatchItem, run_batch_coordinator,
+    BatchCoordinatorConfig, BatchCoordinatorShared, BatchExecutionWork, BatchSubmitError,
+    BatchSubmitter, CompletedBatchItem, OutputBuffer, run_batch_coordinator, run_batch_executor,
 };
 use crate::metrics::{ActiveRequestGuard, PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
@@ -18,12 +18,22 @@ use crate::protocol::{
 use crate::registry::{ModelControlMode, ModelRegistry, decode_and_validate_http_model_name};
 use crate::security::ApiKeyVerifier;
 use crate::{ServingError, ServingResult};
+use flate2::Compression;
+use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::write::{GzEncoder, ZlibEncoder};
+use mio::net::TcpStream as MioTcpStream;
+use mio::{Events, Interest, Poll, Token, Waker};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -57,12 +67,13 @@ pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
 
 const DEFAULT_IDLE_CONNECTIONS_PER_WORKER: usize = 16;
-const IDLE_POLL_SLICE: Duration = Duration::from_millis(2);
+const IDLE_WAKE_TOKEN: Token = Token(0);
+const IDLE_POLL_EVENTS_CAPACITY: usize = 128;
 const IDLE_PROBE_BUF_BYTES: usize = 4096;
 const SHUTDOWN_ACCEPT_WAIT: Duration = Duration::from_secs(2);
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const CORS_ALLOW_HEADERS: &str =
-    "Content-Type, Authorization, X-API-Key, Inference-Header-Content-Length";
+    "Content-Type, Content-Encoding, Authorization, X-API-Key, Inference-Header-Content-Length";
 const CORS_EXPOSE_HEADERS: &str = "Inference-Header-Content-Length, Retry-After";
 const SOCKET_READ_BUF_BYTES: usize = 16 * 1024;
 const TIMEOUT_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
@@ -509,7 +520,17 @@ impl HttpServer {
         let shared_rx = Arc::new(Mutex::new(rx));
         let (overload_tx, overload_rx) = mpsc::sync_channel::<TcpStream>(overload_queue_size);
         let shared_overload_tx = Arc::new(Mutex::new(Some(overload_tx)));
-        let (idle_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let (idle_raw_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let idle_poll = Poll::new().map_err(|e| {
+            ServingError::resource_limit(format!("failed to create idle socket poller: {e}"))
+        })?;
+        let idle_waker = Arc::new(Waker::new(idle_poll.registry(), IDLE_WAKE_TOKEN).map_err(
+            |e| ServingError::resource_limit(format!("failed to create idle socket waker: {e}")),
+        )?);
+        let idle_tx = IdleParkerSender {
+            tx: idle_raw_tx,
+            waker: Arc::clone(&idle_waker),
+        };
         let (accept_done_tx, accept_done_rx) = mpsc::channel::<()>();
 
         let accept_listener = self.listener.try_clone().map_err(|e| {
@@ -597,6 +618,7 @@ impl HttpServer {
             struct ScopeShutdownGuard<'a> {
                 ready: &'a AtomicBool,
                 stop: &'a AtomicBool,
+                idle_waker: &'a Waker,
                 shared_tx: &'a Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
                 shared_overload_tx: &'a Mutex<Option<mpsc::SyncSender<TcpStream>>>,
                 batch_shared: Option<&'a Arc<BatchCoordinatorShared<ParkedBatchRequest>>>,
@@ -605,6 +627,7 @@ impl HttpServer {
                 fn drop(&mut self) {
                     self.ready.store(false, Ordering::Release);
                     self.stop.store(true, Ordering::Release);
+                    let _ = self.idle_waker.wake();
                     if let Ok(mut guard) = self.shared_tx.lock() {
                         guard.take();
                     }
@@ -619,6 +642,7 @@ impl HttpServer {
             let _shutdown_guard = ScopeShutdownGuard {
                 ready: &ready,
                 stop: &stop,
+                idle_waker: idle_waker.as_ref(),
                 shared_tx: &shared_tx,
                 shared_overload_tx: &shared_overload_tx,
                 batch_shared: batch_shared.as_ref(),
@@ -672,16 +696,44 @@ impl HttpServer {
                         })?;
                 }
 
-                let batch_for_thread = Arc::clone(batch);
                 let batch_backend = batch_backend.as_ref().map(Arc::clone).ok_or_else(|| {
                     ServingError::invalid_state("single backend missing for batch coordinator")
                 })?;
+                let supports_native_batching = batch_backend.supports_native_batching();
+                let (batch_exec_tx, batch_exec_rx) =
+                    mpsc::sync_channel::<BatchExecutionWork<ParkedBatchRequest>>(0);
+                let shared_batch_exec_rx = Arc::new(Mutex::new(batch_exec_rx));
+
+                for exec_id in 0..self.config.workers {
+                    let exec_batch = Arc::clone(batch);
+                    let exec_backend = Arc::clone(&batch_backend);
+                    let exec_rx = Arc::clone(&shared_batch_exec_rx);
+                    let exec_resp_tx = batch_resp_tx.clone();
+                    thread::Builder::new()
+                        .name(format!("castforge-http-batch-exec-{exec_id}"))
+                        .spawn_scoped(scope, move || {
+                            run_batch_executor(
+                                &exec_batch,
+                                exec_backend.as_ref(),
+                                &exec_rx,
+                                exec_resp_tx,
+                            );
+                        })
+                        .map_err(|e| {
+                            ServingError::resource_limit(format!(
+                                "failed to spawn HTTP batch execution worker {exec_id}: {e}"
+                            ))
+                        })?;
+                }
+
+                let batch_for_thread = Arc::clone(batch);
                 thread::Builder::new()
                     .name("castforge-http-batch".to_string())
                     .spawn_scoped(scope, move || {
                         run_batch_coordinator(
                             &batch_for_thread,
-                            batch_backend.as_ref(),
+                            supports_native_batching,
+                            batch_exec_tx,
                             batch_resp_tx,
                         );
                     })
@@ -701,6 +753,7 @@ impl HttpServer {
                 .name("castforge-http-idle".to_string())
                 .spawn_scoped(scope, move || {
                     run_idle_parker(
+                        idle_poll,
                         idle_rx,
                         &idle_stop,
                         &idle_tx_slot,
@@ -805,6 +858,7 @@ impl HttpServer {
             }
             ready.store(false, Ordering::Release);
             stop.store(true, Ordering::Release);
+            let _ = idle_waker.wake();
 
             // Always close worker & overload channel senders so workers drain and exit even if
             // self-connect wakeup is blocked by local firewall policy.
@@ -890,29 +944,175 @@ fn route_to_overload(
     let _ = stream.shutdown(Shutdown::Write);
 }
 
-fn park_connection_into_deque(
-    parked: &mut VecDeque<ParkedConnection>,
-    conn: ParkedConnection,
-    max_idle_connections: usize,
-    now: Instant,
-) {
-    if max_idle_connections == 0 || now >= conn.idle_deadline {
-        let _ = conn.stream.shutdown(Shutdown::Write);
-        return;
-    }
-    if conn.stream.set_nonblocking(true).is_err() {
-        let _ = conn.stream.shutdown(Shutdown::Write);
-        return;
-    }
-    while parked.len() >= max_idle_connections {
-        if let Some(oldest) = parked.pop_front() {
-            let _ = oldest.stream.shutdown(Shutdown::Write);
-        }
-    }
-    parked.push_back(conn);
+#[derive(Clone)]
+struct IdleParkerSender {
+    tx: mpsc::Sender<ParkedConnection>,
+    waker: Arc<Waker>,
 }
 
+impl IdleParkerSender {
+    fn send(&self, conn: ParkedConnection) -> Result<(), mpsc::SendError<ParkedConnection>> {
+        self.tx.send(conn)?;
+        let _ = self.waker.wake();
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn mio_stream_into_std(stream: MioTcpStream) -> TcpStream {
+    TcpStream::from(OwnedFd::from(stream))
+}
+
+#[cfg(windows)]
+fn mio_stream_into_std(stream: MioTcpStream) -> TcpStream {
+    TcpStream::from(OwnedSocket::from(stream))
+}
+
+struct RegisteredIdleConn {
+    stream: MioTcpStream,
+    requests_served: usize,
+    idle_deadline: Instant,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct IdleParkerObserver {
+    poll_returns: AtomicUsize,
+    socket_reads: AtomicUsize,
+}
+
+struct IdleParkerState {
+    parked: HashMap<Token, RegisteredIdleConn>,
+    fifo_order: VecDeque<Token>,
+    deadlines: BinaryHeap<Reverse<(Instant, Token)>>,
+    next_token: usize,
+}
+
+impl IdleParkerState {
+    fn new() -> Self {
+        Self {
+            parked: HashMap::new(),
+            fifo_order: VecDeque::new(),
+            deadlines: BinaryHeap::new(),
+            next_token: 1,
+        }
+    }
+
+    fn alloc_token(&mut self) -> Token {
+        loop {
+            let raw = self.next_token;
+            self.next_token = self.next_token.wrapping_add(1);
+            if raw == IDLE_WAKE_TOKEN.0 {
+                continue;
+            }
+            let token = Token(raw);
+            if !self.parked.contains_key(&token) {
+                return token;
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self, poll: &Poll) {
+        while let Some(oldest_token) = self.fifo_order.pop_front() {
+            if let Some(mut oldest) = self.parked.remove(&oldest_token) {
+                let _ = poll.registry().deregister(&mut oldest.stream);
+                let _ = oldest.stream.shutdown(Shutdown::Write);
+                break;
+            }
+        }
+    }
+
+    fn compact_queues_if_needed(&mut self) {
+        let threshold = self.parked.len().saturating_mul(2).max(64);
+        if self.fifo_order.len() > threshold {
+            self.fifo_order.retain(|tok| self.parked.contains_key(tok));
+        }
+        if self.deadlines.len() > threshold {
+            self.deadlines.retain(|Reverse((deadline, tok))| {
+                self.parked
+                    .get(tok)
+                    .is_some_and(|entry| entry.idle_deadline == *deadline)
+            });
+        }
+    }
+
+    fn park_connection(
+        &mut self,
+        poll: &Poll,
+        conn: ParkedConnection,
+        max_idle_connections: usize,
+        now: Instant,
+    ) {
+        if max_idle_connections == 0 || now >= conn.idle_deadline {
+            let _ = conn.stream.shutdown(Shutdown::Write);
+            return;
+        }
+        if conn.stream.set_nonblocking(true).is_err() {
+            let _ = conn.stream.shutdown(Shutdown::Write);
+            return;
+        }
+        let mut mio_stream = MioTcpStream::from_std(conn.stream);
+        let token = self.alloc_token();
+        if poll
+            .registry()
+            .register(&mut mio_stream, token, Interest::READABLE)
+            .is_err()
+        {
+            let _ = mio_stream.shutdown(Shutdown::Write);
+            return;
+        }
+        while self.parked.len() >= max_idle_connections {
+            self.evict_oldest(poll);
+        }
+        self.parked.insert(
+            token,
+            RegisteredIdleConn {
+                stream: mio_stream,
+                requests_served: conn.requests_served,
+                idle_deadline: conn.idle_deadline,
+            },
+        );
+        self.fifo_order.push_back(token);
+        self.deadlines.push(Reverse((conn.idle_deadline, token)));
+        self.compact_queues_if_needed();
+    }
+
+    fn sweep_expired_and_next_timeout(&mut self, poll: &Poll, now: Instant) -> Option<Duration> {
+        while let Some(&Reverse((deadline, token))) = self.deadlines.peek() {
+            let Some(entry) = self.parked.get(&token) else {
+                self.deadlines.pop();
+                continue;
+            };
+            if entry.idle_deadline != deadline {
+                self.deadlines.pop();
+                continue;
+            }
+            if now >= deadline {
+                self.deadlines.pop();
+                if let Some(mut expired) = self.parked.remove(&token) {
+                    let _ = poll.registry().deregister(&mut expired.stream);
+                    let _ = expired.stream.shutdown(Shutdown::Write);
+                }
+                continue;
+            }
+            return Some(deadline.saturating_duration_since(now));
+        }
+        None
+    }
+
+    fn shutdown_all(&mut self, poll: &Poll) {
+        for (_, mut entry) in self.parked.drain() {
+            let _ = poll.registry().deregister(&mut entry.stream);
+            let _ = entry.stream.shutdown(Shutdown::Write);
+        }
+        self.fifo_order.clear();
+        self.deadlines.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_idle_parker(
+    poll: Poll,
     idle_rx: mpsc::Receiver<ParkedConnection>,
     stop: &AtomicBool,
     tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
@@ -921,7 +1121,34 @@ fn run_idle_parker(
     metrics: Option<&ServingMetrics>,
     max_idle_connections: usize,
 ) {
-    let mut parked: VecDeque<ParkedConnection> = VecDeque::new();
+    run_idle_parker_inner(
+        poll,
+        idle_rx,
+        stop,
+        tx_slot,
+        queued_count,
+        overload_slot,
+        metrics,
+        max_idle_connections,
+        #[cfg(test)]
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_idle_parker_inner(
+    mut poll: Poll,
+    idle_rx: mpsc::Receiver<ParkedConnection>,
+    stop: &AtomicBool,
+    tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
+    queued_count: &AtomicUsize,
+    overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+    metrics: Option<&ServingMetrics>,
+    max_idle_connections: usize,
+    #[cfg(test)] observer: Option<&IdleParkerObserver>,
+) {
+    let mut state = IdleParkerState::new();
+    let mut events = Events::with_capacity(IDLE_POLL_EVENTS_CAPACITY);
     let mut probe = [0u8; IDLE_PROBE_BUF_BYTES];
 
     loop {
@@ -929,82 +1156,117 @@ fn run_idle_parker(
             break;
         }
 
-        let wait = if parked.is_empty() {
-            SHUTDOWN_POLL_INTERVAL
-        } else {
-            IDLE_POLL_SLICE
-        };
-
-        match idle_rx.recv_timeout(wait) {
-            Ok(conn) => {
-                let now = Instant::now();
-                park_connection_into_deque(&mut parked, conn, max_idle_connections, now);
+        let now = Instant::now();
+        let mut disconnected = false;
+        loop {
+            match idle_rx.try_recv() {
+                Ok(conn) => state.park_connection(&poll, conn, max_idle_connections, now),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if disconnected || stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let timeout = state.sweep_expired_and_next_timeout(&poll, Instant::now());
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        match poll.poll(&mut events, timeout) {
+            Ok(()) =>
+            {
+                #[cfg(test)]
+                if let Some(obs) = observer {
+                    obs.poll_returns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
 
         if stop.load(Ordering::Acquire) {
             break;
         }
 
-        let now = Instant::now();
-        while let Ok(conn) = idle_rx.try_recv() {
-            park_connection_into_deque(&mut parked, conn, max_idle_connections, now);
-        }
-
-        let pending = parked.len();
-        for _ in 0..pending {
+        for event in &events {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let Some(mut conn) = parked.pop_front() else {
-                break;
-            };
-            if now >= conn.idle_deadline {
-                let _ = conn.stream.shutdown(Shutdown::Write);
+            let token = event.token();
+            if token == IDLE_WAKE_TOKEN {
                 continue;
             }
-            match conn.stream.read(&mut probe) {
+            let Some(entry) = state.parked.get_mut(&token) else {
+                continue;
+            };
+            if Instant::now() >= entry.idle_deadline {
+                if let Some(mut expired) = state.parked.remove(&token) {
+                    let _ = poll.registry().deregister(&mut expired.stream);
+                    let _ = expired.stream.shutdown(Shutdown::Write);
+                }
+                continue;
+            }
+            let read_result = loop {
+                #[cfg(test)]
+                if let Some(obs) = observer {
+                    obs.socket_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                match entry.stream.read(&mut probe) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            };
+            match read_result {
                 Ok(0) => {
-                    let _ = conn.stream.shutdown(Shutdown::Write);
+                    if let Some(mut closed) = state.parked.remove(&token) {
+                        let _ = poll.registry().deregister(&mut closed.stream);
+                        let _ = closed.stream.shutdown(Shutdown::Write);
+                    }
                 }
                 Ok(n) => {
-                    let mut conn_buf = ConnBuf::new();
-                    conn_buf.extend_from_slice(&probe[..n]);
-                    if conn.stream.set_nonblocking(false).is_err() {
-                        let _ = conn.stream.shutdown(Shutdown::Write);
-                        continue;
-                    }
-                    let active = ActiveConnection {
-                        stream: conn.stream,
-                        conn_buf,
-                        requests_served: conn.requests_served,
-                        enqueued_at: Instant::now(),
-                    };
-                    match try_enqueue_work(tx_slot, queued_count, active) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(rejected)) => {
-                            route_to_overload(overload_slot, rejected.stream, metrics);
+                    if let Some(mut ready_conn) = state.parked.remove(&token) {
+                        let _ = poll.registry().deregister(&mut ready_conn.stream);
+                        let std_stream = mio_stream_into_std(ready_conn.stream);
+                        if std_stream.set_nonblocking(false).is_err() {
+                            let _ = std_stream.shutdown(Shutdown::Write);
+                            continue;
                         }
-                        Err(TrySendError::Disconnected(rejected)) => {
-                            let _ = rejected.stream.shutdown(Shutdown::Write);
+                        let mut conn_buf = ConnBuf::new();
+                        conn_buf.extend_from_slice(&probe[..n]);
+                        let active = ActiveConnection {
+                            stream: std_stream,
+                            conn_buf,
+                            requests_served: ready_conn.requests_served,
+                            enqueued_at: Instant::now(),
+                        };
+                        match try_enqueue_work(tx_slot, queued_count, active) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(rejected)) => {
+                                route_to_overload(overload_slot, rejected.stream, metrics);
+                            }
+                            Err(TrySendError::Disconnected(rejected)) => {
+                                let _ = rejected.stream.shutdown(Shutdown::Write);
+                            }
                         }
                     }
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                    parked.push_back(conn);
-                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(_) => {
-                    let _ = conn.stream.shutdown(Shutdown::Write);
+                    if let Some(mut errored) = state.parked.remove(&token) {
+                        let _ = poll.registry().deregister(&mut errored.stream);
+                        let _ = errored.stream.shutdown(Shutdown::Write);
+                    }
                 }
             }
         }
     }
 
-    while let Some(conn) = parked.pop_front() {
-        let _ = conn.stream.shutdown(Shutdown::Write);
-    }
+    state.shutdown_all(&poll);
     while let Ok(conn) = idle_rx.try_recv() {
         let _ = conn.stream.shutdown(Shutdown::Write);
     }
@@ -1052,7 +1314,7 @@ fn send_overload_response(
         &ErrorResponse::new("server overloaded: worker queue is at capacity"),
     );
     resp.retry_after_secs = Some(1);
-    let write_ok = write_response(&mut stream, &resp, None, cors_allow_origin).is_ok();
+    let write_ok = write_response(&mut stream, &resp, None, cors_allow_origin, None).is_ok();
     let _ = stream.shutdown(Shutdown::Write);
     if write_ok && !stop.load(Ordering::Acquire) {
         drain_unread_nonblocking(&mut stream, stop);
@@ -1099,6 +1361,40 @@ impl Drop for SecretHeader {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentEncoding {
+    Identity,
+    Gzip,
+    Deflate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseEncoding {
+    Gzip,
+    Deflate,
+}
+
+#[derive(Default)]
+struct AcceptEncodingPrefs {
+    gzip_q: Option<u16>,
+    deflate_q: Option<u16>,
+    wildcard_q: Option<u16>,
+}
+
+impl AcceptEncodingPrefs {
+    fn select(self) -> Option<ResponseEncoding> {
+        let eff_gzip = self.gzip_q.or(self.wildcard_q).unwrap_or(0);
+        let eff_deflate = self.deflate_q.or(self.wildcard_q).unwrap_or(0);
+        if eff_gzip == 0 && eff_deflate == 0 {
+            None
+        } else if eff_gzip >= eff_deflate {
+            Some(ResponseEncoding::Gzip)
+        } else {
+            Some(ResponseEncoding::Deflate)
+        }
+    }
+}
+
 struct ParsedRequest {
     method: String,
     path: String,
@@ -1106,6 +1402,12 @@ struct ParsedRequest {
     body: Vec<u8>,
     inference_header_content_length: Option<usize>,
     keep_alive: bool,
+    response_encoding: Option<ResponseEncoding>,
+}
+
+struct BinaryResponsePayload {
+    header_len: usize,
+    segments: Vec<OutputBuffer>,
 }
 
 struct HttpResponse {
@@ -1114,13 +1416,33 @@ struct HttpResponse {
     content_type: &'static str,
     allow: Option<&'static str>,
     retry_after_secs: Option<u16>,
-    inference_header_content_length: Option<usize>,
     www_authenticate: Option<&'static str>,
     is_preflight: bool,
     body: Vec<u8>,
+    binary_payload: Option<Box<BinaryResponsePayload>>,
 }
 
 impl HttpResponse {
+    fn binary_segments(&self) -> &[OutputBuffer] {
+        self.binary_payload
+            .as_deref()
+            .map_or(&[], |payload| payload.segments.as_slice())
+    }
+
+    fn inference_header_content_length(&self) -> Option<usize> {
+        self.binary_payload
+            .as_deref()
+            .map(|payload| payload.header_len)
+    }
+
+    fn content_length(&self) -> Option<usize> {
+        let mut total = self.body.len();
+        for seg in self.binary_segments() {
+            total = total.checked_add(seg.len())?;
+        }
+        Some(total)
+    }
+
     fn json<T: Serialize>(status: u16, reason: &'static str, payload: &T) -> Self {
         let body = serde_json::to_vec(payload)
             .unwrap_or_else(|_| b"{\"error\":\"failed to serialize JSON response\"}".to_vec());
@@ -1130,10 +1452,10 @@ impl HttpResponse {
             content_type: "application/json",
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: false,
             body,
+            binary_payload: None,
         }
     }
 
@@ -1141,24 +1463,37 @@ impl HttpResponse {
         status: u16,
         reason: &'static str,
         payload: &T,
-        binary_body: &[u8],
+        binary_segments: Vec<OutputBuffer>,
     ) -> Self {
-        let mut body = match serde_json::to_vec(payload) {
+        let body = match serde_json::to_vec(payload) {
             Ok(b) => b,
             Err(e) => return Self::error(500, "Internal Server Error", e.to_string()),
         };
         let header_len = body.len();
-        body.extend_from_slice(binary_body);
+        let mut total_len = header_len;
+        for seg in &binary_segments {
+            let Some(next) = total_len.checked_add(seg.len()) else {
+                return Self::error(
+                    500,
+                    "Internal Server Error",
+                    "binary inference response content length overflow",
+                );
+            };
+            total_len = next;
+        }
         Self {
             status,
             reason,
             content_type: "application/octet-stream",
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: Some(header_len),
             www_authenticate: None,
             is_preflight: false,
             body,
+            binary_payload: Some(Box::new(BinaryResponsePayload {
+                header_len,
+                segments: binary_segments,
+            })),
         }
     }
 
@@ -1169,10 +1504,10 @@ impl HttpResponse {
             content_type,
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: false,
             body: body.into_bytes(),
+            binary_payload: None,
         }
     }
 
@@ -1183,10 +1518,10 @@ impl HttpResponse {
             content_type: "",
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: true,
             body: Vec::new(),
+            binary_payload: None,
         }
     }
 
@@ -1213,6 +1548,7 @@ enum ReadRequestError {
     HeadersTooLarge(String),
     LengthRequired(String),
     PayloadTooLarge(String),
+    UnsupportedMediaType(String),
     Timeout,
     Closed,
 }
@@ -1294,6 +1630,7 @@ struct ParkedBatchRequest {
     conn_buf: Option<ConnBuf>,
     requests_served: usize,
     req_keep_alive: bool,
+    response_encoding: Option<ResponseEncoding>,
     backend: Arc<dyn InferenceBackend>,
     resolved_model_name: String,
     requested_version: Option<String>,
@@ -1324,7 +1661,7 @@ fn run_batch_response_writer(
     keep_alive_timeout: Option<Duration>,
     max_keep_alive_requests: usize,
     max_idle_connections: usize,
-    idle_tx: &mpsc::Sender<ParkedConnection>,
+    idle_tx: &IdleParkerSender,
     tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
     queued_count: &AtomicUsize,
     overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
@@ -1436,6 +1773,7 @@ fn run_batch_response_writer(
             &response,
             keep_alive_header,
             cors_allow_origin,
+            parked.response_encoding,
         )
         .is_ok();
 
@@ -1506,7 +1844,7 @@ fn handle_connection(
     keep_alive_timeout: Option<Duration>,
     max_keep_alive_requests: usize,
     max_idle_connections: usize,
-    idle_tx: &mpsc::Sender<ParkedConnection>,
+    idle_tx: &IdleParkerSender,
     queued_count: &AtomicUsize,
     queue_pressure_threshold: usize,
 ) {
@@ -1527,7 +1865,7 @@ fn handle_connection(
         let Some(active_conn) = conn_slot.as_mut() else {
             return;
         };
-        let (response, keep_alive) = match read_http_request(
+        let (response, keep_alive, response_encoding) = match read_http_request(
             &mut active_conn.stream,
             &mut active_conn.conn_buf,
             api_key_verifier,
@@ -1566,26 +1904,39 @@ fn handle_connection(
                     && requests_served < max_keep_alive_requests
                     && ready.load(Ordering::Acquire)
                     && !under_queue_pressure;
-                (resp, keep)
+                (resp, keep, req.response_encoding)
             }
             Err(ReadRequestError::Closed) => break,
-            Err(ReadRequestError::Unauthorized(msg)) => (HttpResponse::unauthorized(msg), false),
+            Err(ReadRequestError::Unauthorized(msg)) => {
+                (HttpResponse::unauthorized(msg), false, None)
+            }
             Err(ReadRequestError::Timeout) => (
                 HttpResponse::error(408, "Request Timeout", "request timed out while reading"),
                 false,
+                None,
             ),
             Err(ReadRequestError::HeadersTooLarge(msg)) => (
                 HttpResponse::error(431, "Request Header Fields Too Large", msg),
                 false,
+                None,
             ),
-            Err(ReadRequestError::LengthRequired(msg)) => {
-                (HttpResponse::error(411, "Length Required", msg), false)
-            }
-            Err(ReadRequestError::PayloadTooLarge(msg)) => {
-                (HttpResponse::error(413, "Payload Too Large", msg), false)
-            }
+            Err(ReadRequestError::LengthRequired(msg)) => (
+                HttpResponse::error(411, "Length Required", msg),
+                false,
+                None,
+            ),
+            Err(ReadRequestError::PayloadTooLarge(msg)) => (
+                HttpResponse::error(413, "Payload Too Large", msg),
+                false,
+                None,
+            ),
+            Err(ReadRequestError::UnsupportedMediaType(msg)) => (
+                HttpResponse::error(415, "Unsupported Media Type", msg),
+                false,
+                None,
+            ),
             Err(ReadRequestError::BadRequest(msg)) => {
-                (HttpResponse::error(400, "Bad Request", msg), false)
+                (HttpResponse::error(400, "Bad Request", msg), false, None)
             }
         };
 
@@ -1602,6 +1953,7 @@ fn handle_connection(
             &response,
             keep_alive_header,
             cors_allow_origin,
+            response_encoding,
         )
         .is_err()
             || !keep_alive
@@ -2032,9 +2384,10 @@ fn dispatch_request(
                         &req.body,
                         req.inference_header_content_length,
                         req.keep_alive,
+                        req.response_encoding,
                         conn_slot,
                         active_guard,
-                        backend,
+                        &backend,
                         batch_submitter,
                         Some(&model_name),
                         (!resolved_version.is_empty()).then_some(resolved_version.as_str()),
@@ -2389,6 +2742,7 @@ fn handle_infer_sync(
         }
     };
     let compute_infer_dur = compute_start.elapsed();
+    let raw_outputs: Vec<OutputBuffer> = raw_outputs.into_iter().map(OutputBuffer::Owned).collect();
     finalize_infer_response(
         raw_outputs,
         metadata,
@@ -2413,9 +2767,10 @@ fn handle_infer_with_batching(
     body: &[u8],
     inference_header_content_length: Option<usize>,
     req_keep_alive: bool,
+    response_encoding: Option<ResponseEncoding>,
     conn_slot: &mut Option<ActiveConnection>,
     active_guard: &mut Option<ActiveRequestGuard>,
-    backend: Arc<dyn InferenceBackend>,
+    backend: &Arc<dyn InferenceBackend>,
     batch_submitter: Option<&BatchSubmitter<ParkedBatchRequest>>,
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
@@ -2471,7 +2826,8 @@ fn handle_infer_with_batching(
         conn_buf,
         requests_served: conn.requests_served,
         req_keep_alive,
-        backend: Arc::clone(&backend),
+        response_encoding,
+        backend: Arc::clone(backend),
         resolved_model_name: prepared.failure_recorder.metric_model.to_string(),
         requested_version: requested_version.map(str::to_owned),
         request_id: prepared.request_id,
@@ -2528,7 +2884,7 @@ fn handle_infer_with_batching(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_infer_response(
-    raw_outputs: Vec<Vec<u8>>,
+    raw_outputs: Vec<OutputBuffer>,
     metadata: &ModelMetadataResponse,
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
@@ -2577,14 +2933,66 @@ fn finalize_infer_response(
     }
 
     let output_start = Instant::now();
+    let mut raw_outputs = raw_outputs;
+    let binary_count = selected_specs.iter().filter(|spec| spec.binary).count();
+    let mut binary_segments = Vec::with_capacity(binary_count);
+    let mut taken_mask = 0u64;
+    let mut taken_extra: Vec<bool> = Vec::new();
+    for selected in selected_specs {
+        if selected.binary {
+            let already_taken = if selected.index < 64 {
+                let bit = 1u64 << selected.index;
+                let was_set = (taken_mask & bit) != 0;
+                taken_mask |= bit;
+                was_set
+            } else {
+                if taken_extra.is_empty() {
+                    taken_extra.resize(raw_outputs.len(), false);
+                }
+                let slot = taken_extra.get_mut(selected.index);
+                match slot {
+                    Some(flag) => {
+                        let was_set = *flag;
+                        *flag = true;
+                        was_set
+                    }
+                    None => true,
+                }
+            };
+            let Some(slot) = (!already_taken)
+                .then(|| raw_outputs.get_mut(selected.index))
+                .flatten()
+            else {
+                record_fail();
+                let output_label = metadata
+                    .outputs
+                    .get(selected.index)
+                    .map(|out| format!("`{}`", out.name))
+                    .unwrap_or_else(|| format!("index {}", selected.index));
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!("output {output_label} selected more than once or out of range"),
+                );
+            };
+            binary_segments.push(std::mem::replace(slot, OutputBuffer::Owned(Vec::new())));
+        }
+    }
+
     let mut outputs = Vec::with_capacity(selected_specs.len());
-    let mut response_binary = Vec::new();
-    let mut has_binary_output = false;
+    let mut binary_cursor = 0usize;
+    let has_binary_output = !binary_segments.is_empty();
     let mut total_json_elems = 0usize;
 
     for selected in selected_specs {
-        let out_spec = &metadata.outputs[selected.index];
-        let raw_bytes = &raw_outputs[selected.index];
+        let Some(out_spec) = metadata.outputs.get(selected.index) else {
+            record_fail();
+            return HttpResponse::error(
+                500,
+                "Internal Server Error",
+                format!("output index {} out of range", selected.index),
+            );
+        };
         let dtype = match KServeDataType::parse(&out_spec.datatype) {
             Ok(d) => d,
             Err(e) => {
@@ -2619,6 +3027,18 @@ fn finalize_infer_response(
             (elems, Cow::Borrowed(out_spec.shape.as_slice()))
         };
         if selected.binary {
+            let Some(raw_bytes) = binary_segments
+                .get(binary_cursor)
+                .map(OutputBuffer::as_slice)
+            else {
+                record_fail();
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!("missing binary output buffer for `{}`", out_spec.name),
+                );
+            };
+            binary_cursor += 1;
             let Some(expected_bytes) = expected_elems.checked_mul(dtype.byte_size()) else {
                 record_fail();
                 return HttpResponse::error(
@@ -2652,9 +3072,16 @@ fn finalize_infer_response(
                 parameters: Some(params),
                 data: None,
             });
-            response_binary.extend_from_slice(raw_bytes);
-            has_binary_output = true;
         } else {
+            let Some(raw_bytes) = raw_outputs.get(selected.index).map(OutputBuffer::as_slice)
+            else {
+                record_fail();
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!("missing JSON output buffer for `{}`", out_spec.name),
+                );
+            };
             let data =
                 match StreamingTensorData::new(dtype, raw_bytes, &out_spec.name, expected_elems) {
                     Ok(d) => d,
@@ -2682,7 +3109,7 @@ fn finalize_infer_response(
         outputs,
     };
     let http_resp = if has_binary_output {
-        HttpResponse::binary_inference(200, "OK", &response, &response_binary)
+        HttpResponse::binary_inference(200, "OK", &response, binary_segments)
     } else {
         let estimated_cap = total_json_elems
             .saturating_mul(8)
@@ -2696,10 +3123,10 @@ fn finalize_infer_response(
                 content_type: "application/json",
                 allow: None,
                 retry_after_secs: None,
-                inference_header_content_length: None,
                 www_authenticate: None,
                 is_preflight: false,
                 body: response_body,
+                binary_payload: None,
             },
             Err(e) => HttpResponse::error(500, "Internal Server Error", e.to_string()),
         }
@@ -2800,6 +3227,8 @@ fn read_http_request(
         is_chunked,
         expect_continue,
         keep_alive,
+        content_encoding_res,
+        response_encoding,
     ) = {
         let header_bytes = &conn_buf.unread()[..header_end];
         let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
@@ -2842,6 +3271,8 @@ fn read_http_request(
         let mut connection_keep_alive = false;
         let mut auth_header = SecretHeader(None);
         let mut api_key_header = SecretHeader(None);
+        let mut content_encoding_res: Result<Option<ContentEncoding>, String> = Ok(None);
+        let mut accept_encoding = AcceptEncodingPrefs::default();
 
         for line in lines {
             if line.is_empty() {
@@ -2911,6 +3342,14 @@ fn read_http_request(
                         "unsupported Transfer-Encoding `{val}`"
                     )));
                 }
+            } else if name.eq_ignore_ascii_case("content-encoding") {
+                if let Ok(slot) = &mut content_encoding_res
+                    && let Err(msg) = parse_content_encoding_header(val, slot)
+                {
+                    content_encoding_res = Err(msg);
+                }
+            } else if name.eq_ignore_ascii_case("accept-encoding") {
+                parse_accept_encoding_header(val, &mut accept_encoding);
             } else if name.eq_ignore_ascii_case("expect")
                 && val.eq_ignore_ascii_case("100-continue")
             {
@@ -2959,6 +3398,8 @@ fn read_http_request(
             is_chunked,
             expect_continue,
             keep_alive,
+            content_encoding_res,
+            accept_encoding.select(),
         )
     };
 
@@ -2985,6 +3426,10 @@ fn read_http_request(
         }
     }
 
+    let content_encoding = content_encoding_res
+        .map_err(ReadRequestError::UnsupportedMediaType)?
+        .unwrap_or(ContentEncoding::Identity);
+
     if is_chunked && content_length.is_some() {
         return Err(ReadRequestError::BadRequest(
             "conflicting Content-Length and Transfer-Encoding headers".to_string(),
@@ -3007,7 +3452,8 @@ fn read_http_request(
         )));
     }
 
-    if let Some(hdr_len) = inference_header_content_length
+    if content_encoding == ContentEncoding::Identity
+        && let Some(hdr_len) = inference_header_content_length
         && let Some(len) = content_length
         && hdr_len > len
     {
@@ -3028,13 +3474,14 @@ fn read_http_request(
     }
 
     conn_buf.consume(header_end + 4);
-    let body = if is_chunked {
+    let raw_body = if is_chunked {
         read_chunked_body(stream, conn_buf, max_body_bytes, deadline, timeout_state)?
     } else if let Some(len) = content_length {
         read_fixed_body(stream, conn_buf, len, deadline, timeout_state)?
     } else {
         Vec::new()
     };
+    let body = decompress_request_body(raw_body, content_encoding, max_body_bytes)?;
 
     if let Some(hdr_len) = inference_header_content_length
         && hdr_len > body.len()
@@ -3052,7 +3499,182 @@ fn read_http_request(
         body,
         inference_header_content_length,
         keep_alive,
+        response_encoding,
     })
+}
+
+fn parse_content_encoding_header(
+    val: &str,
+    slot: &mut Option<ContentEncoding>,
+) -> Result<(), String> {
+    let mut saw_any = false;
+    for raw_token in val.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            return Err(format!("invalid Content-Encoding header `{val}`"));
+        }
+        saw_any = true;
+        if slot.is_some() {
+            return Err(format!("stacked Content-Encoding `{val}` is not supported"));
+        }
+        let parsed = if token.eq_ignore_ascii_case("identity") {
+            ContentEncoding::Identity
+        } else if token.eq_ignore_ascii_case("gzip") || token.eq_ignore_ascii_case("x-gzip") {
+            ContentEncoding::Gzip
+        } else if token.eq_ignore_ascii_case("deflate") {
+            ContentEncoding::Deflate
+        } else {
+            return Err(format!(
+                "unsupported Content-Encoding `{token}` (supported: identity, gzip, deflate)"
+            ));
+        };
+        *slot = Some(parsed);
+    }
+    if !saw_any {
+        return Err("empty Content-Encoding header".to_string());
+    }
+    Ok(())
+}
+
+fn parse_accept_encoding_header(val: &str, prefs: &mut AcceptEncodingPrefs) {
+    for raw_item in val.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let mut parts = item.split(';');
+        let coding = parts.next().unwrap_or("").trim();
+        if coding.is_empty() {
+            continue;
+        }
+        let mut q = 1000u16;
+        let mut valid = true;
+        for raw_param in parts {
+            let param = raw_param.trim();
+            if param.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = param.split_once('=') else {
+                valid = false;
+                break;
+            };
+            if k.trim().eq_ignore_ascii_case("q") {
+                match parse_qvalue(v.trim()) {
+                    Some(parsed_q) => q = parsed_q,
+                    None => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !valid {
+            continue;
+        }
+        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            prefs.gzip_q = Some(q);
+        } else if coding.eq_ignore_ascii_case("deflate") {
+            prefs.deflate_q = Some(q);
+        } else if coding == "*" {
+            prefs.wildcard_q = Some(q);
+        }
+    }
+}
+
+fn parse_qvalue(val: &str) -> Option<u16> {
+    if val.is_empty() {
+        return None;
+    }
+    let (whole, frac) = match val.split_once('.') {
+        Some((w, f)) => (w, Some(f)),
+        None => (val, None),
+    };
+    match whole {
+        "1" => {
+            if let Some(f) = frac
+                && (f.len() > 3 || !f.bytes().all(|b| b == b'0'))
+            {
+                return None;
+            }
+            Some(1000)
+        }
+        "0" => {
+            let Some(f) = frac else {
+                return Some(0);
+            };
+            if f.len() > 3 || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut scaled = 0u16;
+            let mut mult = 100u16;
+            for b in f.bytes() {
+                scaled += u16::from(b - b'0') * mult;
+                mult /= 10;
+            }
+            Some(scaled)
+        }
+        _ => None,
+    }
+}
+
+fn decompress_request_body(
+    raw: Vec<u8>,
+    encoding: ContentEncoding,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, ReadRequestError> {
+    match encoding {
+        ContentEncoding::Identity => Ok(raw),
+        ContentEncoding::Gzip => {
+            read_bounded_decompressed(GzDecoder::new(raw.as_slice()), max_body_bytes, "gzip")
+        }
+        ContentEncoding::Deflate => {
+            read_bounded_decompressed(ZlibDecoder::new(raw.as_slice()), max_body_bytes, "deflate")
+        }
+    }
+}
+
+fn read_bounded_decompressed<R: Read>(
+    decoder: R,
+    max_body_bytes: usize,
+    encoding_name: &str,
+) -> Result<Vec<u8>, ReadRequestError> {
+    let limit = (max_body_bytes as u64).saturating_add(1);
+    let mut limited = decoder.take(limit);
+    let mut out = Vec::with_capacity(max_body_bytes.min(MAX_INITIAL_BODY_ALLOC));
+    limited.read_to_end(&mut out).map_err(|e| {
+        ReadRequestError::BadRequest(format!("invalid {encoding_name} request body: {e}"))
+    })?;
+    if out.len() > max_body_bytes {
+        return Err(ReadRequestError::PayloadTooLarge(format!(
+            "decompressed {encoding_name} request body exceeds limit of {max_body_bytes} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+fn compress_response_body(
+    body: &[u8],
+    binary_segments: &[OutputBuffer],
+    encoding: ResponseEncoding,
+) -> std::io::Result<Vec<u8>> {
+    match encoding {
+        ResponseEncoding::Gzip => {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(body)?;
+            for seg in binary_segments {
+                encoder.write_all(seg.as_slice())?;
+            }
+            encoder.finish()
+        }
+        ResponseEncoding::Deflate => {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(body)?;
+            for seg in binary_segments {
+                encoder.write_all(seg.as_slice())?;
+            }
+            encoder.finish()
+        }
+    }
 }
 
 fn parse_bearer_token(val: &str) -> Result<String, &'static str> {
@@ -3279,12 +3901,127 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
+const MAX_IO_SLICES: usize = 32;
+
+fn write_all_vectored<W: Write>(writer: &mut W, segments: &[&[u8]]) -> std::io::Result<()> {
+    let mut seg_idx = 0usize;
+    let mut seg_offset = 0usize;
+
+    while seg_idx < segments.len() {
+        while seg_idx < segments.len() && seg_offset >= segments[seg_idx].len() {
+            seg_idx += 1;
+            seg_offset = 0;
+        }
+        if seg_idx >= segments.len() {
+            break;
+        }
+
+        let mut io_slices = [IoSlice::new(&[]); MAX_IO_SLICES];
+        let mut count = 0usize;
+        let mut scan_idx = seg_idx;
+        let mut scan_offset = seg_offset;
+        while scan_idx < segments.len() && count < MAX_IO_SLICES {
+            let slice = segments[scan_idx].get(scan_offset..).unwrap_or(&[]);
+            if !slice.is_empty() {
+                io_slices[count] = IoSlice::new(slice);
+                count += 1;
+            }
+            scan_idx += 1;
+            scan_offset = 0;
+        }
+        if count == 0 {
+            break;
+        }
+
+        match writer.write_vectored(&io_slices[..count]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole response via vectored I/O",
+                ));
+            }
+            Ok(mut written) => {
+                while written > 0 && seg_idx < segments.len() {
+                    let rem = segments[seg_idx].len().saturating_sub(seg_offset);
+                    if written < rem {
+                        seg_offset = seg_offset.checked_add(written).ok_or_else(|| {
+                            std::io::Error::new(
+                                ErrorKind::InvalidData,
+                                "vectored write offset overflow",
+                            )
+                        })?;
+                        written = 0;
+                    } else {
+                        written -= rem;
+                        seg_idx += 1;
+                        seg_offset = 0;
+                    }
+                }
+                if written > 0 {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "vectored write reported more bytes than remaining slices",
+                    ));
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(())
+}
+
 fn write_response(
     stream: &mut TcpStream,
     resp: &HttpResponse,
     keep_alive: Option<KeepAliveHeader>,
     cors_allow_origin: Option<&str>,
+    response_encoding: Option<ResponseEncoding>,
 ) -> std::io::Result<()> {
+    write_response_to(
+        stream,
+        resp,
+        keep_alive,
+        cors_allow_origin,
+        response_encoding,
+    )
+}
+
+fn write_response_to<W: Write>(
+    stream: &mut W,
+    resp: &HttpResponse,
+    keep_alive: Option<KeepAliveHeader>,
+    cors_allow_origin: Option<&str>,
+    response_encoding: Option<ResponseEncoding>,
+) -> std::io::Result<()> {
+    let binary_segments = resp.binary_segments();
+    let uncompressed_len = if resp.status == 204 {
+        0
+    } else {
+        resp.content_length().ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "response Content-Length overflow")
+        })?
+    };
+    let (compressed_body, content_encoding_header): (Option<Vec<u8>>, &str) =
+        if resp.status != 204 && uncompressed_len > 0 {
+            match response_encoding {
+                Some(enc) => match compress_response_body(&resp.body, binary_segments, enc) {
+                    Ok(compressed) => (
+                        Some(compressed),
+                        match enc {
+                            ResponseEncoding::Gzip => "Content-Encoding: gzip\r\n",
+                            ResponseEncoding::Deflate => "Content-Encoding: deflate\r\n",
+                        },
+                    ),
+                    Err(_) => (None, ""),
+                },
+                None => (None, ""),
+            }
+        } else {
+            (None, "")
+        };
+    let is_compressed = !content_encoding_header.is_empty();
     let allow_header = resp
         .allow
         .map(|methods| format!("Allow: {methods}\r\n"))
@@ -3294,30 +4031,32 @@ fn write_response(
         .map(|secs| format!("Retry-After: {secs}\r\n"))
         .unwrap_or_default();
     let infer_header = resp
-        .inference_header_content_length
+        .inference_header_content_length()
         .map(|len| format!("Inference-Header-Content-Length: {len}\r\n"))
         .unwrap_or_default();
     let www_auth_header = resp
         .www_authenticate
         .map(|challenge| format!("WWW-Authenticate: {challenge}\r\n"))
         .unwrap_or_default();
+    let vary_origin = matches!(cors_allow_origin, Some(origin) if origin != "*");
+    let vary_header = match (vary_origin, is_compressed) {
+        (true, true) => "Vary: Origin, Accept-Encoding\r\n",
+        (true, false) => "Vary: Origin\r\n",
+        (false, true) => "Vary: Accept-Encoding\r\n",
+        (false, false) => "",
+    };
     let cors_headers = match cors_allow_origin {
         Some(origin) => {
-            let vary = if origin == "*" {
-                ""
-            } else {
-                "Vary: Origin\r\n"
-            };
             if resp.is_preflight {
                 format!(
                     "Access-Control-Allow-Origin: {origin}\r\n\
                      Access-Control-Allow-Methods: {CORS_ALLOW_METHODS}\r\n\
-                     Access-Control-Allow-Headers: {CORS_ALLOW_HEADERS}\r\n{vary}"
+                     Access-Control-Allow-Headers: {CORS_ALLOW_HEADERS}\r\n"
                 )
             } else {
                 format!(
                     "Access-Control-Allow-Origin: {origin}\r\n\
-                     Access-Control-Expose-Headers: {CORS_EXPOSE_HEADERS}\r\n{vary}"
+                     Access-Control-Expose-Headers: {CORS_EXPOSE_HEADERS}\r\n"
                 )
             }
         }
@@ -3336,29 +4075,42 @@ fn write_response(
     let head = if resp.status == 204 {
         // RFC 9110 §8.6: MUST NOT send Content-Length in a 204 No Content response.
         format!(
-            "HTTP/1.1 {} {}\r\n{allow_header}{retry_after_header}{cors_headers}\
+            "HTTP/1.1 {} {}\r\n{allow_header}{retry_after_header}{cors_headers}{vary_header}\
              Connection: {connection}\r\n{keep_alive_header}\r\n",
             resp.status, resp.reason
         )
     } else {
+        let content_length = compressed_body.as_ref().map_or(uncompressed_len, Vec::len);
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{infer_header}Content-Length: {}\r\n\
-             {allow_header}{retry_after_header}{www_auth_header}{cors_headers}\
-             Connection: {connection}\r\n{keep_alive_header}\r\n",
-            resp.status,
-            resp.reason,
-            resp.content_type,
-            resp.body.len()
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{content_encoding_header}{infer_header}\
+             Content-Length: {content_length}\r\n{allow_header}{retry_after_header}\
+             {www_auth_header}{cors_headers}{vary_header}Connection: {connection}\r\n\
+             {keep_alive_header}\r\n",
+            resp.status, resp.reason, resp.content_type
         )
     };
-    if head.len() + resp.body.len() <= SOCKET_READ_BUF_BYTES {
-        let mut packet = Vec::with_capacity(head.len() + resp.body.len());
-        packet.extend_from_slice(head.as_bytes());
-        packet.extend_from_slice(&resp.body);
-        stream.write_all(&packet)?;
+    if resp.status == 204 {
+        write_all_vectored(stream, &[head.as_bytes()])?;
+    } else if let Some(compressed) = compressed_body.as_deref() {
+        write_all_vectored(stream, &[head.as_bytes(), compressed])?;
+    } else if binary_segments.is_empty() {
+        write_all_vectored(stream, &[head.as_bytes(), &resp.body])?;
+    } else if binary_segments.len() <= MAX_IO_SLICES - 2 {
+        let mut stack_segments: [&[u8]; MAX_IO_SLICES] = [&[]; MAX_IO_SLICES];
+        stack_segments[0] = head.as_bytes();
+        stack_segments[1] = &resp.body;
+        for (idx, seg) in binary_segments.iter().enumerate() {
+            stack_segments[2 + idx] = seg.as_slice();
+        }
+        write_all_vectored(stream, &stack_segments[..2 + binary_segments.len()])?;
     } else {
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(&resp.body)?;
+        let mut segments = Vec::with_capacity(2 + binary_segments.len());
+        segments.push(head.as_bytes());
+        segments.push(resp.body.as_slice());
+        for seg in binary_segments {
+            segments.push(seg.as_slice());
+        }
+        write_all_vectored(stream, &segments)?;
     }
     stream.flush()
 }
@@ -5199,7 +5951,7 @@ mod tests {
             let addr = listener.local_addr().expect("local addr");
             let client = TcpStream::connect(addr).expect("connect loopback");
             let (mut server_stream, _) = listener.accept().expect("accept loopback");
-            write_response(&mut server_stream, resp, None, cors_allow_origin)
+            write_response(&mut server_stream, resp, None, cors_allow_origin, None)
                 .expect("write response");
             drop(server_stream);
             let mut client = client;
@@ -6074,13 +6826,13 @@ mod tests {
     }
 
     struct InMemoryRepoLoader {
-        models: Mutex<std::collections::HashMap<String, Vec<(String, f32)>>>,
+        models: Mutex<HashMap<String, Vec<(String, f32)>>>,
     }
 
     impl InMemoryRepoLoader {
         fn new() -> Self {
             Self {
-                models: Mutex::new(std::collections::HashMap::new()),
+                models: Mutex::new(HashMap::new()),
             }
         }
 
@@ -6715,6 +7467,7 @@ mod tests {
         batch_sizes: Mutex<Vec<usize>>,
         fail_next: AtomicBool,
         gate_entered: Option<Arc<AtomicBool>>,
+        gate_entered_count: Option<Arc<AtomicUsize>>,
         gate_release: Option<Arc<AtomicBool>>,
     }
 
@@ -6746,6 +7499,7 @@ mod tests {
                 batch_sizes: Mutex::new(Vec::new()),
                 fail_next: AtomicBool::new(false),
                 gate_entered: None,
+                gate_entered_count: None,
                 gate_release: None,
             }
         }
@@ -6775,6 +7529,9 @@ mod tests {
         ) -> Result<Vec<Vec<u8>>, String> {
             if let (Some(entered), Some(release)) = (&self.gate_entered, &self.gate_release) {
                 entered.store(true, Ordering::Release);
+                if let Some(count) = &self.gate_entered_count {
+                    count.fetch_add(1, Ordering::AcqRel);
+                }
                 while !release.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -7178,16 +7935,19 @@ mod tests {
     #[test]
     fn test_dynamic_batching_queue_overload_returns_503_with_retry_after() {
         let entered = Arc::new(AtomicBool::new(false));
+        let entered_count = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let mut backend_inner = DynamicBatchTestBackend::new(-1);
         backend_inner.gate_entered = Some(Arc::clone(&entered));
+        backend_inner.gate_entered_count = Some(Arc::clone(&entered_count));
         backend_inner.gate_release = Some(Arc::clone(&release));
         let backend = Arc::new(backend_inner);
 
+        let workers = 2;
         let config = HttpServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            workers: 4,
+            workers,
             max_batch_size: Some(2),
             max_batch_delay: Some(Duration::ZERO),
             max_batch_queue_size: Some(1),
@@ -7202,19 +7962,28 @@ mod tests {
 
         let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[1.0,2.0]}],
             "outputs":[{"name":"y_double"}]}"#;
-        // Req 1 enters backend and blocks on gate.
-        let h1 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        // Saturate all execution workers so every worker blocks on the gate.
+        let mut inflight = Vec::new();
+        for _ in 0..workers {
+            let prev = entered_count.load(Ordering::Acquire);
+            inflight.push(thread::spawn(move || {
+                post_json_infer(addr, "dyn_model", body)
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while entered_count.load(Ordering::Acquire) <= prev && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(entered_count.load(Ordering::Acquire) > prev);
         }
-        assert!(entered.load(Ordering::Acquire));
 
-        // Req 2 occupies the single slot in the coordinator queue (max_batch_queue_size = 1).
-        let h2 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        // Next request is popped by the coordinator and blocks on the bounded exec channel
+        // handoff; the one after occupies the single slot in the coordinator queue.
+        let h_handoff = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+        let h_queued = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
         thread::sleep(Duration::from_millis(30));
 
-        // Req 3 overflows the bounded batch queue and immediately receives 503 + Retry-After.
+        // Additional request overflows the bounded batch queue and immediately receives 503.
         let (st3, head3, err3) = post_json_infer(addr, "dyn_model", body);
         assert_eq!(st3, 503);
         assert_eq!(header_value(&head3, "Retry-After"), Some("1"));
@@ -7225,8 +7994,11 @@ mod tests {
         );
 
         release.store(true, Ordering::Release);
-        assert_eq!(h1.join().expect("join h1").0, 200);
-        assert_eq!(h2.join().expect("join h2").0, 200);
+        for h in inflight {
+            assert_eq!(h.join().expect("join inflight").0, 200);
+        }
+        assert_eq!(h_handoff.join().expect("join handoff").0, 200);
+        assert_eq!(h_queued.join().expect("join queued").0, 200);
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
@@ -8141,15 +8913,18 @@ mod tests {
 
         // Part B: QueueFull 503 increments server_error and model fail stats.
         let entered = Arc::new(AtomicBool::new(false));
+        let entered_count = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let mut gated_inner = DynamicBatchTestBackend::new(-1);
         gated_inner.gate_entered = Some(Arc::clone(&entered));
+        gated_inner.gate_entered_count = Some(Arc::clone(&entered_count));
         gated_inner.gate_release = Some(Arc::clone(&release));
         let gated_backend = Arc::new(gated_inner);
+        let qf_workers = 2;
         let qf_config = HttpServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            workers: 2,
+            workers: qf_workers,
             max_batch_size: Some(2),
             max_batch_delay: Some(Duration::ZERO),
             max_batch_queue_size: Some(1),
@@ -8165,14 +8940,22 @@ mod tests {
         let qf_stop = Arc::clone(&qf_shutdown);
         let qf_handle = thread::spawn(move || qf_server.serve(qf_stop));
 
-        let h1 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        let mut qf_inflight = Vec::new();
+        for _ in 0..qf_workers {
+            let prev = entered_count.load(Ordering::Acquire);
+            qf_inflight.push(thread::spawn(move || {
+                post_json_infer(qf_addr, "dyn_model", body)
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while entered_count.load(Ordering::Acquire) <= prev && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(entered_count.load(Ordering::Acquire) > prev);
         }
-        assert!(entered.load(Ordering::Acquire));
 
-        let h2 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        let h_handoff = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+        let h_queued = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
         thread::sleep(Duration::from_millis(30));
 
         let (st503, head503, _) = post_json_infer(qf_addr, "dyn_model", body);
@@ -8200,13 +8983,16 @@ mod tests {
         );
 
         release.store(true, Ordering::Release);
-        assert_eq!(h1.join().expect("join h1").0, 200);
-        assert_eq!(h2.join().expect("join h2").0, 200);
+        for h in qf_inflight {
+            assert_eq!(h.join().expect("join inflight").0, 200);
+        }
+        assert_eq!(h_handoff.join().expect("join handoff").0, 200);
+        assert_eq!(h_queued.join().expect("join queued").0, 200);
         qf_shutdown.store(true, Ordering::Release);
         qf_handle.join().expect("join server").expect("clean exit");
 
         // Part C: ShuttingDown 503 increments server_error and model fail stats.
-        let closed_backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let closed_backend: Arc<dyn InferenceBackend> = Arc::new(DynamicBatchTestBackend::new(-1));
         let cfg = BatchCoordinatorConfig {
             max_batch_size: 2,
             max_batch_delay: Duration::ZERO,
@@ -8216,9 +9002,15 @@ mod tests {
         let shared =
             BatchCoordinatorShared::<ParkedBatchRequest>::new(cfg, closed_backend.metadata())
                 .expect("shared");
+        let (exec_tx, _exec_rx) = mpsc::sync_channel::<BatchExecutionWork<ParkedBatchRequest>>(0);
         let (reply_tx, _reply_rx) = mpsc::sync_channel(2);
         // Coordinator exits immediately (0 submitters), marking `closed = true`.
-        run_batch_coordinator(&shared, closed_backend.as_ref(), reply_tx);
+        run_batch_coordinator(
+            &shared,
+            closed_backend.supports_native_batching(),
+            exec_tx,
+            reply_tx,
+        );
         let closed_submitter = shared.new_submitter();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -8232,9 +9024,10 @@ mod tests {
             body.as_bytes(),
             None,
             false,
+            None,
             &mut conn_slot,
             &mut guard,
-            Arc::clone(&closed_backend) as Arc<dyn InferenceBackend>,
+            &closed_backend,
             Some(&closed_submitter),
             Some("dyn_model"),
             Some("1"),
@@ -8477,6 +9270,427 @@ mod tests {
         drop(slow_stream);
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_write_all_vectored_handles_short_writes_interrupted_write_zero_and_many_slices() {
+        struct ShortVectoredWriter {
+            out: Vec<u8>,
+            max_bytes_per_call: usize,
+            interrupt_every: usize,
+            calls: usize,
+            max_slices_seen: usize,
+        }
+
+        impl Write for ShortVectoredWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.max_bytes_per_call);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.max_slices_seen = self.max_slices_seen.max(bufs.len());
+                if self.interrupt_every > 0 && self.calls.is_multiple_of(self.interrupt_every) {
+                    return Err(std::io::Error::new(
+                        ErrorKind::Interrupted,
+                        "simulated eintr",
+                    ));
+                }
+                let mut remaining = self.max_bytes_per_call;
+                let mut written = 0usize;
+                for slice in bufs {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(remaining);
+                    self.out.extend_from_slice(&slice[..take]);
+                    written += take;
+                    remaining -= take;
+                }
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Build a binary response with > MAX_IO_SLICES segments including empty segments.
+        let mut segments = Vec::new();
+        let mut expected_binary = Vec::new();
+        for idx in 0..40usize {
+            if idx % 7 == 0 {
+                segments.push(OutputBuffer::Owned(Vec::new()));
+            } else {
+                let data: Vec<u8> = (0..(idx % 11) + 1)
+                    .map(|j| ((idx * 13 + j) & 0xff) as u8)
+                    .collect();
+                expected_binary.extend_from_slice(&data);
+                if idx % 2 == 0 {
+                    segments.push(OutputBuffer::Owned(data));
+                } else {
+                    let mut padded = vec![0xAAu8; 3];
+                    let start = padded.len();
+                    padded.extend_from_slice(&data);
+                    let end = padded.len();
+                    padded.extend_from_slice(&[0xBBu8; 2]);
+                    let shared = Arc::new(padded);
+                    segments.push(
+                        OutputBuffer::from_shared_range(shared, start, end).expect("valid range"),
+                    );
+                }
+            }
+        }
+        let header_payload = json!({"model_name": "many_seg", "outputs": []});
+        let resp = HttpResponse::binary_inference(200, "OK", &header_payload, segments);
+        assert_eq!(
+            resp.content_length(),
+            Some(resp.body.len() + expected_binary.len())
+        );
+
+        let mut writer = ShortVectoredWriter {
+            out: Vec::new(),
+            max_bytes_per_call: 7,
+            interrupt_every: 3,
+            calls: 0,
+            max_slices_seen: 0,
+        };
+        write_response_to(&mut writer, &resp, None, None, None).expect("vectored write");
+        assert!(writer.calls > 10, "expected many short writes");
+        assert!(
+            writer.max_slices_seen <= MAX_IO_SLICES,
+            "exceeded MAX_IO_SLICES: {}",
+            writer.max_slices_seen
+        );
+
+        let hdr_end = find_header_end(&writer.out).expect("header end");
+        let head_str = std::str::from_utf8(&writer.out[..hdr_end]).expect("utf8 head");
+        let body = &writer.out[hdr_end + 4..];
+        let ihcl: usize = header_value(head_str, "Inference-Header-Content-Length")
+            .expect("ihcl")
+            .parse()
+            .expect("ihcl usize");
+        let cl: usize = header_value(head_str, "Content-Length")
+            .expect("cl")
+            .parse()
+            .expect("cl usize");
+        assert_eq!(ihcl, resp.body.len());
+        assert_eq!(cl, resp.body.len() + expected_binary.len());
+        assert_eq!(body.len(), cl);
+        assert_eq!(&body[..ihcl], resp.body.as_slice());
+        assert_eq!(&body[ihcl..], expected_binary.as_slice());
+
+        // Zero-byte write must return WriteZero rather than looping forever.
+        struct ZeroWriter;
+        impl Write for ZeroWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut zero_writer = ZeroWriter;
+        let err = write_all_vectored(&mut zero_writer, &[b"hello", b"world"])
+            .expect_err("zero write must fail");
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn test_vectored_binary_responses_byte_for_byte_matrix() {
+        fn send_and_parse_binary(
+            addr: SocketAddr,
+            model: &str,
+            req_json: &Value,
+        ) -> (u16, String, Value, Vec<u8>) {
+            let body = serde_json::to_vec(req_json).expect("serialize req");
+            let raw_req = format!(
+                "POST /v2/models/{model}/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            stream.write_all(raw_req.as_bytes()).expect("write head");
+            stream.write_all(&body).expect("write body");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).expect("read resp");
+
+            let hdr_end = find_header_end(&raw).expect("hdr end");
+            let head = String::from_utf8(raw[..hdr_end].to_vec()).expect("utf8 head");
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .expect("status");
+            let payload = &raw[hdr_end + 4..];
+            let cl: usize = header_value(&head, "Content-Length")
+                .expect("cl")
+                .parse()
+                .expect("cl usize");
+            assert_eq!(payload.len(), cl);
+            let ihcl: usize = header_value(&head, "Inference-Header-Content-Length")
+                .expect("ihcl")
+                .parse()
+                .expect("ihcl usize");
+            let json_hdr: Value = serde_json::from_slice(&payload[..ihcl]).expect("json hdr");
+            let bin = payload[ihcl..].to_vec();
+            (status, head, json_hdr, bin)
+        }
+
+        struct MatrixBackend {
+            meta: ModelMetadataResponse,
+            out_a_bytes: usize,
+            out_b_bytes: usize,
+            batched: bool,
+        }
+
+        impl MatrixBackend {
+            fn new(name: &str, out_a_bytes: usize, out_b_bytes: usize, batched: bool) -> Self {
+                let shape_in = if batched { vec![-1, 1] } else { vec![1] };
+                let shape_a = if batched {
+                    vec![-1, out_a_bytes as i64]
+                } else {
+                    vec![out_a_bytes as i64]
+                };
+                let shape_b = if batched {
+                    vec![-1, out_b_bytes as i64]
+                } else {
+                    vec![out_b_bytes as i64]
+                };
+                Self {
+                    meta: ModelMetadataResponse {
+                        name: name.to_string(),
+                        versions: vec!["1".to_string()],
+                        platform: CASTFORGE_PLATFORM.to_string(),
+                        inputs: vec![TensorMetadata {
+                            name: "seed".to_string(),
+                            datatype: "UINT8".to_string(),
+                            shape: shape_in,
+                        }],
+                        outputs: vec![
+                            TensorMetadata {
+                                name: "out_a".to_string(),
+                                datatype: "UINT8".to_string(),
+                                shape: shape_a,
+                            },
+                            TensorMetadata {
+                                name: "out_b".to_string(),
+                                datatype: "UINT8".to_string(),
+                                shape: shape_b,
+                            },
+                        ],
+                    },
+                    out_a_bytes,
+                    out_b_bytes,
+                    batched,
+                }
+            }
+
+            fn pattern(seed: u8, salt: u8, len: usize) -> Vec<u8> {
+                (0..len)
+                    .map(|i| seed.wrapping_add(salt).wrapping_add((i & 0xff) as u8))
+                    .collect()
+            }
+        }
+
+        impl InferenceBackend for MatrixBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                &self.meta
+            }
+
+            fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+                let seed = inputs[0][0];
+                Ok(vec![
+                    Self::pattern(seed, 1, self.out_a_bytes),
+                    Self::pattern(seed, 100, self.out_b_bytes),
+                ])
+            }
+
+            fn supports_native_batching(&self) -> bool {
+                self.batched
+            }
+
+            fn infer_batch(
+                &self,
+                inputs: &[Vec<u8>],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<u8>>, String> {
+                let mut a = Vec::with_capacity(self.out_a_bytes * batch_size);
+                let mut b = Vec::with_capacity(self.out_b_bytes * batch_size);
+                for &seed in &inputs[0] {
+                    a.extend_from_slice(&Self::pattern(seed, 1, self.out_a_bytes));
+                    b.extend_from_slice(&Self::pattern(seed, 100, self.out_b_bytes));
+                }
+                Ok(vec![a, b])
+            }
+        }
+
+        // 1. Direct small (< 16 KiB): single-output, multi-output, and mixed JSON + binary.
+        let small_backend = Arc::new(MatrixBackend::new("small_m", 64, 4, false));
+        let small_srv = HttpServer::bind(
+            HttpServerConfig {
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            small_backend,
+        )
+        .expect("bind small");
+        let small_addr = small_srv.local_addr();
+        let small_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&small_stop);
+        let small_handle = thread::spawn(move || small_srv.serve(stop_flag));
+
+        // Single-output small binary.
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            small_addr,
+            "small_m",
+            &json!({
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [7]}],
+                "outputs": [{"name": "out_a", "parameters": {"binary_data": true}}]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], 64);
+        assert_eq!(bin, MatrixBackend::pattern(7, 1, 64));
+
+        // Multi-output small binary.
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            small_addr,
+            "small_m",
+            &json!({
+                "parameters": {"binary_data_output": true},
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [11]}]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], 64);
+        assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], 4);
+        let mut expected_multi = MatrixBackend::pattern(11, 1, 64);
+        expected_multi.extend_from_slice(&MatrixBackend::pattern(11, 100, 4));
+        assert_eq!(bin, expected_multi);
+
+        // Mixed JSON (out_b) + binary (out_a).
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            small_addr,
+            "small_m",
+            &json!({
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [5]}],
+                "outputs": [
+                    {"name": "out_b", "parameters": {"binary_data": false}},
+                    {"name": "out_a", "parameters": {"binary_data": true}}
+                ]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["name"], "out_b");
+        assert_eq!(
+            hdr["outputs"][0]["data"],
+            json!(MatrixBackend::pattern(5, 100, 4))
+        );
+        assert_eq!(hdr["outputs"][1]["name"], "out_a");
+        assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], 64);
+        assert_eq!(bin, MatrixBackend::pattern(5, 1, 64));
+
+        small_stop.store(true, Ordering::Release);
+        small_handle.join().expect("join small").expect("clean");
+
+        // 2. Direct large (> 16 KiB) binary response.
+        let large_a = 40 * 1024;
+        let large_b = 24 * 1024;
+        let large_backend = Arc::new(MatrixBackend::new("large_m", large_a, large_b, false));
+        let large_srv = HttpServer::bind(
+            HttpServerConfig {
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            large_backend,
+        )
+        .expect("bind large");
+        let large_addr = large_srv.local_addr();
+        let large_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&large_stop);
+        let large_handle = thread::spawn(move || large_srv.serve(stop_flag));
+
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            large_addr,
+            "large_m",
+            &json!({
+                "parameters": {"binary_data_output": true},
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [19]}]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], large_a);
+        assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], large_b);
+        let mut expected_large = MatrixBackend::pattern(19, 1, large_a);
+        expected_large.extend_from_slice(&MatrixBackend::pattern(19, 100, large_b));
+        assert_eq!(bin, expected_large);
+
+        large_stop.store(true, Ordering::Release);
+        large_handle.join().expect("join large").expect("clean");
+
+        // 3. Coalesced dynamic batch binary response across 3 concurrent clients.
+        let batch_backend = Arc::new(MatrixBackend::new("batch_m", 128, 32, true));
+        let batch_srv = HttpServer::bind(
+            HttpServerConfig {
+                port: 0,
+                workers: 4,
+                max_batch_size: Some(3),
+                max_batch_delay: Some(Duration::from_millis(100)),
+                ..HttpServerConfig::default()
+            },
+            batch_backend,
+        )
+        .expect("bind batch");
+        let batch_addr = batch_srv.local_addr();
+        let batch_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&batch_stop);
+        let batch_handle = thread::spawn(move || batch_srv.serve(stop_flag));
+
+        let seeds = [3u8, 17u8, 42u8];
+        let mut clients = Vec::new();
+        for seed in seeds {
+            clients.push(thread::spawn(move || {
+                let (st, _, hdr, bin) = send_and_parse_binary(
+                    batch_addr,
+                    "batch_m",
+                    &json!({
+                        "parameters": {"binary_data_output": true},
+                        "inputs": [{
+                            "name": "seed",
+                            "shape": [1, 1],
+                            "datatype": "UINT8",
+                            "data": [[seed]]
+                        }]
+                    }),
+                );
+                (seed, st, hdr, bin)
+            }));
+        }
+        for c in clients {
+            let (seed, st, hdr, bin) = c.join().expect("join client");
+            assert_eq!(st, 200);
+            assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], 128);
+            assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], 32);
+            let mut expected = MatrixBackend::pattern(seed, 1, 128);
+            expected.extend_from_slice(&MatrixBackend::pattern(seed, 100, 32));
+            assert_eq!(bin, expected);
+        }
+
+        batch_stop.store(true, Ordering::Release);
+        batch_handle.join().expect("join batch").expect("clean");
     }
 
     #[test]
@@ -8801,9 +10015,10 @@ mod tests {
                 body,
                 header_len,
                 false,
+                None,
                 &mut conn_slot,
                 &mut active_guard,
-                Arc::clone(&backend),
+                &backend,
                 Some(&submitter),
                 Some(model_name),
                 Some("1"),
@@ -8848,5 +10063,1065 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn gzip_compress(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).expect("gzip write");
+        enc.finish().expect("gzip finish")
+    }
+
+    fn deflate_compress(data: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).expect("deflate write");
+        enc.finish().expect("deflate finish")
+    }
+
+    fn gunzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut dec = GzDecoder::new(data);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).expect("gunzip decode");
+        out
+    }
+
+    fn inflate_bytes(data: &[u8]) -> Vec<u8> {
+        let mut dec = ZlibDecoder::new(data);
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).expect("deflate decode");
+        out
+    }
+
+    #[test]
+    fn test_accept_encoding_negotiation_and_q_values() {
+        let select = |headers: &[&str]| {
+            let mut prefs = AcceptEncodingPrefs::default();
+            for h in headers {
+                parse_accept_encoding_header(h, &mut prefs);
+            }
+            prefs.select()
+        };
+
+        assert_eq!(select(&[]), None);
+        assert_eq!(select(&["identity"]), None);
+        assert_eq!(select(&["br"]), None);
+        assert_eq!(select(&["gzip"]), Some(ResponseEncoding::Gzip));
+        assert_eq!(select(&["x-gzip"]), Some(ResponseEncoding::Gzip));
+        assert_eq!(select(&["deflate"]), Some(ResponseEncoding::Deflate));
+        assert_eq!(select(&["gzip, deflate"]), Some(ResponseEncoding::Gzip));
+        assert_eq!(
+            select(&["gzip;q=0.5, deflate;q=0.9"]),
+            Some(ResponseEncoding::Deflate)
+        );
+        assert_eq!(
+            select(&["gzip;q=0.9, deflate;q=0.5"]),
+            Some(ResponseEncoding::Gzip)
+        );
+        assert_eq!(select(&["gzip;q=0"]), None);
+        assert_eq!(select(&["gzip;q=0.0, deflate;q=0"]), None);
+        assert_eq!(
+            select(&["gzip;q=0, deflate"]),
+            Some(ResponseEncoding::Deflate)
+        );
+        assert_eq!(select(&["gzip;q=0, *"]), Some(ResponseEncoding::Deflate));
+        assert_eq!(select(&["*"]), Some(ResponseEncoding::Gzip));
+        assert_eq!(select(&["*;q=0"]), None);
+        assert_eq!(
+            select(&["gzip;q=0", "deflate;q=0.8"]),
+            Some(ResponseEncoding::Deflate)
+        );
+    }
+
+    #[test]
+    fn test_http_gzip_and_deflate_json_inference_and_q0_opt_out() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let payload = serde_json::to_vec(&json!({
+            "id": "comp-json-1",
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
+            ]
+        }))
+        .expect("serialize payload");
+
+        // 1. Gzip request + gzip response.
+        let gz_body = gzip_compress(&payload);
+        let mut req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Encoding: gzip\r\n\
+             Accept-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz_body.len()
+        )
+        .into_bytes();
+        req.extend_from_slice(&gz_body);
+        let (st, head, resp_body) = send_raw_http_bytes(addr, &req);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Content-Encoding"), Some("gzip"));
+        assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
+        assert_eq!(
+            header_value(&head, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+            Some(resp_body.len())
+        );
+        let decoded: Value =
+            serde_json::from_slice(&gunzip_bytes(&resp_body)).expect("decoded gzip json");
+        assert_eq!(decoded["id"], "comp-json-1");
+        assert_eq!(
+            decoded["outputs"][0]["data"],
+            json!([11.0, 22.0, 33.0, 44.0])
+        );
+
+        // 2. x-gzip request + deflate response (via q weighting).
+        let mut req_xgz = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Encoding: x-gzip\r\n\
+             Accept-Encoding: gzip;q=0.4, deflate;q=0.9\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            gz_body.len()
+        )
+        .into_bytes();
+        req_xgz.extend_from_slice(&gz_body);
+        let (st, head, resp_body) = send_raw_http_bytes(addr, &req_xgz);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Content-Encoding"), Some("deflate"));
+        assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
+        let decoded: Value =
+            serde_json::from_slice(&inflate_bytes(&resp_body)).expect("decoded deflate json");
+        assert_eq!(
+            decoded["outputs"][0]["data"],
+            json!([11.0, 22.0, 33.0, 44.0])
+        );
+
+        // 3. Deflate request + q=0 opt-out (uncompressed response).
+        let def_body = deflate_compress(&payload);
+        let mut req_def = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Encoding: deflate\r\n\
+             Accept-Encoding: gzip;q=0, deflate;q=0\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            def_body.len()
+        )
+        .into_bytes();
+        req_def.extend_from_slice(&def_body);
+        let (st, head, resp_body) = send_raw_http_bytes(addr, &req_def);
+        assert_eq!(st, 200);
+        assert!(header_value(&head, "Content-Encoding").is_none());
+        assert!(header_value(&head, "Vary").is_none());
+        let decoded: Value = serde_json::from_slice(&resp_body).expect("plain json");
+        assert_eq!(
+            decoded["outputs"][0]["data"],
+            json!([11.0, 22.0, 33.0, 44.0])
+        );
+
+        // 4. Identity request encoding works identically to uncompressed.
+        let mut req_id = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Encoding: identity\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        req_id.extend_from_slice(&payload);
+        let (st, head, resp_body) = send_raw_http_bytes(addr, &req_id);
+        assert_eq!(st, 200);
+        assert!(header_value(&head, "Content-Encoding").is_none());
+        let decoded: Value = serde_json::from_slice(&resp_body).expect("identity json");
+        assert_eq!(
+            decoded["outputs"][0]["data"],
+            json!([11.0, 22.0, 33.0, 44.0])
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_http_compressed_binary_inference_preserves_uncompressed_header_length() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Add repetitive whitespace inside the JSON header so the gzipped/deflated body is
+        // strictly smaller than `Inference-Header-Content-Length`, exercising the post-decode
+        // length validation path.
+        let pad = " ".repeat(256);
+        let json_header = format!(
+            "{{\"id\":\"bin-comp\",\"inputs\":[\
+             {{\"name\":\"a\",\"shape\":[4],\"datatype\":\"FP32\",\
+               \"parameters\":{{\"binary_data_size\":16}}}},\
+             {{\"name\":\"b\",\"shape\":[4],\"datatype\":\"FP32\",\
+               \"parameters\":{{\"binary_data_size\":16}}}}\
+             ],\"outputs\":[{{\"name\":\"out\",\"parameters\":{{\"binary_data\":true}}}}]{pad}}}"
+        );
+        let mut raw_body = json_header.as_bytes().to_vec();
+        let hdr_len = raw_body.len();
+        for v in [1.5f32, 2.5, 3.5, 4.5, 10.0, 20.0, 30.0, 40.0] {
+            raw_body.extend_from_slice(&v.to_le_bytes());
+        }
+
+        for (req_enc, resp_enc, compressed) in [
+            ("gzip", "gzip", gzip_compress(&raw_body)),
+            ("deflate", "deflate", deflate_compress(&raw_body)),
+        ] {
+            assert!(
+                compressed.len() < hdr_len,
+                "expected compressed {req_enc} len ({}) < Inference-Header-Content-Length \
+                 ({hdr_len})",
+                compressed.len()
+            );
+            let mut req = format!(
+                "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 Content-Encoding: {req_enc}\r\n\
+                 Accept-Encoding: {resp_enc}\r\n\
+                 Inference-Header-Content-Length: {hdr_len}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                compressed.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&compressed);
+
+            let (st, head, resp_wire) = send_raw_http_bytes(addr, &req);
+            assert_eq!(st, 200, "binary {req_enc} failed: {head}");
+            assert_eq!(header_value(&head, "Content-Encoding"), Some(resp_enc));
+            assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
+            let resp_hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
+                .expect("Inference-Header-Content-Length header")
+                .parse()
+                .expect("numeric header length");
+
+            let decompressed = if resp_enc == "gzip" {
+                gunzip_bytes(&resp_wire)
+            } else {
+                inflate_bytes(&resp_wire)
+            };
+            assert_eq!(decompressed.len(), resp_hdr_len + 16);
+            let resp_meta: Value =
+                serde_json::from_slice(&decompressed[..resp_hdr_len]).expect("response json hdr");
+            assert_eq!(resp_meta["id"], "bin-comp");
+            assert_eq!(
+                resp_meta["outputs"][0]["parameters"]["binary_data_size"],
+                16
+            );
+            let out_floats: Vec<f32> = decompressed[resp_hdr_len..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            assert_eq!(out_floats, vec![11.5, 22.5, 33.5, 44.5]);
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_http_compression_vary_merging_cors_and_empty_204_skip() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            cors_allow_origin: Some("https://app.example.com".to_string()),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Compressed response with specific CORS origin merges Vary: Origin, Accept-Encoding.
+        let (st, head, body) = send_raw_http_bytes(
+            addr,
+            b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
+              Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Content-Encoding"), Some("gzip"));
+        assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
+        let meta: Value = serde_json::from_slice(&gunzip_bytes(&body)).expect("decoded metadata");
+        assert_eq!(meta["name"], "add_vec");
+
+        // 2. Preflight 204 skips compression, keeps Vary: Origin, and allows Content-Encoding.
+        let (st, head, body) = send_raw_http_bytes(
+            addr,
+            b"OPTIONS /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(st, 204);
+        assert!(body.is_empty());
+        assert!(header_value(&head, "Content-Encoding").is_none());
+        assert!(header_value(&head, "Content-Length").is_none());
+        assert_eq!(header_value(&head, "Vary"), Some("Origin"));
+        let allow_headers =
+            header_value(&head, "Access-Control-Allow-Headers").expect("allow headers");
+        assert!(
+            allow_headers.contains("Content-Encoding"),
+            "CORS_ALLOW_HEADERS must include Content-Encoding: {allow_headers}"
+        );
+
+        // 3. Empty non-204 response skips compression and omits Content-Encoding / Vary.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let loop_addr = listener.local_addr().expect("local addr");
+        let mut client = TcpStream::connect(loop_addr).expect("connect loopback");
+        let (mut server_stream, _) = listener.accept().expect("accept loopback");
+        let empty_resp = HttpResponse::text(200, "OK", "text/plain", String::new());
+        write_response(
+            &mut server_stream,
+            &empty_resp,
+            None,
+            None,
+            Some(ResponseEncoding::Gzip),
+        )
+        .expect("write empty");
+        drop(server_stream);
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).expect("read empty");
+        assert!(header_value(&raw, "Content-Encoding").is_none());
+        assert!(header_value(&raw, "Vary").is_none());
+        assert_eq!(header_value(&raw, "Content-Length"), Some("0"));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_http_compression_errors_415_corrupt_400_and_zip_bomb_413() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_body_bytes: 1024,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Unsupported Content-Encoding -> 415 Unsupported Media Type.
+        let (st, body) = send_raw_http(
+            addr,
+            b"POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Encoding: br\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert_eq!(st, 415);
+        assert!(body["error"].as_str().is_some());
+
+        // 2. Stacked Content-Encoding (comma-separated and duplicate header) -> 415.
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Encoding: gzip, deflate\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert_eq!(st, 415);
+
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Encoding: gzip\r\nContent-Encoding: deflate\r\n\
+              Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert_eq!(st, 415);
+
+        // 3. Corrupt gzip and deflate bodies -> 400 Bad Request.
+        for enc in ["gzip", "deflate"] {
+            let req = format!(
+                "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Encoding: {enc}\r\nContent-Length: 12\r\n\
+                 Connection: close\r\n\r\nnot-valid-zz"
+            );
+            let (st, body) = send_raw_http(addr, req.as_bytes());
+            assert_eq!(st, 400, "corrupt {enc} must return 400, got {body}");
+        }
+
+        // 4. Zip bomb (tiny compressed payload expanding past max_body_bytes=1024) -> 413.
+        let huge = vec![b'A'; 64 * 1024];
+        for (enc, bomb) in [
+            ("gzip", gzip_compress(&huge)),
+            ("deflate", deflate_compress(&huge)),
+        ] {
+            assert!(
+                bomb.len() < 512,
+                "compressed {enc} zip bomb should fit well within wire max_body_bytes"
+            );
+            let mut req = format!(
+                "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Encoding: {enc}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bomb.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&bomb);
+            let (st, body) = send_raw_http(addr, &req);
+            assert_eq!(st, 413, "{enc} zip bomb must return 413, got {body}");
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_with_gzip_and_deflate_compression() {
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 4,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(50)),
+            max_queue_size: 8,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, backend).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mk_payload = |id: &str, v: f32| {
+            serde_json::to_vec(&json!({
+                "id": id,
+                "inputs": [{
+                    "name": "x",
+                    "shape": [1, 2],
+                    "datatype": "FP32",
+                    "data": [[v, v + 1.0]]
+                }]
+            }))
+            .expect("serialize batch payload")
+        };
+
+        let gz_payload = gzip_compress(&mk_payload("batch-gz", 3.0));
+        let def_payload = deflate_compress(&mk_payload("batch-def", 5.0));
+
+        let h1 = thread::spawn(move || {
+            let mut req = format!(
+                "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Encoding: gzip\r\nAccept-Encoding: gzip\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                gz_payload.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&gz_payload);
+            send_raw_http_bytes(addr, &req)
+        });
+        let h2 = thread::spawn(move || {
+            let mut req = format!(
+                "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Encoding: deflate\r\nAccept-Encoding: deflate\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                def_payload.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&def_payload);
+            send_raw_http_bytes(addr, &req)
+        });
+
+        let (st1, head1, body1) = h1.join().expect("join gz batch req");
+        assert_eq!(st1, 200);
+        assert_eq!(header_value(&head1, "Content-Encoding"), Some("gzip"));
+        assert_eq!(header_value(&head1, "Vary"), Some("Accept-Encoding"));
+        let v1: Value = serde_json::from_slice(&gunzip_bytes(&body1)).expect("decode batch gz");
+        assert_eq!(v1["id"], "batch-gz");
+        assert_eq!(v1["outputs"][0]["data"], json!([6.0, 8.0]));
+
+        let (st2, head2, body2) = h2.join().expect("join def batch req");
+        assert_eq!(st2, 200);
+        assert_eq!(header_value(&head2, "Content-Encoding"), Some("deflate"));
+        assert_eq!(header_value(&head2, "Vary"), Some("Accept-Encoding"));
+        let v2: Value = serde_json::from_slice(&inflate_bytes(&body2)).expect("decode batch def");
+        assert_eq!(v2["id"], "batch-def");
+        assert_eq!(v2["outputs"][0]["data"], json!([10.0, 12.0]));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_idle_parker_wakes_only_on_readiness_with_zero_periodic_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let poll = Poll::new().expect("create poll");
+        let waker = Arc::new(Waker::new(poll.registry(), IDLE_WAKE_TOKEN).expect("create waker"));
+        let (idle_raw_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let idle_tx = IdleParkerSender {
+            tx: idle_raw_tx,
+            waker: Arc::clone(&waker),
+        };
+        let (work_tx, work_rx) = mpsc::sync_channel::<ActiveConnection>(8);
+        let tx_slot = Arc::new(Mutex::new(Some(work_tx)));
+        let queued_count = Arc::new(AtomicUsize::new(0));
+        let overload_slot = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let observer = Arc::new(IdleParkerObserver::default());
+
+        let t_stop = Arc::clone(&stop);
+        let t_tx_slot = Arc::clone(&tx_slot);
+        let t_queued = Arc::clone(&queued_count);
+        let t_overload = Arc::clone(&overload_slot);
+        let t_observer = Arc::clone(&observer);
+        let parker = thread::spawn(move || {
+            run_idle_parker_inner(
+                poll,
+                idle_rx,
+                &t_stop,
+                &t_tx_slot,
+                &t_queued,
+                &t_overload,
+                None,
+                16,
+                Some(&t_observer),
+            );
+        });
+
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let client = TcpStream::connect(addr).expect("connect client");
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("client read timeout");
+            let (server_side, _) = listener.accept().expect("accept");
+            idle_tx
+                .send(ParkedConnection {
+                    stream: server_side,
+                    requests_served: 1,
+                    idle_deadline: Instant::now() + Duration::from_secs(5),
+                })
+                .expect("send parked conn");
+            clients.push(client);
+        }
+
+        // Let the parker register all 4 sockets and enter poll.poll().
+        thread::sleep(Duration::from_millis(30));
+        let polls_before = observer.poll_returns.load(Ordering::Relaxed);
+        let reads_before = observer.socket_reads.load(Ordering::Relaxed);
+        assert_eq!(
+            reads_before, 0,
+            "idle sockets must not be read before client traffic arrives"
+        );
+
+        // Hold all 4 sockets idle for 150ms; OS readiness polling must perform zero wakeups.
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            observer.poll_returns.load(Ordering::Relaxed),
+            polls_before,
+            "idle parker must not wake periodically while sockets are idle"
+        );
+        assert_eq!(
+            observer.socket_reads.load(Ordering::Relaxed),
+            0,
+            "idle parker must issue zero read() calls while sockets are idle"
+        );
+
+        // Trigger readiness on only one socket and verify immediate dispatch with exactly 1 read.
+        let payload = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        clients[2].write_all(payload).expect("write ready socket");
+        let active = work_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("ready socket dispatched promptly");
+        assert_eq!(active.requests_served, 1);
+        assert_eq!(active.conn_buf.unread(), payload);
+        assert_eq!(
+            observer.socket_reads.load(Ordering::Relaxed),
+            1,
+            "only the single ready socket should be read"
+        );
+        drop(active);
+
+        stop.store(true, Ordering::Release);
+        let _ = waker.wake();
+        parker.join().expect("join parker");
+
+        // Remaining parked sockets must be shut down cleanly on exit.
+        let mut eof = [0u8; 8];
+        for idx in [0, 1, 3] {
+            assert_eq!(
+                clients[idx].read(&mut eof).expect("read eof on shutdown"),
+                0,
+                "parked client {idx} should see clean EOF on parker shutdown"
+            );
+        }
+    }
+
+    #[test]
+    fn test_idle_parker_expires_earliest_deadline_without_periodic_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let poll = Poll::new().expect("create poll");
+        let waker = Arc::new(Waker::new(poll.registry(), IDLE_WAKE_TOKEN).expect("create waker"));
+        let (idle_raw_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let idle_tx = IdleParkerSender {
+            tx: idle_raw_tx,
+            waker: Arc::clone(&waker),
+        };
+        let (work_tx, _work_rx) = mpsc::sync_channel::<ActiveConnection>(4);
+        let tx_slot = Arc::new(Mutex::new(Some(work_tx)));
+        let queued_count = Arc::new(AtomicUsize::new(0));
+        let overload_slot = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let observer = Arc::new(IdleParkerObserver::default());
+
+        let t_stop = Arc::clone(&stop);
+        let t_tx_slot = Arc::clone(&tx_slot);
+        let t_queued = Arc::clone(&queued_count);
+        let t_overload = Arc::clone(&overload_slot);
+        let t_observer = Arc::clone(&observer);
+        let parker = thread::spawn(move || {
+            run_idle_parker_inner(
+                poll,
+                idle_rx,
+                &t_stop,
+                &t_tx_slot,
+                &t_queued,
+                &t_overload,
+                None,
+                16,
+                Some(&t_observer),
+            );
+        });
+
+        let mut long_client = TcpStream::connect(addr).expect("connect long");
+        let (long_server, _) = listener.accept().expect("accept long");
+        let mut short_client = TcpStream::connect(addr).expect("connect short");
+        short_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("short read timeout");
+        let (short_server, _) = listener.accept().expect("accept short");
+
+        let now = Instant::now();
+        // Park the longer deadline first, then the shorter deadline.
+        idle_tx
+            .send(ParkedConnection {
+                stream: long_server,
+                requests_served: 1,
+                idle_deadline: now + Duration::from_secs(10),
+            })
+            .expect("park long");
+        idle_tx
+            .send(ParkedConnection {
+                stream: short_server,
+                requests_served: 1,
+                idle_deadline: now + Duration::from_millis(80),
+            })
+            .expect("park short");
+
+        let mut eof = [0u8; 8];
+        let expired_start = Instant::now();
+        assert_eq!(
+            short_client.read(&mut eof).expect("read expired eof"),
+            0,
+            "shorter-deadline socket must close cleanly at its idle deadline"
+        );
+        assert!(
+            expired_start.elapsed() < Duration::from_secs(1),
+            "expiration took too long: {:?}",
+            expired_start.elapsed()
+        );
+        assert_eq!(
+            observer.socket_reads.load(Ordering::Relaxed),
+            0,
+            "deadline expiration must not poll sockets with read()"
+        );
+        assert!(
+            observer.poll_returns.load(Ordering::Relaxed) <= 5,
+            "unexpected periodic poll wakeups: {}",
+            observer.poll_returns.load(Ordering::Relaxed)
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = waker.wake();
+        parker.join().expect("join parker");
+
+        long_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("long read timeout");
+        assert_eq!(
+            long_client.read(&mut eof).expect("read long eof"),
+            0,
+            "long-deadline socket should close cleanly on shutdown"
+        );
+    }
+
+    #[test]
+    fn test_idle_parker_shutdown_wakes_immediately_with_long_keep_alive_timeout() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            keep_alive_timeout: Some(Duration::from_secs(60)),
+            max_keep_alive_requests: 10,
+            max_idle_connections: 8,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write");
+        let mut rx_buf = Vec::new();
+        let (st, head, _) = read_one_http_response(&mut client, &mut rx_buf);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+
+        // Ensure socket is parked with the 60s timeout before triggering shutdown.
+        thread::sleep(Duration::from_millis(20));
+        let shutdown_start = Instant::now();
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(1),
+            "shutdown should wake idle parker immediately, took {:?}",
+            shutdown_start.elapsed()
+        );
+
+        let mut eof = [0u8; 8];
+        assert_eq!(client.read(&mut eof).expect("read eof"), 0);
+    }
+
+    struct ConcurrentBarrierBackend {
+        meta: ModelMetadataResponse,
+        native_batch: bool,
+        barrier: Arc<std::sync::Barrier>,
+        active: AtomicUsize,
+        peak_active: AtomicUsize,
+        batch_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl ConcurrentBarrierBackend {
+        fn new(name: &str, native_batch: bool, parties: usize) -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: name.to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                },
+                native_batch,
+                barrier: Arc::new(std::sync::Barrier::new(parties)),
+                active: AtomicUsize::new(0),
+                peak_active: AtomicUsize::new(0),
+                batch_sizes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn scale_bytes(inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+            let mut out = Vec::with_capacity(inputs[0].len());
+            for &chunk in inputs[0].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                out.extend_from_slice(&(v * 2.0).to_le_bytes());
+            }
+            vec![out]
+        }
+    }
+
+    impl InferenceBackend for ConcurrentBarrierBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn supports_native_batching(&self) -> bool {
+            self.native_batch
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_active.fetch_max(cur, Ordering::AcqRel);
+            self.barrier.wait();
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            Ok(Self::scale_bytes(inputs))
+        }
+
+        fn infer_batch(
+            &self,
+            inputs: &[Vec<u8>],
+            batch_size: usize,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            if !self.native_batch {
+                return self.infer(inputs);
+            }
+            self.batch_sizes
+                .lock()
+                .expect("lock batch_sizes")
+                .push(batch_size);
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_active.fetch_max(cur, Ordering::AcqRel);
+            self.barrier.wait();
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            Ok(Self::scale_bytes(inputs))
+        }
+    }
+
+    #[test]
+    fn test_dynamic_batching_non_native_backend_executes_concurrently() {
+        let backend = Arc::new(ConcurrentBarrierBackend::new("non_native_conc", false, 2));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(50)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let client_barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut clients = Vec::new();
+        for idx in 0..2usize {
+            let b = Arc::clone(&client_barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}]}}"#,
+                    (idx as f32) + 1.0,
+                    (idx as f32) + 2.0
+                );
+                b.wait();
+                post_json_infer(addr, "non_native_conc", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (st, _, resp) = client.join().expect("join client");
+            assert_eq!(st, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 2.0;
+            assert_eq!(resp["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        assert!(
+            backend.peak_active.load(Ordering::Acquire) >= 2,
+            "expected >= 2 concurrent infer calls"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_native_backend_executes_batches_concurrently() {
+        let backend = Arc::new(ConcurrentBarrierBackend::new("native_conc", true, 2));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(200)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let client_barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut clients = Vec::new();
+        for idx in 0..4usize {
+            let b = Arc::clone(&client_barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}]}}"#,
+                    (idx as f32) + 1.0,
+                    (idx as f32) + 2.0
+                );
+                b.wait();
+                post_json_infer(addr, "native_conc", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (st, _, resp) = client.join().expect("join client");
+            assert_eq!(st, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 2.0;
+            assert_eq!(resp["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        assert!(
+            backend.peak_active.load(Ordering::Acquire) >= 2,
+            "expected >= 2 concurrent infer_batch calls"
+        );
+        let recorded = backend.batch_sizes.lock().expect("lock").clone();
+        assert_eq!(recorded, vec![2, 2]);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_http_compressed_binary_inference_response() {
+        let server = HttpServer::bind(
+            HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            Arc::new(AddBackend::new()),
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let payload = serde_json::to_vec(&json!({
+            "parameters": { "binary_data_output": true },
+            "inputs": [
+                { "name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0] },
+                { "name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0] }
+            ]
+        }))
+        .expect("serialize request");
+        let mut expected_binary = Vec::with_capacity(16);
+        for v in [11.0f32, 22.0, 33.0, 44.0] {
+            expected_binary.extend_from_slice(&v.to_le_bytes());
+        }
+
+        for enc in ["gzip", "deflate"] {
+            let mut req = format!(
+                "POST /v2/models/add_vec/infer HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Content-Type: application/json\r\n\
+                 Accept-Encoding: {enc}\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&payload);
+
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.write_all(&req).expect("write");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).expect("read");
+
+            let hdr_end = find_header_end(&raw).expect("header end");
+            let head_str = std::str::from_utf8(&raw[..hdr_end]).expect("utf8 head");
+            assert!(
+                head_str.starts_with("HTTP/1.1 200 OK\r\n"),
+                "unexpected status for {enc}: {head_str}"
+            );
+            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc));
+            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+
+            let wire_body = &raw[hdr_end + 4..];
+            let cl: usize = header_value(head_str, "Content-Length")
+                .expect("Content-Length")
+                .parse()
+                .expect("Content-Length usize");
+            assert_eq!(wire_body.len(), cl);
+
+            let ihcl: usize = header_value(head_str, "Inference-Header-Content-Length")
+                .expect("Inference-Header-Content-Length")
+                .parse()
+                .expect("ihcl usize");
+
+            let mut decoded = Vec::new();
+            if enc == "gzip" {
+                GzDecoder::new(wire_body)
+                    .read_to_end(&mut decoded)
+                    .expect("gunzip");
+            } else {
+                ZlibDecoder::new(wire_body)
+                    .read_to_end(&mut decoded)
+                    .expect("inflate");
+            }
+
+            assert_eq!(decoded.len(), ihcl + expected_binary.len());
+            let header_json: Value =
+                serde_json::from_slice(&decoded[..ihcl]).expect("parse decoded json header");
+            assert_eq!(header_json["model_name"], "add_vec");
+            assert_eq!(header_json["outputs"][0]["name"], "out");
+            assert_eq!(
+                header_json["outputs"][0]["parameters"]["binary_data_size"],
+                16
+            );
+            assert_eq!(&decoded[ihcl..], expected_binary.as_slice());
+        }
+
+        // Also verify multi-segment SharedSlice binary responses stream into both encoders.
+        let shared = Arc::new(vec![0xAAu8, 1, 2, 3, 4, 5, 6, 0xBB]);
+        let segs = vec![
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 1, 4).expect("seg 0"),
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 4, 7).expect("seg 1"),
+        ];
+        let header_payload = json!({"model_name": "shared_cmp", "outputs": []});
+        let resp = HttpResponse::binary_inference(200, "OK", &header_payload, segs);
+        for (enc, enc_name) in [
+            (ResponseEncoding::Gzip, "gzip"),
+            (ResponseEncoding::Deflate, "deflate"),
+        ] {
+            let mut wire = Vec::new();
+            write_response_to(&mut wire, &resp, None, None, Some(enc)).expect("write");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
+            let ihcl: usize = header_value(head_str, "Inference-Header-Content-Length")
+                .expect("ihcl")
+                .parse()
+                .expect("ihcl usize");
+            let mut decoded = Vec::new();
+            match enc {
+                ResponseEncoding::Gzip => {
+                    GzDecoder::new(&wire[hdr_end + 4..])
+                        .read_to_end(&mut decoded)
+                        .expect("gunzip");
+                }
+                ResponseEncoding::Deflate => {
+                    ZlibDecoder::new(&wire[hdr_end + 4..])
+                        .read_to_end(&mut decoded)
+                        .expect("inflate");
+                }
+            }
+            assert_eq!(&decoded[..ihcl], resp.body.as_slice());
+            assert_eq!(&decoded[ihcl..], &[1u8, 2, 3, 4, 5, 6]);
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
     }
 }

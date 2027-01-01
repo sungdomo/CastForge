@@ -435,6 +435,11 @@ pub struct OptArgs {
     )]
     pub input_files: Vec<PathBuf>,
 
+    /// Calibration dataset file (`.npy` or `.safetensors`) or directory of batch files
+    /// (repeatable) for static PTQ and SmoothQuant activation observers
+    #[arg(long = "calibration-data", value_name = "PATH")]
+    pub calibration_data: Vec<PathBuf>,
+
     /// Verify emitted diagnostics against inline `expected-*` comments
     /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
     #[arg(
