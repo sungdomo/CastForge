@@ -82,7 +82,7 @@ impl Drop for PooledWorkspaceGuard<'_> {
         let Some(workspace) = self.workspace.take() else {
             return;
         };
-        if self.capacity == 0 {
+        if self.capacity == 0 || std::thread::panicking() {
             return;
         }
         let mut rejected = None;
@@ -1559,5 +1559,69 @@ mod tests {
         assert!(capped.contains("(load_failed)"));
         assert!(capped.ends_with("..."));
         assert!(capped.len() < 340);
+    }
+
+    #[test]
+    fn test_pooled_workspace_guard_drops_workspace_on_panic() {
+        use std::ffi::{CString, c_char};
+
+        let mlir = CString::new(
+            "module @m {\n\
+               func.func @add_f32(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 func.return %s : tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir cstring");
+        let cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("cfg cstring");
+        let mut sess_ptr: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            crate::ffi::castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess_ptr,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "castforge_session_create failed");
+        let session = Arc::new(unsafe { *Box::from_raw(sess_ptr) });
+        let backend = SessionInferenceBackend::new(session)
+            .expect("create SessionInferenceBackend")
+            .with_workspace_pool_capacity(2);
+
+        // Normal checkout + drop returns the workspace to the pool.
+        {
+            let _guard = backend.checkout_workspace().expect("checkout workspace");
+            assert_eq!(backend.created_workspace_count(), 1);
+            assert_eq!(backend.pooled_workspace_count(), 0);
+        }
+        assert_eq!(backend.pooled_workspace_count(), 1);
+
+        // Unwinding panic while holding the guard drops the workspace instead of recycling it.
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = backend
+                .checkout_workspace()
+                .expect("checkout pooled workspace");
+            assert_eq!(backend.pooled_workspace_count(), 0);
+            panic!("simulated execution panic");
+        }));
+        assert!(panic_result.is_err());
+        assert_eq!(backend.created_workspace_count(), 1);
+        assert_eq!(backend.pooled_workspace_count(), 0);
+
+        // Next checkout creates a fresh workspace and recycles it on normal drop.
+        {
+            let _guard = backend
+                .checkout_workspace()
+                .expect("checkout fresh workspace");
+            assert_eq!(backend.created_workspace_count(), 2);
+            assert_eq!(backend.pooled_workspace_count(), 0);
+        }
+        assert_eq!(backend.pooled_workspace_count(), 1);
     }
 }
