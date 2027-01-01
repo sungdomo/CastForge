@@ -129,7 +129,7 @@ jobs:
           CASTFORGE_LIB_PATH: target/${{ matrix.target }}/release/${{ matrix.lib_name }}
           CASTFORGE_WHEEL_PLAT_NAME: ${{ matrix.wheel_plat }}
         run: |
-          ./scripts/verify_python_wheel.sh --auditwheel --wheel-dir wheelhouse
+          ./scripts/verify_python_wheel.sh --auditwheel --with-numpy --wheel-dir wheelhouse
       - name: Stage release artifacts and checksums
         env:
           RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}

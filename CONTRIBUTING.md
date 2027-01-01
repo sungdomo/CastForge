@@ -31,8 +31,9 @@ You can also run the shared check script manually at any time:
 ./scripts/check.sh --default-features
 ./scripts/check.sh --fuzz-only
 ./scripts/check.sh --capi-python --strict --skip-python-tests
-# Pass --auditwheel (requires auditwheel & patchelf) to match CI manylinux repair
-CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel
+# Pass --auditwheel (requires auditwheel & patchelf) and --with-numpy for full CI parity
+CASTFORGE_LIB_PATH=target/debug/libcastforge.so \
+  ./scripts/verify_python_wheel.sh --auditwheel --with-numpy
 ```
 
 **Vulkan Prerequisite (`gpu-wgpu`)**: `./scripts/check.sh --full` and other `--all-features`
@@ -102,9 +103,10 @@ Every pull request is validated against strict repository checks:
     fails under `--strict` or `CI`), the Python FFI smoke test, and
     `python3 -m unittest discover -s bindings/python/tests -v` must pass.
 14. **Python Wheel Packaging Verification**:
-    `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh --auditwheel`
-    must build, repair (manylinux via `auditwheel` & `patchelf`), install, and smoke-test the
-    Python wheel in a clean virtual environment (enforced in the CI `capi-python` job after
+    `CASTFORGE_LIB_PATH=target/debug/libcastforge.so ./scripts/verify_python_wheel.sh` with
+    `--auditwheel --with-numpy` must build, repair (manylinux via `auditwheel` & `patchelf`),
+    install, and test the Python wheel in a clean `--no-deps` virtual environment followed by a
+    strict NumPy pass with zero skipped tests (enforced in the CI `capi-python` job after
     `./scripts/check.sh --capi-python --strict --skip-python-tests`; omit `--auditwheel` locally
     if `auditwheel`/`patchelf` are not installed).
 15. **Advisories & License Policy (`cargo-deny`)**: `cargo deny --all-features --locked check`

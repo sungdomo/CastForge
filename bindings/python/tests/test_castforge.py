@@ -1589,7 +1589,7 @@ module @py_gguf_quant {
                     outs = sess.run([mv_a, mv_b])
                     self.assertEqual(len(outs), 1)
                     self.assertEqual(
-                        list(outs[0].cast("B").cast("f")),
+                        list(memoryview(outs[0]).cast("B").cast("f")),
                         [a[i] + b[i] for i in range(24)],
                     )
                     with self.assertRaises(CastForgeError) as mismatch_ctx:
@@ -1624,8 +1624,8 @@ module @py_gguf_quant {
                 ) as ref_sess:
                     ref = ref_sess.run([mv_a, mv_b])
                 self.assertEqual(
-                    list(got[0].cast("B").cast("f")),
-                    list(ref[0].cast("B").cast("f")),
+                    list(memoryview(got[0]).cast("B").cast("f")),
+                    list(memoryview(ref[0]).cast("B").cast("f")),
                 )
 
         # 3. Validation errors for invalid overrides and shape_cache_size
