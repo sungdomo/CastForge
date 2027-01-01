@@ -2,8 +2,8 @@
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
 use crate::batcher::{
-    BatchCoordinatorConfig, BatchCoordinatorShared, BatchSubmitError, BatchSubmitter,
-    CompletedBatchItem, run_batch_coordinator,
+    BatchCoordinatorConfig, BatchCoordinatorShared, BatchExecutionWork, BatchSubmitError,
+    BatchSubmitter, CompletedBatchItem, run_batch_coordinator, run_batch_executor,
 };
 use crate::metrics::{ActiveRequestGuard, PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
@@ -21,12 +21,19 @@ use crate::{ServingError, ServingResult};
 use flate2::Compression;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
+use mio::net::TcpStream as MioTcpStream;
+use mio::{Events, Interest, Poll, Token, Waker};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedSocket;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -60,7 +67,8 @@ pub const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
 
 const DEFAULT_IDLE_CONNECTIONS_PER_WORKER: usize = 16;
-const IDLE_POLL_SLICE: Duration = Duration::from_millis(2);
+const IDLE_WAKE_TOKEN: Token = Token(0);
+const IDLE_POLL_EVENTS_CAPACITY: usize = 128;
 const IDLE_PROBE_BUF_BYTES: usize = 4096;
 const SHUTDOWN_ACCEPT_WAIT: Duration = Duration::from_secs(2);
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
@@ -512,7 +520,17 @@ impl HttpServer {
         let shared_rx = Arc::new(Mutex::new(rx));
         let (overload_tx, overload_rx) = mpsc::sync_channel::<TcpStream>(overload_queue_size);
         let shared_overload_tx = Arc::new(Mutex::new(Some(overload_tx)));
-        let (idle_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let (idle_raw_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let idle_poll = Poll::new().map_err(|e| {
+            ServingError::resource_limit(format!("failed to create idle socket poller: {e}"))
+        })?;
+        let idle_waker = Arc::new(Waker::new(idle_poll.registry(), IDLE_WAKE_TOKEN).map_err(
+            |e| ServingError::resource_limit(format!("failed to create idle socket waker: {e}")),
+        )?);
+        let idle_tx = IdleParkerSender {
+            tx: idle_raw_tx,
+            waker: Arc::clone(&idle_waker),
+        };
         let (accept_done_tx, accept_done_rx) = mpsc::channel::<()>();
 
         let accept_listener = self.listener.try_clone().map_err(|e| {
@@ -600,6 +618,7 @@ impl HttpServer {
             struct ScopeShutdownGuard<'a> {
                 ready: &'a AtomicBool,
                 stop: &'a AtomicBool,
+                idle_waker: &'a Waker,
                 shared_tx: &'a Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
                 shared_overload_tx: &'a Mutex<Option<mpsc::SyncSender<TcpStream>>>,
                 batch_shared: Option<&'a Arc<BatchCoordinatorShared<ParkedBatchRequest>>>,
@@ -608,6 +627,7 @@ impl HttpServer {
                 fn drop(&mut self) {
                     self.ready.store(false, Ordering::Release);
                     self.stop.store(true, Ordering::Release);
+                    let _ = self.idle_waker.wake();
                     if let Ok(mut guard) = self.shared_tx.lock() {
                         guard.take();
                     }
@@ -622,6 +642,7 @@ impl HttpServer {
             let _shutdown_guard = ScopeShutdownGuard {
                 ready: &ready,
                 stop: &stop,
+                idle_waker: idle_waker.as_ref(),
                 shared_tx: &shared_tx,
                 shared_overload_tx: &shared_overload_tx,
                 batch_shared: batch_shared.as_ref(),
@@ -675,16 +696,44 @@ impl HttpServer {
                         })?;
                 }
 
-                let batch_for_thread = Arc::clone(batch);
                 let batch_backend = batch_backend.as_ref().map(Arc::clone).ok_or_else(|| {
                     ServingError::invalid_state("single backend missing for batch coordinator")
                 })?;
+                let supports_native_batching = batch_backend.supports_native_batching();
+                let (batch_exec_tx, batch_exec_rx) =
+                    mpsc::sync_channel::<BatchExecutionWork<ParkedBatchRequest>>(0);
+                let shared_batch_exec_rx = Arc::new(Mutex::new(batch_exec_rx));
+
+                for exec_id in 0..self.config.workers {
+                    let exec_batch = Arc::clone(batch);
+                    let exec_backend = Arc::clone(&batch_backend);
+                    let exec_rx = Arc::clone(&shared_batch_exec_rx);
+                    let exec_resp_tx = batch_resp_tx.clone();
+                    thread::Builder::new()
+                        .name(format!("castforge-http-batch-exec-{exec_id}"))
+                        .spawn_scoped(scope, move || {
+                            run_batch_executor(
+                                &exec_batch,
+                                exec_backend.as_ref(),
+                                &exec_rx,
+                                exec_resp_tx,
+                            );
+                        })
+                        .map_err(|e| {
+                            ServingError::resource_limit(format!(
+                                "failed to spawn HTTP batch execution worker {exec_id}: {e}"
+                            ))
+                        })?;
+                }
+
+                let batch_for_thread = Arc::clone(batch);
                 thread::Builder::new()
                     .name("castforge-http-batch".to_string())
                     .spawn_scoped(scope, move || {
                         run_batch_coordinator(
                             &batch_for_thread,
-                            batch_backend.as_ref(),
+                            supports_native_batching,
+                            batch_exec_tx,
                             batch_resp_tx,
                         );
                     })
@@ -704,6 +753,7 @@ impl HttpServer {
                 .name("castforge-http-idle".to_string())
                 .spawn_scoped(scope, move || {
                     run_idle_parker(
+                        idle_poll,
                         idle_rx,
                         &idle_stop,
                         &idle_tx_slot,
@@ -808,6 +858,7 @@ impl HttpServer {
             }
             ready.store(false, Ordering::Release);
             stop.store(true, Ordering::Release);
+            let _ = idle_waker.wake();
 
             // Always close worker & overload channel senders so workers drain and exit even if
             // self-connect wakeup is blocked by local firewall policy.
@@ -893,29 +944,175 @@ fn route_to_overload(
     let _ = stream.shutdown(Shutdown::Write);
 }
 
-fn park_connection_into_deque(
-    parked: &mut VecDeque<ParkedConnection>,
-    conn: ParkedConnection,
-    max_idle_connections: usize,
-    now: Instant,
-) {
-    if max_idle_connections == 0 || now >= conn.idle_deadline {
-        let _ = conn.stream.shutdown(Shutdown::Write);
-        return;
-    }
-    if conn.stream.set_nonblocking(true).is_err() {
-        let _ = conn.stream.shutdown(Shutdown::Write);
-        return;
-    }
-    while parked.len() >= max_idle_connections {
-        if let Some(oldest) = parked.pop_front() {
-            let _ = oldest.stream.shutdown(Shutdown::Write);
-        }
-    }
-    parked.push_back(conn);
+#[derive(Clone)]
+struct IdleParkerSender {
+    tx: mpsc::Sender<ParkedConnection>,
+    waker: Arc<Waker>,
 }
 
+impl IdleParkerSender {
+    fn send(&self, conn: ParkedConnection) -> Result<(), mpsc::SendError<ParkedConnection>> {
+        self.tx.send(conn)?;
+        let _ = self.waker.wake();
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn mio_stream_into_std(stream: MioTcpStream) -> TcpStream {
+    TcpStream::from(OwnedFd::from(stream))
+}
+
+#[cfg(windows)]
+fn mio_stream_into_std(stream: MioTcpStream) -> TcpStream {
+    TcpStream::from(OwnedSocket::from(stream))
+}
+
+struct RegisteredIdleConn {
+    stream: MioTcpStream,
+    requests_served: usize,
+    idle_deadline: Instant,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct IdleParkerObserver {
+    poll_returns: AtomicUsize,
+    socket_reads: AtomicUsize,
+}
+
+struct IdleParkerState {
+    parked: HashMap<Token, RegisteredIdleConn>,
+    fifo_order: VecDeque<Token>,
+    deadlines: BinaryHeap<Reverse<(Instant, Token)>>,
+    next_token: usize,
+}
+
+impl IdleParkerState {
+    fn new() -> Self {
+        Self {
+            parked: HashMap::new(),
+            fifo_order: VecDeque::new(),
+            deadlines: BinaryHeap::new(),
+            next_token: 1,
+        }
+    }
+
+    fn alloc_token(&mut self) -> Token {
+        loop {
+            let raw = self.next_token;
+            self.next_token = self.next_token.wrapping_add(1);
+            if raw == IDLE_WAKE_TOKEN.0 {
+                continue;
+            }
+            let token = Token(raw);
+            if !self.parked.contains_key(&token) {
+                return token;
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self, poll: &Poll) {
+        while let Some(oldest_token) = self.fifo_order.pop_front() {
+            if let Some(mut oldest) = self.parked.remove(&oldest_token) {
+                let _ = poll.registry().deregister(&mut oldest.stream);
+                let _ = oldest.stream.shutdown(Shutdown::Write);
+                break;
+            }
+        }
+    }
+
+    fn compact_queues_if_needed(&mut self) {
+        let threshold = self.parked.len().saturating_mul(2).max(64);
+        if self.fifo_order.len() > threshold {
+            self.fifo_order.retain(|tok| self.parked.contains_key(tok));
+        }
+        if self.deadlines.len() > threshold {
+            self.deadlines.retain(|Reverse((deadline, tok))| {
+                self.parked
+                    .get(tok)
+                    .is_some_and(|entry| entry.idle_deadline == *deadline)
+            });
+        }
+    }
+
+    fn park_connection(
+        &mut self,
+        poll: &Poll,
+        conn: ParkedConnection,
+        max_idle_connections: usize,
+        now: Instant,
+    ) {
+        if max_idle_connections == 0 || now >= conn.idle_deadline {
+            let _ = conn.stream.shutdown(Shutdown::Write);
+            return;
+        }
+        if conn.stream.set_nonblocking(true).is_err() {
+            let _ = conn.stream.shutdown(Shutdown::Write);
+            return;
+        }
+        let mut mio_stream = MioTcpStream::from_std(conn.stream);
+        let token = self.alloc_token();
+        if poll
+            .registry()
+            .register(&mut mio_stream, token, Interest::READABLE)
+            .is_err()
+        {
+            let _ = mio_stream.shutdown(Shutdown::Write);
+            return;
+        }
+        while self.parked.len() >= max_idle_connections {
+            self.evict_oldest(poll);
+        }
+        self.parked.insert(
+            token,
+            RegisteredIdleConn {
+                stream: mio_stream,
+                requests_served: conn.requests_served,
+                idle_deadline: conn.idle_deadline,
+            },
+        );
+        self.fifo_order.push_back(token);
+        self.deadlines.push(Reverse((conn.idle_deadline, token)));
+        self.compact_queues_if_needed();
+    }
+
+    fn sweep_expired_and_next_timeout(&mut self, poll: &Poll, now: Instant) -> Option<Duration> {
+        while let Some(&Reverse((deadline, token))) = self.deadlines.peek() {
+            let Some(entry) = self.parked.get(&token) else {
+                self.deadlines.pop();
+                continue;
+            };
+            if entry.idle_deadline != deadline {
+                self.deadlines.pop();
+                continue;
+            }
+            if now >= deadline {
+                self.deadlines.pop();
+                if let Some(mut expired) = self.parked.remove(&token) {
+                    let _ = poll.registry().deregister(&mut expired.stream);
+                    let _ = expired.stream.shutdown(Shutdown::Write);
+                }
+                continue;
+            }
+            return Some(deadline.saturating_duration_since(now));
+        }
+        None
+    }
+
+    fn shutdown_all(&mut self, poll: &Poll) {
+        for (_, mut entry) in self.parked.drain() {
+            let _ = poll.registry().deregister(&mut entry.stream);
+            let _ = entry.stream.shutdown(Shutdown::Write);
+        }
+        self.fifo_order.clear();
+        self.deadlines.clear();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_idle_parker(
+    poll: Poll,
     idle_rx: mpsc::Receiver<ParkedConnection>,
     stop: &AtomicBool,
     tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
@@ -924,7 +1121,34 @@ fn run_idle_parker(
     metrics: Option<&ServingMetrics>,
     max_idle_connections: usize,
 ) {
-    let mut parked: VecDeque<ParkedConnection> = VecDeque::new();
+    run_idle_parker_inner(
+        poll,
+        idle_rx,
+        stop,
+        tx_slot,
+        queued_count,
+        overload_slot,
+        metrics,
+        max_idle_connections,
+        #[cfg(test)]
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_idle_parker_inner(
+    mut poll: Poll,
+    idle_rx: mpsc::Receiver<ParkedConnection>,
+    stop: &AtomicBool,
+    tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
+    queued_count: &AtomicUsize,
+    overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+    metrics: Option<&ServingMetrics>,
+    max_idle_connections: usize,
+    #[cfg(test)] observer: Option<&IdleParkerObserver>,
+) {
+    let mut state = IdleParkerState::new();
+    let mut events = Events::with_capacity(IDLE_POLL_EVENTS_CAPACITY);
     let mut probe = [0u8; IDLE_PROBE_BUF_BYTES];
 
     loop {
@@ -932,82 +1156,117 @@ fn run_idle_parker(
             break;
         }
 
-        let wait = if parked.is_empty() {
-            SHUTDOWN_POLL_INTERVAL
-        } else {
-            IDLE_POLL_SLICE
-        };
-
-        match idle_rx.recv_timeout(wait) {
-            Ok(conn) => {
-                let now = Instant::now();
-                park_connection_into_deque(&mut parked, conn, max_idle_connections, now);
+        let now = Instant::now();
+        let mut disconnected = false;
+        loop {
+            match idle_rx.try_recv() {
+                Ok(conn) => state.park_connection(&poll, conn, max_idle_connections, now),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if disconnected || stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let timeout = state.sweep_expired_and_next_timeout(&poll, Instant::now());
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        match poll.poll(&mut events, timeout) {
+            Ok(()) =>
+            {
+                #[cfg(test)]
+                if let Some(obs) = observer {
+                    obs.poll_returns.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
 
         if stop.load(Ordering::Acquire) {
             break;
         }
 
-        let now = Instant::now();
-        while let Ok(conn) = idle_rx.try_recv() {
-            park_connection_into_deque(&mut parked, conn, max_idle_connections, now);
-        }
-
-        let pending = parked.len();
-        for _ in 0..pending {
+        for event in &events {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let Some(mut conn) = parked.pop_front() else {
-                break;
-            };
-            if now >= conn.idle_deadline {
-                let _ = conn.stream.shutdown(Shutdown::Write);
+            let token = event.token();
+            if token == IDLE_WAKE_TOKEN {
                 continue;
             }
-            match conn.stream.read(&mut probe) {
+            let Some(entry) = state.parked.get_mut(&token) else {
+                continue;
+            };
+            if Instant::now() >= entry.idle_deadline {
+                if let Some(mut expired) = state.parked.remove(&token) {
+                    let _ = poll.registry().deregister(&mut expired.stream);
+                    let _ = expired.stream.shutdown(Shutdown::Write);
+                }
+                continue;
+            }
+            let read_result = loop {
+                #[cfg(test)]
+                if let Some(obs) = observer {
+                    obs.socket_reads.fetch_add(1, Ordering::Relaxed);
+                }
+                match entry.stream.read(&mut probe) {
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    other => break other,
+                }
+            };
+            match read_result {
                 Ok(0) => {
-                    let _ = conn.stream.shutdown(Shutdown::Write);
+                    if let Some(mut closed) = state.parked.remove(&token) {
+                        let _ = poll.registry().deregister(&mut closed.stream);
+                        let _ = closed.stream.shutdown(Shutdown::Write);
+                    }
                 }
                 Ok(n) => {
-                    let mut conn_buf = ConnBuf::new();
-                    conn_buf.extend_from_slice(&probe[..n]);
-                    if conn.stream.set_nonblocking(false).is_err() {
-                        let _ = conn.stream.shutdown(Shutdown::Write);
-                        continue;
-                    }
-                    let active = ActiveConnection {
-                        stream: conn.stream,
-                        conn_buf,
-                        requests_served: conn.requests_served,
-                        enqueued_at: Instant::now(),
-                    };
-                    match try_enqueue_work(tx_slot, queued_count, active) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(rejected)) => {
-                            route_to_overload(overload_slot, rejected.stream, metrics);
+                    if let Some(mut ready_conn) = state.parked.remove(&token) {
+                        let _ = poll.registry().deregister(&mut ready_conn.stream);
+                        let std_stream = mio_stream_into_std(ready_conn.stream);
+                        if std_stream.set_nonblocking(false).is_err() {
+                            let _ = std_stream.shutdown(Shutdown::Write);
+                            continue;
                         }
-                        Err(TrySendError::Disconnected(rejected)) => {
-                            let _ = rejected.stream.shutdown(Shutdown::Write);
+                        let mut conn_buf = ConnBuf::new();
+                        conn_buf.extend_from_slice(&probe[..n]);
+                        let active = ActiveConnection {
+                            stream: std_stream,
+                            conn_buf,
+                            requests_served: ready_conn.requests_served,
+                            enqueued_at: Instant::now(),
+                        };
+                        match try_enqueue_work(tx_slot, queued_count, active) {
+                            Ok(()) => {}
+                            Err(TrySendError::Full(rejected)) => {
+                                route_to_overload(overload_slot, rejected.stream, metrics);
+                            }
+                            Err(TrySendError::Disconnected(rejected)) => {
+                                let _ = rejected.stream.shutdown(Shutdown::Write);
+                            }
                         }
                     }
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                    parked.push_back(conn);
-                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                 Err(_) => {
-                    let _ = conn.stream.shutdown(Shutdown::Write);
+                    if let Some(mut errored) = state.parked.remove(&token) {
+                        let _ = poll.registry().deregister(&mut errored.stream);
+                        let _ = errored.stream.shutdown(Shutdown::Write);
+                    }
                 }
             }
         }
     }
 
-    while let Some(conn) = parked.pop_front() {
-        let _ = conn.stream.shutdown(Shutdown::Write);
-    }
+    state.shutdown_all(&poll);
     while let Ok(conn) = idle_rx.try_recv() {
         let _ = conn.stream.shutdown(Shutdown::Write);
     }
@@ -1364,7 +1623,7 @@ fn run_batch_response_writer(
     keep_alive_timeout: Option<Duration>,
     max_keep_alive_requests: usize,
     max_idle_connections: usize,
-    idle_tx: &mpsc::Sender<ParkedConnection>,
+    idle_tx: &IdleParkerSender,
     tx_slot: &Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
     queued_count: &AtomicUsize,
     overload_slot: &Mutex<Option<mpsc::SyncSender<TcpStream>>>,
@@ -1547,7 +1806,7 @@ fn handle_connection(
     keep_alive_timeout: Option<Duration>,
     max_keep_alive_requests: usize,
     max_idle_connections: usize,
-    idle_tx: &mpsc::Sender<ParkedConnection>,
+    idle_tx: &IdleParkerSender,
     queued_count: &AtomicUsize,
     queue_pressure_threshold: usize,
 ) {
@@ -6340,13 +6599,13 @@ mod tests {
     }
 
     struct InMemoryRepoLoader {
-        models: Mutex<std::collections::HashMap<String, Vec<(String, f32)>>>,
+        models: Mutex<HashMap<String, Vec<(String, f32)>>>,
     }
 
     impl InMemoryRepoLoader {
         fn new() -> Self {
             Self {
-                models: Mutex::new(std::collections::HashMap::new()),
+                models: Mutex::new(HashMap::new()),
             }
         }
 
@@ -6981,6 +7240,7 @@ mod tests {
         batch_sizes: Mutex<Vec<usize>>,
         fail_next: AtomicBool,
         gate_entered: Option<Arc<AtomicBool>>,
+        gate_entered_count: Option<Arc<AtomicUsize>>,
         gate_release: Option<Arc<AtomicBool>>,
     }
 
@@ -7012,6 +7272,7 @@ mod tests {
                 batch_sizes: Mutex::new(Vec::new()),
                 fail_next: AtomicBool::new(false),
                 gate_entered: None,
+                gate_entered_count: None,
                 gate_release: None,
             }
         }
@@ -7041,6 +7302,9 @@ mod tests {
         ) -> Result<Vec<Vec<u8>>, String> {
             if let (Some(entered), Some(release)) = (&self.gate_entered, &self.gate_release) {
                 entered.store(true, Ordering::Release);
+                if let Some(count) = &self.gate_entered_count {
+                    count.fetch_add(1, Ordering::AcqRel);
+                }
                 while !release.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -7444,16 +7708,19 @@ mod tests {
     #[test]
     fn test_dynamic_batching_queue_overload_returns_503_with_retry_after() {
         let entered = Arc::new(AtomicBool::new(false));
+        let entered_count = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let mut backend_inner = DynamicBatchTestBackend::new(-1);
         backend_inner.gate_entered = Some(Arc::clone(&entered));
+        backend_inner.gate_entered_count = Some(Arc::clone(&entered_count));
         backend_inner.gate_release = Some(Arc::clone(&release));
         let backend = Arc::new(backend_inner);
 
+        let workers = 2;
         let config = HttpServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            workers: 4,
+            workers,
             max_batch_size: Some(2),
             max_batch_delay: Some(Duration::ZERO),
             max_batch_queue_size: Some(1),
@@ -7468,19 +7735,28 @@ mod tests {
 
         let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[1.0,2.0]}],
             "outputs":[{"name":"y_double"}]}"#;
-        // Req 1 enters backend and blocks on gate.
-        let h1 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        // Saturate all execution workers so every worker blocks on the gate.
+        let mut inflight = Vec::new();
+        for _ in 0..workers {
+            let prev = entered_count.load(Ordering::Acquire);
+            inflight.push(thread::spawn(move || {
+                post_json_infer(addr, "dyn_model", body)
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while entered_count.load(Ordering::Acquire) <= prev && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(entered_count.load(Ordering::Acquire) > prev);
         }
-        assert!(entered.load(Ordering::Acquire));
 
-        // Req 2 occupies the single slot in the coordinator queue (max_batch_queue_size = 1).
-        let h2 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        // Next request is popped by the coordinator and blocks on the bounded exec channel
+        // handoff; the one after occupies the single slot in the coordinator queue.
+        let h_handoff = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+        let h_queued = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
         thread::sleep(Duration::from_millis(30));
 
-        // Req 3 overflows the bounded batch queue and immediately receives 503 + Retry-After.
+        // Additional request overflows the bounded batch queue and immediately receives 503.
         let (st3, head3, err3) = post_json_infer(addr, "dyn_model", body);
         assert_eq!(st3, 503);
         assert_eq!(header_value(&head3, "Retry-After"), Some("1"));
@@ -7491,8 +7767,11 @@ mod tests {
         );
 
         release.store(true, Ordering::Release);
-        assert_eq!(h1.join().expect("join h1").0, 200);
-        assert_eq!(h2.join().expect("join h2").0, 200);
+        for h in inflight {
+            assert_eq!(h.join().expect("join inflight").0, 200);
+        }
+        assert_eq!(h_handoff.join().expect("join handoff").0, 200);
+        assert_eq!(h_queued.join().expect("join queued").0, 200);
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
@@ -8407,15 +8686,18 @@ mod tests {
 
         // Part B: QueueFull 503 increments server_error and model fail stats.
         let entered = Arc::new(AtomicBool::new(false));
+        let entered_count = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let mut gated_inner = DynamicBatchTestBackend::new(-1);
         gated_inner.gate_entered = Some(Arc::clone(&entered));
+        gated_inner.gate_entered_count = Some(Arc::clone(&entered_count));
         gated_inner.gate_release = Some(Arc::clone(&release));
         let gated_backend = Arc::new(gated_inner);
+        let qf_workers = 2;
         let qf_config = HttpServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            workers: 2,
+            workers: qf_workers,
             max_batch_size: Some(2),
             max_batch_delay: Some(Duration::ZERO),
             max_batch_queue_size: Some(1),
@@ -8431,14 +8713,22 @@ mod tests {
         let qf_stop = Arc::clone(&qf_shutdown);
         let qf_handle = thread::spawn(move || qf_server.serve(qf_stop));
 
-        let h1 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        let mut qf_inflight = Vec::new();
+        for _ in 0..qf_workers {
+            let prev = entered_count.load(Ordering::Acquire);
+            qf_inflight.push(thread::spawn(move || {
+                post_json_infer(qf_addr, "dyn_model", body)
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while entered_count.load(Ordering::Acquire) <= prev && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(entered_count.load(Ordering::Acquire) > prev);
         }
-        assert!(entered.load(Ordering::Acquire));
 
-        let h2 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        let h_handoff = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+        let h_queued = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
         thread::sleep(Duration::from_millis(30));
 
         let (st503, head503, _) = post_json_infer(qf_addr, "dyn_model", body);
@@ -8466,8 +8756,11 @@ mod tests {
         );
 
         release.store(true, Ordering::Release);
-        assert_eq!(h1.join().expect("join h1").0, 200);
-        assert_eq!(h2.join().expect("join h2").0, 200);
+        for h in qf_inflight {
+            assert_eq!(h.join().expect("join inflight").0, 200);
+        }
+        assert_eq!(h_handoff.join().expect("join handoff").0, 200);
+        assert_eq!(h_queued.join().expect("join queued").0, 200);
         qf_shutdown.store(true, Ordering::Release);
         qf_handle.join().expect("join server").expect("clean exit");
 
@@ -8482,9 +8775,15 @@ mod tests {
         let shared =
             BatchCoordinatorShared::<ParkedBatchRequest>::new(cfg, closed_backend.metadata())
                 .expect("shared");
+        let (exec_tx, _exec_rx) = mpsc::sync_channel::<BatchExecutionWork<ParkedBatchRequest>>(0);
         let (reply_tx, _reply_rx) = mpsc::sync_channel(2);
         // Coordinator exits immediately (0 submitters), marking `closed = true`.
-        run_batch_coordinator(&shared, closed_backend.as_ref(), reply_tx);
+        run_batch_coordinator(
+            &shared,
+            closed_backend.supports_native_batching(),
+            exec_tx,
+            reply_tx,
+        );
         let closed_submitter = shared.new_submitter();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -9607,5 +9906,440 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join").expect("clean exit");
+    }
+
+    #[test]
+    fn test_idle_parker_wakes_only_on_readiness_with_zero_periodic_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let poll = Poll::new().expect("create poll");
+        let waker = Arc::new(Waker::new(poll.registry(), IDLE_WAKE_TOKEN).expect("create waker"));
+        let (idle_raw_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let idle_tx = IdleParkerSender {
+            tx: idle_raw_tx,
+            waker: Arc::clone(&waker),
+        };
+        let (work_tx, work_rx) = mpsc::sync_channel::<ActiveConnection>(8);
+        let tx_slot = Arc::new(Mutex::new(Some(work_tx)));
+        let queued_count = Arc::new(AtomicUsize::new(0));
+        let overload_slot = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let observer = Arc::new(IdleParkerObserver::default());
+
+        let t_stop = Arc::clone(&stop);
+        let t_tx_slot = Arc::clone(&tx_slot);
+        let t_queued = Arc::clone(&queued_count);
+        let t_overload = Arc::clone(&overload_slot);
+        let t_observer = Arc::clone(&observer);
+        let parker = thread::spawn(move || {
+            run_idle_parker_inner(
+                poll,
+                idle_rx,
+                &t_stop,
+                &t_tx_slot,
+                &t_queued,
+                &t_overload,
+                None,
+                16,
+                Some(&t_observer),
+            );
+        });
+
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let client = TcpStream::connect(addr).expect("connect client");
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("client read timeout");
+            let (server_side, _) = listener.accept().expect("accept");
+            idle_tx
+                .send(ParkedConnection {
+                    stream: server_side,
+                    requests_served: 1,
+                    idle_deadline: Instant::now() + Duration::from_secs(5),
+                })
+                .expect("send parked conn");
+            clients.push(client);
+        }
+
+        // Let the parker register all 4 sockets and enter poll.poll().
+        thread::sleep(Duration::from_millis(30));
+        let polls_before = observer.poll_returns.load(Ordering::Relaxed);
+        let reads_before = observer.socket_reads.load(Ordering::Relaxed);
+        assert_eq!(
+            reads_before, 0,
+            "idle sockets must not be read before client traffic arrives"
+        );
+
+        // Hold all 4 sockets idle for 150ms; OS readiness polling must perform zero wakeups.
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            observer.poll_returns.load(Ordering::Relaxed),
+            polls_before,
+            "idle parker must not wake periodically while sockets are idle"
+        );
+        assert_eq!(
+            observer.socket_reads.load(Ordering::Relaxed),
+            0,
+            "idle parker must issue zero read() calls while sockets are idle"
+        );
+
+        // Trigger readiness on only one socket and verify immediate dispatch with exactly 1 read.
+        let payload = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        clients[2].write_all(payload).expect("write ready socket");
+        let active = work_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("ready socket dispatched promptly");
+        assert_eq!(active.requests_served, 1);
+        assert_eq!(active.conn_buf.unread(), payload);
+        assert_eq!(
+            observer.socket_reads.load(Ordering::Relaxed),
+            1,
+            "only the single ready socket should be read"
+        );
+        drop(active);
+
+        stop.store(true, Ordering::Release);
+        let _ = waker.wake();
+        parker.join().expect("join parker");
+
+        // Remaining parked sockets must be shut down cleanly on exit.
+        let mut eof = [0u8; 8];
+        for idx in [0, 1, 3] {
+            assert_eq!(
+                clients[idx].read(&mut eof).expect("read eof on shutdown"),
+                0,
+                "parked client {idx} should see clean EOF on parker shutdown"
+            );
+        }
+    }
+
+    #[test]
+    fn test_idle_parker_expires_earliest_deadline_without_periodic_polling() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+
+        let poll = Poll::new().expect("create poll");
+        let waker = Arc::new(Waker::new(poll.registry(), IDLE_WAKE_TOKEN).expect("create waker"));
+        let (idle_raw_tx, idle_rx) = mpsc::channel::<ParkedConnection>();
+        let idle_tx = IdleParkerSender {
+            tx: idle_raw_tx,
+            waker: Arc::clone(&waker),
+        };
+        let (work_tx, _work_rx) = mpsc::sync_channel::<ActiveConnection>(4);
+        let tx_slot = Arc::new(Mutex::new(Some(work_tx)));
+        let queued_count = Arc::new(AtomicUsize::new(0));
+        let overload_slot = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let observer = Arc::new(IdleParkerObserver::default());
+
+        let t_stop = Arc::clone(&stop);
+        let t_tx_slot = Arc::clone(&tx_slot);
+        let t_queued = Arc::clone(&queued_count);
+        let t_overload = Arc::clone(&overload_slot);
+        let t_observer = Arc::clone(&observer);
+        let parker = thread::spawn(move || {
+            run_idle_parker_inner(
+                poll,
+                idle_rx,
+                &t_stop,
+                &t_tx_slot,
+                &t_queued,
+                &t_overload,
+                None,
+                16,
+                Some(&t_observer),
+            );
+        });
+
+        let mut long_client = TcpStream::connect(addr).expect("connect long");
+        let (long_server, _) = listener.accept().expect("accept long");
+        let mut short_client = TcpStream::connect(addr).expect("connect short");
+        short_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("short read timeout");
+        let (short_server, _) = listener.accept().expect("accept short");
+
+        let now = Instant::now();
+        // Park the longer deadline first, then the shorter deadline.
+        idle_tx
+            .send(ParkedConnection {
+                stream: long_server,
+                requests_served: 1,
+                idle_deadline: now + Duration::from_secs(10),
+            })
+            .expect("park long");
+        idle_tx
+            .send(ParkedConnection {
+                stream: short_server,
+                requests_served: 1,
+                idle_deadline: now + Duration::from_millis(80),
+            })
+            .expect("park short");
+
+        let mut eof = [0u8; 8];
+        let expired_start = Instant::now();
+        assert_eq!(
+            short_client.read(&mut eof).expect("read expired eof"),
+            0,
+            "shorter-deadline socket must close cleanly at its idle deadline"
+        );
+        assert!(
+            expired_start.elapsed() < Duration::from_secs(1),
+            "expiration took too long: {:?}",
+            expired_start.elapsed()
+        );
+        assert_eq!(
+            observer.socket_reads.load(Ordering::Relaxed),
+            0,
+            "deadline expiration must not poll sockets with read()"
+        );
+        assert!(
+            observer.poll_returns.load(Ordering::Relaxed) <= 5,
+            "unexpected periodic poll wakeups: {}",
+            observer.poll_returns.load(Ordering::Relaxed)
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = waker.wake();
+        parker.join().expect("join parker");
+
+        long_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("long read timeout");
+        assert_eq!(
+            long_client.read(&mut eof).expect("read long eof"),
+            0,
+            "long-deadline socket should close cleanly on shutdown"
+        );
+    }
+
+    #[test]
+    fn test_idle_parker_shutdown_wakes_immediately_with_long_keep_alive_timeout() {
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 1,
+            keep_alive_timeout: Some(Duration::from_secs(60)),
+            max_keep_alive_requests: 10,
+            max_idle_connections: 8,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new())).expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write");
+        let mut rx_buf = Vec::new();
+        let (st, head, _) = read_one_http_response(&mut client, &mut rx_buf);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Connection"), Some("keep-alive"));
+
+        // Ensure socket is parked with the 60s timeout before triggering shutdown.
+        thread::sleep(Duration::from_millis(20));
+        let shutdown_start = Instant::now();
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+        assert!(
+            shutdown_start.elapsed() < Duration::from_secs(1),
+            "shutdown should wake idle parker immediately, took {:?}",
+            shutdown_start.elapsed()
+        );
+
+        let mut eof = [0u8; 8];
+        assert_eq!(client.read(&mut eof).expect("read eof"), 0);
+    }
+
+    struct ConcurrentBarrierBackend {
+        meta: ModelMetadataResponse,
+        native_batch: bool,
+        barrier: Arc<std::sync::Barrier>,
+        active: AtomicUsize,
+        peak_active: AtomicUsize,
+        batch_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl ConcurrentBarrierBackend {
+        fn new(name: &str, native_batch: bool, parties: usize) -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: name.to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                },
+                native_batch,
+                barrier: Arc::new(std::sync::Barrier::new(parties)),
+                active: AtomicUsize::new(0),
+                peak_active: AtomicUsize::new(0),
+                batch_sizes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn scale_bytes(inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+            let mut out = Vec::with_capacity(inputs[0].len());
+            for &chunk in inputs[0].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                out.extend_from_slice(&(v * 2.0).to_le_bytes());
+            }
+            vec![out]
+        }
+    }
+
+    impl InferenceBackend for ConcurrentBarrierBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn supports_native_batching(&self) -> bool {
+            self.native_batch
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_active.fetch_max(cur, Ordering::AcqRel);
+            self.barrier.wait();
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            Ok(Self::scale_bytes(inputs))
+        }
+
+        fn infer_batch(
+            &self,
+            inputs: &[Vec<u8>],
+            batch_size: usize,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            if !self.native_batch {
+                return self.infer(inputs);
+            }
+            self.batch_sizes
+                .lock()
+                .expect("lock batch_sizes")
+                .push(batch_size);
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_active.fetch_max(cur, Ordering::AcqRel);
+            self.barrier.wait();
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            Ok(Self::scale_bytes(inputs))
+        }
+    }
+
+    #[test]
+    fn test_dynamic_batching_non_native_backend_executes_concurrently() {
+        let backend = Arc::new(ConcurrentBarrierBackend::new("non_native_conc", false, 2));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(50)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let client_barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut clients = Vec::new();
+        for idx in 0..2usize {
+            let b = Arc::clone(&client_barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}]}}"#,
+                    (idx as f32) + 1.0,
+                    (idx as f32) + 2.0
+                );
+                b.wait();
+                post_json_infer(addr, "non_native_conc", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (st, _, resp) = client.join().expect("join client");
+            assert_eq!(st, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 2.0;
+            assert_eq!(resp["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        assert!(
+            backend.peak_active.load(Ordering::Acquire) >= 2,
+            "expected >= 2 concurrent infer calls"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_native_backend_executes_batches_concurrently() {
+        let backend = Arc::new(ConcurrentBarrierBackend::new("native_conc", true, 2));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(200)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let client_barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut clients = Vec::new();
+        for idx in 0..4usize {
+            let b = Arc::clone(&client_barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}]}}"#,
+                    (idx as f32) + 1.0,
+                    (idx as f32) + 2.0
+                );
+                b.wait();
+                post_json_infer(addr, "native_conc", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (st, _, resp) = client.join().expect("join client");
+            assert_eq!(st, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 2.0;
+            assert_eq!(resp["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        assert!(
+            backend.peak_active.load(Ordering::Acquire) >= 2,
+            "expected >= 2 concurrent infer_batch calls"
+        );
+        let recorded = backend.batch_sizes.lock().expect("lock").clone();
+        assert_eq!(recorded, vec![2, 2]);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
     }
 }
