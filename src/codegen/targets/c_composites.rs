@@ -2266,47 +2266,49 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
         let mut impl_sig = sig.clone();
         impl_sig.push("float* cf_ext_arena".to_string());
         impl_sig.push("size_t cf_ext_arena_elems".to_string());
-        writeln!(
-            out,
-            "static void {}__cf_impl({}) {{",
-            kernel.name,
-            impl_sig.join(", ")
-        )?;
-        writeln!(out, "    (void)cf_ext_arena;")?;
-        writeln!(out, "    (void)cf_ext_arena_elems;")?;
         let mut heap_allocs = Vec::new();
         let use_arena = kernel.arena_len > 0 && !kernel.arena_offsets.is_empty();
         let arena_elems = if use_arena { kernel.arena_len } else { 0 };
         let heap_arena = use_arena && kernel.arena_len > STACK_ARENA_MAX_ELEMS;
-        if use_arena {
-            if heap_arena {
-                writeln!(out, "    int cf_arena_owned = 0;")?;
-                writeln!(out, "    float* cf_arena_ptr = NULL;")?;
-                writeln!(
-                    out,
-                    "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) {{",
-                    kernel.arena_len
-                )?;
-                writeln!(out, "        cf_arena_ptr = cf_ext_arena;")?;
-                writeln!(out, "    }} else {{")?;
-                writeln!(
-                    out,
-                    "        cf_arena_ptr = (float*)calloc({}u, sizeof(float));",
-                    kernel.arena_len
-                )?;
-                writeln!(out, "        if (!cf_arena_ptr) return;")?;
-                writeln!(out, "        cf_arena_owned = 1;")?;
-                writeln!(out, "    }}")?;
-            } else {
-                writeln!(out, "    float cf_arena[{}] = {{0}};", kernel.arena_len)?;
-                writeln!(
-                    out,
-                    "    float* cf_arena_ptr = \
-                     (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) \
-                     ? cf_ext_arena : cf_arena;",
-                    kernel.arena_len
-                )?;
-            }
+        let stack_arena = use_arena && !heap_arena;
+        if stack_arena {
+            let mut kernel_sig = sig.clone();
+            kernel_sig.push("float* cf_arena_ptr".to_string());
+            writeln!(
+                out,
+                "static void {}__cf_kernel({}) {{",
+                kernel.name,
+                kernel_sig.join(", ")
+            )?;
+            writeln!(out, "    (void)cf_arena_ptr;")?;
+        } else {
+            writeln!(
+                out,
+                "static void {}__cf_impl({}) {{",
+                kernel.name,
+                impl_sig.join(", ")
+            )?;
+            writeln!(out, "    (void)cf_ext_arena;")?;
+            writeln!(out, "    (void)cf_ext_arena_elems;")?;
+        }
+        if heap_arena {
+            writeln!(out, "    int cf_arena_owned = 0;")?;
+            writeln!(out, "    float* cf_arena_ptr = NULL;")?;
+            writeln!(
+                out,
+                "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) {{",
+                kernel.arena_len
+            )?;
+            writeln!(out, "        cf_arena_ptr = cf_ext_arena;")?;
+            writeln!(out, "    }} else {{")?;
+            writeln!(
+                out,
+                "        cf_arena_ptr = (float*)calloc({}u, sizeof(float));",
+                kernel.arena_len
+            )?;
+            writeln!(out, "        if (!cf_arena_ptr) return;")?;
+            writeln!(out, "        cf_arena_owned = 1;")?;
+            writeln!(out, "    }}")?;
         }
         for stmt in &kernel.body {
             if use_arena
@@ -2338,6 +2340,61 @@ pub(crate) fn emit_c_from_loop_ir_with_threshold(
             writeln!(out, "    if (cf_arena_owned) free(cf_arena_ptr);")?;
         }
         writeln!(out, "}}\n")?;
+
+        if stack_arena {
+            let fallback_sig = if sig.is_empty() {
+                "void".to_string()
+            } else {
+                sig.join(", ")
+            };
+            let mut fallback_call = param_names.clone();
+            fallback_call.push("cf_arena".to_string());
+            writeln!(out, "#if defined(__GNUC__) || defined(__clang__)")?;
+            writeln!(out, "__attribute__((noinline))")?;
+            writeln!(out, "#endif")?;
+            writeln!(
+                out,
+                "static void {}__cf_stack_fallback({fallback_sig}) {{",
+                kernel.name
+            )?;
+            writeln!(out, "    float cf_arena[{}];", kernel.arena_len)?;
+            writeln!(
+                out,
+                "    {}__cf_kernel({});",
+                kernel.name,
+                fallback_call.join(", ")
+            )?;
+            writeln!(out, "}}\n")?;
+
+            let mut ext_call = param_names.clone();
+            ext_call.push("cf_ext_arena".to_string());
+            writeln!(
+                out,
+                "static void {}__cf_impl({}) {{",
+                kernel.name,
+                impl_sig.join(", ")
+            )?;
+            writeln!(
+                out,
+                "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) {{",
+                kernel.arena_len
+            )?;
+            writeln!(
+                out,
+                "        {}__cf_kernel({});",
+                kernel.name,
+                ext_call.join(", ")
+            )?;
+            writeln!(out, "        return;")?;
+            writeln!(out, "    }}")?;
+            writeln!(
+                out,
+                "    {}__cf_stack_fallback({});",
+                kernel.name,
+                param_names.join(", ")
+            )?;
+            writeln!(out, "}}\n")?;
+        }
 
         let mut legacy_call = param_names.clone();
         legacy_call.push("NULL".to_string());

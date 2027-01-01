@@ -1386,25 +1386,45 @@ fn emit_c_func(
         }
     }
 
+    let arena_elems = layout.total_arena_elems;
+    let heap_arena = arena_elems > STACK_ARENA_MAX_ELEMS;
+    let stack_arena = !heap_arena && arena_elems > 0;
+
     let mut impl_params = params.clone();
     impl_params.push("int32_t cf_requested_threads".to_string());
     impl_params.push("float* cf_ext_arena".to_string());
     impl_params.push("size_t cf_ext_arena_elems".to_string());
-    writeln!(
-        out,
-        "static void {fn_name}__cf_impl({}) {{",
-        impl_params.join(", ")
-    )?;
-    writeln!(
-        out,
-        "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
-    )?;
-    writeln!(out, "    (void)cf_num_threads;")?;
-    writeln!(out, "    (void)cf_ext_arena;")?;
-    writeln!(out, "    (void)cf_ext_arena_elems;")?;
 
-    let arena_elems = layout.total_arena_elems;
-    let heap_arena = arena_elems > STACK_ARENA_MAX_ELEMS;
+    if stack_arena {
+        let mut kernel_params = params.clone();
+        kernel_params.push("int32_t cf_requested_threads".to_string());
+        kernel_params.push("float* arena".to_string());
+        writeln!(
+            out,
+            "static void {fn_name}__cf_kernel({}) {{",
+            kernel_params.join(", ")
+        )?;
+        writeln!(
+            out,
+            "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
+        )?;
+        writeln!(out, "    (void)cf_num_threads;")?;
+        writeln!(out, "    (void)arena;")?;
+    } else {
+        writeln!(
+            out,
+            "static void {fn_name}__cf_impl({}) {{",
+            impl_params.join(", ")
+        )?;
+        writeln!(
+            out,
+            "    const int cf_num_threads = cf_resolve_num_threads(cf_requested_threads);"
+        )?;
+        writeln!(out, "    (void)cf_num_threads;")?;
+        writeln!(out, "    (void)cf_ext_arena;")?;
+        writeln!(out, "    (void)cf_ext_arena_elems;")?;
+    }
+
     if heap_arena {
         writeln!(out, "    int cf_arena_owned = 0;")?;
         writeln!(out, "    float* arena = NULL;")?;
@@ -1423,14 +1443,6 @@ fn emit_c_func(
         writeln!(out, "        if (!arena) return;")?;
         writeln!(out, "        cf_arena_owned = 1;")?;
         writeln!(out, "    }}")?;
-    } else if arena_elems > 0 {
-        writeln!(out, "    float cf_stack_arena[{arena_elems}];")?;
-        writeln!(
-            out,
-            "    float* const arena = \
-             (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){arena_elems}ULL) \
-             ? cf_ext_arena : cf_stack_arena;"
-        )?;
     }
     let heap_temps: Vec<String> = Vec::new();
     if config.profile_ops {
@@ -1722,21 +1734,65 @@ fn emit_c_func(
         writeln!(out, "    if (cf_arena_owned) free(arena);")?;
     }
     writeln!(out, "}}")?;
-    let mut wrapper_call_args = param_names.clone();
-    wrapper_call_args.push("0".to_string());
-    writeln!(out, "\nvoid {fn_name}({}) {{", params.join(", "))?;
-    if !heap_arena && arena_elems > 0 {
+    if stack_arena {
+        let mut fallback_params = params.clone();
+        fallback_params.push("int32_t cf_requested_threads".to_string());
+        let mut fallback_call_args = param_names.clone();
+        fallback_call_args.push("cf_requested_threads".to_string());
+        fallback_call_args.push("arena".to_string());
+        writeln!(out, "\n#if defined(__GNUC__) || defined(__clang__)")?;
+        writeln!(out, "__attribute__((noinline))")?;
+        writeln!(out, "#endif")?;
+        writeln!(
+            out,
+            "static void {fn_name}__cf_stack_fallback({}) {{",
+            fallback_params.join(", ")
+        )?;
         writeln!(
             out,
             "    float arena[{arena_elems}]; /* {} B shared activation workspace */",
             layout.total_workspace_bytes
         )?;
-        wrapper_call_args.push("arena".to_string());
-        wrapper_call_args.push(format!("(size_t){arena_elems}ULL"));
-    } else {
-        wrapper_call_args.push("NULL".to_string());
-        wrapper_call_args.push("0".to_string());
+        writeln!(
+            out,
+            "    {fn_name}__cf_kernel({});",
+            fallback_call_args.join(", ")
+        )?;
+        writeln!(out, "}}")?;
+
+        let mut ext_call_args = param_names.clone();
+        ext_call_args.push("cf_requested_threads".to_string());
+        ext_call_args.push("cf_ext_arena".to_string());
+        let mut fb_args = param_names.clone();
+        fb_args.push("cf_requested_threads".to_string());
+        writeln!(
+            out,
+            "\nstatic void {fn_name}__cf_impl({}) {{",
+            impl_params.join(", ")
+        )?;
+        writeln!(
+            out,
+            "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){arena_elems}ULL) {{"
+        )?;
+        writeln!(
+            out,
+            "        {fn_name}__cf_kernel({});",
+            ext_call_args.join(", ")
+        )?;
+        writeln!(out, "        return;")?;
+        writeln!(out, "    }}")?;
+        writeln!(
+            out,
+            "    {fn_name}__cf_stack_fallback({});",
+            fb_args.join(", ")
+        )?;
+        writeln!(out, "}}")?;
     }
+    let mut wrapper_call_args = param_names.clone();
+    wrapper_call_args.push("0".to_string());
+    wrapper_call_args.push("NULL".to_string());
+    wrapper_call_args.push("0".to_string());
+    writeln!(out, "\nvoid {fn_name}({}) {{", params.join(", "))?;
     writeln!(
         out,
         "    {fn_name}__cf_impl({});",

@@ -2,8 +2,9 @@
 //! Rust (direct & Loop-IR), and FFI `CompiledExecutionWorkspace` (ABI v4 + legacy v2/v3).
 
 use castforge::codegen::{
-    ARTIFACT_SESSION_ABI_VERSION, CodegenTarget, TargetConfig, compile_shared_lib, emit_c_header,
-    evaluate_module, generate_code, sha256_hex, sidecar_path_for_lib,
+    ARTIFACT_SESSION_ABI_VERSION, CodegenTarget, TargetConfig, compile_shared_lib,
+    emit_c_from_loop_ir, emit_c_header, emit_c_module_with_config, emit_rust_module_with_config,
+    evaluate_module, generate_code, sha256_hex, sidecar_path_for_lib, try_lower_to_loop_ir,
 };
 use castforge::ffi::{CastForgeSession, build_artifact_metadata};
 use castforge::ir::parse_mlir;
@@ -538,6 +539,166 @@ fn test_ffi_compiled_workspace_reuses_arena_and_abi_v4_precompiled_roundtrip() {
         .expect("re-run x1");
     let out1_again = ws.output_to_f32_vec(0).expect("decode out1 again");
     assert_eq!(out1, out1_again);
+}
+
+#[test]
+fn test_small_stack_arena_no_zero_fill_and_no_double_alloc() {
+    let mlir = r#"
+module @small_stack_arena {
+  func.func @forward(%x: tensor<16xf32>) -> tensor<16xf32> {
+    %t1 = stablehlo.add %x, %x : tensor<16xf32>
+    %t2 = stablehlo.multiply %t1, %x : tensor<16xf32>
+    %t3 = stablehlo.add %t2, %t1 : tensor<16xf32>
+    func.return %t3 : tensor<16xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse mlir");
+    let cfg = TargetConfig::default();
+
+    // Direct C99: stack arena must be declared only once (in __cf_stack_fallback), never doubled.
+    let c_code = emit_c_module_with_config(&module, &cfg).expect("emit direct C99");
+    assert!(
+        !c_code.contains("cf_stack_arena"),
+        "direct C99 must not emit duplicate cf_stack_arena:\n{c_code}"
+    );
+    assert!(
+        c_code.contains("forward__cf_stack_fallback"),
+        "direct C99 should isolate <=256 KiB stack fallback:\n{c_code}"
+    );
+    assert_eq!(
+        c_code.matches("float arena[").count(),
+        1,
+        "direct C99 must declare stack arena exactly once:\n{c_code}"
+    );
+
+    // Loop-IR C99: stack arena must not zero-fill with `= {0}` and must be declared only once.
+    let loop_mod = try_lower_to_loop_ir(&module, &cfg).expect("lower loop ir");
+    let loop_c = emit_c_from_loop_ir(&loop_mod).expect("emit loop-ir C99");
+    assert!(
+        !loop_c.contains("= {0};"),
+        "Loop-IR C99 must not unconditionally zero-fill stack cf_arena:\n{loop_c}"
+    );
+    assert!(
+        loop_c.contains("forward__cf_stack_fallback"),
+        "Loop-IR C99 should isolate <=256 KiB stack fallback:\n{loop_c}"
+    );
+    assert_eq!(
+        loop_c.matches("float cf_arena[").count(),
+        1,
+        "Loop-IR C99 must declare stack cf_arena exactly once:\n{loop_c}"
+    );
+
+    // Compile and run both direct C99 and Loop-IR C99 with -Wall -Wextra -Werror
+    let dir = fresh_temp_dir("small_stack_arena");
+    for (tag, code) in [("direct", &c_code), ("loop_ir", &loop_c)] {
+        let c_path = dir.0.join(format!("{tag}.c"));
+        let bin_path = dir.0.join(format!("{tag}_bin"));
+        let harness = format!(
+            r#"{code}
+#include <stdio.h>
+#include <math.h>
+int main(void) {{
+    float x[16], out_legacy[16], out_ws[16], ws[FORWARD_WORKSPACE_F32_ELEMS + 4];
+    for (int i = 0; i < 16; ++i) x[i] = (float)(i + 1) * 0.25f;
+    for (size_t i = 0; i < FORWARD_WORKSPACE_F32_ELEMS + 4; ++i) ws[i] = NAN;
+    forward(x, out_legacy);
+    forward_with_workspace(x, out_ws, ws, FORWARD_WORKSPACE_F32_ELEMS);
+    for (int i = 0; i < 16; ++i) {{
+        float exp_v = (2.0f * x[i]) * x[i] + (2.0f * x[i]);
+        if (fabsf(out_legacy[i] - exp_v) > 1e-5f || fabsf(out_ws[i] - exp_v) > 1e-5f) {{
+            fprintf(stderr, "mismatch at %d: legacy=%f ws=%f exp=%f\n",
+                    i, out_legacy[i], out_ws[i], exp_v);
+            return 1;
+        }}
+    }}
+    return 0;
+}}
+"#
+        );
+        fs::write(&c_path, harness).expect("write c harness");
+        let cc_out = Command::new("cc")
+            .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-o"])
+            .arg(&bin_path)
+            .arg(&c_path)
+            .arg("-lm")
+            .output()
+            .expect("invoke cc");
+        assert!(
+            cc_out.status.success(),
+            "{tag} cc failed:\n{}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+        let run_out = Command::new(&bin_path).output().expect("run binary");
+        assert!(
+            run_out.status.success(),
+            "{tag} run failed:\n{}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn test_reserved_workspace_and_arena_elems_identifiers_compile_cleanly() {
+    let mlir = r#"
+module @reserved_ws_ids {
+  func.func @forward(%workspace: tensor<4xf32>, %arena_elems: tensor<4xf32>) -> tensor<4xf32> {
+    %s = stablehlo.add %workspace, %arena_elems : tensor<4xf32>
+    %p = stablehlo.multiply %s, %workspace : tensor<4xf32>
+    func.return %p : tensor<4xf32>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse mlir");
+    let cfg = TargetConfig::default();
+
+    let c_code = emit_c_module_with_config(&module, &cfg).expect("emit C99");
+    assert!(c_code.contains("v_workspace"), "C99 must escape workspace");
+    assert!(
+        c_code.contains("v_arena_elems"),
+        "C99 must escape arena_elems"
+    );
+
+    let rs_code = emit_rust_module_with_config(&module, &cfg).expect("emit Rust");
+    assert!(
+        rs_code.contains("v_workspace"),
+        "Rust must escape workspace"
+    );
+    assert!(
+        rs_code.contains("v_arena_elems"),
+        "Rust must escape arena_elems"
+    );
+
+    let dir = fresh_temp_dir("reserved_ws_ids");
+    let c_path = dir.0.join("reserved.c");
+    let c_obj = dir.0.join("reserved.o");
+    fs::write(&c_path, &c_code).expect("write c");
+    let cc_out = Command::new("cc")
+        .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-c", "-o"])
+        .arg(&c_obj)
+        .arg(&c_path)
+        .output()
+        .expect("compile c");
+    assert!(
+        cc_out.status.success(),
+        "C99 with %workspace/%arena_elems failed:\n{}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let rs_path = dir.0.join("reserved.rs");
+    let rs_lib = dir.0.join("libreserved.rlib");
+    fs::write(&rs_path, &rs_code).expect("write rs");
+    let rustc_out = Command::new("rustc")
+        .args(["--edition=2021", "--crate-type=lib", "-D", "warnings", "-o"])
+        .arg(&rs_lib)
+        .arg(&rs_path)
+        .output()
+        .expect("compile rs");
+    assert!(
+        rustc_out.status.success(),
+        "Rust with %workspace/%arena_elems failed:\n{}",
+        String::from_utf8_lossy(&rustc_out.stderr)
+    );
 }
 
 #[test]
