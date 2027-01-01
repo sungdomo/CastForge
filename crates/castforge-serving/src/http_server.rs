@@ -2,8 +2,8 @@
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
 use crate::batcher::{
-    BatchCoordinatorConfig, BatchCoordinatorShared, BatchSubmitError, BatchSubmitter,
-    CompletedBatchItem, run_batch_coordinator,
+    BatchCoordinatorConfig, BatchCoordinatorShared, BatchExecutionWork, BatchSubmitError,
+    BatchSubmitter, CompletedBatchItem, run_batch_coordinator, run_batch_executor,
 };
 use crate::metrics::{ActiveRequestGuard, PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
@@ -696,16 +696,44 @@ impl HttpServer {
                         })?;
                 }
 
-                let batch_for_thread = Arc::clone(batch);
                 let batch_backend = batch_backend.as_ref().map(Arc::clone).ok_or_else(|| {
                     ServingError::invalid_state("single backend missing for batch coordinator")
                 })?;
+                let supports_native_batching = batch_backend.supports_native_batching();
+                let (batch_exec_tx, batch_exec_rx) =
+                    mpsc::sync_channel::<BatchExecutionWork<ParkedBatchRequest>>(0);
+                let shared_batch_exec_rx = Arc::new(Mutex::new(batch_exec_rx));
+
+                for exec_id in 0..self.config.workers {
+                    let exec_batch = Arc::clone(batch);
+                    let exec_backend = Arc::clone(&batch_backend);
+                    let exec_rx = Arc::clone(&shared_batch_exec_rx);
+                    let exec_resp_tx = batch_resp_tx.clone();
+                    thread::Builder::new()
+                        .name(format!("castforge-http-batch-exec-{exec_id}"))
+                        .spawn_scoped(scope, move || {
+                            run_batch_executor(
+                                &exec_batch,
+                                exec_backend.as_ref(),
+                                &exec_rx,
+                                exec_resp_tx,
+                            );
+                        })
+                        .map_err(|e| {
+                            ServingError::resource_limit(format!(
+                                "failed to spawn HTTP batch execution worker {exec_id}: {e}"
+                            ))
+                        })?;
+                }
+
+                let batch_for_thread = Arc::clone(batch);
                 thread::Builder::new()
                     .name("castforge-http-batch".to_string())
                     .spawn_scoped(scope, move || {
                         run_batch_coordinator(
                             &batch_for_thread,
-                            batch_backend.as_ref(),
+                            supports_native_batching,
+                            batch_exec_tx,
                             batch_resp_tx,
                         );
                     })
@@ -7212,6 +7240,7 @@ mod tests {
         batch_sizes: Mutex<Vec<usize>>,
         fail_next: AtomicBool,
         gate_entered: Option<Arc<AtomicBool>>,
+        gate_entered_count: Option<Arc<AtomicUsize>>,
         gate_release: Option<Arc<AtomicBool>>,
     }
 
@@ -7243,6 +7272,7 @@ mod tests {
                 batch_sizes: Mutex::new(Vec::new()),
                 fail_next: AtomicBool::new(false),
                 gate_entered: None,
+                gate_entered_count: None,
                 gate_release: None,
             }
         }
@@ -7272,6 +7302,9 @@ mod tests {
         ) -> Result<Vec<Vec<u8>>, String> {
             if let (Some(entered), Some(release)) = (&self.gate_entered, &self.gate_release) {
                 entered.store(true, Ordering::Release);
+                if let Some(count) = &self.gate_entered_count {
+                    count.fetch_add(1, Ordering::AcqRel);
+                }
                 while !release.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(2));
                 }
@@ -7675,16 +7708,19 @@ mod tests {
     #[test]
     fn test_dynamic_batching_queue_overload_returns_503_with_retry_after() {
         let entered = Arc::new(AtomicBool::new(false));
+        let entered_count = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let mut backend_inner = DynamicBatchTestBackend::new(-1);
         backend_inner.gate_entered = Some(Arc::clone(&entered));
+        backend_inner.gate_entered_count = Some(Arc::clone(&entered_count));
         backend_inner.gate_release = Some(Arc::clone(&release));
         let backend = Arc::new(backend_inner);
 
+        let workers = 2;
         let config = HttpServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            workers: 4,
+            workers,
             max_batch_size: Some(2),
             max_batch_delay: Some(Duration::ZERO),
             max_batch_queue_size: Some(1),
@@ -7699,19 +7735,28 @@ mod tests {
 
         let body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32","data":[1.0,2.0]}],
             "outputs":[{"name":"y_double"}]}"#;
-        // Req 1 enters backend and blocks on gate.
-        let h1 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        // Saturate all execution workers so every worker blocks on the gate.
+        let mut inflight = Vec::new();
+        for _ in 0..workers {
+            let prev = entered_count.load(Ordering::Acquire);
+            inflight.push(thread::spawn(move || {
+                post_json_infer(addr, "dyn_model", body)
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while entered_count.load(Ordering::Acquire) <= prev && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(entered_count.load(Ordering::Acquire) > prev);
         }
-        assert!(entered.load(Ordering::Acquire));
 
-        // Req 2 occupies the single slot in the coordinator queue (max_batch_queue_size = 1).
-        let h2 = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        // Next request is popped by the coordinator and blocks on the bounded exec channel
+        // handoff; the one after occupies the single slot in the coordinator queue.
+        let h_handoff = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+        let h_queued = thread::spawn(move || post_json_infer(addr, "dyn_model", body));
         thread::sleep(Duration::from_millis(30));
 
-        // Req 3 overflows the bounded batch queue and immediately receives 503 + Retry-After.
+        // Additional request overflows the bounded batch queue and immediately receives 503.
         let (st3, head3, err3) = post_json_infer(addr, "dyn_model", body);
         assert_eq!(st3, 503);
         assert_eq!(header_value(&head3, "Retry-After"), Some("1"));
@@ -7722,8 +7767,11 @@ mod tests {
         );
 
         release.store(true, Ordering::Release);
-        assert_eq!(h1.join().expect("join h1").0, 200);
-        assert_eq!(h2.join().expect("join h2").0, 200);
+        for h in inflight {
+            assert_eq!(h.join().expect("join inflight").0, 200);
+        }
+        assert_eq!(h_handoff.join().expect("join handoff").0, 200);
+        assert_eq!(h_queued.join().expect("join queued").0, 200);
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
@@ -8638,15 +8686,18 @@ mod tests {
 
         // Part B: QueueFull 503 increments server_error and model fail stats.
         let entered = Arc::new(AtomicBool::new(false));
+        let entered_count = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(AtomicBool::new(false));
         let mut gated_inner = DynamicBatchTestBackend::new(-1);
         gated_inner.gate_entered = Some(Arc::clone(&entered));
+        gated_inner.gate_entered_count = Some(Arc::clone(&entered_count));
         gated_inner.gate_release = Some(Arc::clone(&release));
         let gated_backend = Arc::new(gated_inner);
+        let qf_workers = 2;
         let qf_config = HttpServerConfig {
             host: "127.0.0.1".to_string(),
             port: 0,
-            workers: 2,
+            workers: qf_workers,
             max_batch_size: Some(2),
             max_batch_delay: Some(Duration::ZERO),
             max_batch_queue_size: Some(1),
@@ -8662,14 +8713,22 @@ mod tests {
         let qf_stop = Arc::clone(&qf_shutdown);
         let qf_handle = thread::spawn(move || qf_server.serve(qf_stop));
 
-        let h1 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(2));
+        let mut qf_inflight = Vec::new();
+        for _ in 0..qf_workers {
+            let prev = entered_count.load(Ordering::Acquire);
+            qf_inflight.push(thread::spawn(move || {
+                post_json_infer(qf_addr, "dyn_model", body)
+            }));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while entered_count.load(Ordering::Acquire) <= prev && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(entered_count.load(Ordering::Acquire) > prev);
         }
-        assert!(entered.load(Ordering::Acquire));
 
-        let h2 = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        let h_handoff = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
+        thread::sleep(Duration::from_millis(30));
+        let h_queued = thread::spawn(move || post_json_infer(qf_addr, "dyn_model", body));
         thread::sleep(Duration::from_millis(30));
 
         let (st503, head503, _) = post_json_infer(qf_addr, "dyn_model", body);
@@ -8697,8 +8756,11 @@ mod tests {
         );
 
         release.store(true, Ordering::Release);
-        assert_eq!(h1.join().expect("join h1").0, 200);
-        assert_eq!(h2.join().expect("join h2").0, 200);
+        for h in qf_inflight {
+            assert_eq!(h.join().expect("join inflight").0, 200);
+        }
+        assert_eq!(h_handoff.join().expect("join handoff").0, 200);
+        assert_eq!(h_queued.join().expect("join queued").0, 200);
         qf_shutdown.store(true, Ordering::Release);
         qf_handle.join().expect("join server").expect("clean exit");
 
@@ -8713,9 +8775,15 @@ mod tests {
         let shared =
             BatchCoordinatorShared::<ParkedBatchRequest>::new(cfg, closed_backend.metadata())
                 .expect("shared");
+        let (exec_tx, _exec_rx) = mpsc::sync_channel::<BatchExecutionWork<ParkedBatchRequest>>(0);
         let (reply_tx, _reply_rx) = mpsc::sync_channel(2);
         // Coordinator exits immediately (0 submitters), marking `closed = true`.
-        run_batch_coordinator(&shared, closed_backend.as_ref(), reply_tx);
+        run_batch_coordinator(
+            &shared,
+            closed_backend.supports_native_batching(),
+            exec_tx,
+            reply_tx,
+        );
         let closed_submitter = shared.new_submitter();
 
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -10089,5 +10157,189 @@ mod tests {
 
         let mut eof = [0u8; 8];
         assert_eq!(client.read(&mut eof).expect("read eof"), 0);
+    }
+
+    struct ConcurrentBarrierBackend {
+        meta: ModelMetadataResponse,
+        native_batch: bool,
+        barrier: Arc<std::sync::Barrier>,
+        active: AtomicUsize,
+        peak_active: AtomicUsize,
+        batch_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl ConcurrentBarrierBackend {
+        fn new(name: &str, native_batch: bool, parties: usize) -> Self {
+            Self {
+                meta: ModelMetadataResponse {
+                    name: name.to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: vec![-1, 2],
+                    }],
+                },
+                native_batch,
+                barrier: Arc::new(std::sync::Barrier::new(parties)),
+                active: AtomicUsize::new(0),
+                peak_active: AtomicUsize::new(0),
+                batch_sizes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn scale_bytes(inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
+            let mut out = Vec::with_capacity(inputs[0].len());
+            for &chunk in inputs[0].as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(chunk);
+                out.extend_from_slice(&(v * 2.0).to_le_bytes());
+            }
+            vec![out]
+        }
+    }
+
+    impl InferenceBackend for ConcurrentBarrierBackend {
+        fn metadata(&self) -> &ModelMetadataResponse {
+            &self.meta
+        }
+
+        fn supports_native_batching(&self) -> bool {
+            self.native_batch
+        }
+
+        fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_active.fetch_max(cur, Ordering::AcqRel);
+            self.barrier.wait();
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            Ok(Self::scale_bytes(inputs))
+        }
+
+        fn infer_batch(
+            &self,
+            inputs: &[Vec<u8>],
+            batch_size: usize,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            if !self.native_batch {
+                return self.infer(inputs);
+            }
+            self.batch_sizes
+                .lock()
+                .expect("lock batch_sizes")
+                .push(batch_size);
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_active.fetch_max(cur, Ordering::AcqRel);
+            self.barrier.wait();
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            Ok(Self::scale_bytes(inputs))
+        }
+    }
+
+    #[test]
+    fn test_dynamic_batching_non_native_backend_executes_concurrently() {
+        let backend = Arc::new(ConcurrentBarrierBackend::new("non_native_conc", false, 2));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(50)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let client_barrier = Arc::new(std::sync::Barrier::new(2));
+        let mut clients = Vec::new();
+        for idx in 0..2usize {
+            let b = Arc::clone(&client_barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}]}}"#,
+                    (idx as f32) + 1.0,
+                    (idx as f32) + 2.0
+                );
+                b.wait();
+                post_json_infer(addr, "non_native_conc", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (st, _, resp) = client.join().expect("join client");
+            assert_eq!(st, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 2.0;
+            assert_eq!(resp["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        assert!(
+            backend.peak_active.load(Ordering::Acquire) >= 2,
+            "expected >= 2 concurrent infer calls"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_dynamic_batching_native_backend_executes_batches_concurrently() {
+        let backend = Arc::new(ConcurrentBarrierBackend::new("native_conc", true, 2));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(2),
+            max_batch_delay: Some(Duration::from_millis(200)),
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let client_barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut clients = Vec::new();
+        for idx in 0..4usize {
+            let b = Arc::clone(&client_barrier);
+            clients.push(thread::spawn(move || {
+                let body = format!(
+                    r#"{{"inputs":[{{"name":"x","shape":[1,2],"datatype":"FP32",
+                       "data":[{},{}]}}]}}"#,
+                    (idx as f32) + 1.0,
+                    (idx as f32) + 2.0
+                );
+                b.wait();
+                post_json_infer(addr, "native_conc", &body)
+            }));
+        }
+
+        for (idx, client) in clients.into_iter().enumerate() {
+            let (st, _, resp) = client.join().expect("join client");
+            assert_eq!(st, 200);
+            let v0 = (idx as f32) + 1.0;
+            let v1 = (idx as f32) + 2.0;
+            assert_eq!(resp["outputs"][0]["data"], json!([v0 * 2.0, v1 * 2.0]));
+        }
+        assert!(
+            backend.peak_active.load(Ordering::Acquire) >= 2,
+            "expected >= 2 concurrent infer_batch calls"
+        );
+        let recorded = backend.batch_sizes.lock().expect("lock").clone();
+        assert_eq!(recorded, vec![2, 2]);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
     }
 }
