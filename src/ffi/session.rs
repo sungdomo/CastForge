@@ -10013,6 +10013,7 @@ mod tests {
                     elem_count: 4,
                     byte_size: 16,
                     read_only: true,
+                    needs_zero_init: false,
                 },
                 crate::codegen::WgslBindingDesc {
                     group: 0,
@@ -10023,6 +10024,7 @@ mod tests {
                     elem_count: 4,
                     byte_size: 16,
                     read_only: false,
+                    needs_zero_init: false,
                 },
             ],
             arena_elems: 0,
