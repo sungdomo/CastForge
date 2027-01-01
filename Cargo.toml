@@ -10,6 +10,21 @@ resolver = "3"
 
 [workspace.package]
 version = "1.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/sungdomo/CastForge"
+
+[workspace.dependencies]
+anyhow = "1.0"
+castforge = { version = "1.0.0", path = ".", default-features = false }
+castforge-ir = { version = "1.0.0", path = "crates/castforge-ir" }
+castforge-serving = { version = "1.0.0", path = "crates/castforge-serving" }
+indexmap = { version = "2.7", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.13"
+thiserror = "2.0"
+zmij = "1.0"
 
 [workspace.lints.rust]
 redundant_imports = "warn"
@@ -42,9 +57,9 @@ used_underscore_binding = "warn"
 [package]
 name = "castforge"
 version.workspace = true
-edition = "2024"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/sungdomo/CastForge"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 description = """
 Zero-C++ MLIR & StableHLO compiler in pure Rust: 120 graph optimization, fusion, \
@@ -73,14 +88,14 @@ serving = ["dep:castforge-serving"]
 gpu-wgpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
-castforge-ir = { version = "1.0.0", path = "crates/castforge-ir" }
-castforge-serving = { version = "1.0.0", path = "crates/castforge-serving", optional = true }
-indexmap = { version = "2.7", features = ["serde"] }
-smallvec = "1.13"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+castforge-ir.workspace = true
+castforge-serving = { workspace = true, optional = true }
+indexmap.workspace = true
+smallvec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 toml = "1.2"
-anyhow = "1.0"
+anyhow.workspace = true
 clap = { version = "4.5", features = ["derive"], optional = true }
 clap_complete = { version = "4.5", optional = true }
 getrandom = { version = "0.4", optional = true }
@@ -91,7 +106,7 @@ wgpu = { version = "31.0.1", default-features = false, features = [
     "wgsl",
     "vulkan",
 ], optional = true }
-zmij = "1.0"
+zmij.workspace = true
 
 [profile.release]
 lto = "thin"

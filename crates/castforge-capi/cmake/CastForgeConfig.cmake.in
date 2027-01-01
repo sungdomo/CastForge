@@ -1,0 +1,63 @@
+# Relocatable CMake package configuration for CastForge.
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+get_filename_component(_castforge_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+
+set(CastForge_VERSION "@VERSION@")
+set(_castforge_include_dir "${_castforge_prefix}/include")
+set(_castforge_lib_dir "${_castforge_prefix}/lib")
+set(_castforge_shared_lib "${_castforge_lib_dir}/libcastforge.so")
+set(_castforge_static_lib "${_castforge_lib_dir}/libcastforge.a")
+
+if(NOT EXISTS "${_castforge_include_dir}/castforge.h")
+  set(CastForge_FOUND FALSE)
+  set(CastForge_NOT_FOUND_MESSAGE
+    "CastForge header not found: ${_castforge_include_dir}/castforge.h")
+  unset(_castforge_prefix)
+  unset(_castforge_include_dir)
+  unset(_castforge_lib_dir)
+  unset(_castforge_shared_lib)
+  unset(_castforge_static_lib)
+  return()
+endif()
+
+if(NOT EXISTS "${_castforge_shared_lib}" AND NOT EXISTS "${_castforge_static_lib}")
+  set(CastForge_FOUND FALSE)
+  set(CastForge_NOT_FOUND_MESSAGE
+    "CastForge libraries not found in ${_castforge_lib_dir}")
+  unset(_castforge_prefix)
+  unset(_castforge_include_dir)
+  unset(_castforge_lib_dir)
+  unset(_castforge_shared_lib)
+  unset(_castforge_static_lib)
+  return()
+endif()
+
+set(CastForge_INCLUDE_DIRS "${_castforge_include_dir}")
+
+if(EXISTS "${_castforge_shared_lib}")
+  if(NOT TARGET CastForge::castforge)
+    add_library(CastForge::castforge SHARED IMPORTED)
+    set_target_properties(CastForge::castforge PROPERTIES
+      IMPORTED_LOCATION "${_castforge_shared_lib}"
+      INTERFACE_INCLUDE_DIRECTORIES "${_castforge_include_dir}"
+    )
+  endif()
+endif()
+
+if(EXISTS "${_castforge_static_lib}")
+  if(NOT TARGET CastForge::castforge_static)
+    add_library(CastForge::castforge_static STATIC IMPORTED)
+    set_target_properties(CastForge::castforge_static PROPERTIES
+      IMPORTED_LOCATION "${_castforge_static_lib}"
+      INTERFACE_INCLUDE_DIRECTORIES "${_castforge_include_dir}"
+      INTERFACE_LINK_LIBRARIES "pthread;dl;m"
+    )
+  endif()
+endif()
+
+unset(_castforge_prefix)
+unset(_castforge_include_dir)
+unset(_castforge_lib_dir)
+unset(_castforge_shared_lib)
+unset(_castforge_static_lib)

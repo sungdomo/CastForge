@@ -138,35 +138,45 @@ print(f"ABI v{cf.abi_version()} | ops: {report['total_ops']} | emitted {len(c_co
 </details>
 
 <details>
-<summary><strong>C / C++ Embedding Example (C99 &amp; pkg-config)</strong></summary>
+<summary><strong>C / C++ Embedding Example (CMake &amp; pkg-config)</strong></summary>
 
-Build the shared and static libraries (`libcastforge.so` and `libcastforge.a`), then link
-[`examples/c_embed.c`](examples/c_embed.c) against [`include/castforge.h`](include/castforge.h):
+Linux release archives ship a relocatable prefix layout (`bin/castforge`, `include/castforge.h`,
+`lib/libcastforge.so`, `lib/libcastforge.a`, `lib/pkgconfig/castforge.pc`, and
+`lib/cmake/CastForge/CastForgeConfig*.cmake`). Unpack a release tarball to any directory
+`PREFIX`, or stage a local prefix from source:
 
 ```bash
-# 1. Build libcastforge.so and libcastforge.a
+# Optional: build and stage a local relocatable prefix from source
 cargo build --locked -p castforge-capi --release
+./scripts/package-capi-prefix.sh --build-dir target/release --prefix /tmp/castforge
+export PREFIX=/tmp/castforge
+```
 
-# 2. Link dynamically (shared library)
-cc -std=c99 -Wall -Wextra -Werror -Iinclude examples/c_embed.c \
-  -Ltarget/release -Wl,-rpath,'$ORIGIN/target/release' -lcastforge -o c_embed
-./c_embed
+**CMake (`CMAKE_PREFIX_PATH`)**:
 
-# 3. Link statically (Linux)
-cc -std=c99 -Wall -Wextra -Werror -Iinclude examples/c_embed.c \
-  target/release/libcastforge.a -lpthread -ldl -lm -o c_embed_static
-./c_embed_static
+```cmake
+cmake_minimum_required(VERSION 3.16)
+project(my_app C)
+find_package(CastForge 1.0 REQUIRED)
 
-# 4. Generate a local castforge.pc from crates/castforge-capi/castforge.pc.in
-sed -e "s|@PREFIX@|$PWD|g" \
-    -e "s|@LIBDIR@|$PWD/target/release|g" \
-    -e "s|@INCLUDEDIR@|$PWD/include|g" \
-    -e "s|@VERSION@|1.0.0|g" \
-    crates/castforge-capi/castforge.pc.in > target/release/castforge.pc
-PKG_CONFIG_PATH="$PWD/target/release" \
-  cc -std=c99 -Wall -Wextra -Werror examples/c_embed.c \
-  $(PKG_CONFIG_PATH="$PWD/target/release" pkg-config --cflags --libs castforge) \
-  -Wl,-rpath,"$PWD/target/release" -o c_embed_pc
+add_executable(my_app examples/c_embed.c)
+# Link shared (`CastForge::castforge`) or static (`CastForge::castforge_static`)
+target_link_libraries(my_app PRIVATE CastForge::castforge)
+```
+
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$PREFIX"
+cmake --build build
+./build/my_app
+```
+
+**`pkg-config` (`PKG_CONFIG_PATH`)**:
+
+```bash
+PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --validate castforge
+cc -std=c99 -Wall -Wextra -Werror examples/c_embed.c \
+  $(PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --cflags --libs castforge) \
+  -Wl,-rpath,"$PREFIX/lib" -o c_embed_pc
 ./c_embed_pc
 ```
 
