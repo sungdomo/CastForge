@@ -10754,3 +10754,320 @@ fn test_project_config_errors_and_legacy_opt_pipeline_compat() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_cli_six_core_commands_load_external_models_and_reject_split_input() {
+    use castforge::ir::{
+        DType, Dim, TensorEntry, TensorStore, TensorType, export_gguf_file,
+        export_onnx_binary_file, parse_mlir,
+    };
+
+    let dir =
+        std::env::temp_dir().join(format!("castforge_cli_e2e_load_any_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir_src = r#"module {
+  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.constant dense_resource<w_bias> : tensor<4xf32>
+    %1 = stablehlo.constant dense_resource<w_scale> : tensor<4xf32>
+    %2 = stablehlo.multiply %arg0, %1 : tensor<4xf32>
+    %3 = stablehlo.add %2, %0 : tensor<4xf32>
+    return %3 : tensor<4xf32>
+  }
+}
+"#;
+    let mut base_mod = parse_mlir(mlir_src).expect("parse mlir");
+    base_mod.tensor_store.insert(TensorEntry::from_f32(
+        "w_bias",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![10.0, 20.0, 30.0, 40.0],
+    ));
+    base_mod.tensor_store.insert(TensorEntry::from_f32(
+        "w_scale",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![2.0, 2.0, 2.0, 2.0],
+    ));
+
+    // Prepare `.onnx`, `.gguf`, `.safetensors`, `.st`, override weights, and HF directory.
+    let onnx_path = dir.join("model.onnx");
+    export_onnx_binary_file(&base_mod, &onnx_path).expect("export onnx");
+
+    let gguf_path = dir.join("model.gguf");
+    export_gguf_file(&base_mod, &gguf_path).expect("export gguf");
+
+    let safetensors_path = dir.join("weights.safetensors");
+    base_mod
+        .tensor_store
+        .save_safetensors_file(&safetensors_path)
+        .expect("save safetensors");
+
+    let st_path = dir.join("weights.st");
+    base_mod
+        .tensor_store
+        .save_safetensors_file(&st_path)
+        .expect("save .st");
+
+    let hf_dir = dir.join("hf_tiny");
+    fs::create_dir_all(&hf_dir).expect("create hf dir");
+    fs::write(
+        hf_dir.join("config.json"),
+        r#"{
+  "model_type": "llama",
+  "hidden_size": 4,
+  "intermediate_size": 4,
+  "num_hidden_layers": 1,
+  "num_attention_heads": 1,
+  "num_key_value_heads": 1,
+  "vocab_size": 8
+}"#,
+    )
+    .expect("write config.json");
+    let mut hf_store = TensorStore::new();
+    for name in [
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.k_proj.weight",
+        "model.layers.0.self_attn.v_proj.weight",
+        "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.0.mlp.gate_proj.weight",
+        "model.layers.0.mlp.up_proj.weight",
+        "model.layers.0.mlp.down_proj.weight",
+    ] {
+        hf_store.insert(TensorEntry::from_f32(
+            name,
+            TensorType::new(vec![Dim::Static(4), Dim::Static(4)], DType::F32),
+            vec![0.1; 16],
+        ));
+    }
+    hf_store
+        .save_safetensors_file(hf_dir.join("model.safetensors"))
+        .expect("write hf weights");
+
+    let onnx_s = onnx_path.to_str().expect("onnx utf8");
+    let gguf_s = gguf_path.to_str().expect("gguf utf8");
+    let safetensors_s = safetensors_path.to_str().expect("safetensors utf8");
+    let st_s = st_path.to_str().expect("st utf8");
+    let hf_s = hf_dir.to_str().expect("hf utf8");
+
+    // 1. `opt` on `.onnx`, `.gguf`, `.safetensors`, `.st`, and HF directory.
+    let opt_saved = dir.join("opt_saved.safetensors");
+    let opt_saved_s = opt_saved.to_str().expect("opt_saved utf8");
+    let opt_onnx = run_cli(
+        &[
+            "opt",
+            onnx_s,
+            "-p",
+            "canonicalize",
+            "--save-weights",
+            opt_saved_s,
+        ],
+        None,
+    );
+    assert!(
+        opt_onnx.status.success(),
+        "opt .onnx failed: {}",
+        String::from_utf8_lossy(&opt_onnx.stderr)
+    );
+    assert!(String::from_utf8_lossy(&opt_onnx.stdout).contains("func.func"));
+    let mut saved_store = TensorStore::new();
+    let saved_count = saved_store
+        .load_safetensors_path(&opt_saved)
+        .expect("reload opt_saved.safetensors");
+    assert_eq!(
+        saved_count, 2,
+        "opt --save-weights should save both ONNX weights"
+    );
+    let bias_key = saved_store
+        .iter()
+        .find_map(|(k, v)| {
+            (v.to_f32_vec().ok() == Some(vec![10.0, 20.0, 30.0, 40.0])).then(|| k.to_string())
+        })
+        .expect("find imported bias tensor key");
+
+    let mut override_store = TensorStore::new();
+    override_store.insert(TensorEntry::from_f32(
+        &bias_key,
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![100.0, 200.0, 300.0, 400.0],
+    ));
+    let override_path = dir.join("override.safetensors");
+    override_store
+        .save_safetensors_file(&override_path)
+        .expect("save override weights");
+    let override_s = override_path.to_str().expect("override utf8");
+
+    for (label, path_s) in [
+        ("gguf", gguf_s),
+        ("safetensors", safetensors_s),
+        ("st", st_s),
+        ("hf_dir", hf_s),
+    ] {
+        let out = run_cli(&["opt", path_s, "-p", "canonicalize"], None);
+        assert!(
+            out.status.success(),
+            "opt {label} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("module"));
+    }
+
+    // 2. `run` on `.onnx` with embedded weights, plus `--weights` overlay preserving other
+    // embedded tensors.
+    let run_onnx = run_cli(&["run", onnx_s, "--inputs", "1,2,3,4", "--json"], None);
+    assert!(
+        run_onnx.status.success(),
+        "run .onnx failed: {}",
+        String::from_utf8_lossy(&run_onnx.stderr)
+    );
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&run_onnx.stdout).expect("parse run .onnx json");
+    assert_eq!(
+        run_json["outputs"],
+        serde_json::json!([[12.0, 24.0, 36.0, 48.0]])
+    );
+
+    let run_override = run_cli(
+        &[
+            "run", onnx_s, "-w", override_s, "--inputs", "1,2,3,4", "--json",
+        ],
+        None,
+    );
+    assert!(
+        run_override.status.success(),
+        "run .onnx with --weights overlay failed: {}",
+        String::from_utf8_lossy(&run_override.stderr)
+    );
+    let override_json: serde_json::Value =
+        serde_json::from_slice(&run_override.stdout).expect("parse run overlay json");
+    // `w_bias` is overridden (100..400) while embedded `w_scale` (2.0) is preserved.
+    assert_eq!(
+        override_json["outputs"],
+        serde_json::json!([[102.0, 204.0, 306.0, 408.0]])
+    );
+
+    // 3. `codegen` on `.onnx`
+    let codegen_onnx = run_cli(&["codegen", onnx_s, "-t", "rust"], None);
+    assert!(
+        codegen_onnx.status.success(),
+        "codegen .onnx failed: {}",
+        String::from_utf8_lossy(&codegen_onnx.stderr)
+    );
+    assert!(String::from_utf8_lossy(&codegen_onnx.stdout).contains("pub fn "));
+
+    // 4. `bench` on `.onnx`
+    let bench_onnx = run_cli(
+        &[
+            "bench",
+            onnx_s,
+            "-t",
+            "rust",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--no-cache",
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        bench_onnx.status.success(),
+        "bench .onnx failed: {}",
+        String::from_utf8_lossy(&bench_onnx.stderr)
+    );
+    let bench_json: serde_json::Value =
+        serde_json::from_slice(&bench_onnx.stdout).expect("parse bench .onnx json");
+    assert_eq!(bench_json["numerics_verified"], serde_json::json!(true));
+
+    // 5. `profile` on `.onnx`, `.gguf`, `.st`, and HF directory
+    for (label, path_s) in [
+        ("onnx", onnx_s),
+        ("gguf", gguf_s),
+        ("st", st_s),
+        ("hf_dir", hf_s),
+    ] {
+        let prof = run_cli(&["profile", path_s, "--json"], None);
+        assert!(
+            prof.status.success(),
+            "profile {label} failed: {}",
+            String::from_utf8_lossy(&prof.stderr)
+        );
+        let _: serde_json::Value =
+            serde_json::from_slice(&prof.stdout).expect("parse profile json");
+    }
+
+    // 6. `autotune` on `.onnx` and HF directory
+    for (label, path_s) in [("onnx", onnx_s), ("hf_dir", hf_s)] {
+        let tune = run_cli(&["autotune", path_s, "--top-k", "1", "--json"], None);
+        assert!(
+            tune.status.success(),
+            "autotune {label} failed: {}",
+            String::from_utf8_lossy(&tune.stderr)
+        );
+        let _: serde_json::Value =
+            serde_json::from_slice(&tune.stdout).expect("parse autotune json");
+    }
+
+    // 7. Stdin MLIR (`-`) continues to work for `opt` and `run`.
+    let stdin_mlir = r#"module {
+  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+"#;
+    let opt_stdin = run_cli(&["opt", "-", "-p", "canonicalize"], Some(stdin_mlir));
+    assert!(
+        opt_stdin.status.success(),
+        "opt stdin failed: {}",
+        String::from_utf8_lossy(&opt_stdin.stderr)
+    );
+    let run_stdin = run_cli(
+        &["run", "-", "--inputs", "1,2,3,4", "--json"],
+        Some(stdin_mlir),
+    );
+    assert!(
+        run_stdin.status.success(),
+        "run stdin failed: {}",
+        String::from_utf8_lossy(&run_stdin.stderr)
+    );
+
+    // 8. `--split-input-file` and `--verify-diagnostics` reject external model paths cleanly.
+    let split_opt_onnx = run_cli(&["opt", onnx_s, "--split-input-file"], None);
+    assert!(!split_opt_onnx.status.success());
+    let split_opt_onnx_err = String::from_utf8_lossy(&split_opt_onnx.stderr);
+    assert!(
+        split_opt_onnx_err.contains("--split-input-file")
+            && split_opt_onnx_err.contains("UTF-8 MLIR text"),
+        "unexpected error: {split_opt_onnx_err}"
+    );
+
+    let split_opt_hf = run_cli(&["opt", hf_s, "--split-input-file"], None);
+    assert!(!split_opt_hf.status.success());
+    let split_opt_hf_err = String::from_utf8_lossy(&split_opt_hf.stderr);
+    assert!(
+        split_opt_hf_err.contains("--split-input-file")
+            && !split_opt_hf_err.contains("Is a directory"),
+        "unexpected error for HF dir: {split_opt_hf_err}"
+    );
+
+    let diag_opt_onnx = run_cli(&["opt", onnx_s, "--verify-diagnostics"], None);
+    assert!(!diag_opt_onnx.status.success());
+    let diag_opt_onnx_err = String::from_utf8_lossy(&diag_opt_onnx.stderr);
+    assert!(
+        diag_opt_onnx_err.contains("--verify-diagnostics")
+            && diag_opt_onnx_err.contains("UTF-8 MLIR text"),
+        "unexpected error: {diag_opt_onnx_err}"
+    );
+
+    let split_run_st = run_cli(&["run", st_s, "--split-input-file"], None);
+    assert!(!split_run_st.status.success());
+    let split_run_st_err = String::from_utf8_lossy(&split_run_st.stderr);
+    assert!(
+        split_run_st_err.contains("--split-input-file")
+            && split_run_st_err.contains("UTF-8 MLIR text"),
+        "unexpected error: {split_run_st_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

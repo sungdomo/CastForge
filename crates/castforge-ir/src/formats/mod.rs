@@ -35,7 +35,7 @@ pub use onnx::{
     import_onnx_bytes, import_onnx_file, import_onnx_json,
 };
 pub use safetensors::{
-    SafetensorsExportTranslator, SafetensorsImportTranslator, collect_module_tensors,
-    import_safetensors_bytes, import_safetensors_file,
+    ExportTensorView, SafetensorsExportTranslator, SafetensorsImportTranslator,
+    collect_module_tensors, import_safetensors_bytes, import_safetensors_file,
 };
 pub(crate) use safetensors::{fmt_shape, sanitize_name};
