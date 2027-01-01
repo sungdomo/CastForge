@@ -68,10 +68,11 @@ pub use normalize::{
     run_external_command_on_path, run_external_command_on_path_with_weights,
 };
 pub use quantize::{
-    CalibrateQuantizePass, InsertQatStePass, LowerMixedPrecisionPass,
-    PromoteNarrowAccumulatorsPass, QuantizeFp4Pass, QuantizeFp8Pass, QuantizeGroupwisePass,
-    QuantizePass, QuantizeWeightsPass, RotateHadamardPass, SmoothQuantizePass,
-    promote_narrow_accumulators, quantize_symmetric_f32,
+    CalibrateQuantizePass, CalibrationObserver, InsertQatStePass, LoadedTensorF32,
+    LowerMixedPrecisionPass, PromoteNarrowAccumulatorsPass, QuantizeFp4Pass, QuantizeFp8Pass,
+    QuantizeGroupwisePass, QuantizePass, QuantizeWeightsPass, RotateHadamardPass,
+    SmoothQuantizePass, expand_calibration_paths, load_f32_tensor_file,
+    parse_calibration_data_option, promote_narrow_accumulators, quantize_symmetric_f32,
 };
 pub use registry::{
     BinaryBisectReport, CrashReplayContext, CrashReproducerArtifact,

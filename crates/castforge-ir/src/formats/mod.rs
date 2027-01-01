@@ -31,8 +31,8 @@ pub use onnx::{
     MAX_ONNX_PROTOBUF_BYTES, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
     OnnxExportOptions, OnnxExportTranslator, OnnxExternalDataMode, OnnxImportTranslator,
     OnnxJsonInitializer, OnnxJsonModel, OnnxJsonNode, OnnxJsonValueInfo, export_onnx_binary_file,
-    export_onnx_binary_file_with_options, export_onnx_bytes, export_onnx_file, export_onnx_json,
-    import_onnx_bytes, import_onnx_file, import_onnx_json,
+    export_onnx_binary_file_with_options, export_onnx_bytes, export_onnx_bytes_with_options,
+    export_onnx_file, export_onnx_json, import_onnx_bytes, import_onnx_file, import_onnx_json,
 };
 pub use safetensors::{
     ExportTensorView, SafetensorsExportTranslator, SafetensorsImportTranslator,

@@ -87,7 +87,13 @@ impl PassRegistry {
                             "groupwise".to_string()
                         } else if p.has_any(&["format", "mxfp8"]) {
                             "fp8".to_string()
-                        } else if p.has_any(&["samples", "num_samples"]) {
+                        } else if p.has_any(&[
+                            "samples",
+                            "num_samples",
+                            "calibration_data",
+                            "observer",
+                            "percentile",
+                        ]) {
                             "w8a8".to_string()
                         } else if p.has_any(&["block_size"]) && !p.has_any(&["bits"]) {
                             "hadamard".to_string()
@@ -114,6 +120,23 @@ impl PassRegistry {
                 let samples = p.usize_or(&["samples", "num_samples"], 4)?;
                 let alpha = p.f32_or(&["alpha"], 0.5)?;
                 let hadamard = p.bool_or(&["hadamard"], false)?;
+                let calibration_data = p
+                    .string_opt(&["calibration_data"])
+                    .map(|raw| parse_calibration_data_option(&raw))
+                    .unwrap_or_default();
+                let observer = p.enum_or(
+                    &["observer"],
+                    CalibrationObserver::MinMax,
+                    "minmax, percentile, or entropy",
+                    CalibrationObserver::parse,
+                )?;
+                let percentile = p.f64_or(&["percentile"], 99.9)?;
+                if !(0.0 < percentile && percentile <= 100.0) {
+                    anyhow::bail!(
+                        "quantize: invalid value `{percentile}` for option `percentile` \
+                         (expected a number in (0, 100])"
+                    );
+                }
                 p.finish()?;
                 Ok(Box::new(QuantizePass {
                     scheme,
@@ -128,6 +151,10 @@ impl PassRegistry {
                     samples,
                     alpha,
                     hadamard,
+                    calibration_data,
+                    observer,
+                    percentile,
+                    quiet: false,
                 }))
             },
         );

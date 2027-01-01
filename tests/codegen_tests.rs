@@ -696,7 +696,7 @@ fn compile_and_verify_c_rust_sources(
         let comp = Command::new("rustc")
             .args([
                 "--edition",
-                "2021",
+                "2024",
                 "-D",
                 "warnings",
                 "-o",
@@ -983,7 +983,7 @@ module @large_ws {
         let comp = Command::new("rustc")
             .args([
                 "--edition",
-                "2021",
+                "2024",
                 "-D",
                 "warnings",
                 "-o",
@@ -1429,7 +1429,7 @@ fn compile_and_run_c_and_rust(
         let comp = Command::new("rustc")
             .args([
                 "--edition",
-                "2021",
+                "2024",
                 "-D",
                 "warnings",
                 "-o",
@@ -1476,7 +1476,7 @@ module @dt_f64 {
     let m64 = parse_mlir(f64_mlir).expect("parse f64");
     let c64 = generate_code(&m64, CodegenTarget::C).expect("c f64");
     let r64 = generate_code(&m64, CodegenTarget::Rust).expect("rust f64");
-    assert!(c64.contains("const double ") && r64.contains(": &[f64; 2]"));
+    assert!(c64.contains("const double* restrict ") && r64.contains(": &[f64; 2]"));
     let (c_out64, r_out64) = compile_and_run_c_and_rust(
         "f64",
         &c64,
