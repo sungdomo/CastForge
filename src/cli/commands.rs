@@ -54,8 +54,8 @@ use crate::ir::{
     export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
     export_onnx_file, format_shape_verify_errors, import_gguf_file,
     import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
-    load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file, load_safetensors_typed_file,
-    parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
+    parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
     verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
@@ -129,6 +129,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 rtol,
                 inputs: raw_inputs,
                 input_files,
+                calibration_data,
                 verify_diagnostics,
                 split_input:
                     SplitInputArgs {
@@ -263,6 +264,12 @@ fn run_cli(cli: Cli) -> Result<()> {
                     return Err(err);
                 }
             };
+
+            pm.set_quiet(quiet);
+            if !calibration_data.is_empty() {
+                crate::passes::expand_calibration_paths(&calibration_data)?;
+                pm.set_calibration_data(&calibration_data);
+            }
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
@@ -3186,6 +3193,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     };
 
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
+    pm.set_quiet(quiet);
     if bisect {
         let numeric_baseline = baseline_eval
             .as_ref()
@@ -3905,41 +3913,13 @@ fn format_actual_shape(shape: &[usize]) -> String {
 }
 
 fn load_input_tensor_file(path: &Path) -> Result<Vec<LoadedInputTensor>> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("npy") => {
-            let (shape, values) = load_npy_f32_file(path)
-                .with_context(|| format!("Failed to load .npy input {}", path.display()))?;
-            Ok(vec![LoadedInputTensor {
-                shape: Some(shape),
-                values,
-            }])
-        }
-        Some("safetensors") => {
-            let loaded = load_safetensors_f32_file(path)
-                .with_context(|| format!("Failed to load .safetensors input {}", path.display()))?;
-            if loaded.is_empty() {
-                anyhow::bail!(
-                    "SafeTensors input file {} contains no tensors",
-                    path.display()
-                );
-            }
-            Ok(loaded
-                .into_iter()
-                .map(|(_, shape, values)| LoadedInputTensor {
-                    shape: Some(shape),
-                    values,
-                })
-                .collect())
-        }
-        _ => anyhow::bail!(
-            "Unsupported input tensor file extension for {} (expected .npy or .safetensors)",
-            path.display()
-        ),
-    }
+    Ok(crate::passes::load_f32_tensor_file(path)?
+        .into_iter()
+        .map(|t| LoadedInputTensor {
+            shape: t.shape,
+            values: t.values,
+        })
+        .collect())
 }
 
 fn parse_cli_inputs(spec: &str) -> Result<Vec<LoadedInputTensor>> {
@@ -5691,22 +5671,6 @@ enum ResourceWarningMode<'a> {
     Reproducer(Option<&'a Path>),
 }
 
-#[cfg(test)]
-fn format_omitted_resources_warning(
-    cmd_label: &str,
-    report: &ResourcePrintReport,
-    saved_weights: bool,
-    supports_save_weights: bool,
-    is_bytecode: bool,
-) -> Option<String> {
-    let mode = if supports_save_weights {
-        ResourceWarningMode::SaveWeights
-    } else {
-        ResourceWarningMode::InlineOnly
-    };
-    format_omitted_resources_warning_with_mode(cmd_label, report, saved_weights, mode, is_bytecode)
-}
-
 fn format_omitted_resources_warning_with_mode(
     cmd_label: &str,
     report: &ResourcePrintReport,
@@ -6467,6 +6431,27 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    fn format_omitted_resources_warning(
+        cmd_label: &str,
+        report: &crate::ir::ResourcePrintReport,
+        saved_weights: bool,
+        supports_save_weights: bool,
+        is_bytecode: bool,
+    ) -> Option<String> {
+        let mode = if supports_save_weights {
+            super::ResourceWarningMode::SaveWeights
+        } else {
+            super::ResourceWarningMode::InlineOnly
+        };
+        super::format_omitted_resources_warning_with_mode(
+            cmd_label,
+            report,
+            saved_weights,
+            mode,
+            is_bytecode,
+        )
+    }
+
     #[test]
     fn test_cli_clap_command_debug_assert() {
         Cli::command().debug_assert();
@@ -6987,7 +6972,6 @@ mod tests {
 
     #[test]
     fn test_format_omitted_resources_warning_reason_and_format_aware() {
-        use super::format_omitted_resources_warning;
         use crate::ir::{OmittedResource, OmittedResourceReason, ResourcePrintReport};
 
         let make_report = |reasons: &[OmittedResourceReason]| ResourcePrintReport {

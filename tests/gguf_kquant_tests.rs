@@ -194,7 +194,7 @@ fn make_q3_k_block() -> ([u8; 110], [f32; 256]) {
     (blk, expected)
 }
 
-fn pack_k4_scales(sc: &[u8; 8], mn: &[u8; 8]) -> [u8; 12] {
+fn pack_k4_scales(sc: [u8; 8], mn: [u8; 8]) -> [u8; 12] {
     let mut out = [0u8; 12];
     for j in 0..4 {
         out[j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
@@ -214,7 +214,7 @@ fn make_q4_k_block() -> ([u8; 144], [f32; 256]) {
     let mn = [2, 4, 6, 8, 17, 25, 33, 49];
     blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
     blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
-    blk[4..16].copy_from_slice(&pack_k4_scales(&sc, &mn));
+    blk[4..16].copy_from_slice(&pack_k4_scales(sc, mn));
     for (i, q) in blk[16..144].iter_mut().enumerate() {
         *q = ((i * 13 + 5) & 0xff) as u8;
     }
@@ -249,7 +249,7 @@ fn make_q5_k_block() -> ([u8; 176], [f32; 256]) {
     let mn = [1, 3, 5, 7, 18, 22, 34, 46];
     blk[0..2].copy_from_slice(&d_bits.to_le_bytes());
     blk[2..4].copy_from_slice(&dmin_bits.to_le_bytes());
-    blk[4..16].copy_from_slice(&pack_k4_scales(&sc, &mn));
+    blk[4..16].copy_from_slice(&pack_k4_scales(sc, mn));
     for (i, h) in blk[16..48].iter_mut().enumerate() {
         *h = ((i * 41 + 9) & 0xff) as u8;
     }

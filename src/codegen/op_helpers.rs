@@ -1244,9 +1244,8 @@ pub(crate) fn gather_index_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{DType, Location, OpName, TensorType, Type};
+    use crate::ir::{DType, OpDesc, OpName, TensorType, Type};
     use indexmap::IndexMap;
-    use smallvec::SmallVec;
 
     fn make_tensor_val(module: &mut Module, shape: &[i64]) -> ValueId {
         let block = module.body_block();
@@ -1262,13 +1261,11 @@ mod tests {
         let block = module.body_block();
         let op_id = module.add_operation(
             block,
-            OpName::new("castforge", "test"),
-            SmallVec::new(),
-            Vec::new(),
-            attributes,
-            Vec::new(),
-            false,
-            Location::Unknown,
+            OpDesc {
+                attributes,
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("castforge", "test"))
+            },
         );
         module.ops[op_id].clone()
     }

@@ -3157,7 +3157,7 @@ fn assert_c_and_rust_compile(module: &castforge_ir::Module, label: &str) {
     let rlib_path = tmp.join("libkernel.rlib");
     std::fs::write(&rs_path, &rust_code).expect("write generated Rust");
     let rs_status = Command::new("rustc")
-        .args(["--crate-type", "lib", "--edition", "2021"])
+        .args(["--crate-type", "lib", "--edition", "2024"])
         .arg(&rs_path)
         .arg("-o")
         .arg(&rlib_path)
@@ -3857,7 +3857,7 @@ fn run_rust_1in_1out(
     );
     std::fs::write(&rs_file, driver).expect("write rs driver");
     let status = Command::new("rustc")
-        .args(["--edition", "2021", "-O", "-o"])
+        .args(["--edition", "2024", "-O", "-o"])
         .arg(&bin_file)
         .arg(&rs_file)
         .status()
@@ -5270,7 +5270,7 @@ fn run_rust_gather_parity(
     );
     std::fs::write(&rs_path, harness).expect("write Rust gather harness");
     let rc_out = Command::new("rustc")
-        .args(["--edition", "2021", "-O"])
+        .args(["--edition", "2024", "-O"])
         .arg(&rs_path)
         .arg("-o")
         .arg(&bin_path)
