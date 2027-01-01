@@ -1779,6 +1779,14 @@ fn compile_jit_benchmark_with_context(
     compile_jit_benchmark_inner(module, target, config, options, eval_ctx, false)
 }
 
+fn jit_compiler_flags(target: CodegenTarget) -> &'static str {
+    match target {
+        CodegenTarget::Rust => "--edition=2024,opt-level=3,target-cpu=native",
+        CodegenTarget::C => "-std=c99,-O3,-march=native",
+        _ => "",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn jit_cache_key_with_compiler_version(
     module: &Module,
@@ -1971,11 +1979,7 @@ fn compile_jit_benchmark_inner(
     let iters_str = iters.to_string();
     let reps_str = reps.to_string();
     let min_time_bits = min_time_ns.to_bits().to_string();
-    let compiler_flags = match target {
-        CodegenTarget::Rust => "opt-level=3,target-cpu=native",
-        CodegenTarget::C => "-std=c99,-O3,-march=native",
-        _ => "",
-    };
+    let compiler_flags = jit_compiler_flags(target);
     let compiler_bin = match target {
         CodegenTarget::Rust => Some("rustc"),
         CodegenTarget::C => Some("cc"),
@@ -5232,7 +5236,12 @@ module @two_funcs {
             "C compiler version change must produce distinct jit_cache_key"
         );
 
-        let k_rs1 = jit_cache_key_with_compiler_version(
+        let rust_flags = jit_compiler_flags(CodegenTarget::Rust);
+        assert!(
+            rust_flags.contains("--edition=2024"),
+            "Rust JIT compiler_flags must include --edition=2024"
+        );
+        let k_rs_legacy = jit_cache_key_with_compiler_version(
             &module,
             CodegenTarget::Rust,
             &cfg,
@@ -5248,12 +5257,32 @@ module @two_funcs {
             "0",
             None,
         );
+        let k_rs1 = jit_cache_key_with_compiler_version(
+            &module,
+            CodegenTarget::Rust,
+            &cfg,
+            false,
+            rust_flags,
+            "rustc 1.85.0",
+            "matmul",
+            "16,16",
+            "16",
+            "1",
+            "3",
+            "1",
+            "0",
+            None,
+        );
+        assert_ne!(
+            k_rs_legacy, k_rs1,
+            "Edition 2024 compiler_flags must invalidate cached Edition 2015 .bench keys"
+        );
         let k_rs2 = jit_cache_key_with_compiler_version(
             &module,
             CodegenTarget::Rust,
             &cfg,
             false,
-            "opt-level=3,target-cpu=native",
+            rust_flags,
             "rustc 1.86.0",
             "matmul",
             "16,16",
