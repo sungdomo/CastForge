@@ -2,7 +2,7 @@
 //! `castforge-serving`.
 
 use crate::codegen::sidecar_path_for_lib;
-use crate::ffi::{CastForgeDType, CastForgeSession};
+use crate::ffi::{CastForgeDType, CastForgeSession, CompiledExecutionWorkspace};
 use anyhow::{Context, Result};
 use castforge_serving::{
     ApiKeyVerifier, CASTFORGE_PLATFORM, HttpServer, HttpServerConfig, InferenceBackend,
@@ -13,13 +13,16 @@ use castforge_serving::{
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const _: fn() = || {
+    fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<CastForgeSession>();
+    assert_send::<CompiledExecutionWorkspace>();
+    assert_send_sync::<SessionInferenceBackend>();
 };
 
 static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -53,11 +56,56 @@ mod unix_signals {
     }
 }
 
+const MAX_DEFAULT_WORKSPACE_POOL_CAPACITY: usize = 64;
+
+fn default_workspace_pool_capacity() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, MAX_DEFAULT_WORKSPACE_POOL_CAPACITY)
+}
+
+fn lock_workspace_pool(
+    pool: &Mutex<Vec<CompiledExecutionWorkspace>>,
+) -> MutexGuard<'_, Vec<CompiledExecutionWorkspace>> {
+    pool.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct PooledWorkspaceGuard<'a> {
+    pool: &'a Mutex<Vec<CompiledExecutionWorkspace>>,
+    capacity: usize,
+    workspace: Option<CompiledExecutionWorkspace>,
+}
+
+impl Drop for PooledWorkspaceGuard<'_> {
+    fn drop(&mut self) {
+        let Some(workspace) = self.workspace.take() else {
+            return;
+        };
+        if self.capacity == 0 {
+            return;
+        }
+        let mut rejected = None;
+        {
+            let mut pool = lock_workspace_pool(self.pool);
+            if pool.len() < self.capacity {
+                pool.push(workspace);
+            } else {
+                rejected = Some(workspace);
+            }
+        }
+        drop(rejected);
+    }
+}
+
 /// [`InferenceBackend`] adapter sharing a single compiled [`CastForgeSession`] across HTTP worker
-/// threads.
+/// threads with a bounded pool of reusable [`CompiledExecutionWorkspace`] instances.
 pub struct SessionInferenceBackend {
     session: Arc<CastForgeSession>,
     metadata: ModelMetadataResponse,
+    workspace_pool: Mutex<Vec<CompiledExecutionWorkspace>>,
+    workspace_pool_capacity: usize,
+    created_workspaces: AtomicUsize,
 }
 
 fn castforge_dtype_to_kserve(dtype: CastForgeDType) -> Result<KServeDataType> {
@@ -128,7 +176,58 @@ impl SessionInferenceBackend {
             inputs,
             outputs,
         };
-        Ok(Self { session, metadata })
+        let workspace_pool_capacity = default_workspace_pool_capacity();
+        Ok(Self {
+            session,
+            metadata,
+            workspace_pool: Mutex::new(Vec::with_capacity(workspace_pool_capacity)),
+            workspace_pool_capacity,
+            created_workspaces: AtomicUsize::new(0),
+        })
+    }
+
+    /// Configures the maximum number of [`CompiledExecutionWorkspace`] instances retained in this
+    /// backend's pool.
+    pub fn with_workspace_pool_capacity(mut self, capacity: usize) -> Self {
+        self.workspace_pool_capacity = capacity;
+        let mut pool = lock_workspace_pool(&self.workspace_pool);
+        if pool.len() > capacity {
+            pool.truncate(capacity);
+        }
+        drop(pool);
+        self
+    }
+
+    /// Returns the maximum number of workspaces retained in this backend's pool.
+    pub fn workspace_pool_capacity(&self) -> usize {
+        self.workspace_pool_capacity
+    }
+
+    /// Returns the number of idle workspaces currently stored in this backend's pool.
+    pub fn pooled_workspace_count(&self) -> usize {
+        lock_workspace_pool(&self.workspace_pool).len()
+    }
+
+    /// Returns the total number of workspaces created by this backend over its lifetime.
+    pub fn created_workspace_count(&self) -> usize {
+        self.created_workspaces.load(Ordering::Relaxed)
+    }
+
+    fn checkout_workspace(&self) -> Result<PooledWorkspaceGuard<'_>, String> {
+        let existing = lock_workspace_pool(&self.workspace_pool).pop();
+        let workspace = match existing {
+            Some(ws) => ws,
+            None => {
+                let ws = self.session.create_compiled_workspace()?;
+                self.created_workspaces.fetch_add(1, Ordering::Relaxed);
+                ws
+            }
+        };
+        Ok(PooledWorkspaceGuard {
+            pool: &self.workspace_pool,
+            capacity: self.workspace_pool_capacity,
+            workspace: Some(workspace),
+        })
     }
 }
 
@@ -136,6 +235,7 @@ impl SessionInferenceBackend {
 /// and verifying every `.castforge.json` sidecar via [`CastForgeSession::from_precompiled_lib`].
 pub struct FilesystemModelLoader {
     repo_root: PathBuf,
+    workspace_pool_capacity: usize,
 }
 
 impl FilesystemModelLoader {
@@ -155,7 +255,14 @@ impl FilesystemModelLoader {
         }
         Ok(Self {
             repo_root: canonical,
+            workspace_pool_capacity: default_workspace_pool_capacity(),
         })
+    }
+
+    /// Configures the per-model-version workspace pool capacity used for loaded backends.
+    pub fn with_workspace_pool_capacity(mut self, capacity: usize) -> Self {
+        self.workspace_pool_capacity = capacity;
+        self
     }
 
     fn ensure_within_repo(&self, path: &Path) -> ServingResult<PathBuf> {
@@ -555,6 +662,7 @@ impl ModelLoader for FilesystemModelLoader {
                 model_name.to_string(),
                 version.clone(),
             )
+            .map(|backend| backend.with_workspace_pool_capacity(self.workspace_pool_capacity))
             .map_err(|e| {
                 let raw = format!("{e:#}");
                 eprintln!(
@@ -585,7 +693,20 @@ impl InferenceBackend for SessionInferenceBackend {
     }
 
     fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
-        self.session.run_typed_bytes(inputs)
+        let mut guard = self.checkout_workspace()?;
+        let Some(workspace) = guard.workspace.as_mut() else {
+            return Err("checked-out execution workspace missing".to_string());
+        };
+        self.session.run_typed_with_workspace(inputs, workspace)?;
+        let num_outputs = workspace.num_outputs();
+        let mut outputs = Vec::with_capacity(num_outputs);
+        for idx in 0..num_outputs {
+            let bytes = workspace.output_bytes(idx).ok_or_else(|| {
+                format!("Workspace output index {idx} out of bounds for {num_outputs} output(s)")
+            })?;
+            outputs.push(bytes.to_vec());
+        }
+        Ok(outputs)
     }
 }
 
@@ -935,7 +1056,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     }
 
     let (server, banner) = if let Some(repo_dir) = opts.model_repository {
-        let loader = Arc::new(FilesystemModelLoader::new(repo_dir)?);
+        let loader = Arc::new(
+            FilesystemModelLoader::new(repo_dir)?.with_workspace_pool_capacity(worker_count),
+        );
         let registry = Arc::new(ModelRegistry::with_repository(
             opts.model_control_mode,
             Arc::clone(&loader) as Arc<dyn ModelLoader>,
@@ -997,7 +1120,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             })?;
         let session = Arc::new(session);
         let model_name = session.function_name().to_string();
-        let backend = Arc::new(SessionInferenceBackend::new(session)?);
+        let backend = Arc::new(
+            SessionInferenceBackend::new(session)?.with_workspace_pool_capacity(worker_count),
+        );
         if config.max_batch_size.is_some() {
             validate_session_dynamic_batching(backend.metadata())?;
         }

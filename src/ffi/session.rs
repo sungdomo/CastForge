@@ -737,6 +737,35 @@ pub struct CompiledExecutionWorkspace {
     output_ptrs: Vec<*mut c_void>,
 }
 
+// SAFETY: `CompiledExecutionWorkspace` exclusively owns all backing buffers (`Vec<u8>`,
+// `Vec<u64>`, `CompiledOutput`, etc.). `input_ptrs` and `output_ptrs` are only populated
+// transiently inside `CastForgeSession::run_typed_with_workspace` (which requires `&mut self`)
+// and are cleared on every exit path by `WorkspacePtrClearGuard`, so no raw pointers can escape
+// an invocation or be observed from another thread.
+unsafe impl Send for CompiledExecutionWorkspace {}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<CompiledExecutionWorkspace>();
+};
+
+struct WorkspacePtrClearGuard<'a> {
+    workspace: &'a mut CompiledExecutionWorkspace,
+}
+
+impl<'a> WorkspacePtrClearGuard<'a> {
+    fn new(workspace: &'a mut CompiledExecutionWorkspace) -> Self {
+        Self { workspace }
+    }
+}
+
+impl Drop for WorkspacePtrClearGuard<'_> {
+    fn drop(&mut self) {
+        self.workspace.input_ptrs.clear();
+        self.workspace.output_ptrs.clear();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WorkspaceTensorSig {
     byte_len: usize,
@@ -1167,6 +1196,7 @@ impl CastForgeSession {
         inputs: &[B],
         workspace: &mut CompiledExecutionWorkspace,
     ) -> Result<(), String> {
+        let ptr_guard = WorkspacePtrClearGuard::new(workspace);
         let lib = self
             .compiled_lib
             .as_ref()
@@ -1174,7 +1204,7 @@ impl CastForgeSession {
         if self.outputs.is_empty() {
             return Err("Compiled session has no output specification".to_string());
         }
-        self.validate_workspace_signature(workspace)?;
+        self.validate_workspace_signature(ptr_guard.workspace)?;
         if inputs.len() != self.inputs.len() {
             return Err(format!(
                 "Expected {} input tensor(s) for `@{}` but got {}",
@@ -1198,15 +1228,19 @@ impl CastForgeSession {
             }
         }
 
-        prepare_workspace_inputs(inputs, workspace)?;
+        prepare_workspace_inputs(inputs, ptr_guard.workspace)?;
 
-        workspace.output_ptrs.clear();
-        for (out, dummy) in workspace
+        ptr_guard.workspace.output_ptrs.clear();
+        for (out, dummy) in ptr_guard
+            .workspace
             .outputs
             .iter_mut()
-            .zip(workspace.dummy_outs.iter_mut())
+            .zip(ptr_guard.workspace.dummy_outs.iter_mut())
         {
-            workspace.output_ptrs.push(out.as_kernel_ptr(dummy));
+            ptr_guard
+                .workspace
+                .output_ptrs
+                .push(out.as_kernel_ptr(dummy));
         }
 
         // SAFETY: `workspace.input_ptrs` and `workspace.output_ptrs` point to aligned,
@@ -1214,13 +1248,12 @@ impl CastForgeSession {
         // validated against `self.inputs` and `self.outputs`.
         unsafe {
             lib.invoke(
-                &workspace.input_ptrs,
-                &workspace.output_ptrs,
+                &ptr_guard.workspace.input_ptrs,
+                &ptr_guard.workspace.output_ptrs,
                 self.effective_runtime_num_threads_i32(),
             );
         }
-        workspace.input_ptrs.clear();
-        workspace.output_ptrs.clear();
+        drop(ptr_guard);
 
         for ((out, sig), scratch) in workspace
             .outputs
@@ -8743,6 +8776,79 @@ mod tests {
             castforge_session_destroy(other_sess_ptr);
             castforge_session_destroy(sess_ptr);
         }
+    }
+
+    #[test]
+    fn test_compiled_workspace_send_and_ptr_clearing_on_early_error() {
+        let mlir = CString::new(
+            "module @m {\n\
+               func.func @add_f32(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 func.return %s : tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir");
+        let cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("cfg");
+        let mut sess_ptr: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess_ptr,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {}", take_c_string(err));
+        let sess = Arc::new(unsafe { *Box::from_raw(sess_ptr) });
+
+        let ws = sess
+            .create_compiled_workspace()
+            .expect("create compiled workspace");
+        assert!(ws.input_ptrs.is_empty());
+        assert!(ws.output_ptrs.is_empty());
+
+        // Move workspace across threads, run inference, and move it back.
+        let sess_worker = Arc::clone(&sess);
+        let a = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
+        let b = f32_bytes(&[10.0, 20.0, 30.0, 40.0]);
+        let expected = sess.run_typed_bytes(&[&a, &b]).expect("run_typed_bytes");
+
+        let mut ws = std::thread::spawn(move || {
+            let mut ws = ws;
+            sess_worker
+                .run_typed_with_workspace(&[&a, &b], &mut ws)
+                .expect("run_typed_with_workspace on worker thread");
+            assert!(ws.input_ptrs.is_empty());
+            assert!(ws.output_ptrs.is_empty());
+            assert_eq!(ws.output_bytes(0).expect("out0"), expected[0].as_slice());
+            ws
+        })
+        .join()
+        .expect("worker thread join");
+
+        // Pre-populate pointer vectors and trigger early errors to verify RAII cleanup.
+        ws.input_ptrs.push(std::ptr::null());
+        ws.output_ptrs.push(std::ptr::null_mut());
+        let bad_arity = sess
+            .run_typed_with_workspace(&[f32_bytes(&[1.0, 2.0, 3.0, 4.0])], &mut ws)
+            .expect_err("wrong input count must fail");
+        assert!(bad_arity.contains("Expected 2 input tensor(s)"));
+        assert!(ws.input_ptrs.is_empty());
+        assert!(ws.output_ptrs.is_empty());
+
+        ws.input_ptrs.push(std::ptr::null());
+        ws.output_ptrs.push(std::ptr::null_mut());
+        let bad_len = sess
+            .run_typed_with_workspace(&[vec![0u8; 4], vec![0u8; 16]], &mut ws)
+            .expect_err("wrong byte length must fail");
+        assert!(bad_len.contains("byte length mismatch"));
+        assert!(ws.input_ptrs.is_empty());
+        assert!(ws.output_ptrs.is_empty());
     }
 
     #[test]
