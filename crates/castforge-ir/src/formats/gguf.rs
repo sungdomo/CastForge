@@ -3,7 +3,7 @@
 
 use super::{ExportTensorView, sanitize_name};
 use crate::{
-    Attribute, DType, Dim, GgmlBlockStorage, Location, Module, OpName, TensorBacking, TensorEntry,
+    Attribute, DType, Dim, GgmlBlockStorage, Module, OpDesc, OpName, TensorBacking, TensorEntry,
     TensorStore, TensorType, Type, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
     f32_to_f16_bits,
 };
@@ -896,13 +896,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
         );
         let w_op = module.add_operation(
             fn_blk,
-            OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(Some(format!("w{idx}")), Type::Tensor(const_ty))],
-            const_attrs,
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                result_types: vec![(Some(format!("w{idx}")), Type::Tensor(const_ty))],
+                attributes: const_attrs,
+                ..OpDesc::new(OpName::new("stablehlo", "constant"))
+            },
         );
         let w_val = module.ops[w_op].results[0];
 
@@ -923,13 +921,12 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             ));
             let op_id = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", "dot_general"),
-                SmallVec::from_slice(&[cur_val, w_val]),
-                vec![(Some(format!("h{idx}")), out_ty)],
-                dot_attrs,
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur_val, w_val]),
+                    result_types: vec![(Some(format!("h{idx}")), out_ty)],
+                    attributes: dot_attrs,
+                    ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+                },
             );
             cur_cols = next_cols;
             cur_val = module.ops[op_id].results[0];
@@ -940,13 +937,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             ));
             let op_id = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", "add"),
-                SmallVec::from_slice(&[cur_val, w_val]),
-                vec![(Some(format!("h{idx}")), out_ty)],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur_val, w_val]),
+                    result_types: vec![(Some(format!("h{idx}")), out_ty)],
+                    ..OpDesc::new(OpName::new("stablehlo", "add"))
+                },
             );
             cur_val = module.ops[op_id].results[0];
         } else if info.shape.len() == 1 && info.shape[0] == cur_cols {
@@ -961,13 +956,12 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             );
             let bc_op = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", "broadcast_in_dim"),
-                SmallVec::from_slice(&[w_val]),
-                vec![(Some(format!("bc{idx}")), out_ty.clone())],
-                bc_attrs,
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[w_val]),
+                    result_types: vec![(Some(format!("bc{idx}")), out_ty.clone())],
+                    attributes: bc_attrs,
+                    ..OpDesc::new(OpName::new("stablehlo", "broadcast_in_dim"))
+                },
             );
             let bc_val = module.ops[bc_op].results[0];
             let elem_op = if info.name.contains("norm") {
@@ -977,13 +971,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
             };
             let op_id = module.add_operation(
                 fn_blk,
-                OpName::new("stablehlo", elem_op),
-                SmallVec::from_slice(&[cur_val, bc_val]),
-                vec![(Some(format!("h{idx}")), out_ty)],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur_val, bc_val]),
+                    result_types: vec![(Some(format!("h{idx}")), out_ty)],
+                    ..OpDesc::new(OpName::new("stablehlo", elem_op))
+                },
             );
             cur_val = module.ops[op_id].results[0];
         }
@@ -995,13 +987,10 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
     ));
     module.add_operation(
         fn_blk,
-        OpName::new("func", "return"),
-        SmallVec::from_slice(&[cur_val]),
-        Vec::new(),
-        IndexMap::new(),
-        Vec::new(),
-        true,
-        Location::Unknown,
+        OpDesc {
+            operands: SmallVec::from_slice(&[cur_val]),
+            ..OpDesc::new(OpName::new("func", "return"))
+        },
     );
 
     let mut fn_attrs = IndexMap::new();
@@ -1019,13 +1008,11 @@ fn build_gguf_module(header: ParsedGgufHeader, store: TensorStore) -> Module {
     let root_blk = module.body_block();
     module.add_operation(
         root_blk,
-        OpName::new("func", "func"),
-        SmallVec::new(),
-        Vec::new(),
-        fn_attrs,
-        vec![fn_reg],
-        true,
-        Location::Unknown,
+        OpDesc {
+            attributes: fn_attrs,
+            regions: vec![fn_reg],
+            ..OpDesc::new(OpName::new("func", "func"))
+        },
     );
     module.tensor_store = store;
     module.gguf_metadata = header.metadata;
