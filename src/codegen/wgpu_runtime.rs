@@ -1465,10 +1465,8 @@ mod imp {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("castforge_wgsl_raw_profiled_readback"),
                     });
-            for ((_, _, _, byte_size, out_buf), staging) in
-                self.output_buffers.iter().zip(state.staging_buffers.iter())
-            {
-                copy_encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
             }
             self.queue.submit(std::iter::once(copy_encoder.finish()));
 
@@ -1507,10 +1505,8 @@ mod imp {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("castforge_wgsl_raw_into_profiled_readback"),
                     });
-            for ((_, _, _, byte_size, out_buf), staging) in
-                self.output_buffers.iter().zip(state.staging_buffers.iter())
-            {
-                copy_encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
             }
             self.queue.submit(std::iter::once(copy_encoder.finish()));
 
