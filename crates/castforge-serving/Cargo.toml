@@ -27,3 +27,7 @@ workspace = true
 [[bench]]
 name = "http_keepalive_bench"
 harness = false
+
+[[bench]]
+name = "binary_response_bench"
+harness = false
