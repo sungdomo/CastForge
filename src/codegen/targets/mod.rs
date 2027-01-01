@@ -12,14 +12,14 @@ pub mod wgsl;
 pub use c::{
     CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
     SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
-    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header,
-    emit_c_module, emit_c_module_with_config,
+    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
+    emit_c_from_loop_ir_with_config, emit_c_header, emit_c_module, emit_c_module_with_config,
 };
 #[cfg(feature = "cli")]
 pub(crate) use c_composites::plan_native_compile;
 pub(crate) use c_composites::{
-    compile_shared_lib_cached_for_session, emit_c_from_loop_ir_with_threshold,
-    format_openmp_explicit_error, format_openmp_fallback_warning, recompile_shared_lib_cached,
+    compile_shared_lib_cached_for_session, format_openmp_explicit_error,
+    format_openmp_fallback_warning, recompile_shared_lib_cached,
 };
 pub(super) use const_resolve::{resolve_const_f32_values, resolve_const_i8_values};
 pub use gpu_c::{
