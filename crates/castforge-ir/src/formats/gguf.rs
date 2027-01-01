@@ -1,7 +1,7 @@
 //! Binary GGUF v2/v3 importer and exporter with native K-quant storage, lazy `TensorStore`
 //! indexing, on-demand block dequantization, and lossless typed metadata round-trip.
 
-use super::{collect_module_tensors, sanitize_name};
+use super::{ExportTensorView, sanitize_name};
 use crate::{
     Attribute, DType, Dim, GgmlBlockStorage, Location, Module, OpName, TensorBacking, TensorEntry,
     TensorStore, TensorType, Type, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
@@ -1495,10 +1495,10 @@ struct GgufModelLayout {
 }
 
 impl GgufModelLayout {
-    fn from_store(store: &TensorStore) -> Self {
+    fn from_names<'a>(names: impl Iterator<Item = &'a str>) -> Self {
         let mut max_layer: Option<usize> = None;
         let mut has_output_tensor = false;
-        for (name, _) in store.iter() {
+        for name in names {
             if is_output_tensor_name(name) {
                 has_output_tensor = true;
             }
@@ -1510,6 +1510,15 @@ impl GgufModelLayout {
             num_layers: max_layer.map_or(0, |m| m.saturating_add(1)),
             has_output_tensor,
         }
+    }
+
+    fn from_view(view: &ExportTensorView<'_>) -> Self {
+        Self::from_names(view.iter().map(|(name, _)| name.as_str()))
+    }
+
+    #[cfg(test)]
+    fn from_store(store: &TensorStore) -> Self {
+        Self::from_names(store.iter().map(|(name, _)| name.as_str()))
     }
 }
 
@@ -1980,17 +1989,17 @@ fn write_splat_as_ggml<W: Write>(
 
 fn plan_gguf_export<'a>(
     module: &Module,
-    store: &'a TensorStore,
+    view: &'a ExportTensorView<'a>,
     options: &GgufExportOptions,
 ) -> Result<GgufExportPlan<'a>> {
     options.validate()?;
     let effective_preset = options.effective_preset();
 
-    let layout = GgufModelLayout::from_store(store);
+    let layout = GgufModelLayout::from_view(view);
     let mut header_bytes = Vec::new();
     header_bytes.extend_from_slice(GGUF_MAGIC);
     header_bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
-    let tensor_count = store.len() as u64;
+    let tensor_count = view.len() as u64;
     header_bytes.extend_from_slice(&tensor_count.to_le_bytes());
 
     let effective_file_type = match options.preset {
@@ -2051,14 +2060,14 @@ fn plan_gguf_export<'a>(
         write_gguf_value(&mut header_bytes, &ft_val);
     }
 
-    let mut tensors: Vec<GgufTensorPlan<'a>> = Vec::with_capacity(store.len());
+    let mut tensors: Vec<GgufTensorPlan<'a>> = Vec::with_capacity(view.len());
     let mut current_offset = 0usize;
     let mut report = GgufExportReport {
-        total_tensors: store.len(),
+        total_tensors: view.len(),
         ..GgufExportReport::default()
     };
 
-    for (name, tensor) in store.iter() {
+    for (name, tensor) in view.iter() {
         write_gguf_string(&mut header_bytes, name);
         let mut static_dims: Vec<u64> = tensor
             .ty
@@ -2242,12 +2251,12 @@ fn plan_gguf_export<'a>(
             TensorBacking::SplatF32(val) => {
                 let needed_f32_bytes = expected_len.saturating_mul(size_of::<f32>());
                 if expected_len > crate::MAX_INLINE_DENSE_ELEMENTS
-                    || needed_f32_bytes > store.max_bytes()
+                    || needed_f32_bytes > view.max_bytes()
                 {
                     bail!(
                         "Splat tensor `{name}` ({expected_len} elements, {needed_f32_bytes} B) \
                          exceeds TensorStore budget ({} B)",
-                        store.max_bytes()
+                        view.max_bytes()
                     );
                 }
                 let target = resolved_target.unwrap_or(native_float);
@@ -2352,7 +2361,7 @@ fn plan_gguf_export<'a>(
 }
 
 fn write_gguf_plan<W: Write>(
-    store: &TensorStore,
+    view: &ExportTensorView<'_>,
     plan: &GgufExportPlan<'_>,
     writer: &mut W,
 ) -> Result<()> {
@@ -2446,7 +2455,7 @@ fn write_gguf_plan<W: Write>(
                     key: item.name.to_string(),
                     ty: item.tensor.ty.clone(),
                 };
-                let f32_vals = store
+                let f32_vals = view
                     .try_resolve_f32_attr(&attr, item.expected_len)?
                     .or_else(|| item.tensor.as_f32_slice().map(|s| s.to_vec()))
                     .ok_or_else(|| {
@@ -2481,19 +2490,19 @@ pub fn export_gguf_writer<W: Write>(
     options: &GgufExportOptions,
     writer: &mut W,
 ) -> Result<()> {
-    let store = collect_module_tensors(module);
-    let plan = plan_gguf_export(module, &store, options)?;
-    write_gguf_plan(&store, &plan, writer)
+    let view = ExportTensorView::from_module(module);
+    let plan = plan_gguf_export(module, &view, options)?;
+    write_gguf_plan(&view, &plan, writer)
 }
 
 fn export_gguf_bytes_impl(
     module: &Module,
     options: &GgufExportOptions,
 ) -> Result<(Vec<u8>, GgufExportReport)> {
-    let store = collect_module_tensors(module);
-    let plan = plan_gguf_export(module, &store, options)?;
+    let view = ExportTensorView::from_module(module);
+    let plan = plan_gguf_export(module, &view, options)?;
     let mut out = Vec::with_capacity(plan.total_bytes);
-    write_gguf_plan(&store, &plan, &mut out)?;
+    write_gguf_plan(&view, &plan, &mut out)?;
     Ok((out, plan.report))
 }
 
@@ -2554,13 +2563,13 @@ pub fn export_gguf_file_with_report(
     path: impl AsRef<Path>,
     options: &GgufExportOptions,
 ) -> Result<GgufExportReport> {
-    let store = collect_module_tensors(module);
-    let plan = plan_gguf_export(module, &store, options)?;
+    let view = ExportTensorView::from_module(module);
+    let plan = plan_gguf_export(module, &view, options)?;
     let path_ref = path.as_ref();
     let (tmp_file, mut guard) = crate::tensor_store::SiblingTempFile::create(path_ref)
         .with_context(|| format!("Failed to create temp GGUF file for {}", path_ref.display()))?;
     let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
-    write_gguf_plan(&store, &plan, &mut writer)?;
+    write_gguf_plan(&view, &plan, &mut writer)?;
     writer
         .flush()
         .with_context(|| format!("Failed to flush GGUF file {}", path_ref.display()))?;
