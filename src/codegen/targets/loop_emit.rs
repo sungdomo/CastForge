@@ -17,7 +17,7 @@ use crate::ir::{
 };
 use anyhow::Result;
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 /// Target dialect for rendering typed LoopIR nodes.
@@ -2766,6 +2766,108 @@ pub fn emit_c_family_loop_stmt(
     )
 }
 
+/// C99-specific loop emission options threaded from [`crate::codegen::TargetConfig`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct C99LoopEmitOptions {
+    pub enable_openmp: bool,
+}
+
+fn stmts_contain_for(stmts: &[LoopStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        LoopStmt::For { .. } => true,
+        LoopStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_contain_for(then_body) || stmts_contain_for(else_body),
+        _ => false,
+    })
+}
+
+fn is_c99_loop_body_pragma_safe(body: &[LoopStmt], ret_names: &[&str]) -> bool {
+    fn check_stmts<'a>(
+        stmts: &'a [LoopStmt],
+        ret_names: &[&str],
+        local_scalars: &mut HashSet<&'a str>,
+    ) -> bool {
+        for stmt in stmts {
+            match stmt {
+                LoopStmt::Call { .. } => return false,
+                LoopStmt::Alloc { name, len } => {
+                    if !ret_names.contains(&name.as_str()) && (*len).max(1) > STACK_ARENA_MAX_ELEMS
+                    {
+                        return false;
+                    }
+                }
+                LoopStmt::LetScalar { name, .. } => {
+                    local_scalars.insert(name.as_str());
+                }
+                LoopStmt::SetScalar { name, .. } => {
+                    if !local_scalars.contains(name.as_str()) {
+                        return false;
+                    }
+                }
+                LoopStmt::For { body, .. } => {
+                    let mut nested = local_scalars.clone();
+                    if !check_stmts(body, ret_names, &mut nested) {
+                        return false;
+                    }
+                }
+                LoopStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let mut then_locals = local_scalars.clone();
+                    if !check_stmts(then_body, ret_names, &mut then_locals) {
+                        return false;
+                    }
+                    let mut else_locals = local_scalars.clone();
+                    if !check_stmts(else_body, ret_names, &mut else_locals) {
+                        return false;
+                    }
+                }
+                LoopStmt::Comment(_) | LoopStmt::ConstFill { .. } | LoopStmt::Assign { .. } => {}
+            }
+        }
+        true
+    }
+    let mut local_scalars = HashSet::new();
+    check_stmts(body, ret_names, &mut local_scalars)
+}
+
+fn write_c99_unroll_pragma(out: &mut String, indent: usize, unroll: usize) -> Result<()> {
+    writeln!(out, "#if defined(__clang__)")?;
+    write_indent(out, indent);
+    writeln!(out, "#pragma clang loop unroll_count({unroll})")?;
+    writeln!(out, "#elif defined(__GNUC__)")?;
+    write_indent(out, indent);
+    writeln!(out, "#pragma GCC unroll {unroll}")?;
+    writeln!(out, "#endif")?;
+    Ok(())
+}
+
+fn write_c99_omp_or_unroll_pragma(
+    out: &mut String,
+    indent: usize,
+    omp_pragma: &str,
+    unroll: usize,
+) -> Result<()> {
+    writeln!(out, "#ifdef _OPENMP")?;
+    write_indent(out, indent);
+    writeln!(out, "{omp_pragma}")?;
+    if unroll > 1 {
+        writeln!(out, "#elif defined(__clang__)")?;
+        write_indent(out, indent);
+        writeln!(out, "#pragma clang loop unroll_count({unroll})")?;
+        writeln!(out, "#elif defined(__GNUC__)")?;
+        write_indent(out, indent);
+        writeln!(out, "#pragma GCC unroll {unroll}")?;
+    }
+    writeln!(out, "#endif")?;
+    Ok(())
+}
+
 struct CFamilyLoopEmitter<'a> {
     ret_names: &'a [&'a str],
     dialect: LoopDialect,
@@ -2773,6 +2875,8 @@ struct CFamilyLoopEmitter<'a> {
     buf_dtypes: &'a IndexMap<String, LoopDType>,
     heap_allocs: Option<&'a mut Vec<String>>,
     dense_const_fast_threshold: usize,
+    c99_opts: C99LoopEmitOptions,
+    in_parallel_region: bool,
 }
 
 impl CFamilyLoopEmitter<'_> {
@@ -2843,9 +2947,10 @@ impl CFamilyLoopEmitter<'_> {
                 lower,
                 upper,
                 step,
+                parallel,
+                vectorized,
                 unroll,
                 body,
-                ..
             } => {
                 let st = (*step).max(1);
                 if *unroll > 1 && matches!(dialect, LoopDialect::Cuda) {
@@ -2895,14 +3000,56 @@ impl CFamilyLoopEmitter<'_> {
                     write_indent(out, indent);
                     writeln!(out, "}}")?;
                 } else {
+                    let mut entered_parallel = false;
+                    if matches!(dialect, LoopDialect::C99) {
+                        let body_safe = is_c99_loop_body_pragma_safe(body, self.ret_names);
+                        let is_innermost = !stmts_contain_for(body);
+                        let emit_omp_parallel = self.c99_opts.enable_openmp
+                            && !self.in_parallel_region
+                            && *parallel
+                            && body_safe;
+                        let emit_omp_simd = !emit_omp_parallel
+                            && self.c99_opts.enable_openmp
+                            && *vectorized
+                            && is_innermost
+                            && body_safe;
+                        if emit_omp_parallel {
+                            write_c99_omp_or_unroll_pragma(
+                                out,
+                                indent,
+                                "#pragma omp parallel for schedule(static) \
+                                 if(cf_num_threads != 1) num_threads(cf_num_threads)",
+                                *unroll,
+                            )?;
+                            entered_parallel = true;
+                        } else if emit_omp_simd {
+                            write_c99_omp_or_unroll_pragma(
+                                out,
+                                indent,
+                                "#pragma omp simd",
+                                *unroll,
+                            )?;
+                        } else if *unroll > 1 {
+                            write_c99_unroll_pragma(out, indent, *unroll)?;
+                        }
+                    }
                     write_indent(out, indent);
                     writeln!(
                         out,
                         "for (int {var} = {lower}; {var} < {upper}; {var} += {st}) {{"
                     )?;
-                    for inner in body {
-                        self.emit_stmt(out, inner, indent + 1, false, false)?;
+                    let prev_in_parallel = self.in_parallel_region;
+                    if entered_parallel {
+                        self.in_parallel_region = true;
                     }
+                    let body_res = (|| -> Result<()> {
+                        for inner in body {
+                            self.emit_stmt(out, inner, indent + 1, false, false)?;
+                        }
+                        Ok(())
+                    })();
+                    self.in_parallel_region = prev_in_parallel;
+                    body_res?;
                     write_indent(out, indent);
                     writeln!(out, "}}")?;
                 }
@@ -2974,6 +3121,37 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
     heap_allocs: Option<&mut Vec<String>>,
     dense_const_fast_threshold: usize,
 ) -> Result<()> {
+    emit_c_family_loop_stmt_with_options(
+        out,
+        stmt,
+        ret_names,
+        dialect,
+        thread_var,
+        indent,
+        map_outer_for_to_thread,
+        grid_stride_for,
+        buf_dtypes,
+        heap_allocs,
+        dense_const_fast_threshold,
+        C99LoopEmitOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_c_family_loop_stmt_with_options(
+    out: &mut String,
+    stmt: &LoopStmt,
+    ret_names: &[&str],
+    dialect: LoopDialect,
+    thread_var: &str,
+    indent: usize,
+    map_outer_for_to_thread: bool,
+    grid_stride_for: bool,
+    buf_dtypes: &IndexMap<String, LoopDType>,
+    heap_allocs: Option<&mut Vec<String>>,
+    dense_const_fast_threshold: usize,
+    c99_opts: C99LoopEmitOptions,
+) -> Result<()> {
     let mut emitter = CFamilyLoopEmitter {
         ret_names,
         dialect,
@@ -2981,6 +3159,8 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
         buf_dtypes,
         heap_allocs,
         dense_const_fast_threshold,
+        c99_opts,
+        in_parallel_region: false,
     };
     emitter.emit_stmt(out, stmt, indent, map_outer_for_to_thread, grid_stride_for)
 }

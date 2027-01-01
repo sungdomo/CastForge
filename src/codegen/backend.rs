@@ -105,10 +105,7 @@ impl CodegenBackend for C99Backend {
     }
 
     fn emit_from_loop_ir(&self, loop_mod: &LoopModule, config: &TargetConfig) -> Result<String> {
-        crate::codegen::targets::emit_c_from_loop_ir_with_threshold(
-            loop_mod,
-            config.dense_const_fast_threshold,
-        )
+        crate::codegen::targets::emit_c_from_loop_ir_with_config(loop_mod, config)
     }
 
     fn uses_loop_ir_for_module(&self, _module: &Module) -> bool {
