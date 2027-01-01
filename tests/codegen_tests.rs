@@ -2398,13 +2398,28 @@ fn test_gpu_stage_param_filtering_and_linear_host_cleanup() {
             "roctxRangePop",
         ),
     ] {
-        let last_malloc = src.rfind(malloc_fn).expect("last malloc");
-        let push_pos = src.find(push_fn).expect("push pos");
-        let pop_pos = src.find(pop_fn).expect("pop pos");
-        let cleanup_pos = src.find("cf_cleanup:").expect("cf_cleanup label");
+        let create_start = src
+            .find(&format!("forward_{label}_create("))
+            .expect("create start");
+        let run_start = src
+            .find(&format!("forward_{label}_run("))
+            .expect("run start");
+        let launch_start = src
+            .find(&format!("forward_{label}_launch("))
+            .expect("launch start");
+        let create_body = &src[create_start..run_start];
+        let run_body = &src[run_start..launch_start];
+        let last_malloc = create_body.rfind(malloc_fn).expect("last malloc");
+        let cleanup_pos = create_body.find("cf_cleanup:").expect("cf_cleanup label");
         assert!(
-            last_malloc < push_pos && push_pos < pop_pos && pop_pos < cleanup_pos,
-            "{label} profiling push/pop must occur after allocations and before cleanup"
+            last_malloc < cleanup_pos,
+            "{label} allocations must precede cf_cleanup in _create"
+        );
+        let push_pos = run_body.find(push_fn).expect("push pos");
+        let pop_pos = run_body.find(pop_fn).expect("pop pos");
+        assert!(
+            push_pos < pop_pos && !run_body.contains(malloc_fn),
+            "{label} profiling push/pop must wrap _run without allocations"
         );
     }
 }
@@ -3215,54 +3230,80 @@ module @multi_status {
             "(void)hipFree",
         ),
     ] {
+        let destroy_start = src
+            .find(&format!("extern \"C\" void forward_{label}_destroy("))
+            .expect("destroy start");
+        let create_start = src
+            .find(&format!("extern \"C\" {err_ty} forward_{label}_create("))
+            .expect("create start");
+        let run_start = src
+            .find(&format!("extern \"C\" {err_ty} forward_{label}_run("))
+            .expect("run start");
         let launch_start = src
             .find(&format!("extern \"C\" {err_ty} forward_{label}_launch("))
             .expect("launcher start");
-        let launcher = &src[launch_start..];
+        let destroy_fn = &src[destroy_start..create_start];
+        let create_fn = &src[create_start..run_start];
+        let run_fn = &src[run_start..launch_start];
+        let launch_fn = &src[launch_start..];
 
         assert!(
-            launcher.contains(&format!("{err_ty} cf_err = {ok};")),
-            "{label} missing cf_err init"
+            create_fn.contains(&format!("{err_ty} cf_err = {ok};")),
+            "{label} _create missing cf_err init"
         );
-        // Every malloc, memcpy, and memset call must assign into cf_err.
+        // Every malloc, memcpy, and memset call lives in _create and assigns into cf_err.
         assert_eq!(
-            launcher.matches(&format!("{malloc_fn}(")).count(),
-            launcher.matches(&format!("cf_err = {malloc_fn}(")).count(),
-            "{label} every {malloc_fn} must assign to cf_err:\n{launcher}"
-        );
-        assert_eq!(
-            launcher.matches(&format!("{memcpy_fn}(")).count(),
-            launcher.matches(&format!("cf_err = {memcpy_fn}(")).count(),
-            "{label} every {memcpy_fn} must assign to cf_err:\n{launcher}"
+            create_fn.matches(&format!("{malloc_fn}(")).count(),
+            create_fn.matches(&format!("cf_err = {malloc_fn}(")).count(),
+            "{label} every {malloc_fn} must assign to cf_err:\n{create_fn}"
         );
         assert_eq!(
-            launcher.matches(&format!("{memset_fn}(")).count(),
-            launcher.matches(&format!("cf_err = {memset_fn}(")).count(),
-            "{label} every {memset_fn} must assign to cf_err:\n{launcher}"
+            create_fn.matches(&format!("{memcpy_fn}(")).count(),
+            create_fn.matches(&format!("cf_err = {memcpy_fn}(")).count(),
+            "{label} every {memcpy_fn} must assign to cf_err:\n{create_fn}"
+        );
+        assert_eq!(
+            create_fn.matches(&format!("{memset_fn}(")).count(),
+            create_fn.matches(&format!("cf_err = {memset_fn}(")).count(),
+            "{label} every {memset_fn} must assign to cf_err:\n{create_fn}"
         );
         assert!(
-            launcher.contains(&format!("cf_err = {memset_fn}("))
-                && launcher.contains(&format!("cf_err = {memcpy_fn}(")),
-            "{label} expected both memset and memcpy uploads:\n{launcher}"
+            create_fn.contains(&format!("cf_err = {memset_fn}("))
+                && create_fn.contains(&format!("cf_err = {memcpy_fn}(")),
+            "{label} expected both memset and memcpy uploads in _create:\n{create_fn}"
         );
-
-        // Multi-stage launches abort remaining stages via do { ... break; } while (0);
-        // and keep prof_pop_fn before cf_cleanup:.
-        let do_pos = launcher.find("do {\n").expect("do loop");
-        let while_pos = launcher.find("} while (0);\n").expect("while(0)");
-        let pop_pos = launcher.find(&format!("{pop_fn}();")).expect("prof pop");
-        let cleanup_pos = launcher.find("cf_cleanup:\n").expect("cf_cleanup");
-        let ret_pos = launcher.rfind("return cf_err;").expect("return cf_err");
-        assert!(
-            do_pos < while_pos && while_pos < pop_pos && pop_pos < cleanup_pos,
-            "{label} prof_pop must execute after launch loop and before cf_cleanup:\n{launcher}"
-        );
+        let cleanup_pos = create_fn.find("cf_cleanup:\n").expect("cf_cleanup");
+        let ret_pos = create_fn.rfind("return cf_err;").expect("return cf_err");
         assert!(
             cleanup_pos < ret_pos,
-            "{label} return cf_err must follow cf_cleanup:\n{launcher}"
+            "{label} return cf_err must follow cf_cleanup in _create:\n{create_fn}"
+        );
+        let create_cleanup = &create_fn[cleanup_pos..ret_pos];
+        assert!(
+            !create_cleanup.contains("cf_err =")
+                && create_cleanup.contains(&format!("forward_{label}_destroy(handle);")),
+            "{label} _create cleanup must invoke _destroy without overwriting cf_err:\n\
+             {create_cleanup}"
         );
 
-        let loop_body = &launcher[do_pos..while_pos];
+        // Steady-state _run executes zero malloc/memcpy/memset/free calls, aborts remaining stages
+        // via do { ... break; } while (0);, and invokes prof_pop_fn before returning.
+        assert!(
+            !run_fn.contains(&format!("{malloc_fn}("))
+                && !run_fn.contains(&format!("{memcpy_fn}("))
+                && !run_fn.contains(&format!("{memset_fn}("))
+                && !run_fn.contains(free_pfx),
+            "{label} _run must not allocate, copy, memset, or free:\n{run_fn}"
+        );
+        let do_pos = run_fn.find("do {\n").expect("do loop");
+        let while_pos = run_fn.find("} while (0);\n").expect("while(0)");
+        let pop_pos = run_fn.find(&format!("{pop_fn}();")).expect("prof pop");
+        let run_ret_pos = run_fn.rfind("return cf_err;").expect("run return cf_err");
+        assert!(
+            do_pos < while_pos && while_pos < pop_pos && pop_pos < run_ret_pos,
+            "{label} prof_pop must execute after launch loop and before return in _run:\n{run_fn}"
+        );
+        let loop_body = &run_fn[do_pos..while_pos];
         let err_checks = loop_body.matches(&format!("cf_err = {get_err}();")).count();
         let breaks = loop_body.matches("break;").count();
         assert!(
@@ -3270,22 +3311,29 @@ module @multi_status {
             "{label} every stage must check {get_err}() and break on error:\n{loop_body}"
         );
 
-        // Cleanup frees in reverse order without overwriting cf_err.
-        let cleanup = &launcher[cleanup_pos..ret_pos];
+        // _destroy frees in reverse allocation order without touching cf_err.
         assert!(
-            !cleanup.contains("cf_err ="),
-            "{label} cleanup must not overwrite cf_err:\n{cleanup}"
+            !destroy_fn.contains("cf_err ="),
+            "{label} _destroy must not overwrite cf_err:\n{destroy_fn}"
         );
         assert!(
-            cleanup.contains(&format!("if (cf_consts) {free_pfx}(cf_consts);"))
-                && cleanup.contains(&format!("if (cf_arena) {free_pfx}(cf_arena);")),
-            "{label} cleanup must free allocated buffers:\n{cleanup}"
+            destroy_fn.contains(&format!("if (cf_consts) {free_pfx}(cf_consts);"))
+                && destroy_fn.contains(&format!("if (cf_arena) {free_pfx}(cf_arena);")),
+            "{label} _destroy must free allocated buffers:\n{destroy_fn}"
         );
-        let consts_free = cleanup.find("cf_consts").expect("free cf_consts");
-        let arena_free = cleanup.find("cf_arena").expect("free cf_arena");
+        let consts_free = destroy_fn.find("cf_consts").expect("free cf_consts");
+        let arena_free = destroy_fn.find("cf_arena").expect("free cf_arena");
         assert!(
             consts_free < arena_free,
-            "{label} cleanup must free buffers in reverse allocation order:\n{cleanup}"
+            "{label} _destroy must free buffers in reverse allocation order:\n{destroy_fn}"
+        );
+
+        // _launch delegates cleanly to _create, _run, and _destroy.
+        assert!(
+            launch_fn.contains(&format!("forward_{label}_create(&cf_handle)"))
+                && launch_fn.contains(&format!("forward_{label}_run(&cf_handle"))
+                && launch_fn.contains(&format!("forward_{label}_destroy(&cf_handle)")),
+            "{label} _launch must delegate to _create/_run/_destroy:\n{launch_fn}"
         );
     }
 }
@@ -4225,6 +4273,187 @@ module @two_untiled_gemms {
             res.numerics_verified && res.max_abs_diff < 1e-3,
             "two_untiled_gemms {target:?} diff={}",
             res.max_abs_diff
+        );
+    }
+}
+
+#[test]
+fn test_collapsed_conv2d_matmul_register_acc_and_persistent_gpu_handles() {
+    use castforge::codegen::{
+        emit_c_from_loop_ir, emit_cuda_module_with_config, emit_hip_module_with_config,
+        emit_wgsl_module_with_metadata, jit_execute_and_benchmark, try_lower_to_loop_ir,
+    };
+
+    let cfg = TargetConfig {
+        wgsl_workgroup_size: 16,
+        ..TargetConfig::default()
+    };
+
+    // 1. Batch-1 conv2d: WGSL workgroup dispatch, CUDA/HIP grid extents, and numeric parity.
+    let conv_mlir = r#"
+module @conv_b1_collapsed {
+  func.func @forward(%x: tensor<1x6x5x3xf32>, %w: tensor<3x3x3x4xf32>) -> tensor<1x4x3x4xf32> {
+    %y = stablehlo.convolution %x, %w
+      : (tensor<1x6x5x3xf32>, tensor<3x3x3x4xf32>) -> tensor<1x4x3x4xf32>
+    func.return %y : tensor<1x4x3x4xf32>
+  }
+}
+"#;
+    let conv_mod = parse_mlir(conv_mlir).expect("parse conv_b1_collapsed");
+    let conv_wgsl = emit_wgsl_module_with_metadata(&conv_mod, &cfg).expect("emit conv wgsl");
+    assert_eq!(conv_wgsl.kernels.len(), 1);
+    assert_eq!(conv_wgsl.kernels[0].stages.len(), 1);
+    // 48 output elements / workgroup_size 16 => 3 workgroups (would be 1 if uncollapsed)
+    assert_eq!(conv_wgsl.kernels[0].stages[0].extent, 48);
+    assert_eq!(conv_wgsl.kernels[0].stages[0].workgroups_x, 3);
+    let conv_cuda = emit_cuda_module_with_config(&conv_mod, &cfg).expect("emit conv cuda");
+    assert!(
+        conv_cuda.contains("(48u + threads - 1u) / threads"),
+        "CUDA conv2d must launch 48 threads:\n{conv_cuda}"
+    );
+    let conv_loop = try_lower_to_loop_ir(&conv_mod, &cfg).expect("lower conv loop");
+    let conv_c = emit_c_from_loop_ir(&conv_loop).expect("emit conv c loop");
+    assert!(conv_c.contains("out_idx < 48"), "C loop IR:\n{conv_c}");
+    let conv_jit = jit_execute_and_benchmark(&conv_mod, CodegenTarget::C, &cfg, 1, 1)
+        .expect("jit conv_b1_collapsed");
+    assert!(
+        conv_jit.numerics_verified && conv_jit.max_abs_diff < 1e-4,
+        "conv2d numeric diff={}",
+        conv_jit.max_abs_diff
+    );
+
+    // 2. GEMV (m == 1) + fused_matmul_epilogue: scalar register accumulation and single store.
+    let gemv_mlir = r#"
+module @gemv_epilogue {
+  func.func @forward(
+    %a: tensor<1x8xf32>,
+    %b: tensor<8x32xf32>,
+    %bias: tensor<32xf32>
+  ) -> tensor<1x32xf32> {
+    %y = castforge.fused_matmul_epilogue %a, %b, %bias {epilogue = "bias_silu"}
+      : (tensor<1x8xf32>, tensor<8x32xf32>, tensor<32xf32>) -> tensor<1x32xf32>
+    func.return %y : tensor<1x32xf32>
+  }
+}
+"#;
+    let gemv_mod = parse_mlir(gemv_mlir).expect("parse gemv_epilogue");
+    let gemv_wgsl = emit_wgsl_module_with_metadata(&gemv_mod, &cfg).expect("emit gemv wgsl");
+    // 32 output elements / workgroup_size 16 => 2 workgroups (would be 1 if m==1 uncollapsed)
+    assert_eq!(gemv_wgsl.kernels[0].stages[0].extent, 32);
+    assert_eq!(gemv_wgsl.kernels[0].stages[0].workgroups_x, 2);
+    assert!(
+        gemv_wgsl.shader_source.contains("var gemm_acc_"),
+        "WGSL matmul must accumulate in a scalar register:\n{}",
+        gemv_wgsl.shader_source
+    );
+    assert_eq!(
+        gemv_wgsl.shader_source.matches("y[").count(),
+        1,
+        "WGSL matmul must emit exactly one store to output buffer:\n{}",
+        gemv_wgsl.shader_source
+    );
+
+    for (label, src) in [
+        (
+            "cuda",
+            emit_cuda_module_with_config(&gemv_mod, &cfg).expect("emit gemv cuda"),
+        ),
+        (
+            "hip",
+            emit_hip_module_with_config(&gemv_mod, &cfg).expect("emit gemv hip"),
+        ),
+    ] {
+        assert!(
+            src.contains("float gemm_acc_"),
+            "{label} matmul must accumulate in scalar register:\n{src}"
+        );
+        assert_eq!(
+            src.matches("y[").count(),
+            1,
+            "{label} matmul must perform exactly one global store per output element:\n{src}"
+        );
+        assert!(
+            src.contains("(32u + threads - 1u) / threads"),
+            "{label} GEMV must launch 32 threads:\n{src}"
+        );
+    }
+
+    // 3. Persistent GPU handles with cf_arena, cf_consts, and attn_scores non-arena workspace.
+    let attn_mlir = r#"
+module @persistent_handle_attn {
+  func.func @forward(
+    %q: tensor<4x8xf32>,
+    %k: tensor<4x8xf32>,
+    %v: tensor<4x8xf32>
+  ) -> tensor<4x8xf32> {
+    %c = stablehlo.constant dense<0.25> : tensor<4x8xf32>
+    %qs = stablehlo.add %q, %c : tensor<4x8xf32>
+    %a = castforge.fused_attention %qs, %k, %v {scale = 0.35355339}
+      : (tensor<4x8xf32>, tensor<4x8xf32>, tensor<4x8xf32>) -> tensor<4x8xf32>
+    func.return %a : tensor<4x8xf32>
+  }
+}
+"#;
+    let attn_mod = parse_mlir(attn_mlir).expect("parse persistent_handle_attn");
+    for (label, src, malloc_fn, memcpy_fn, memset_fn, free_fn) in [
+        (
+            "cuda",
+            emit_cuda_module_with_config(&attn_mod, &cfg).expect("emit attn cuda"),
+            "cudaMalloc",
+            "cudaMemcpy",
+            "cudaMemset",
+            "cudaFree",
+        ),
+        (
+            "hip",
+            emit_hip_module_with_config(&attn_mod, &cfg).expect("emit attn hip"),
+            "hipMalloc",
+            "hipMemcpy",
+            "hipMemset",
+            "hipFree",
+        ),
+    ] {
+        let handle_pos = src
+            .find(&format!("typedef struct forward_{label}_handle"))
+            .expect("handle struct");
+        let destroy_pos = src
+            .find(&format!("extern \"C\" void forward_{label}_destroy("))
+            .expect("destroy fn");
+        let create_pos = src
+            .find(&format!("forward_{label}_create("))
+            .expect("create fn");
+        let run_pos = src.find(&format!("forward_{label}_run(")).expect("run fn");
+        let launch_pos = src
+            .find(&format!("forward_{label}_launch("))
+            .expect("launch fn");
+
+        let handle_def = &src[handle_pos..destroy_pos];
+        let create_def = &src[create_pos..run_pos];
+        let run_def = &src[run_pos..launch_pos];
+        let launch_def = &src[launch_pos..];
+
+        assert!(
+            handle_def.contains("cf_arena")
+                && handle_def.contains("cf_consts")
+                && handle_def.contains("attn_scores_"),
+            "{label} handle must own cf_arena, cf_consts, and attn_scores:\n{handle_def}"
+        );
+        assert!(
+            create_def.contains(malloc_fn) && create_def.contains(memcpy_fn),
+            "{label} _create must allocate and upload constants once:\n{create_def}"
+        );
+        assert!(
+            !run_def.contains(malloc_fn)
+                && !run_def.contains(memcpy_fn)
+                && !run_def.contains(memset_fn)
+                && !run_def.contains(free_fn),
+            "{label} _run must contain zero malloc/memcpy/memset/free calls:\n{run_def}"
+        );
+        assert!(
+            launch_def.contains(&format!("forward_{label}_create(&cf_handle)"))
+                && launch_def.contains(&format!("forward_{label}_run(&cf_handle"))
+                && launch_def.contains(&format!("forward_{label}_destroy(&cf_handle)")),
+            "{label} _launch must delegate to _create/_run/_destroy:\n{launch_def}"
         );
     }
 }

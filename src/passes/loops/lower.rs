@@ -617,12 +617,10 @@ fn lower_single_op(
         | ("castforge", "fused_matmul_epilogue" | "fused_dequant_matmul" | "fused_qmatmul")
             if ctx.op.operands.len() >= 2 =>
         {
-            lower_gemm(ctx, op_name, body);
-            return Ok(());
+            return lower_gemm(ctx, op_name, body);
         }
         ("stablehlo", "convolution") if ctx.op.operands.len() >= 2 => {
-            lower_convolution(ctx, body);
-            return Ok(());
+            return lower_convolution(ctx, body);
         }
         (
             "castforge",
@@ -1340,7 +1338,20 @@ fn lower_reverse(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     ));
 }
 
-fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
+fn checked_collapsed_extent(op_label: &str, dims: &[usize]) -> Result<usize> {
+    let mut total = 1usize;
+    for &dim in dims {
+        total = total.checked_mul(dim).ok_or_else(|| {
+            anyhow::anyhow!("{op_label} collapsed loop extent overflows usize: dims={dims:?}")
+        })?;
+    }
+    if u32::try_from(total).is_err() {
+        bail!("{op_label} collapsed loop extent {total} overflows u32: dims={dims:?}");
+    }
+    Ok(total)
+}
+
+fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -> Result<()> {
     let lhs = ctx.ident(ctx.op.operands[0]);
     let rhs = ctx.ident(ctx.op.operands[1]);
     let lhs_dims = ctx.dims_of(ctx.op.operands[0]);
@@ -1423,20 +1434,47 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
         ctx.cfg.loop_order.as_str()
     )));
 
-    let batch_off_lhs = batched.then(|| IndexExpr::var("b") * IndexExpr::u(m * k));
-    let batch_off_rhs = batched.then(|| IndexExpr::var("b") * IndexExpr::u(k * n));
-    let batch_off_out = batched.then(|| IndexExpr::var("b") * IndexExpr::u(m * n));
-
-    let out_ij = IndexExpr::var("i") * IndexExpr::u(n) + IndexExpr::var("j");
-    let out_idx = match &batch_off_out {
-        Some(bo) => bo.clone() + out_ij,
-        None => out_ij,
+    let mn = checked_collapsed_extent("matmul", &[m, n])?;
+    let total_out = if batched {
+        checked_collapsed_extent("batched matmul", &[batch, m, n])?
+    } else {
+        mn
+    };
+    let (batch_off_lhs, batch_off_rhs) = if batched && batch > 1 {
+        let mk = m.checked_mul(k).ok_or_else(|| {
+            anyhow::anyhow!("batched matmul lhs stride ({m} * {k}) overflows usize")
+        })?;
+        let kn = k.checked_mul(n).ok_or_else(|| {
+            anyhow::anyhow!("batched matmul rhs stride ({k} * {n}) overflows usize")
+        })?;
+        let b_expr = IndexExpr::var("out_idx") / IndexExpr::u(mn);
+        (
+            Some(b_expr.clone() * IndexExpr::u(mk)),
+            Some(b_expr * IndexExpr::u(kn)),
+        )
+    } else {
+        (None, None)
     };
 
-    let lhs_coord = if lhs_transposed {
-        IndexExpr::var("p") * IndexExpr::u(m) + IndexExpr::var("i")
+    let flat = IndexExpr::var("out_idx");
+    let i_expr = if m == 1 {
+        IndexExpr::u(0)
+    } else if batched {
+        (flat.clone() / IndexExpr::u(n)) % IndexExpr::u(m)
     } else {
-        IndexExpr::var("i") * IndexExpr::u(k) + IndexExpr::var("p")
+        flat.clone() / IndexExpr::u(n)
+    };
+    let j_expr = if n == 1 {
+        IndexExpr::u(0)
+    } else {
+        flat.clone() % IndexExpr::u(n)
+    };
+    let out_idx = flat;
+
+    let lhs_coord = if lhs_transposed {
+        IndexExpr::var("p") * IndexExpr::u(m) + i_expr
+    } else {
+        i_expr * IndexExpr::u(k) + IndexExpr::var("p")
     };
     let lhs_idx = match &batch_off_lhs {
         Some(bo) => bo.clone() + lhs_coord,
@@ -1444,9 +1482,9 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
     };
 
     let rhs_coord = if packed_rhs {
-        IndexExpr::var("j") * IndexExpr::u(k) + IndexExpr::var("p")
+        j_expr.clone() * IndexExpr::u(k) + IndexExpr::var("p")
     } else {
-        IndexExpr::var("p") * IndexExpr::u(n) + IndexExpr::var("j")
+        IndexExpr::var("p") * IndexExpr::u(n) + j_expr.clone()
     };
     let rhs_idx = match &batch_off_rhs {
         Some(bo) => bo.clone() + rhs_coord,
@@ -1459,7 +1497,7 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
         LoopExpr::binary(
             BinaryLoopOp::Mul,
             raw_rhs,
-            LoopExpr::load(sc, IndexExpr::var("j")),
+            LoopExpr::load(sc, j_expr.clone()),
         )
     } else if op_name == "fused_qmatmul" {
         let q_sc: f32 = ctx
@@ -1482,78 +1520,35 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
     };
 
     let lhs_term = apply_prologue_op(ctx.op, LoopExpr::load(lhs, lhs_idx));
-    let init_j_loop = vec_for(
-        "j",
-        n,
-        ctx.cfg,
-        vec![LoopStmt::Assign {
-            dst: ctx.dst.to_string(),
-            index: out_idx.clone(),
-            expr: LoopExpr::f32(0.0),
-        }],
-    );
-    let j_fma_loop = vec_for(
-        "j",
-        n,
-        ctx.cfg,
-        vec![LoopStmt::Assign {
-            dst: ctx.dst.to_string(),
-            index: out_idx.clone(),
-            expr: LoopExpr::binary(
-                BinaryLoopOp::Add,
-                LoopExpr::load(ctx.dst, out_idx.clone()),
-                LoopExpr::binary(BinaryLoopOp::Mul, lhs_term.clone(), rhs_term.clone()),
-            ),
-        }],
-    );
-    let p_loop = seq_for("p", k, vec![j_fma_loop]);
-
     let use_f32_acc = ctx
         .op
         .attributes
         .get("castforge.accumulator_dtype")
         .and_then(|a| a.as_str())
         == Some("f32");
-    let mut i_body = if use_f32_acc {
-        let acc_s = ctx.fresh_scalar("gemm_acc");
-        let p_acc_loop = seq_for(
-            "p",
-            k,
-            vec![LoopStmt::SetScalar {
-                name: acc_s.clone(),
-                expr: LoopExpr::binary(
-                    BinaryLoopOp::Add,
-                    LoopExpr::var(&acc_s),
-                    LoopExpr::binary(BinaryLoopOp::Mul, lhs_term, rhs_term),
-                ),
-            }],
-        );
-        let j_acc_loop = vec_for(
-            "j",
-            n,
-            ctx.cfg,
-            vec![
-                LoopStmt::LetScalar {
-                    name: acc_s.clone(),
-                    init: LoopExpr::f32(0.0),
-                },
-                p_acc_loop,
-                LoopStmt::Assign {
-                    dst: ctx.dst.to_string(),
-                    index: out_idx.clone(),
-                    expr: LoopExpr::var(acc_s),
-                },
-            ],
-        );
-        vec![j_acc_loop]
-    } else {
-        vec![init_j_loop, p_loop]
-    };
+    let acc_s = ctx.fresh_scalar("gemm_acc");
+    if !use_f32_acc && (ctx.dst_dtype == LoopDType::F64 || ctx.dst_dtype.is_int()) {
+        ctx.buffer_dtypes.insert(acc_s.clone(), ctx.dst_dtype);
+    }
+    let p_acc_loop = seq_for(
+        "p",
+        k,
+        vec![LoopStmt::SetScalar {
+            name: acc_s.clone(),
+            expr: LoopExpr::binary(
+                BinaryLoopOp::Add,
+                LoopExpr::var(&acc_s),
+                LoopExpr::binary(BinaryLoopOp::Mul, lhs_term, rhs_term),
+            ),
+        }],
+    );
+
+    let mut final_expr = LoopExpr::var(&acc_s);
     if matches!(op_name, "fused_matmul_epilogue" | "fused_qmatmul") && ctx.op.operands.len() >= 3 {
         let bias = ctx.ident(ctx.op.operands[2]);
         let bias_len = tensor_len(ctx.module, ctx.op.operands[2]).max(1);
         let bias_idx = if bias_len <= n {
-            IndexExpr::var("j")
+            j_expr.clone()
         } else {
             out_idx.clone()
         };
@@ -1570,7 +1565,7 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
         };
         let base = LoopExpr::binary(
             BinaryLoopOp::Add,
-            LoopExpr::load(ctx.dst, out_idx.clone()),
+            final_expr,
             LoopExpr::load(bias, bias_idx),
         );
         let act_expr = match base_act {
@@ -1583,15 +1578,11 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
             "tanh" | "bias_tanh" => LoopExpr::unary(UnaryLoopOp::Tanh, base),
             "bias_scale" if ctx.op.operands.len() >= 4 => {
                 let sc = ctx.ident(ctx.op.operands[3]);
-                LoopExpr::binary(
-                    BinaryLoopOp::Mul,
-                    base,
-                    LoopExpr::load(sc, IndexExpr::var("j")),
-                )
+                LoopExpr::binary(BinaryLoopOp::Mul, base, LoopExpr::load(sc, j_expr))
             }
             _ => base,
         };
-        let ep_expr = if has_res && let Some(&res_id) = ctx.op.operands.last() {
+        final_expr = if has_res && let Some(&res_id) = ctx.op.operands.last() {
             let res = ctx.ident(res_id);
             LoopExpr::binary(
                 BinaryLoopOp::Add,
@@ -1601,27 +1592,29 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
         } else {
             act_expr
         };
-        i_body.push(vec_for(
-            "j",
-            n,
-            ctx.cfg,
-            vec![LoopStmt::Assign {
+    }
+
+    body.push(par_for(
+        "out_idx",
+        total_out,
+        ctx.cfg.parallel,
+        vec![
+            LoopStmt::LetScalar {
+                name: acc_s,
+                init: LoopExpr::f32(0.0),
+            },
+            p_acc_loop,
+            LoopStmt::Assign {
                 dst: ctx.dst.to_string(),
                 index: out_idx,
-                expr: ep_expr,
-            }],
-        ));
-    }
-
-    let i_loop = par_for("i", m, ctx.cfg.parallel && !batched, i_body);
-    if batched {
-        body.push(par_for("b", batch, ctx.cfg.parallel, vec![i_loop]));
-    } else {
-        body.push(i_loop);
-    }
+                expr: final_expr,
+            },
+        ],
+    ));
+    Ok(())
 }
 
-fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
+fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
     let x = ctx.ident(ctx.op.operands[0]);
     let w = ctx.ident(ctx.op.operands[1]);
     let x_dims = ctx.dims_of(ctx.op.operands[0]);
@@ -1675,7 +1668,7 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
         );
         body.push(init_loop);
         body.push(conv_loop);
-        return;
+        return Ok(());
     }
 
     // 4D NHWC convolution
@@ -1693,38 +1686,58 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     let c_in_group = w_ic.min((c_in / groups).max(1)).max(1);
     let c_out_group = (c_out / groups).max(1);
 
+    let w_c = checked_collapsed_extent("conv2d", &[w_out, c_out])?;
+    let hw_c = checked_collapsed_extent("conv2d", &[h_out, w_out, c_out])?;
+    let total_out = checked_collapsed_extent("conv2d", &[batch, h_out, w_out, c_out])?;
+
+    let flat = IndexExpr::var("out_idx");
+    let oc_expr = if c_out == 1 {
+        IndexExpr::u(0)
+    } else {
+        flat.clone() % IndexExpr::u(c_out)
+    };
+    let ow_expr = if w_out == 1 {
+        IndexExpr::u(0)
+    } else {
+        (flat.clone() / IndexExpr::u(c_out)) % IndexExpr::u(w_out)
+    };
+    let oh_expr = if h_out == 1 {
+        IndexExpr::u(0)
+    } else {
+        (flat.clone() / IndexExpr::u(w_c)) % IndexExpr::u(h_out)
+    };
+
     let acc_var = ctx.fresh_scalar("conv_acc");
     if ctx.dst_dtype == LoopDType::F64 || ctx.dst_dtype.is_int() {
         ctx.buffer_dtypes.insert(acc_var.clone(), ctx.dst_dtype);
     }
-    let ih = IndexExpr::var("oh") * IndexExpr::u(sh) + IndexExpr::var("kh") * IndexExpr::u(dh)
+    let ih = oh_expr * IndexExpr::u(sh) + IndexExpr::var("kh") * IndexExpr::u(dh)
         - IndexExpr::c(ph_low as i64);
-    let iw = IndexExpr::var("ow") * IndexExpr::u(sw) + IndexExpr::var("kw") * IndexExpr::u(dw)
+    let iw = ow_expr * IndexExpr::u(sw) + IndexExpr::var("kw") * IndexExpr::u(dw)
         - IndexExpr::c(pw_low as i64);
     let bounds = LoopCond::and(
         LoopCond::in_bounds(ih.clone(), 0, h_in as i64),
         LoopCond::in_bounds(iw.clone(), 0, w_in as i64),
     );
 
-    let g = IndexExpr::var("oc") / IndexExpr::u(c_out_group);
+    let g = oc_expr.clone() / IndexExpr::u(c_out_group);
     let ic_abs = if groups > 1 {
         g * IndexExpr::u(c_in_group) + IndexExpr::var("ic")
     } else {
         IndexExpr::var("ic")
     };
-    let x_idx = ((IndexExpr::var("nb") * IndexExpr::u(h_in) + ih) * IndexExpr::u(w_in) + iw)
-        * IndexExpr::u(c_in)
-        + ic_abs;
+    let nh_idx = if batch == 1 {
+        ih
+    } else {
+        (flat.clone() / IndexExpr::u(hw_c)) * IndexExpr::u(h_in) + ih
+    };
+    let x_idx = (nh_idx * IndexExpr::u(w_in) + iw) * IndexExpr::u(c_in) + ic_abs;
     let w_idx = ((IndexExpr::var("kh") * IndexExpr::u(kw) + IndexExpr::var("kw"))
         * IndexExpr::u(c_in_group)
         + IndexExpr::var("ic"))
         * IndexExpr::u(c_out)
-        + IndexExpr::var("oc");
-    let out_idx = ((IndexExpr::var("nb") * IndexExpr::u(h_out) + IndexExpr::var("oh"))
-        * IndexExpr::u(w_out)
-        + IndexExpr::var("ow"))
-        * IndexExpr::u(c_out)
-        + IndexExpr::var("oc");
+        + oc_expr;
+    let out_idx = flat;
 
     let inner_ic = seq_for(
         "ic",
@@ -1749,9 +1762,10 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
     };
     let kw_loop = seq_for("kw", kw, vec![guarded_ic]);
     let kh_loop = seq_for("kh", kh, vec![kw_loop]);
-    let oc_loop = seq_for(
-        "oc",
-        c_out,
+    body.push(par_for(
+        "out_idx",
+        total_out,
+        ctx.cfg.parallel,
         vec![
             LoopStmt::LetScalar {
                 name: acc_var.clone(),
@@ -1764,10 +1778,8 @@ fn lower_convolution(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {
                 expr: LoopExpr::var(acc_var),
             },
         ],
-    );
-    let ow_loop = seq_for("ow", w_out, vec![oc_loop]);
-    let oh_loop = seq_for("oh", h_out, vec![ow_loop]);
-    body.push(par_for("nb", batch, ctx.cfg.parallel, vec![oh_loop]));
+    ));
+    Ok(())
 }
 
 fn lower_rowwise_norm_or_softmax(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
@@ -3356,5 +3368,22 @@ module @loop_err_test {
         assert_no_zero_splat(&lower_to_loop_ir(&fb_mod, &cfg));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_collapsed_extent_rejects_usize_and_u32_overflow() {
+        assert_eq!(
+            checked_collapsed_extent("conv2d", &[1, 14, 14, 64]).expect("valid extent"),
+            12_544
+        );
+        let usize_err = checked_collapsed_extent("conv2d", &[usize::MAX, 2])
+            .expect_err("usize overflow must return Err")
+            .to_string();
+        assert!(usize_err.contains("overflows usize"), "got: {usize_err}");
+
+        let u32_err = checked_collapsed_extent("matmul", &[70_000, 70_000])
+            .expect_err("u32 overflow must return Err")
+            .to_string();
+        assert!(u32_err.contains("overflows u32"), "got: {u32_err}");
     }
 }
