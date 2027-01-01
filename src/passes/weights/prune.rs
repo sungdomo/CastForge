@@ -239,7 +239,7 @@ fn run_activation_sparsity(module: &mut Module, sparsity: f32) -> PassResult {
             if attrs
                 .get("castforge.activation_sparsity")
                 .and_then(|a| a.as_float())
-                == Some(ratio as f64)
+                == Some(f64::from(ratio))
                 && attrs
                     .get("castforge.sparse_activation_mode")
                     .and_then(|a| a.as_str())
@@ -249,7 +249,7 @@ fn run_activation_sparsity(module: &mut Module, sparsity: f32) -> PassResult {
             }
             attrs.insert(
                 "castforge.activation_sparsity".to_string(),
-                Attribute::Float(ratio as f64),
+                Attribute::Float(f64::from(ratio)),
             );
             attrs.insert(
                 "castforge.sparse_activation_mode".to_string(),

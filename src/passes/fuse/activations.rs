@@ -820,7 +820,7 @@ fn try_fuse_moe_at_op(
     );
     attrs.insert(
         "castforge.moe_capacity_factor".to_string(),
-        Attribute::Float(capacity_factor.max(0.5) as f64),
+        Attribute::Float(f64::from(capacity_factor.max(0.5))),
     );
     if shared_expert {
         attrs.insert(

@@ -1009,7 +1009,7 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) {
         TensorBacking::F32Data(vals) => match entry.ty.dtype {
             DType::F16 => push_hex_mapped(out, vals, |&v| f32_to_f16_bits(v).to_le_bytes()),
             DType::BF16 => push_hex_mapped(out, vals, |&v| f32_to_bf16_bits(v).to_le_bytes()),
-            DType::F64 => push_hex_mapped(out, vals, |&v| (v as f64).to_le_bytes()),
+            DType::F64 => push_hex_mapped(out, vals, |&v| f64::from(v).to_le_bytes()),
             _ => push_hex_mapped(out, vals, |&v| v.to_le_bytes()),
         },
         TensorBacking::SplatF32(val) => {
@@ -1021,7 +1021,7 @@ fn write_entry_hex_payload(out: &mut String, entry: &TensorEntry) {
             match entry.ty.dtype {
                 DType::F16 => push_hex_repeated(out, &f32_to_f16_bits(*val).to_le_bytes(), count),
                 DType::BF16 => push_hex_repeated(out, &f32_to_bf16_bits(*val).to_le_bytes(), count),
-                DType::F64 => push_hex_repeated(out, &(*val as f64).to_le_bytes(), count),
+                DType::F64 => push_hex_repeated(out, &f64::from(*val).to_le_bytes(), count),
                 DType::I8 | DType::QuantUniform { .. } => {
                     push_hex_repeated(out, &[(*val as i8) as u8], count);
                 }
@@ -1375,7 +1375,7 @@ mod tests {
         let expected_f32: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
         let expected_f64: Vec<u8> = vals
             .iter()
-            .flat_map(|&v| (v as f64).to_le_bytes())
+            .flat_map(|&v| f64::from(v).to_le_bytes())
             .collect();
         let expected_splat_f16: Vec<u8> = f32_to_f16_bits(-1.5).to_le_bytes().repeat(count);
         let expected_splat_f32: Vec<u8> = 3.75_f32.to_le_bytes().repeat(count);

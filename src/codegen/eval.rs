@@ -227,8 +227,8 @@ pub fn compare_output_tensors_with_tol(
                 max_rel_diff = f32::INFINITY;
             } else if b.is_finite() && a.is_finite() {
                 let abs_diff = (a - b).abs();
-                let diff_f64 = (a as f64 - b as f64).abs();
-                let limit_f64 = atol as f64 + (rtol as f64) * (b as f64).abs();
+                let diff_f64 = (f64::from(a) - f64::from(b)).abs();
+                let limit_f64 = f64::from(atol) + f64::from(rtol) * f64::from(b).abs();
                 let elem_ok = diff_f64 <= limit_f64;
                 if !elem_ok {
                     within_tol = false;
@@ -399,8 +399,8 @@ pub fn compare_output_tensors_with_metrics(
                 }
                 continue;
             }
-            let b64 = b as f64;
-            let a64 = a as f64;
+            let b64 = f64::from(b);
+            let a64 = f64::from(a);
             let diff = a64 - b64;
             sum_sq_err += diff * diff;
             dot += b64 * a64;
@@ -1339,7 +1339,7 @@ fn evaluate_region(
                 let zp = *zero_point;
                 let deq: Vec<f32> = q_vals
                     .iter()
-                    .map(|&q| (q as i32 - zp as i32) as f32 * sc)
+                    .map(|&q| (i32::from(q) - zp as i32) as f32 * sc)
                     .collect();
                 q_env.insert(res_val, q_vals);
                 env.insert(res_val, deq);
@@ -1382,7 +1382,7 @@ fn evaluate_region(
                 .unwrap_or_else(|| vec![0; res_len]);
             let deq: Vec<f32> = q_src
                 .into_iter()
-                .map(|q| (q as i32 - zp as i32) as f32 * scale)
+                .map(|q| (i32::from(q) - zp as i32) as f32 * scale)
                 .collect();
             env.insert(res_val, deq);
             record_op_trace_snapshots(&mut trace, module, op, env);
@@ -1840,16 +1840,18 @@ fn eval_stablehlo_op(
                             0.0
                         }
                     }
-                    Some(DType::I4) => (v.trunc().clamp(-8.0, 7.0)) as i8 as f32,
-                    Some(DType::U4) => (v.trunc().clamp(0.0, 15.0)) as u8 as f32,
+                    Some(DType::I4) => f32::from((v.trunc().clamp(-8.0, 7.0)) as i8),
+                    Some(DType::U4) => f32::from((v.trunc().clamp(0.0, 15.0)) as u8),
                     Some(DType::I8) => {
-                        (v.trunc().clamp(i8::MIN as f32, i8::MAX as f32)) as i8 as f32
+                        f32::from((v.trunc().clamp(f32::from(i8::MIN), f32::from(i8::MAX))) as i8)
                     }
-                    Some(DType::U8) => (v.trunc().clamp(0.0, u8::MAX as f32)) as u8 as f32,
-                    Some(DType::I16) => {
-                        (v.trunc().clamp(i16::MIN as f32, i16::MAX as f32)) as i16 as f32
+                    Some(DType::U8) => f32::from((v.trunc().clamp(0.0, f32::from(u8::MAX))) as u8),
+                    Some(DType::I16) => f32::from(
+                        (v.trunc().clamp(f32::from(i16::MIN), f32::from(i16::MAX))) as i16,
+                    ),
+                    Some(DType::U16) => {
+                        f32::from((v.trunc().clamp(0.0, f32::from(u16::MAX))) as u16)
                     }
-                    Some(DType::U16) => (v.trunc().clamp(0.0, u16::MAX as f32)) as u16 as f32,
                     Some(DType::I32) => v.trunc().clamp(i32::MIN as f32, 2147483520.0_f32),
                     Some(DType::U32) => v.trunc().clamp(0.0, 4294967040.0_f32),
                     _ => v,

@@ -37,7 +37,7 @@ impl Pass for CalibrateQuantizePass {
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (eff_bits, _qmin, qmax_f32) = symmetric_int_quant_bounds(self.bits);
-        let qmax = qmax_f32 as f64;
+        let qmax = f64::from(qmax_f32);
         let ranges = calibrate_value_ranges(module, self.num_samples.max(1));
         let mut created = 0usize;
         let mut modified = 0usize;
@@ -79,7 +79,7 @@ impl Pass for CalibrateQuantizePass {
                     op_id,
                     lhs,
                     lhs_scale,
-                    eff_bits as i64,
+                    i64::from(eff_bits),
                 );
                 module.set_operand(op_id, 0, lhs_q);
                 let op_mut = &mut module.ops[op_id];
@@ -145,7 +145,7 @@ pub(super) fn calibrate_value_ranges(module: &Module, num_samples: usize) -> Has
                     .and_then(|a| module.tensor_store.resolve_f32_attr(a, n))
                     .map(|vals| {
                         vals.into_iter()
-                            .map(|x| (x as f64).abs())
+                            .map(|x| f64::from(x).abs())
                             .fold(1e-5_f64, f64::max)
                     })
                     .unwrap_or(1.0);
@@ -951,11 +951,11 @@ pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> PassResult {
                 .insert("castforge.qat_ste".to_string(), Attribute::Bool(true));
             op_mut.attributes.insert(
                 "castforge.qat_bits".to_string(),
-                Attribute::Int(eff_bits as i64),
+                Attribute::Int(i64::from(eff_bits)),
             );
             op_mut.attributes.insert(
                 "castforge.qat_scale".to_string(),
-                Attribute::Float(scale as f64),
+                Attribute::Float(f64::from(scale)),
             );
             for user_id in module.users_of(res_id) {
                 if let Some(user_op) = module.ops.get_mut(user_id)
@@ -966,11 +966,11 @@ pub(super) fn run_qat_ste(module: &mut Module, bits: u8) -> PassResult {
                         .insert("castforge.qat_ste".to_string(), Attribute::Bool(true));
                     user_op.attributes.insert(
                         "castforge.qat_bits".to_string(),
-                        Attribute::Int(eff_bits as i64),
+                        Attribute::Int(i64::from(eff_bits)),
                     );
                     user_op.attributes.insert(
                         "castforge.qat_scale".to_string(),
-                        Attribute::Float(scale as f64),
+                        Attribute::Float(f64::from(scale)),
                     );
                 }
             }

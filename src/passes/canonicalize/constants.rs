@@ -44,7 +44,7 @@ impl FoldConstantsPass {
                     return Some(v);
                 }
                 if let Some(v) = module.tensor_store.resolve_f32_splat(attr) {
-                    return Some(v as f64);
+                    return Some(f64::from(v));
                 }
                 let n = module.values[val_id]
                     .ty
@@ -54,7 +54,7 @@ impl FoldConstantsPass {
                 let vals = module.tensor_store.resolve_f32_attr(attr, n)?;
                 let first = *vals.first()?;
                 if vals.iter().all(|&x| (x - first).abs() < 1e-7) {
-                    return Some(first as f64);
+                    return Some(f64::from(first));
                 }
             }
         }

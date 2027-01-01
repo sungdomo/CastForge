@@ -227,7 +227,7 @@ pub(crate) fn specialize_and_resize_single_traversal(
                     let op_mut = &mut module.ops[op_id];
                     op_mut.attributes.insert(
                         "castforge.token_prune_ratio".to_string(),
-                        Attribute::Float(r as f64),
+                        Attribute::Float(f64::from(r)),
                     );
                     op_mut.attributes.insert(
                         "castforge.token_merging".to_string(),

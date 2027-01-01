@@ -4449,7 +4449,7 @@ module @two_funcs {
         assert_eq!(single.stddev_ns, 0.0);
         assert!((single.throughput_ips - 1e9 / 42.0).abs() < 1e-3);
 
-        let samples: Vec<f64> = (1..=100).map(|i| i as f64).collect();
+        let samples: Vec<f64> = (1..=100).map(f64::from).collect();
         let stats = compute_latency_stats(&samples);
         assert_eq!(stats.min_ns, 1.0);
         assert_eq!(stats.max_ns, 100.0);

@@ -1726,7 +1726,7 @@ impl<'a> MlirBytecodeReader<'a> {
                 };
                 let val_i64 =
                     if bit_width <= 8 {
-                        cur.read_u8("integer attr byte")? as i8 as i64
+                        i64::from(cur.read_u8("integer attr byte")? as i8)
                     } else if bit_width <= 64 {
                         cur.read_signed_varint("integer attr value")?
                     } else {

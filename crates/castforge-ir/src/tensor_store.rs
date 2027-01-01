@@ -250,7 +250,7 @@ impl TensorEntry {
                 zero_point,
             } => Ok(data
                 .iter()
-                .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
+                .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
                 .collect()),
             TensorBacking::InMemory(bytes) => {
                 TensorStore::decode_raw_bytes_to_f32(bytes, &self.ty.dtype, expected_len)
@@ -303,9 +303,9 @@ impl TensorEntry {
 
 /// Converts an IEEE 754 `f16` 16-bit pattern to `f32`.
 pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) & 1) as u32;
-    let exp = ((bits >> 10) & 0x1f) as u32;
-    let mant = (bits & 0x03ff) as u32;
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
     let f32_bits = if exp == 0 {
         if mant == 0 {
             sign << 31
@@ -365,7 +365,7 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
 
 /// Converts a `bf16` 16-bit pattern to `f32`.
 pub fn bf16_bits_to_f32(bits: u16) -> f32 {
-    f32::from_bits((bits as u32) << 16)
+    f32::from_bits(u32::from(bits) << 16)
 }
 
 /// Converts an `f32` value to a `bf16` 16-bit pattern using round-to-nearest-even.
@@ -383,9 +383,9 @@ pub fn f32_to_bf16_bits(val: f32) -> u16 {
 /// `f8E4M3FN` has 1 sign bit, 4 exponent bits (bias 7), and 3 mantissa bits,
 /// with no infinity encoding (`0x7F` and `0xFF` represent NaN; max finite is `±448.0`).
 pub fn f8e4m3fn_bits_to_f32(bits: u8) -> f32 {
-    let sign = ((bits >> 7) & 1) as u32;
-    let exp = ((bits >> 3) & 0x0f) as u32;
-    let mant = (bits & 0x07) as u32;
+    let sign = u32::from((bits >> 7) & 1);
+    let exp = u32::from((bits >> 3) & 0x0f);
+    let mant = u32::from(bits & 0x07);
     let f32_bits = if exp == 0 {
         if mant == 0 {
             sign << 31
@@ -454,9 +454,9 @@ pub fn f32_to_f8e4m3fn_bits(val: f32) -> u8 {
 /// `f8E5M2` has 1 sign bit, 5 exponent bits (bias 15), and 2 mantissa bits,
 /// following IEEE 754 infinity (`0x7C`/`0xFC`) and NaN (`0x7D..=0x7F`, `0xFD..=0xFF`) rules.
 pub fn f8e5m2_bits_to_f32(bits: u8) -> f32 {
-    let sign = ((bits >> 7) & 1) as u32;
-    let exp = ((bits >> 2) & 0x1f) as u32;
-    let mant = (bits & 0x03) as u32;
+    let sign = u32::from((bits >> 7) & 1);
+    let exp = u32::from((bits >> 2) & 0x1f);
+    let mant = u32::from(bits & 0x03);
     let f32_bits = if exp == 0 {
         if mant == 0 {
             sign << 31
@@ -1883,7 +1883,7 @@ impl TensorStore {
                         zero_point,
                     } => Ok(Some(Cow::Owned(
                         data.iter()
-                            .map(|&q| (q as i64 - *zero_point) as f32 * *scale)
+                            .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
                             .collect(),
                     ))),
                     TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
@@ -2112,7 +2112,7 @@ impl TensorStore {
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|c| i16::from_le_bytes(*c) as f32)
+                    .map(|c| f32::from(i16::from_le_bytes(*c)))
                     .collect(),
             ),
             DType::U16 if bytes.len() == expected_len * 2 => Some(
@@ -2120,14 +2120,14 @@ impl TensorStore {
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|c| u16::from_le_bytes(*c) as f32)
+                    .map(|c| f32::from(u16::from_le_bytes(*c)))
                     .collect(),
             ),
             DType::I8 | DType::I4 if bytes.len() == expected_len => {
-                Some(bytes.iter().map(|&b| (b as i8) as f32).collect())
+                Some(bytes.iter().map(|&b| f32::from(b as i8)).collect())
             }
             DType::U8 | DType::U4 | DType::I1 if bytes.len() == expected_len => {
-                Some(bytes.iter().map(|&b| b as f32).collect())
+                Some(bytes.iter().map(|&b| f32::from(b)).collect())
             }
             DType::QuantUniform {
                 storage_type,
@@ -4305,8 +4305,8 @@ fn decode_npy_payload(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> V
         NpyEndian::Native => cfg!(target_endian = "big"),
     };
     match kind {
-        NpyScalarKind::I8 => bytes.iter().map(|&b| (b as i8) as f32).collect(),
-        NpyScalarKind::U8 => bytes.iter().map(|&b| b as f32).collect(),
+        NpyScalarKind::I8 => bytes.iter().map(|&b| f32::from(b as i8)).collect(),
+        NpyScalarKind::U8 => bytes.iter().map(|&b| f32::from(b)).collect(),
         NpyScalarKind::Bool => bytes
             .iter()
             .map(|&b| if b != 0 { 1.0 } else { 0.0 })
@@ -4334,7 +4334,7 @@ fn decode_npy_payload(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> V
                 } else {
                     i16::from_le_bytes(*c)
                 };
-                v as f32
+                f32::from(v)
             })
             .collect(),
         NpyScalarKind::U16 => bytes
@@ -4347,7 +4347,7 @@ fn decode_npy_payload(bytes: &[u8], kind: NpyScalarKind, endian: NpyEndian) -> V
                 } else {
                     u16::from_le_bytes(*c)
                 };
-                v as f32
+                f32::from(v)
             })
             .collect(),
         NpyScalarKind::F32 => bytes

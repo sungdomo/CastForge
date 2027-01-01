@@ -27,8 +27,8 @@ fn make_q4_0_block(d_f32: f32) -> ([u8; 18], [f32; 32]) {
         let lo = (j as u8) & 0x0f;
         let hi = (15 - j as u8) & 0x0f;
         blk[2 + j] = lo | (hi << 4);
-        expected[j] = ((lo as i32 - 8) as f32) * d;
-        expected[j + 16] = ((hi as i32 - 8) as f32) * d;
+        expected[j] = ((i32::from(lo) - 8) as f32) * d;
+        expected[j + 16] = ((i32::from(hi) - 8) as f32) * d;
     }
     (blk, expected)
 }
@@ -46,8 +46,8 @@ fn make_q4_1_block(d_f32: f32, m_f32: f32) -> ([u8; 20], [f32; 32]) {
         let lo = (j as u8) & 0x0f;
         let hi = ((j as u8).wrapping_mul(3)) & 0x0f;
         blk[4 + j] = lo | (hi << 4);
-        expected[j] = (lo as f32) * d + m;
-        expected[j + 16] = (hi as f32) * d + m;
+        expected[j] = f32::from(lo) * d + m;
+        expected[j + 16] = f32::from(hi) * d + m;
     }
     (blk, expected)
 }
@@ -66,8 +66,8 @@ fn make_q5_0_block(d_f32: f32) -> ([u8; 22], [f32; 32]) {
         blk[6 + j] = lo | (hi << 4);
         let xh0 = (((qh >> j) & 1) << 4) as u8;
         let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
-        expected[j] = (((lo | xh0) as i32 - 16) as f32) * d;
-        expected[j + 16] = (((hi | xh1) as i32 - 16) as f32) * d;
+        expected[j] = ((i32::from(lo | xh0) - 16) as f32) * d;
+        expected[j + 16] = ((i32::from(hi | xh1) - 16) as f32) * d;
     }
     (blk, expected)
 }
@@ -89,8 +89,8 @@ fn make_q5_1_block(d_f32: f32, m_f32: f32) -> ([u8; 24], [f32; 32]) {
         blk[8 + j] = lo | (hi << 4);
         let xh0 = (((qh >> j) & 1) << 4) as u8;
         let xh1 = (((qh >> (j + 16)) & 1) << 4) as u8;
-        expected[j] = ((lo | xh0) as f32) * d + m;
-        expected[j + 16] = ((hi | xh1) as f32) * d + m;
+        expected[j] = f32::from(lo | xh0) * d + m;
+        expected[j + 16] = f32::from(hi | xh1) * d + m;
     }
     (blk, expected)
 }
@@ -121,18 +121,18 @@ fn make_q2_k_block() -> ([u8; 84], [f32; 256]) {
             let shift = j * 2;
             let sc0 = blk[is];
             is += 1;
-            let dl0 = d * ((sc0 & 0x0f) as f32);
-            let ml0 = dmin * ((sc0 >> 4) as f32);
+            let dl0 = d * f32::from(sc0 & 0x0f);
+            let ml0 = dmin * f32::from(sc0 >> 4);
             for &qb in &q[0..16] {
-                expected[idx] = dl0 * (((qb >> shift) & 3) as f32) - ml0;
+                expected[idx] = dl0 * f32::from((qb >> shift) & 3) - ml0;
                 idx += 1;
             }
             let sc1 = blk[is];
             is += 1;
-            let dl1 = d * ((sc1 & 0x0f) as f32);
-            let ml1 = dmin * ((sc1 >> 4) as f32);
+            let dl1 = d * f32::from(sc1 & 0x0f);
+            let ml1 = dmin * f32::from(sc1 >> 4);
             for &qb in &q[16..32] {
-                expected[idx] = dl1 * (((qb >> shift) & 3) as f32) - ml1;
+                expected[idx] = dl1 * f32::from((qb >> shift) & 3) - ml1;
                 idx += 1;
             }
         }
@@ -172,18 +172,18 @@ fn make_q3_k_block() -> ([u8; 110], [f32; 256]) {
         let q = &blk[32 + n * 32..32 + (n + 1) * 32];
         for j in 0..4 {
             let shift = j * 2;
-            let dl0 = d_all * ((raw_sc[is] as i32 - 32) as f32);
+            let dl0 = d_all * ((i32::from(raw_sc[is]) - 32) as f32);
             is += 1;
             for l in 0..16 {
-                let low = ((q[l] >> shift) & 3) as i32;
+                let low = i32::from((q[l] >> shift) & 3);
                 let hi = if (blk[l] & m) != 0 { 0 } else { 4 };
                 expected[idx] = dl0 * ((low - hi) as f32);
                 idx += 1;
             }
-            let dl1 = d_all * ((raw_sc[is] as i32 - 32) as f32);
+            let dl1 = d_all * ((i32::from(raw_sc[is]) - 32) as f32);
             is += 1;
             for l in 0..16 {
-                let low = ((q[l + 16] >> shift) & 3) as i32;
+                let low = i32::from((q[l + 16] >> shift) & 3);
                 let hi = if (blk[l + 16] & m) != 0 { 0 } else { 4 };
                 expected[idx] = dl1 * ((low - hi) as f32);
                 idx += 1;
@@ -222,17 +222,17 @@ fn make_q4_k_block() -> ([u8; 144], [f32; 256]) {
     let mut expected = [0.0f32; 256];
     let mut idx = 0usize;
     for chunk_i in 0..4 {
-        let d1 = d * (sc[chunk_i * 2] as f32);
-        let m1 = dmin * (mn[chunk_i * 2] as f32);
-        let d2 = d * (sc[chunk_i * 2 + 1] as f32);
-        let m2 = dmin * (mn[chunk_i * 2 + 1] as f32);
+        let d1 = d * f32::from(sc[chunk_i * 2]);
+        let m1 = dmin * f32::from(mn[chunk_i * 2]);
+        let d2 = d * f32::from(sc[chunk_i * 2 + 1]);
+        let m2 = dmin * f32::from(mn[chunk_i * 2 + 1]);
         let chunk = &blk[16 + chunk_i * 32..16 + (chunk_i + 1) * 32];
         for &qb in chunk {
-            expected[idx] = d1 * ((qb & 0x0f) as f32) - m1;
+            expected[idx] = d1 * f32::from(qb & 0x0f) - m1;
             idx += 1;
         }
         for &qb in chunk {
-            expected[idx] = d2 * ((qb >> 4) as f32) - m2;
+            expected[idx] = d2 * f32::from(qb >> 4) - m2;
             idx += 1;
         }
     }
@@ -262,19 +262,19 @@ fn make_q5_k_block() -> ([u8; 176], [f32; 256]) {
     for chunk_i in 0..4 {
         let u1 = 1u8 << (chunk_i * 2);
         let u2 = 2u8 << (chunk_i * 2);
-        let d1 = d * (sc[chunk_i * 2] as f32);
-        let m1 = dmin * (mn[chunk_i * 2] as f32);
-        let d2 = d * (sc[chunk_i * 2 + 1] as f32);
-        let m2 = dmin * (mn[chunk_i * 2 + 1] as f32);
+        let d1 = d * f32::from(sc[chunk_i * 2]);
+        let m1 = dmin * f32::from(mn[chunk_i * 2]);
+        let d2 = d * f32::from(sc[chunk_i * 2 + 1]);
+        let m2 = dmin * f32::from(mn[chunk_i * 2 + 1]);
         let chunk = &blk[48 + chunk_i * 32..48 + (chunk_i + 1) * 32];
         for l in 0..32 {
             let hi = if (blk[16 + l] & u1) != 0 { 16 } else { 0 };
-            expected[idx] = d1 * (((chunk[l] & 0x0f) + hi) as f32) - m1;
+            expected[idx] = d1 * f32::from((chunk[l] & 0x0f) + hi) - m1;
             idx += 1;
         }
         for l in 0..32 {
             let hi = if (blk[16 + l] & u2) != 0 { 16 } else { 0 };
-            expected[idx] = d2 * (((chunk[l] >> 4) + hi) as f32) - m2;
+            expected[idx] = d2 * f32::from((chunk[l] >> 4) + hi) - m2;
             idx += 1;
         }
     }
@@ -304,14 +304,14 @@ fn make_q6_k_block() -> ([u8; 210], [f32; 256]) {
         let y = &mut expected[half * 128..(half + 1) * 128];
         for l in 0..32 {
             let is = l / 16;
-            let q1 = (((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) as i32) - 32;
-            let q2 = (((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) as i32) - 32;
-            let q3 = (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32) - 32;
-            let q4 = (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32) - 32;
-            y[l] = d * ((sc[is] as i8) as f32) * (q1 as f32);
-            y[l + 32] = d * ((sc[is + 2] as i8) as f32) * (q2 as f32);
-            y[l + 64] = d * ((sc[is + 4] as i8) as f32) * (q3 as f32);
-            y[l + 96] = d * ((sc[is + 6] as i8) as f32) * (q4 as f32);
+            let q1 = i32::from((ql[l] & 0x0f) | ((qh[l] & 3) << 4)) - 32;
+            let q2 = i32::from((ql[l + 32] & 0x0f) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            let q3 = i32::from((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            let q4 = i32::from((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+            y[l] = d * f32::from(sc[is] as i8) * (q1 as f32);
+            y[l + 32] = d * f32::from(sc[is + 2] as i8) * (q2 as f32);
+            y[l + 64] = d * f32::from(sc[is + 4] as i8) * (q3 as f32);
+            y[l + 96] = d * f32::from(sc[is + 6] as i8) * (q4 as f32);
         }
     }
     (blk, expected)
@@ -325,10 +325,10 @@ fn make_q8_k_block() -> ([u8; 292], [f32; 256]) {
     for i in 0..256 {
         let q = ((i as i32) - 128).clamp(-127, 127) as i8;
         blk[4 + i] = q as u8;
-        expected[i] = d * (q as f32);
+        expected[i] = d * f32::from(q);
     }
     for g in 0..16 {
-        let sum: i16 = (0..16).map(|j| blk[4 + g * 16 + j] as i8 as i16).sum();
+        let sum: i16 = (0..16).map(|j| i16::from(blk[4 + g * 16 + j] as i8)).sum();
         blk[260 + g * 2..260 + (g + 1) * 2].copy_from_slice(&sum.to_le_bytes());
     }
     (blk, expected)
