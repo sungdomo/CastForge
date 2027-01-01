@@ -277,7 +277,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
             };
 
-            pm.set_quiet(quiet);
+            pm.set_quiet(crate::cli::output::is_quiet());
             if !calibration_data.is_empty() {
                 crate::passes::expand_calibration_paths(&calibration_data)?;
                 pm.set_calibration_data(&calibration_data);
