@@ -1372,9 +1372,33 @@ fn test_loop_ir_c99_target_config_pragmas_and_restrict_across_dtypes() {
             ),
             "missing OpenMP parallel for pragma for {mlir_ty}:\n{c_par}"
         );
+        // Collapsed dot_general reduction loops are not marked vectorized, so verify
+        // `#pragma omp simd` emission on a reduction kernel (`vec_for` inner loop) for each dtype.
+        let init_lit = if mlir_ty == "i32" { "0" } else { "0.0" };
+        let red_mlir = format!(
+            "module @m_red_{mlir_ty} {{\n\
+               func.func @forward(%a: tensor<8x8x{mlir_ty}>) -> tensor<8x{mlir_ty}> {{\n\
+                 %init = stablehlo.constant dense<{init_lit}> : tensor<{mlir_ty}>\n\
+                 %r = \"stablehlo.reduce\"(%a, %init) <{{dimensions = array<i64: 1>}}> ({{\n\
+                 ^bb0(%acc: tensor<{mlir_ty}>, %val: tensor<{mlir_ty}>):\n\
+                   %s = stablehlo.add %acc, %val : tensor<{mlir_ty}>\n\
+                   stablehlo.return %s : tensor<{mlir_ty}>\n\
+                 }}) : (tensor<8x8x{mlir_ty}>, tensor<{mlir_ty}>) -> tensor<8x{mlir_ty}>\n\
+                 func.return %r : tensor<8x{mlir_ty}>\n\
+               }}\n\
+             }}\n"
+        );
+        let red_module = parse_mlir(&red_mlir).expect("parse dtype reduce");
+        let red_c_par = emit_c_module_with_config(&red_module, &par_cfg).expect("emit red par");
         assert!(
-            c_par.contains("#pragma omp simd"),
-            "missing OpenMP simd pragma for {mlir_ty}:\n{c_par}"
+            red_c_par.contains("#pragma omp simd"),
+            "missing OpenMP simd pragma for {mlir_ty} reduce:\n{red_c_par}"
+        );
+        let red_c_single =
+            emit_c_module_with_config(&red_module, &single_cfg).expect("emit red single");
+        assert!(
+            !red_c_single.contains("#pragma omp simd"),
+            "single-thread config must omit #pragma omp simd for {mlir_ty}"
         );
         assert!(
             c_par.contains("#pragma clang loop unroll_count(4)")
@@ -1481,10 +1505,30 @@ module @m_unroll1_omp_guard {
         ),
         "expected #ifdef _OPENMP guard around #pragma omp parallel for:\n{c_src}"
     );
+    let red_mlir = r#"
+module @m_unroll1_omp_simd_guard {
+  func.func @forward(%a: tensor<8x8xf64>) -> tensor<8xf64> {
+    %init = stablehlo.constant dense<0.0> : tensor<f64>
+    %r = "stablehlo.reduce"(%a, %init) <{dimensions = array<i64: 1>}> ({
+    ^bb0(%acc: tensor<f64>, %val: tensor<f64>):
+      %s = stablehlo.add %acc, %val : tensor<f64>
+      stablehlo.return %s : tensor<f64>
+    }) : (tensor<8x8xf64>, tensor<f64>) -> tensor<8xf64>
+    func.return %r : tensor<8xf64>
+  }
+}
+"#;
+    let red_module = parse_mlir(red_mlir).expect("parse f64 reduce");
+    let red_c_src = emit_c_module_with_config(&red_module, &cfg).expect("emit red unroll=1 par");
     assert!(
-        c_src.contains("#ifdef _OPENMP\n        #pragma omp simd\n#endif")
-            || c_src.contains("#ifdef _OPENMP\n    #pragma omp simd\n#endif"),
-        "expected #ifdef _OPENMP guard around #pragma omp simd:\n{c_src}"
+        red_c_src.contains("#ifdef _OPENMP\n        #pragma omp simd\n#endif")
+            || red_c_src.contains("#ifdef _OPENMP\n    #pragma omp simd\n#endif"),
+        "expected #ifdef _OPENMP guard around #pragma omp simd:\n{red_c_src}"
+    );
+    assert!(
+        !red_c_src.contains("#pragma clang loop unroll_count")
+            && !red_c_src.contains("#pragma GCC unroll"),
+        "unexpected unroll pragma for reduce unroll_factor=1:\n{red_c_src}"
     );
     assert!(
         !c_src.contains("#pragma clang loop unroll_count") && !c_src.contains("#pragma GCC unroll"),
