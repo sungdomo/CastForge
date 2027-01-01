@@ -4,7 +4,8 @@
 pub use super::c_composites::{
     CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
     SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
-    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header,
+    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
+    emit_c_from_loop_ir_with_config, emit_c_header,
 };
 use super::c_composites::{
     emit_c_fused_attention, emit_c_fused_loop_chain, emit_c_gated_mlp, emit_c_layernorm,
@@ -718,10 +719,7 @@ pub(crate) fn emit_c_module_with_config_verified(
     let config = &mod_cfg;
     if crate::codegen::module_has_native_non_f32_signature(module) {
         let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
-        return crate::codegen::targets::c_composites::emit_c_from_loop_ir_with_threshold(
-            &loop_mod,
-            config.dense_const_fast_threshold,
-        );
+        return emit_c_from_loop_ir_with_config(&loop_mod, config);
     }
     let funcs = module.functions();
     let ModuleMemoryPlanSummary {
@@ -1314,6 +1312,27 @@ fn emit_c_profiler_prelude(out: &mut String, num_slots: usize) -> Result<()> {
     )?;
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
+    writeln!(out, "}}\n")?;
+    writeln!(out, "void castforge_prof_api_reset(int32_t enabled) {{")?;
+    writeln!(out, "    castforge_prof_reset((int)enabled);")?;
+    writeln!(out, "}}\n")?;
+    writeln!(out, "int32_t castforge_prof_api_num_slots(void) {{")?;
+    writeln!(out, "    return {num_slots};")?;
+    writeln!(out, "}}\n")?;
+    writeln!(
+        out,
+        "int32_t castforge_prof_api_read_slot(\
+         int32_t idx, uint64_t *out_calls, double *out_min_ns, double *out_total_ns) {{"
+    )?;
+    writeln!(out, "    if (idx < 0 || idx >= {num_slots}) return 0;")?;
+    writeln!(
+        out,
+        "    castforge_op_prof_slot_t* s = &castforge_op_prof_slots[idx];"
+    )?;
+    writeln!(out, "    if (out_calls) *out_calls = (uint64_t)s->calls;")?;
+    writeln!(out, "    if (out_min_ns) *out_min_ns = s->min_ns;")?;
+    writeln!(out, "    if (out_total_ns) *out_total_ns = s->total_ns;")?;
+    writeln!(out, "    return 1;")?;
     writeln!(out, "}}\n")?;
     Ok(())
 }

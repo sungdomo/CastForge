@@ -2,6 +2,7 @@
 //! `castforge bench`.
 
 use crate::cli::args::BenchCompareMetric;
+use crate::cli::output::status_eprintln;
 use crate::codegen::{JitBenchmarkResult, TargetConfig, VerificationSkipReason};
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -454,7 +455,7 @@ pub(crate) fn build_bench_comparison(
 /// Emits any metadata mismatch warnings to `stderr`.
 pub(crate) fn emit_metadata_warnings(comparison: &BenchComparisonSummary) {
     for warning in &comparison.metadata_warnings {
-        eprintln!("Warning: benchmark baseline metadata mismatch: {warning}");
+        status_eprintln!("Warning: benchmark baseline metadata mismatch: {warning}");
     }
 }
 

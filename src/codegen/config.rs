@@ -439,6 +439,7 @@ pub(crate) fn is_codegen_reserved_word(s: &str) -> bool {
             | "let"
             | "mut"
             | "fn"
+            | "gen"
             | "var"
             | "const"
             | "int"
@@ -1470,14 +1471,15 @@ mod tests {
 
         // 5. Reserved keyword escaping and colliding SSA identifier deduplication
         assert_eq!(sanitize_ident("for"), "v_for");
+        assert_eq!(sanitize_ident("gen"), "v_gen");
         assert_eq!(sanitize_ident("arena"), "v_arena");
         assert_eq!(sanitize_ident("arena_elems"), "v_arena_elems");
         assert_eq!(sanitize_ident("workspace"), "v_workspace");
         let kw_src = concat!(
             "module @kw_ident {\n",
-            "  func.func @forward(%for: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "  func.func @forward(%for: tensor<4xf32>, %gen: tensor<4xf32>) -> tensor<4xf32> {\n",
             "    %a.1 = stablehlo.negate %for : tensor<4xf32>\n",
-            "    %a_1 = stablehlo.exponential %a.1 : tensor<4xf32>\n",
+            "    %a_1 = stablehlo.add %a.1, %gen : tensor<4xf32>\n",
             "    func.return %a_1 : tensor<4xf32>\n",
             "  }\n",
             "}\n",
@@ -1485,6 +1487,10 @@ mod tests {
         let kw_mod = parse_mlir(kw_src).expect("parse kw_src");
         let kw_c = emit_c_module(&kw_mod).expect("emit kw_c");
         assert!(kw_c.contains("v_for"));
+        assert!(kw_c.contains("v_gen"));
         assert!(kw_c.contains("a_1_"));
+        let kw_rust = emit_rust_module(&kw_mod).expect("emit kw_rust");
+        assert!(kw_rust.contains("v_for"));
+        assert!(kw_rust.contains("v_gen"));
     }
 }

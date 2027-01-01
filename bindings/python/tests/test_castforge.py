@@ -3189,6 +3189,71 @@ module @i64_id_mod {
                 else:
                     os.environ["CASTFORGE_CACHE_DIR"] = prev_cache
 
+    def test_session_profiling_and_chrome_trace_export(self) -> None:
+        a = array.array("f", [1.0, 2.0, 3.0, 4.0])
+        b = array.array("f", [10.0, 20.0, 30.0, 40.0])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            interp_prefix = Path(tmpdir) / "py_interp_profile"
+            with self.cf.create_session(
+                ADD_MLIR,
+                execution_mode="interpreter",
+                enable_profiling=True,
+                profile_file_prefix=interp_prefix,
+            ) as sess:
+                outs = sess.run([a, b])
+                self.assertEqual([float(v) for v in outs[0]], [11.0, 22.0, 33.0, 44.0])
+                trace_path = sess.end_profiling()
+                self.assertIsInstance(trace_path, str)
+                self.assertTrue(trace_path.startswith(str(interp_prefix)))
+                self.assertTrue(trace_path.endswith(".json"))
+
+                trace_doc = json.loads(Path(trace_path).read_text(encoding="utf-8"))
+                self.assertEqual(trace_doc.get("displayTimeUnit"), "ns")
+                events = trace_doc.get("traceEvents")
+                self.assertIsInstance(events, list)
+                self.assertGreaterEqual(len(events), 1)
+                self.assertIn("stablehlo.add", [ev["name"] for ev in events])
+
+                # Calling end_profiling a second time must fail cleanly.
+                with self.assertRaisesRegex(CastForgeError, "already ended"):
+                    sess.end_profiling()
+
+                # Session remains usable after profiling ends.
+                outs_after = sess.run([a, b])
+                self.assertEqual([float(v) for v in outs_after[0]], [11.0, 22.0, 33.0, 44.0])
+
+            # Compiled session profiling (both default whole-run and profile_ops=True).
+            for profile_ops in (False, True):
+                comp_prefix = Path(tmpdir) / f"py_compiled_{int(profile_ops)}"
+                with self.cf.create_session(
+                    ADD_MLIR,
+                    execution_mode="compiled",
+                    no_cache=True,
+                    config={"profile_ops": profile_ops},
+                    enable_profiling=True,
+                    profile_file_prefix=comp_prefix,
+                ) as comp_sess:
+                    outs = comp_sess.run([a, b])
+                    self.assertEqual([float(v) for v in outs[0]], [11.0, 22.0, 33.0, 44.0])
+                    comp_trace = comp_sess.end_profiling()
+                    doc = json.loads(Path(comp_trace).read_text(encoding="utf-8"))
+                    names = [ev["name"] for ev in doc["traceEvents"]]
+                    self.assertIn("add", names)
+                    if profile_ops:
+                        self.assertIn("stablehlo.add", names)
+
+        # Unprofiled session must reject end_profiling().
+        with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as unprof:
+            with self.assertRaisesRegex(CastForgeError, "not enabled"):
+                unprof.end_profiling()
+
+        # Invalid profiling config arguments raise CastForgeError.
+        with self.assertRaisesRegex(CastForgeError, "enable_profiling"):
+            self.cf.create_session(ADD_MLIR, enable_profiling="yes")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(CastForgeError, "profile_file_prefix"):
+            self.cf.create_session(ADD_MLIR, enable_profiling=True, profile_file_prefix="   ")
+
     def test_session_metadata_symbolic_dims_and_tensor_spec(self) -> None:
         # 1. Mixed static, unnamed dynamic, and named symbolic dimensions.
         mixed_mlir = (

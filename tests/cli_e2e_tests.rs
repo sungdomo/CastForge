@@ -10287,6 +10287,1195 @@ fn test_export_in_place_save_weights_preserves_lazy_shards_during_export() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn run_cli_capture(args: &[&str]) -> (bool, String, String) {
+    let out = run_cli(args, None);
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+fn extract_float_attr(mlir: &str, key: &str) -> Option<f64> {
+    let needle = format!("{key} = ");
+    let start = mlir.find(&needle)? + needle.len();
+    let rest = &mlir[start..];
+    let end = rest.find([',', '}', ' ', '\n', '\r']).unwrap_or(rest.len());
+    rest[..end].trim().parse::<f64>().ok()
+}
+
+#[test]
+fn test_cli_opt_calibration_data_ptq_observers_and_smoothquant() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let dir = unique_tmp_path("ptq_calibration_e2e", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir_src = r#"
+module @ptq_cal {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<[[1.0, 0.5, -0.5, 0.25],
+                                   [0.25, -1.0, 0.5, 0.75],
+                                   [-0.5, 0.75, 1.0, -0.25],
+                                   [0.5, -0.25, 0.25, 1.0]]> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+
+    let small_npy = dir.join("batch_small.npy");
+    fs::write(
+        &small_npy,
+        make_npy_f32(
+            &[2, 4],
+            &[0.5, -0.5, 1.0, -1.0, 0.25, -0.25, 0.5, -0.5],
+            false,
+        ),
+    )
+    .expect("write small npy");
+
+    let large_npy = dir.join("batch_large.npy");
+    fs::write(
+        &large_npy,
+        make_npy_f32(
+            &[2, 4],
+            &[5.0, -5.0, 10.0, -10.0, 2.5, -2.5, 5.0, -5.0],
+            false,
+        ),
+    )
+    .expect("write large npy");
+
+    // 1. Different calibration magnitudes produce different data-dependent lhs_scale values.
+    let (ok_s, out_s, err_s) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        small_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=minmax}",
+    ]);
+    assert!(ok_s, "small calibration failed: {err_s}");
+    assert!(
+        out_s.contains("calibration_observer = \"minmax\""),
+        "{out_s}"
+    );
+    assert!(out_s.contains("calibration_samples = 1"), "{out_s}");
+    let scale_small = extract_float_attr(&out_s, "lhs_scale").expect("small lhs_scale");
+
+    let (ok_l, out_l, err_l) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        large_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=minmax}",
+    ]);
+    assert!(ok_l, "large calibration failed: {err_l}");
+    let scale_large = extract_float_attr(&out_l, "lhs_scale").expect("large lhs_scale");
+    assert!(
+        (scale_large / scale_small - 10.0).abs() < 1e-2,
+        "expected ~10x lhs_scale ratio, got small={scale_small}, large={scale_large}"
+    );
+
+    // 2. Directory with .npy + .safetensors batches, percentile & entropy observers, determinism.
+    let batch_dir = dir.join("batches");
+    fs::create_dir_all(&batch_dir).expect("create batch dir");
+    fs::write(
+        batch_dir.join("00_batch.npy"),
+        make_npy_f32(
+            &[2, 4],
+            &[1.0, -1.0, 0.5, -0.5, 0.75, -0.75, 0.25, 0.5],
+            false,
+        ),
+    )
+    .expect("write 00_batch.npy");
+    let mut st = TensorStore::new();
+    st.insert(TensorEntry::from_f32(
+        "x",
+        TensorType::new(vec![Dim::Static(2), Dim::Static(4)], DType::F32),
+        vec![0.8, -0.8, 0.4, -0.4, 0.6, -0.6, 0.2, 50.0],
+    ));
+    st.save_safetensors_file(batch_dir.join("01_batch.safetensors"))
+        .expect("write 01_batch.safetensors");
+
+    let (ok_p1, out_p1, err_p1) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        batch_dir.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=percentile,percentile=90.0}",
+    ]);
+    assert!(ok_p1, "percentile calibration failed: {err_p1}");
+    assert!(
+        out_p1.contains("calibration_observer = \"percentile\""),
+        "{out_p1}"
+    );
+    assert!(out_p1.contains("calibration_samples = 2"), "{out_p1}");
+
+    let (ok_p2, out_p2, err_p2) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        batch_dir.to_str().expect("utf8"),
+        "--passes=calibrate-quantize{bits=8,observer=percentile,percentile=90.0}",
+    ]);
+    assert!(ok_p2, "percentile repeat failed: {err_p2}");
+    assert_eq!(out_p1, out_p2, "calibration output must be deterministic");
+
+    let (ok_e, out_e, err_e) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        batch_dir.to_str().expect("utf8"),
+        "--passes=quantize(scheme=w8a8,bits=8,observer=entropy)",
+    ]);
+    assert!(ok_e, "entropy calibration failed: {err_e}");
+    assert!(
+        out_e.contains("calibration_observer = \"entropy\""),
+        "{out_e}"
+    );
+    assert!(out_e.contains("calibration_samples = 2"), "{out_e}");
+
+    // 3. SmoothQuant with real calibration data produces data-dependent scaling and attributes.
+    let (ok_sq1, out_sq1, err_sq1) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        small_npy.to_str().expect("utf8"),
+        "--passes=smooth-quantize{bits=8,alpha=0.5,observer=minmax}",
+    ]);
+    assert!(ok_sq1, "smooth-quantize small failed: {err_sq1}");
+    assert!(
+        out_sq1.contains("castforge.calibration_observer = \"minmax\""),
+        "{out_sq1}"
+    );
+    assert!(
+        out_sq1.contains("castforge.calibration_samples = 1"),
+        "{out_sq1}"
+    );
+
+    let (ok_sq2, out_sq2, err_sq2) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        large_npy.to_str().expect("utf8"),
+        "--passes=smooth-quantize{bits=8,alpha=0.5,observer=minmax}",
+    ]);
+    assert!(ok_sq2, "smooth-quantize large failed: {err_sq2}");
+    assert_ne!(
+        out_sq1, out_sq2,
+        "SmoothQuant output must reflect observed activation magnitudes"
+    );
+
+    // 4. Backward-compatible fallback without --calibration-data emits warning and succeeds,
+    //    while `-q`/`--quiet` suppresses the fallback warning on stderr.
+    let (ok_fb, out_fb, err_fb) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8,samples=4)",
+    ]);
+    assert!(ok_fb, "synthetic fallback failed: {err_fb}");
+    assert!(
+        err_fb.contains("synthetic"),
+        "expected synthetic fallback warning on stderr, got: {err_fb}"
+    );
+    assert!(
+        out_fb.contains("calibration_observer = \"synthetic\""),
+        "{out_fb}"
+    );
+
+    for pass_spec in [
+        "calibrate-quantize(bits=8,samples=4)",
+        "smooth-quantize(bits=8,alpha=0.5)",
+    ] {
+        let (ok_q, _out_q, err_q) = run_cli_capture(&[
+            "opt",
+            mlir_path.to_str().expect("utf8"),
+            "-q",
+            &format!("--passes={pass_spec}"),
+        ]);
+        assert!(ok_q, "quiet fallback failed for {pass_spec}: {err_q}");
+        assert!(
+            !err_q.contains("[castforge:warn]"),
+            "expected `-q` to suppress fallback warning for {pass_spec}, got: {err_q}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_opt_calibration_data_error_handling() {
+    let dir = unique_tmp_path("ptq_calibration_err", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir_src = r#"
+module @ptq_err {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+
+    // 1. Missing path
+    let missing_path = dir.join("does_not_exist.npy");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        missing_path.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(!ok, "expected failure on missing calibration path");
+    assert!(
+        err.contains("does not exist") || err.contains("unreadable"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Empty directory
+    let empty_dir = dir.join("empty");
+    fs::create_dir_all(&empty_dir).expect("create empty dir");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        empty_dir.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(!ok, "expected failure on empty calibration directory");
+    assert!(
+        err.contains("contains no .npy or .safetensors"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Mismatched tensor shape
+    let bad_shape_npy = dir.join("bad_shape.npy");
+    fs::write(&bad_shape_npy, make_npy_f32(&[3, 4], &[1.0; 12], false))
+        .expect("write bad shape npy");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        bad_shape_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(
+        !ok,
+        "expected failure on mismatched calibration tensor shape"
+    );
+    assert!(
+        err.contains("mismatch"),
+        "expected shape/element mismatch diagnostic, got: {err}"
+    );
+
+    // 4. Dynamic input shape diagnostic
+    let dyn_mlir = r#"
+module @ptq_dyn {
+  func.func @main(%x: tensor<?x4xf32>) -> tensor<?x4xf32> {
+    %w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<?x4xf32>, tensor<4x4xf32>) -> tensor<?x4xf32>
+    func.return %y : tensor<?x4xf32>
+  }
+}
+"#;
+    let dyn_mlir_path = dir.join("dyn.mlir");
+    fs::write(&dyn_mlir_path, dyn_mlir).expect("write dyn mlir");
+    let good_npy = dir.join("good.npy");
+    fs::write(&good_npy, make_npy_f32(&[2, 4], &[1.0; 8], false)).expect("write good npy");
+    let (ok, _, err) = run_cli_capture(&[
+        "opt",
+        dyn_mlir_path.to_str().expect("utf8"),
+        "--calibration-data",
+        good_npy.to_str().expect("utf8"),
+        "--passes=calibrate-quantize(bits=8)",
+    ]);
+    assert!(!ok, "expected failure on dynamic input shape");
+    assert!(
+        err.contains("dynamic input shapes"),
+        "expected dynamic shape diagnostic, got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_global_color_quiet_and_verbose_flags() {
+    let run_with_env = |args: &[&str], stdin_data: Option<&str>, envs: &[(&str, &str)]| -> Output {
+        let mut cmd = Command::new(bin_path());
+        cmd.args(args)
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("FORCE_COLOR");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn castforge binary");
+        if let Some(input) = stdin_data
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            stdin
+                .write_all(input.as_bytes())
+                .expect("write stdin to castforge");
+        }
+        child.wait_with_output().expect("wait for castforge")
+    };
+
+    let bad_mlir = concat!(
+        "module @bad {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %y = stablehlo.add %x, %x, bogus : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let good_mlir = concat!(
+        "module @ok {\n",
+        "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %z = stablehlo.constant dense<0.0> : tensor<4xf32>\n",
+        "    %y = stablehlo.add %x, %z : tensor<4xf32>\n",
+        "    return %y : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // 1. --color always overrides piped stderr and NO_COLOR=1 (both before and after subcommand).
+    for argv in [
+        vec!["--color", "always", "opt", "-"],
+        vec!["opt", "-", "--color=always"],
+        vec!["canonicalize", "-", "--color", "always"],
+    ] {
+        let out = run_with_env(&argv, Some(bad_mlir), &[("NO_COLOR", "1")]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("\x1b["),
+            "expected ANSI color codes for {argv:?}, got:\n{stderr}"
+        );
+    }
+
+    // 2. --color never overrides CLICOLOR_FORCE=1 and FORCE_COLOR=1.
+    let never_out = run_with_env(
+        &["opt", "-", "--color", "never"],
+        Some(bad_mlir),
+        &[("CLICOLOR_FORCE", "1"), ("FORCE_COLOR", "1")],
+    );
+    assert!(!never_out.status.success());
+    let never_stderr = String::from_utf8_lossy(&never_out.stderr);
+    assert!(
+        !never_stderr.contains("\x1b["),
+        "expected no ANSI codes for --color never, got:\n{never_stderr}"
+    );
+
+    // 3. Auto mode respects CLICOLOR_FORCE / FORCE_COLOR and treats empty NO_COLOR="" as unset.
+    let force_out = run_with_env(
+        &["opt", "-"],
+        Some(bad_mlir),
+        &[("NO_COLOR", ""), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!force_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&force_out.stderr).contains("\x1b["),
+        "expected ANSI color with empty NO_COLOR and CLICOLOR_FORCE=1"
+    );
+
+    let no_color_out = run_with_env(
+        &["opt", "-"],
+        Some(bad_mlir),
+        &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!no_color_out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&no_color_out.stderr).contains("\x1b["),
+        "expected non-empty NO_COLOR=1 to disable color in auto mode"
+    );
+
+    // 4. Global -q suppresses status stderr on chain & codegen, but keeps explicit dumps/errors.
+    let quiet_chain = run_with_env(
+        &["-q", "chain", "-", "-s", "parse-mlir | print-mlir"],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(quiet_chain.status.success());
+    assert!(
+        !String::from_utf8_lossy(&quiet_chain.stderr).contains("[castforge:chain]"),
+        "expected -q to suppress [castforge:chain], got:\n{}",
+        String::from_utf8_lossy(&quiet_chain.stderr)
+    );
+
+    let quiet_codegen = run_with_env(
+        &["codegen", "-", "-t", "rust", "--quiet"],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(quiet_codegen.status.success());
+    assert!(
+        !String::from_utf8_lossy(&quiet_codegen.stderr).contains("[castforge:codegen]"),
+        "expected --quiet to suppress [castforge:codegen], got:\n{}",
+        String::from_utf8_lossy(&quiet_codegen.stderr)
+    );
+
+    let quiet_explicit_dumps = run_with_env(
+        &[
+            "-q",
+            "opt",
+            "-",
+            "-p",
+            "dce",
+            "--dump-pass-pipeline",
+            "--pass-timing",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(quiet_explicit_dumps.status.success());
+    let dumps_stderr = String::from_utf8_lossy(&quiet_explicit_dumps.stderr);
+    assert!(
+        !dumps_stderr.contains("[castforge:pass]"),
+        "expected -q to suppress pass stats:\n{dumps_stderr}"
+    );
+    assert!(
+        dumps_stderr.contains("dce"),
+        "expected --dump-pass-pipeline / --pass-timing to remain visible under -q:\n{dumps_stderr}"
+    );
+
+    // 5. Global -v emits [castforge:verbose] on stderr without polluting stdout.
+    for argv in [
+        vec!["-v", "opt", "-", "-p", "dce"],
+        vec!["chain", "-", "-s", "parse-mlir | print-mlir", "--verbose"],
+        vec!["canonicalize", "-", "-v"],
+    ] {
+        let out = run_with_env(&argv, Some(good_mlir), &[]);
+        assert!(
+            out.status.success(),
+            "verbose {argv:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stderr.contains("[castforge:verbose]"),
+            "expected [castforge:verbose] on stderr for {argv:?}, got:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains("[castforge:verbose]"),
+            "verbose logs must not pollute stdout for {argv:?}"
+        );
+    }
+
+    // 6. Conflicting -q and -v fails cleanly (same-level and split across subcommand).
+    for argv in [vec!["-q", "-v", "opt", "-"], vec!["-q", "opt", "-", "-v"]] {
+        let conflict = run_with_env(&argv, Some(good_mlir), &[]);
+        assert!(
+            !conflict.status.success(),
+            "expected failure for conflicting {argv:?}"
+        );
+    }
+
+    // 7. -q suppresses the autotune fallback [castforge:warn] warning during schedule resolution.
+    let empty_records = std::env::temp_dir().join(format!(
+        "castforge_cli_e2e_quiet_autotune_{}.jsonl",
+        std::process::id()
+    ));
+    fs::write(&empty_records, "").expect("write empty tuning records");
+    let empty_records_str = empty_records.to_string_lossy().into_owned();
+    let normal_fallback = run_with_env(
+        &[
+            "codegen",
+            "-",
+            "-t",
+            "rust",
+            "--tuning-records",
+            &empty_records_str,
+            "--autotune",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(
+        normal_fallback.status.success(),
+        "normal autotune fallback failed: {}",
+        String::from_utf8_lossy(&normal_fallback.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&normal_fallback.stderr).contains("[castforge:warn]"),
+        "expected [castforge:warn] without -q, got:\n{}",
+        String::from_utf8_lossy(&normal_fallback.stderr)
+    );
+    let quiet_fallback = run_with_env(
+        &[
+            "-q",
+            "codegen",
+            "-",
+            "-t",
+            "rust",
+            "--tuning-records",
+            &empty_records_str,
+            "--autotune",
+        ],
+        Some(good_mlir),
+        &[],
+    );
+    assert!(
+        quiet_fallback.status.success(),
+        "quiet autotune fallback failed: {}",
+        String::from_utf8_lossy(&quiet_fallback.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&quiet_fallback.stderr).contains("[castforge:warn]"),
+        "expected -q to suppress [castforge:warn], got:\n{}",
+        String::from_utf8_lossy(&quiet_fallback.stderr)
+    );
+    let _ = fs::remove_file(&empty_records);
+}
+
+#[test]
+fn test_project_config_upward_discovery_priority_and_relative_paths() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let root = unique_tmp_path("proj_cfg_discover", "dir");
+    let nested = root.join("packages").join("nested");
+    let weights_dir = root.join("weights");
+    fs::create_dir_all(&nested).expect("create nested dir");
+    fs::create_dir_all(&weights_dir).expect("create weights dir");
+
+    let mlir_path = root.join("model.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @cfg_demo {\n",
+            "  func.func @forward(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %w = stablehlo.constant dense_resource<__w0> : tensor<4xf32>\n",
+            "    %dead = stablehlo.add %x, %x : tensor<4xf32>\n",
+            "    %y = stablehlo.add %x, %w : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write model.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "__w0",
+        TensorType::new(vec![Dim::Static(4)], DType::F32),
+        vec![1.0, 2.0, 3.0, 4.0],
+    ));
+    let weights_file = weights_dir.join("model.safetensors");
+    store
+        .save_safetensors_file(&weights_file)
+        .expect("save weights");
+
+    // 1. pyproject.toml [tool.castforge] discovered from nested dir, with relative weights & cache.
+    fs::write(
+        root.join("pyproject.toml"),
+        concat!(
+            "[project]\n",
+            "name = \"demo\"\n\n",
+            "[tool.castforge]\n",
+            "passes = \"dce\"\n",
+            "weights = \"weights/model.safetensors\"\n",
+            "target = \"c\"\n",
+            "arch = \"h100\"\n",
+            "cache_dir = \".cf-cache-py\"\n\n",
+            "[tool.castforge.codegen]\n",
+            "target = \"wgsl\"\n",
+        ),
+    )
+    .expect("write pyproject.toml");
+
+    // `opt` from nested dir discovers pyproject.toml and runs `dce`.
+    let opt_out = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["opt", mlir_s])
+        .output()
+        .expect("run opt");
+    assert!(
+        opt_out.status.success(),
+        "opt failed: {}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    let opt_stdout = String::from_utf8_lossy(&opt_out.stdout);
+    assert!(
+        !opt_stdout.contains("%dead"),
+        "expected dce from pyproject.toml to remove %dead:\n{opt_stdout}"
+    );
+
+    // `run` from nested dir resolves relative `weights = "weights/model.safetensors"` against
+    // `root` (the config file directory), producing `[1,1,1,1] + [1,2,3,4] = [2,3,4,5]`.
+    let run_out = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["run", mlir_s, "--inputs", "1,1,1,1", "--json"])
+        .output()
+        .expect("run with relative weights");
+    assert!(
+        run_out.status.success(),
+        "run with relative weights failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        run_stdout.contains("2.0") && run_stdout.contains("5.0"),
+        "expected relative weights to be loaded from config dir:\n{run_stdout}"
+    );
+
+    // `codegen` from nested dir applies `target = "wgsl"`.
+    let cg_py = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen pyproject");
+    assert!(
+        cg_py.status.success(),
+        "codegen failed: {}",
+        String::from_utf8_lossy(&cg_py.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cg_py.stdout).contains("@compute"),
+        "expected WGSL output from pyproject.toml"
+    );
+
+    // `profile` from nested dir applies `arch = "h100"`.
+    let prof_py = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["profile", mlir_s, "--json"])
+        .output()
+        .expect("run profile pyproject");
+    assert!(
+        prof_py.status.success(),
+        "profile failed: {}",
+        String::from_utf8_lossy(&prof_py.stderr)
+    );
+    let prof_json: serde_json::Value =
+        serde_json::from_slice(&prof_py.stdout).expect("parse profile json");
+    assert!(
+        prof_json.get("optimized").is_some(),
+        "expected passes from pyproject.toml to trigger baseline+optimized profile"
+    );
+
+    // `cache dir` from nested dir resolves relative `cache_dir` against `root`, not `nested`.
+    let cache_py = Command::new(bin_path())
+        .current_dir(&nested)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .args(["cache", "dir"])
+        .output()
+        .expect("run cache dir");
+    assert!(
+        cache_py.status.success(),
+        "cache dir failed: {}",
+        String::from_utf8_lossy(&cache_py.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&cache_py.stdout).trim(),
+        root.join(".cf-cache-py").display().to_string()
+    );
+
+    // 2. `.castforge.toml` takes precedence over `pyproject.toml` in the same directory.
+    fs::write(
+        root.join(".castforge.toml"),
+        "target = \"c\"\nweights = \"weights/model.safetensors\"\ncache_dir = \".cf-cache-dot\"\n",
+    )
+    .expect("write .castforge.toml");
+    let cg_dot = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen .castforge.toml");
+    assert!(
+        cg_dot.status.success(),
+        "codegen .castforge.toml failed: {}",
+        String::from_utf8_lossy(&cg_dot.stderr)
+    );
+    let cg_dot_out = String::from_utf8_lossy(&cg_dot.stdout);
+    assert!(
+        cg_dot_out.contains("#include") && !cg_dot_out.contains("@compute"),
+        "expected C codegen from .castforge.toml:\n{cg_dot_out}"
+    );
+
+    // 3. `castforge.toml` takes precedence over `.castforge.toml` in the same directory.
+    fs::write(
+        root.join("castforge.toml"),
+        "target = \"header\"\nweights = \"weights/model.safetensors\"\n\
+         cache_dir = \".cf-cache-plain\"\n",
+    )
+    .expect("write castforge.toml");
+    let cg_plain = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen castforge.toml");
+    assert!(
+        cg_plain.status.success(),
+        "codegen castforge.toml failed: {}",
+        String::from_utf8_lossy(&cg_plain.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cg_plain.stdout).contains("#ifndef"),
+        "expected C header from castforge.toml"
+    );
+
+    // 4. `--no-config` skips all config loading and restores built-in defaults (`rust`).
+    let cg_no_cfg = Command::new(bin_path())
+        .current_dir(&nested)
+        .args([
+            "codegen",
+            mlir_s,
+            "-w",
+            weights_file.to_str().expect("weights utf8"),
+            "--no-config",
+        ])
+        .output()
+        .expect("run codegen --no-config");
+    assert!(
+        cg_no_cfg.status.success(),
+        "codegen --no-config failed: {}",
+        String::from_utf8_lossy(&cg_no_cfg.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&cg_no_cfg.stdout).contains("pub fn "),
+        "expected default Rust output with --no-config"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_precedence_cli_env_subcommand_and_bench() {
+    let root = unique_tmp_path("proj_cfg_prec", "dir");
+    let nested = root.join("sub");
+    fs::create_dir_all(&nested).expect("create sub dir");
+
+    let mlir_path = root.join("add.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @add_mod {\n",
+            "  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %dead = stablehlo.add %a, %a : tensor<4xf32>\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write add.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    fs::write(
+        root.join("castforge.toml"),
+        concat!(
+            "passes = \"dce\"\n",
+            "target = \"c\"\n",
+            "cache_dir = \".cfg-cache\"\n",
+            "tolerance = 0.05\n\n",
+            "[codegen]\n",
+            "target = \"wgsl\"\n\n",
+            "[bench]\n",
+            "target = \"c\"\n",
+            "tolerance = 0.02\n",
+        ),
+    )
+    .expect("write castforge.toml");
+
+    // 1. Subcommand table `[codegen]` beats top-level `target = "c"`.
+    let cg_sub = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s])
+        .output()
+        .expect("run codegen subcommand table");
+    assert!(cg_sub.status.success());
+    assert!(
+        String::from_utf8_lossy(&cg_sub.stdout).contains("@compute"),
+        "expected [codegen].target = wgsl to beat top-level target = c"
+    );
+
+    // 2. Explicit CLI `-t rust` (matching clap built-in default!) beats `[codegen].target`.
+    let cg_cli = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["codegen", mlir_s, "-t", "rust"])
+        .output()
+        .expect("run codegen -t rust");
+    assert!(cg_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&cg_cli.stdout).contains("pub fn "),
+        "explicit `-t rust` must override [codegen].target = wgsl"
+    );
+
+    // 3. Env var `CASTFORGE_CACHE_DIR` beats config `cache_dir`; CLI `--cache-dir` beats env.
+    let env_cache = root.join("env-cache");
+    let cli_cache = root.join("cli-cache");
+    let cache_env = Command::new(bin_path())
+        .current_dir(&nested)
+        .env("CASTFORGE_CACHE_DIR", &env_cache)
+        .env_remove("CASTFORGE_NO_CACHE")
+        .args(["cache", "dir"])
+        .output()
+        .expect("run cache dir with env");
+    assert!(cache_env.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cache_env.stdout).trim(),
+        env_cache.display().to_string()
+    );
+
+    let cache_no_env = Command::new(bin_path())
+        .current_dir(&nested)
+        .env("CASTFORGE_NO_CACHE", "1")
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .args(["cache", "dir", "--json"])
+        .output()
+        .expect("run cache dir with CASTFORGE_NO_CACHE");
+    assert!(cache_no_env.status.success());
+    let cache_no_json: serde_json::Value =
+        serde_json::from_slice(&cache_no_env.stdout).expect("parse cache json");
+    assert_eq!(cache_no_json["configured"], serde_json::Value::Bool(false));
+
+    let cache_cli = Command::new(bin_path())
+        .current_dir(&nested)
+        .env("CASTFORGE_CACHE_DIR", &env_cache)
+        .env("CASTFORGE_NO_CACHE", "1")
+        .args([
+            "cache",
+            "dir",
+            "--cache-dir",
+            cli_cache.to_str().expect("cli_cache utf8"),
+        ])
+        .output()
+        .expect("run cache dir with cli override");
+    assert!(cache_cli.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cache_cli.stdout).trim(),
+        cli_cache.display().to_string()
+    );
+
+    // 4. `bench` from nested dir picks up `[bench].target = "c"` and `[bench].tolerance = 0.02`,
+    //    and explicit `--tolerance 1e-3` (matching clap default) overrides `[bench].tolerance`.
+    let bench_cfg = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["bench", mlir_s, "--warmup", "0", "--iters", "1", "--json"])
+        .output()
+        .expect("run bench with config");
+    assert!(
+        bench_cfg.status.success(),
+        "bench with config failed: {}",
+        String::from_utf8_lossy(&bench_cfg.stderr)
+    );
+    let bench_json: serde_json::Value =
+        serde_json::from_slice(&bench_cfg.stdout).expect("parse bench json");
+    assert_eq!(bench_json["target"].as_str(), Some("C"));
+
+    let bench_cli_tol = Command::new(bin_path())
+        .current_dir(&nested)
+        .args([
+            "bench",
+            mlir_s,
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+            "--tolerance",
+            "1e-3",
+            "--json",
+        ])
+        .output()
+        .expect("run bench with explicit default tolerance");
+    assert!(
+        bench_cli_tol.status.success(),
+        "bench with explicit tolerance failed: {}",
+        String::from_utf8_lossy(&bench_cli_tol.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_errors_and_legacy_opt_pipeline_compat() {
+    let root = unique_tmp_path("proj_cfg_err", "dir");
+    fs::create_dir_all(&root).expect("create root dir");
+
+    let mlir_path = root.join("simple.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @simple {\n",
+            "  func.func @forward(%x: tensor<2xf32>) -> tensor<2xf32> {\n",
+            "    %dead = stablehlo.add %x, %x : tensor<2xf32>\n",
+            "    func.return %x : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write simple.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    // 1. Unknown field fails fast naming file path and invalid key.
+    let bad_cfg = root.join("bad_key.toml");
+    fs::write(&bad_cfg, "unknown_knob = 123\n").expect("write bad_key.toml");
+    let bad_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "--config",
+            bad_cfg.to_str().expect("bad_cfg utf8"),
+            "codegen",
+            mlir_s,
+        ])
+        .output()
+        .expect("run with unknown key");
+    assert!(!bad_out.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(bad_err.contains("bad_key.toml"), "missing path: {bad_err}");
+    assert!(bad_err.contains("unknown_knob"), "missing key: {bad_err}");
+
+    // 2. Missing explicit `--config` path returns an error immediately.
+    let missing_cfg = root.join("missing.toml");
+    let miss_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "codegen",
+            mlir_s,
+            "--config",
+            missing_cfg.to_str().expect("missing utf8"),
+        ])
+        .output()
+        .expect("run with missing config");
+    assert!(!miss_out.status.success());
+    let miss_err = String::from_utf8_lossy(&miss_out.stderr);
+    assert!(
+        miss_err.contains("missing.toml"),
+        "missing path: {miss_err}"
+    );
+
+    // 3. Combining `--config` and `--no-config` fails (even across subcommand boundary).
+    let valid_cfg = root.join("castforge.toml");
+    fs::write(&valid_cfg, "target = \"c\"\n").expect("write castforge.toml");
+    let conflict_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "--config",
+            valid_cfg.to_str().expect("valid utf8"),
+            "codegen",
+            mlir_s,
+            "--no-config",
+        ])
+        .output()
+        .expect("run with --config and --no-config");
+    assert!(!conflict_out.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict_out.stderr);
+    assert!(
+        conflict_err.contains("--no-config"),
+        "expected --no-config conflict error: {conflict_err}"
+    );
+
+    // 4. Legacy `opt -c <pipeline.toml>` works even when `castforge.toml` exists in cwd.
+    let pipeline_cfg = root.join("pipeline.toml");
+    fs::write(
+        &pipeline_cfg,
+        "[settings]\nverify_after_each_pass = true\n\n[[pipeline]]\npass = \"dce\"\n",
+    )
+    .expect("write pipeline.toml");
+    let legacy_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "opt",
+            mlir_s,
+            "-c",
+            pipeline_cfg.to_str().expect("pipeline utf8"),
+        ])
+        .output()
+        .expect("run legacy opt -c pipeline.toml");
+    assert!(
+        legacy_out.status.success(),
+        "legacy opt -c failed: {}",
+        String::from_utf8_lossy(&legacy_out.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&legacy_out.stdout).contains("%dead"),
+        "expected legacy pipeline dce to run"
+    );
+
+    // 5. Global `--config castforge.toml opt <file> -p dce` works (CLI `-p` overrides config).
+    let override_cfg = root.join("project_override.toml");
+    fs::write(&override_cfg, "passes = \"canonicalize\"\n").expect("write project_override.toml");
+    let opt_override = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "--config",
+            override_cfg.to_str().expect("override utf8"),
+            "opt",
+            mlir_s,
+            "-p",
+            "dce",
+        ])
+        .output()
+        .expect("run --config castforge.toml opt -p dce");
+    assert!(
+        opt_override.status.success(),
+        "--config project.toml opt -p dce failed: {}",
+        String::from_utf8_lossy(&opt_override.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&opt_override.stdout).contains("%dead"),
+        "expected CLI -p dce to override project config"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_review_hardening_boundaries_scoping_direct_pass_and_st() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let root = unique_tmp_path("proj_cfg_review", "dir");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create root dir");
+
+    let mlir_path = root.join("model.mlir");
+    fs::write(
+        &mlir_path,
+        "module {\n\
+         \x20 func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n\
+         \x20   %dead = stablehlo.add %arg0, %arg0 : tensor<2xf32>\n\
+         \x20   return %arg0 : tensor<2xf32>\n\
+         \x20 }\n\
+         }\n",
+    )
+    .expect("write model.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    // 1. Top-level `target = "cuda"` does not break `bench` (filtered to rust|c|wgsl), and
+    //    `[run].threads = 4` is gated to `artifact.is_some()` so `run model.mlir` succeeds.
+    fs::write(
+        root.join("castforge.toml"),
+        "target = \"cuda\"\npasses = \"dce\"\n\n[run]\nthreads = 4\n",
+    )
+    .expect("write castforge.toml");
+
+    let run_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["run", mlir_s, "--inputs", "1,2"])
+        .output()
+        .expect("run with [run].threads in config");
+    assert!(
+        run_out.status.success(),
+        "run without --artifact should ignore [run].threads: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let bench_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "bench",
+            mlir_s,
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+            "--skip-verify",
+            "--json",
+        ])
+        .output()
+        .expect("bench with top-level target = cuda");
+    assert!(
+        bench_out.status.success(),
+        "bench should ignore non-JIT top-level target = cuda: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+
+    // 2. `inspect` on `.st` skips project config `passes`/`weights` via `is_safetensors_path`.
+    let st_path = root.join("weights.st");
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "w",
+        TensorType::new(vec![Dim::Static(2)], DType::F32),
+        vec![1.0, 2.0],
+    ));
+    store
+        .save_safetensors_file(&st_path)
+        .expect("save weights.st");
+    let inspect_st = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["inspect", st_path.to_str().expect("st utf8"), "--json"])
+        .output()
+        .expect("inspect .st with project config passes");
+    assert!(
+        inspect_st.status.success(),
+        "inspect on .st should not apply config passes: {}",
+        String::from_utf8_lossy(&inspect_st.stderr)
+    );
+
+    // 3. `DirectPass` handles `--no-config` and `--config` placed after the pass name.
+    let bad_dir = root.join("bad_direct");
+    fs::create_dir_all(&bad_dir).expect("create bad_direct");
+    fs::write(bad_dir.join("castforge.toml"), "target = [broken\n")
+        .expect("write broken castforge.toml");
+
+    let dp_no_cfg = Command::new(bin_path())
+        .current_dir(&bad_dir)
+        .args(["dce", mlir_s, "--no-config"])
+        .output()
+        .expect("run direct pass with --no-config");
+    assert!(
+        dp_no_cfg.status.success(),
+        "direct pass --no-config should skip broken config: {}",
+        String::from_utf8_lossy(&dp_no_cfg.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&dp_no_cfg.stdout).contains("%dead"),
+        "expected direct pass dce to eliminate %dead"
+    );
+
+    let custom_cfg = root.join("direct_custom.toml");
+    fs::write(&custom_cfg, "verify_shapes = true\n").expect("write direct_custom.toml");
+    let dp_with_cfg = Command::new(bin_path())
+        .current_dir(&bad_dir)
+        .args([
+            "dce",
+            mlir_s,
+            "--config",
+            custom_cfg.to_str().expect("custom utf8"),
+        ])
+        .output()
+        .expect("run direct pass with --config");
+    assert!(
+        dp_with_cfg.status.success(),
+        "direct pass --config should load custom config: {}",
+        String::from_utf8_lossy(&dp_with_cfg.stderr)
+    );
+
+    let dp_conflict = Command::new(bin_path())
+        .current_dir(&bad_dir)
+        .args([
+            "--config",
+            custom_cfg.to_str().expect("custom utf8"),
+            "dce",
+            mlir_s,
+            "--no-config",
+        ])
+        .output()
+        .expect("run direct pass with conflicting --config and --no-config");
+    assert!(!dp_conflict.status.success());
+    let dp_conflict_err = String::from_utf8_lossy(&dp_conflict.stderr);
+    assert!(
+        dp_conflict_err.contains("--no-config"),
+        "expected conflict error for direct pass: {dp_conflict_err}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn test_cli_six_core_commands_load_external_models_and_reject_split_input() {
     use castforge::ir::{

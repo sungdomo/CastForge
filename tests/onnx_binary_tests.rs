@@ -1984,6 +1984,7 @@ module @auto_spill {
         size_threshold_bytes: 128,
         external_data_location: None,
         auto_spill_limit_bytes: 200,
+        target_opset: None,
     };
     export_onnx_binary_file_with_options(&module, &spilled_onnx, &auto_opts)
         .expect("auto spill export");
@@ -3157,7 +3158,7 @@ fn assert_c_and_rust_compile(module: &castforge_ir::Module, label: &str) {
     let rlib_path = tmp.join("libkernel.rlib");
     std::fs::write(&rs_path, &rust_code).expect("write generated Rust");
     let rs_status = Command::new("rustc")
-        .args(["--crate-type", "lib", "--edition", "2021"])
+        .args(["--crate-type", "lib", "--edition", "2024"])
         .arg(&rs_path)
         .arg("-o")
         .arg(&rlib_path)
@@ -3857,7 +3858,7 @@ fn run_rust_1in_1out(
     );
     std::fs::write(&rs_file, driver).expect("write rs driver");
     let status = Command::new("rustc")
-        .args(["--edition", "2021", "-O", "-o"])
+        .args(["--edition", "2024", "-O", "-o"])
         .arg(&bin_file)
         .arg(&rs_file)
         .status()
@@ -5270,7 +5271,7 @@ fn run_rust_gather_parity(
     );
     std::fs::write(&rs_path, harness).expect("write Rust gather harness");
     let rc_out = Command::new("rustc")
-        .args(["--edition", "2021", "-O"])
+        .args(["--edition", "2024", "-O"])
         .arg(&rs_path)
         .arg("-o")
         .arg(&bin_path)
@@ -5851,4 +5852,104 @@ module @nontrail_gather_mf {
         ad_err.to_string().contains("multi-dimensional"),
         "unexpected autodiff error: {ad_err}"
     );
+}
+
+#[test]
+fn test_quantize_passes_qdq_binary_onnx_export_and_roundtrip() {
+    use castforge::ir::{export_onnx_bytes_with_options, import_onnx_file};
+    use castforge::passes::{CalibrateQuantizePass, Pass, QuantizeWeightsPass};
+
+    let base_mlir = concat!(
+        "module @qdq_e2e {\n",
+        "  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x3xf32> {\n",
+        "    %w = stablehlo.constant dense<[[0.5, -0.25, 0.75], [-0.5, 0.25, -0.75], ",
+        "[1.0, -1.0, 0.5], [0.25, 0.5, -0.25]]> : tensor<4x3xf32>\n",
+        "    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : ",
+        "(tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>\n",
+        "    func.return %y : tensor<2x3xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    // 1. CalibrateQuantizePass (INT8 and INT4) -> binary ONNX -> round-trip import.
+    for (bits, expected_opset) in [(8u8, 18i64), (4u8, 21i64)] {
+        let mut m = parse_mlir(base_mlir).expect("parse base_mlir");
+        let res = CalibrateQuantizePass {
+            bits,
+            num_samples: 2,
+            ..Default::default()
+        }
+        .run(&mut m)
+        .expect("run CalibrateQuantizePass");
+        assert!(res.changed, "CalibrateQuantizePass bits={bits} must change");
+
+        let bytes = export_onnx_bytes(&m).expect("export calibrated model");
+        let reimp = import_onnx_bytes(&bytes).expect("reimport calibrated ONNX");
+        assert!(reimp.verify_strict().is_ok());
+
+        let exact_opts = OnnxExportOptions {
+            target_opset: Some(expected_opset),
+            ..Default::default()
+        };
+        assert!(export_onnx_bytes_with_options(&m, &exact_opts).is_ok());
+
+        let too_low_opts = OnnxExportOptions {
+            target_opset: Some(expected_opset - 1),
+            ..Default::default()
+        };
+        assert!(export_onnx_bytes_with_options(&m, &too_low_opts).is_err());
+    }
+
+    // 2. QuantizeWeightsPass (INT8 and INT4) -> inline & sidecar binary ONNX -> round-trip.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("castforge_qdq_weights_e2e_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    for (bits, expected_opset) in [(8u8, 18i64), (4u8, 21i64)] {
+        let mut m = parse_mlir(base_mlir).expect("parse base_mlir");
+        let res = QuantizeWeightsPass {
+            bits,
+            min_elements: 4,
+        }
+        .run(&mut m)
+        .expect("run QuantizeWeightsPass");
+        assert!(res.changed, "QuantizeWeightsPass bits={bits} must change");
+
+        let bytes = export_onnx_bytes(&m).expect("export weight-quantized model");
+        let reimp = import_onnx_bytes(&bytes).expect("reimport weight-quantized ONNX");
+        assert!(reimp.verify_strict().is_ok());
+
+        let onnx_path = tmp_dir.join(format!("w{bits}.onnx"));
+        let opts = OnnxExportOptions {
+            external_data_mode: OnnxExternalDataMode::Always,
+            size_threshold_bytes: 1,
+            target_opset: Some(expected_opset),
+            ..Default::default()
+        };
+        export_onnx_binary_file_with_options(&m, &onnx_path, &opts)
+            .expect("export sidecar weight-quantized ONNX");
+        let reimp_file = import_onnx_file(&onnx_path).expect("reimport sidecar ONNX");
+        assert!(reimp_file.verify_strict().is_ok());
+    }
+
+    // 3. Combined CalibrateQuantizePass + QuantizeWeightsPass -> binary ONNX -> round-trip.
+    let mut combined = parse_mlir(base_mlir).expect("parse base_mlir");
+    QuantizeWeightsPass {
+        bits: 8,
+        min_elements: 4,
+    }
+    .run(&mut combined)
+    .expect("run QuantizeWeightsPass");
+    CalibrateQuantizePass {
+        bits: 8,
+        num_samples: 2,
+        ..Default::default()
+    }
+    .run(&mut combined)
+    .expect("run CalibrateQuantizePass");
+    let combined_bytes = export_onnx_bytes(&combined).expect("export combined QDQ model");
+    let combined_reimp = import_onnx_bytes(&combined_bytes).expect("reimport combined QDQ ONNX");
+    assert!(combined_reimp.verify_strict().is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

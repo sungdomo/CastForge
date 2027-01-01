@@ -493,12 +493,14 @@ mod imp {
     };
     use crate::codegen::{
         OpProfileRecord, TIMING_SOURCE_GPU_TIMESTAMP, TIMING_SOURCE_HOST_SYNC_FALLBACK,
-        TargetConfig, WgslBindingKind, WgslKernelDispatchPlan, WgslStorageType,
+        TargetConfig, WgslBindingKind, WgslCompiledModule, WgslKernelDispatchPlan, WgslStorageType,
         emit_wgsl_module_with_metadata, finalize_op_profile_records, sanitize_ident,
     };
     use crate::ir::Module;
     use anyhow::{Context, Result, anyhow, bail};
     use std::collections::HashMap;
+    #[cfg(test)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex, mpsc};
     use std::time::Instant;
 
@@ -514,20 +516,33 @@ mod imp {
         supports_timestamp_query: bool,
     }
 
+    struct AdapterSnapshot {
+        infos: Vec<WgpuDeviceInfo>,
+        cache_keys: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct ContextCacheState {
+        contexts: HashMap<String, Arc<SharedWgpuContext>>,
+        adapter_snapshot: Option<AdapterSnapshot>,
+    }
+
     static SHARED_INSTANCE: LazyLock<wgpu::Instance> = LazyLock::new(|| {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         })
     });
-    static CONTEXT_CACHE: LazyLock<Mutex<HashMap<String, Arc<SharedWgpuContext>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static CONTEXT_CACHE: LazyLock<Mutex<ContextCacheState>> =
+        LazyLock::new(|| Mutex::new(ContextCacheState::default()));
     // Serialize adapter enumeration, device creation, pipeline compilation, and execution on CPU
     // software adapters (Mesa Lavapipe / LLVM JIT) to avoid concurrent-device/thread crashes.
     // Lock DAG (acyclic):
     //   - `WgpuMutableState` -> `CPU_ADAPTER_LOCK`
     //   - `CONTEXT_CACHE`    -> `CPU_ADAPTER_LOCK`
     static CPU_ADAPTER_LOCK: Mutex<()> = Mutex::new(());
+    #[cfg(test)]
+    static ADAPTER_ENUMERATION_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     const EMPTY_STORAGE_BYTES: [u8; 4] = [0u8; 4];
 
@@ -600,6 +615,8 @@ mod imp {
     fn enumerate_adapters_with_info(
         instance: &wgpu::Instance,
     ) -> Vec<(wgpu::Adapter, WgpuDeviceInfo, String)> {
+        #[cfg(test)]
+        ADAPTER_ENUMERATION_COUNT.fetch_add(1, Ordering::SeqCst);
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
         let mut scheme_counts: HashMap<&'static str, usize> = HashMap::new();
         let mut sig_counts: HashMap<String, usize> = HashMap::new();
@@ -637,13 +654,23 @@ mod imp {
         out
     }
 
-    /// Enumerates all live Vulkan `wgpu` adapters on the host.
+    /// Enumerates all live Vulkan `wgpu` adapters on the host and refreshes the cached adapter
+    /// snapshot.
     pub fn list_wgpu_devices() -> Result<Vec<WgpuDeviceInfo>> {
+        let mut cache_guard = CONTEXT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(enumerate_adapters_with_info(&SHARED_INSTANCE)
-            .into_iter()
-            .map(|(_, info, _)| info)
-            .collect())
+        let enumerated = enumerate_adapters_with_info(&SHARED_INSTANCE);
+        let mut infos = Vec::with_capacity(enumerated.len());
+        let mut cache_keys = Vec::with_capacity(enumerated.len());
+        for (_, info, key) in enumerated {
+            infos.push(info);
+            cache_keys.push(key);
+        }
+        cache_guard.adapter_snapshot = Some(AdapterSnapshot {
+            infos: infos.clone(),
+            cache_keys,
+        });
+        Ok(infos)
     }
 
     fn resolve_shared_wgpu_context(options: &WgpuDeviceOptions) -> Result<Arc<SharedWgpuContext>> {
@@ -651,14 +678,28 @@ mod imp {
         // so concurrent cold compiles cannot double-initialize the same adapter. Errors are never
         // cached so transient failures remain retryable.
         let mut cache_guard = CONTEXT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+
+        if let Some(snapshot) = &cache_guard.adapter_snapshot
+            && let Ok(selected_idx) = select_adapter_index(&snapshot.infos, options)
+            && let Some(cache_key) = snapshot.cache_keys.get(selected_idx)
+            && let Some(existing) = cache_guard.contexts.get(cache_key)
+        {
+            return Ok(Arc::clone(existing));
+        }
+
         let _cpu_guard = CPU_ADAPTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut enumerated = enumerate_adapters_with_info(&SHARED_INSTANCE);
         let infos: Vec<WgpuDeviceInfo> = enumerated.iter().map(|(_, i, _)| i.clone()).collect();
+        let cache_keys: Vec<String> = enumerated.iter().map(|(_, _, k)| k.clone()).collect();
+        cache_guard.adapter_snapshot = Some(AdapterSnapshot {
+            infos: infos.clone(),
+            cache_keys,
+        });
         let selected_idx = select_adapter_index(&infos, options)?;
         let (adapter, mut device_info, cache_key) = enumerated.swap_remove(selected_idx);
 
-        if let Some(existing) = cache_guard.get(&cache_key) {
+        if let Some(existing) = cache_guard.contexts.get(&cache_key) {
             return Ok(Arc::clone(existing));
         }
 
@@ -700,8 +741,27 @@ mod imp {
             is_cpu_adapter,
             supports_timestamp_query,
         });
-        cache_guard.insert(cache_key, Arc::clone(&new_ctx));
+        cache_guard.contexts.insert(cache_key, Arc::clone(&new_ctx));
         Ok(new_ctx)
+    }
+
+    struct OutputBufferEntry {
+        output_index: usize,
+        storage_type: WgslStorageType,
+        elem_count: usize,
+        byte_size: u64,
+        needs_zero_init: bool,
+        buffer: wgpu::Buffer,
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    struct EncodeCommandStats {
+        clear_buffer_calls: usize,
+        compute_pass_count: usize,
+        bind_group_set_calls: usize,
+        pipeline_set_calls: usize,
+        dispatch_calls: usize,
     }
 
     /// Compiled, reusable `wgpu` compute pipeline and storage buffers for a WGSL kernel.
@@ -717,8 +777,8 @@ mod imp {
         empty_bind_groups: Vec<wgpu::BindGroup>,
         bind_group: wgpu::BindGroup,
         input_buffers: Vec<(usize, WgslStorageType, usize, wgpu::Buffer)>,
-        workspace_buffers: Vec<wgpu::Buffer>,
-        output_buffers: Vec<(usize, WgslStorageType, usize, u64, wgpu::Buffer)>,
+        workspace_buffers: Vec<(bool, wgpu::Buffer)>,
+        output_buffers: Vec<OutputBufferEntry>,
         state: Mutex<WgpuMutableState>,
     }
 
@@ -742,6 +802,14 @@ mod imp {
             device_options: &WgpuDeviceOptions,
         ) -> Result<Self> {
             let compiled = emit_wgsl_module_with_metadata(module, config)?;
+            Self::compile_from_compiled_module(&compiled, func_name, device_options)
+        }
+
+        fn compile_from_compiled_module(
+            compiled: &WgslCompiledModule,
+            func_name: Option<&str>,
+            device_options: &WgpuDeviceOptions,
+        ) -> Result<Self> {
             if compiled.kernels.is_empty() {
                 bail!("Module emitted no WGSL kernels for wgpu execution");
             }
@@ -877,16 +945,17 @@ mod imp {
                         input_buffers.push((param_index, desc.storage_type, desc.elem_count, buf));
                     }
                     WgslBindingKind::Arena | WgslBindingKind::Workspace => {
-                        workspace_buffers.push(buf);
+                        workspace_buffers.push((desc.needs_zero_init, buf));
                     }
                     WgslBindingKind::Output { output_index } => {
-                        output_buffers.push((
+                        output_buffers.push(OutputBufferEntry {
                             output_index,
-                            desc.storage_type,
-                            desc.elem_count,
-                            desc.byte_size,
-                            buf,
-                        ));
+                            storage_type: desc.storage_type,
+                            elem_count: desc.elem_count,
+                            byte_size: desc.byte_size,
+                            needs_zero_init: desc.needs_zero_init,
+                            buffer: buf,
+                        });
                     }
                 }
             }
@@ -897,14 +966,14 @@ mod imp {
                     plan.kernel_name
                 );
             }
-            output_buffers.sort_by_key(|(idx, _, _, _, _)| *idx);
+            output_buffers.sort_by_key(|o| o.output_index);
 
             let staging_buffers: Vec<wgpu::Buffer> = output_buffers
                 .iter()
-                .map(|(out_idx, _, _, byte_size, _)| {
+                .map(|out| {
                     device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(&format!("castforge_wgsl_readback_{out_idx}")),
-                        size: *byte_size,
+                        label: Some(&format!("castforge_wgsl_readback_{}", out.output_index)),
+                        size: out.byte_size,
                         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     })
@@ -970,11 +1039,9 @@ mod imp {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("castforge_wgsl_encoder"),
                 });
-            self.encode_compute_stages(&mut encoder)?;
-            for ((_, _, _, byte_size, out_buf), staging) in
-                self.output_buffers.iter().zip(state.staging_buffers.iter())
-            {
-                encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            let _ = self.encode_compute_stages(&mut encoder)?;
+            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
             }
             self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -1007,11 +1074,9 @@ mod imp {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("castforge_wgsl_raw_encoder"),
                 });
-            self.encode_compute_stages(&mut encoder)?;
-            for ((_, _, _, byte_size, out_buf), staging) in
-                self.output_buffers.iter().zip(state.staging_buffers.iter())
-            {
-                encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            let _ = self.encode_compute_stages(&mut encoder)?;
+            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
             }
             self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -1034,11 +1099,9 @@ mod imp {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("castforge_wgsl_raw_into_encoder"),
                 });
-            self.encode_compute_stages(&mut encoder)?;
-            for ((_, _, _, byte_size, out_buf), staging) in
-                self.output_buffers.iter().zip(state.staging_buffers.iter())
-            {
-                encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            let _ = self.encode_compute_stages(&mut encoder)?;
+            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
             }
             self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -1190,28 +1253,68 @@ mod imp {
             Ok(())
         }
 
-        fn encode_compute_stages(&self, encoder: &mut wgpu::CommandEncoder) -> Result<()> {
-            for ws_buf in &self.workspace_buffers {
-                encoder.clear_buffer(ws_buf, 0, None);
+        fn has_buffers_to_clear(&self) -> bool {
+            self.workspace_buffers
+                .iter()
+                .any(|(needs_zero_init, _)| *needs_zero_init)
+                || self.output_buffers.iter().any(|out| out.needs_zero_init)
+        }
+
+        fn clear_required_buffers(&self, encoder: &mut wgpu::CommandEncoder) -> usize {
+            let mut cleared = 0usize;
+            for (needs_zero_init, ws_buf) in &self.workspace_buffers {
+                if *needs_zero_init {
+                    encoder.clear_buffer(ws_buf, 0, None);
+                    cleared += 1;
+                }
             }
-            for (_, _, _, _, out_buf) in &self.output_buffers {
-                encoder.clear_buffer(out_buf, 0, None);
+            for out in &self.output_buffers {
+                if out.needs_zero_init {
+                    encoder.clear_buffer(&out.buffer, 0, None);
+                    cleared += 1;
+                }
+            }
+            cleared
+        }
+
+        fn encode_compute_stages(
+            &self,
+            encoder: &mut wgpu::CommandEncoder,
+        ) -> Result<EncodeCommandStats> {
+            let clear_buffer_calls = self.clear_required_buffers(encoder);
+            if self.plan.stages.is_empty() {
+                return Ok(EncodeCommandStats {
+                    clear_buffer_calls,
+                    ..EncodeCommandStats::default()
+                });
             }
 
-            for (stage, pipeline) in self.plan.stages.iter().zip(self.pipelines.iter()) {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(&stage.entry_point),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                for (g_idx, empty_bg) in self.empty_bind_groups.iter().enumerate() {
-                    let g = u32::try_from(g_idx).map_err(|_| anyhow!("Bind group overflow"))?;
-                    pass.set_bind_group(g, empty_bg, &[]);
-                }
-                pass.set_bind_group(self.plan.group, &self.bind_group, &[]);
-                pass.dispatch_workgroups(stage.workgroups_x, 1, 1);
+            let mut stats = EncodeCommandStats {
+                clear_buffer_calls,
+                compute_pass_count: 1,
+                bind_group_set_calls: 0,
+                pipeline_set_calls: 0,
+                dispatch_calls: 0,
+            };
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(&self.plan.kernel_name),
+                timestamp_writes: None,
+            });
+            for (g_idx, empty_bg) in self.empty_bind_groups.iter().enumerate() {
+                let g = u32::try_from(g_idx).map_err(|_| anyhow!("Bind group overflow"))?;
+                pass.set_bind_group(g, empty_bg, &[]);
+                stats.bind_group_set_calls += 1;
             }
-            Ok(())
+            pass.set_bind_group(self.plan.group, &self.bind_group, &[]);
+            stats.bind_group_set_calls += 1;
+
+            for (stage, pipeline) in self.plan.stages.iter().zip(self.pipelines.iter()) {
+                pass.set_pipeline(pipeline);
+                stats.pipeline_set_calls += 1;
+                pass.dispatch_workgroups(stage.workgroups_x, 1, 1);
+                stats.dispatch_calls += 1;
+            }
+            Ok(stats)
         }
 
         fn dispatch_and_sync(&self) -> Result<()> {
@@ -1222,7 +1325,7 @@ mod imp {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("castforge_wgsl_encoder"),
                 });
-            self.encode_compute_stages(&mut encoder)?;
+            let _ = self.encode_compute_stages(&mut encoder)?;
             self.queue.submit(std::iter::once(encoder.finish()));
             self.device
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -1238,10 +1341,8 @@ mod imp {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("castforge_wgsl_readback_encoder"),
                 });
-            for ((_, _, _, byte_size, out_buf), staging) in
-                self.output_buffers.iter().zip(state.staging_buffers.iter())
-            {
-                encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
             }
             self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -1335,15 +1436,116 @@ mod imp {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("castforge_wgsl_readback_encoder"),
                     });
-            for ((_, _, _, byte_size, out_buf), staging) in
-                self.output_buffers.iter().zip(state.staging_buffers.iter())
-            {
-                copy_encoder.copy_buffer_to_buffer(out_buf, 0, staging, 0, *byte_size);
+            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                copy_encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
             }
             self.queue.submit(std::iter::once(copy_encoder.finish()));
 
             let outputs = self.map_and_decode_staging_all(&state.staging_buffers)?;
             Ok((outputs, stage_ns, timing_source))
+        }
+
+        /// Uploads pre-encoded little-endian storage byte slices matching each input binding's
+        /// [`WgslStorageType`], executes all ordered WGSL compute stages with per-stage timing
+        /// (GPU `TIMESTAMP_QUERY` when supported, or serialized host-sync fallback), and returns
+        /// raw output storage bytes alongside stage [`OpProfileRecord`]s.
+        pub fn execute_raw_bytes_profiled_all(
+            &self,
+            inputs: &[&[u8]],
+        ) -> Result<(Vec<Vec<u8>>, Vec<OpProfileRecord>)> {
+            let mut state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_raw_bytes_locked(inputs)?;
+
+            let (stage_ns, timing_source) =
+                self.dispatch_profiled_locked(&mut state, self.supports_timestamp_query)?;
+
+            let mut copy_encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("castforge_wgsl_raw_profiled_readback"),
+                    });
+            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
+            }
+            self.queue.submit(std::iter::once(copy_encoder.finish()));
+
+            let outputs = self.map_and_read_staging_raw_all(&state.staging_buffers)?;
+            let calls = vec![1u64; stage_ns.len()];
+            let records = build_stage_profile_records(
+                &self.plan,
+                &calls,
+                &stage_ns,
+                &stage_ns,
+                Some(timing_source),
+            );
+            Ok((outputs, records))
+        }
+
+        /// Uploads pre-encoded little-endian storage byte slices, executes all ordered WGSL
+        /// compute stages with per-stage timing, passes each mapped output staging slice directly
+        /// to `on_output`, and returns stage [`OpProfileRecord`]s.
+        pub fn execute_raw_bytes_profiled_with<F>(
+            &self,
+            inputs: &[&[u8]],
+            mut on_output: F,
+        ) -> Result<Vec<OpProfileRecord>>
+        where
+            F: FnMut(usize, &[u8], WgslStorageType) -> Result<()>,
+        {
+            let mut state = self.lock_state();
+            let _cpu_guard = self.lock_cpu_adapter();
+            self.upload_raw_bytes_locked(inputs)?;
+
+            let (stage_ns, timing_source) =
+                self.dispatch_profiled_locked(&mut state, self.supports_timestamp_query)?;
+
+            let mut copy_encoder =
+                self.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("castforge_wgsl_raw_into_profiled_readback"),
+                    });
+            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
+            }
+            self.queue.submit(std::iter::once(copy_encoder.finish()));
+
+            let mut idx = 0usize;
+            self.with_mapped_staging_all(
+                &state.staging_buffers,
+                |mapped, elem_count, storage_type| {
+                    let out_idx = idx;
+                    idx += 1;
+                    let slice = if elem_count == 0 {
+                        &[][..]
+                    } else {
+                        let needed = elem_count
+                            .checked_mul(storage_type.byte_size())
+                            .ok_or_else(|| {
+                                anyhow!("Output element count {elem_count} overflows byte size")
+                            })?;
+                        if mapped.len() < needed {
+                            bail!(
+                                "wgpu readback buffer too small: expected at least {needed} \
+                                 bytes, got {}",
+                                mapped.len()
+                            );
+                        }
+                        &mapped[..needed]
+                    };
+                    on_output(out_idx, slice, storage_type)
+                },
+            )?;
+
+            let calls = vec![1u64; stage_ns.len()];
+            let records = build_stage_profile_records(
+                &self.plan,
+                &calls,
+                &stage_ns,
+                &stage_ns,
+                Some(timing_source),
+            );
+            Ok(records)
         }
 
         fn dispatch_and_sync_profiled(&self) -> Result<(Vec<f64>, &'static str)> {
@@ -1434,12 +1636,7 @@ mod imp {
                     label: Some("castforge_wgsl_profiled_encoder"),
                 });
 
-            for ws_buf in &self.workspace_buffers {
-                encoder.clear_buffer(ws_buf, 0, None);
-            }
-            for (_, _, _, _, out_buf) in &self.output_buffers {
-                encoder.clear_buffer(out_buf, 0, None);
-            }
+            let _ = self.clear_required_buffers(&mut encoder);
 
             let mut stage_cursor = 0usize;
             for (&(chunk_stages, dest_offset), &(query_count, ref query_set)) in
@@ -1572,7 +1769,7 @@ mod imp {
                 .map_err(|e| anyhow!("wgpu device poll failed: {e}"))?;
 
             let mut outputs = Vec::with_capacity(staging_buffers.len());
-            for (((_, storage_type, elem_count, _, _), staging), rx) in self
+            for ((out, staging), rx) in self
                 .output_buffers
                 .iter()
                 .zip(staging_buffers.iter())
@@ -1585,7 +1782,7 @@ mod imp {
                     .slice(..)
                     .get_mapped_range()
                     .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
-                outputs.push(decode(&mapped, *elem_count, *storage_type)?);
+                outputs.push(decode(&mapped, out.elem_count, out.storage_type)?);
             }
             Ok(outputs)
         }
@@ -1622,21 +1819,18 @@ mod imp {
         }
 
         fn execute_with_host_stage_timings_locked(&self) -> Result<Vec<f64>> {
-            let mut clear_encoder =
+            if self.has_buffers_to_clear() {
+                let mut clear_encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("castforge_wgsl_clear_encoder"),
+                        });
+                let _ = self.clear_required_buffers(&mut clear_encoder);
+                self.queue.submit(std::iter::once(clear_encoder.finish()));
                 self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("castforge_wgsl_clear_encoder"),
-                    });
-            for ws_buf in &self.workspace_buffers {
-                clear_encoder.clear_buffer(ws_buf, 0, None);
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| anyhow!("wgpu device poll failed during buffer clear: {e}"))?;
             }
-            for (_, _, _, _, out_buf) in &self.output_buffers {
-                clear_encoder.clear_buffer(out_buf, 0, None);
-            }
-            self.queue.submit(std::iter::once(clear_encoder.finish()));
-            self.device
-                .poll(wgpu::PollType::wait_indefinitely())
-                .map_err(|e| anyhow!("wgpu device poll failed during buffer clear: {e}"))?;
 
             let mut stage_ns = Vec::with_capacity(self.plan.stages.len());
             for (stage, pipeline) in self.plan.stages.iter().zip(self.pipelines.iter()) {
@@ -2151,6 +2345,217 @@ mod imp {
             assert_eq!(u32_bytes, expected_u32.as_slice());
             assert_eq!(scratch.capacity(), cap_after_i32);
         }
+
+        static TEST_ENUM_LOCK: Mutex<()> = Mutex::new(());
+
+        const MULTI_STAGE_TEST_MLIR: &str = r#"
+module @multi_stage_runtime_test {
+  func.func @forward(%x: tensor<4x4xf32>, %w: tensor<4x4xf32>, %b: tensor<4x4xf32>)
+      -> tensor<4x4xf32> {
+    %mm = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+    %sum = stablehlo.add %mm, %b : tensor<4x4xf32>
+    %zero = stablehlo.constant dense<0.0> : tensor<4x4xf32>
+    %relu = stablehlo.maximum %sum, %zero : tensor<4x4xf32>
+    %scaled = stablehlo.multiply %relu, %b : tensor<4x4xf32>
+    func.return %scaled : tensor<4x4xf32>
+  }
+}
+"#;
+
+        #[test]
+        fn encode_compute_stages_uses_single_pass_single_bind_and_zero_clears_for_dense() {
+            let _enum_guard = TEST_ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let module = crate::ir::parse_mlir(MULTI_STAGE_TEST_MLIR).expect("parse MLIR");
+            let executor = WgpuExecutor::compile(&module, &TargetConfig::default(), None)
+                .expect("compile multi-stage WGSL");
+            assert!(
+                executor.plan.stages.len() >= 2,
+                "expected multi-stage plan, got {} stage(s)",
+                executor.plan.stages.len()
+            );
+            assert!(
+                executor.plan.bindings.iter().all(|b| !b.needs_zero_init),
+                "dense overwrite kernel should not require zero init"
+            );
+
+            let _state = executor.lock_state();
+            let _cpu_guard = executor.lock_cpu_adapter();
+            let mut encoder =
+                executor
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("test_encode_stats"),
+                    });
+            let stats = executor
+                .encode_compute_stages(&mut encoder)
+                .expect("encode compute stages");
+            assert_eq!(stats.clear_buffer_calls, 0);
+            assert_eq!(stats.compute_pass_count, 1);
+            assert_eq!(
+                stats.bind_group_set_calls,
+                executor.empty_bind_groups.len() + 1
+            );
+            assert_eq!(stats.pipeline_set_calls, executor.plan.stages.len());
+            assert_eq!(stats.dispatch_calls, executor.plan.stages.len());
+        }
+
+        #[test]
+        fn partial_write_kernel_clears_buffers_and_preserves_outputs_across_runs() {
+            use crate::codegen::emit_wgsl_with_metadata_from_loop_ir;
+            use crate::ir::{IndexExpr, LoopCond, LoopExpr, LoopKernel, LoopModule, LoopStmt};
+            use indexmap::IndexMap;
+
+            let _enum_guard = TEST_ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // Conditional write without `else`: elements where x[i] == 0.0 are not written, so
+            // back-to-back executions must zero-initialize `out` to avoid leaking stale values.
+            let kernel = LoopKernel {
+                name: "cond_write".to_string(),
+                params: vec![("x".to_string(), 4)],
+                outputs: vec![("out".to_string(), 4)],
+                is_private: false,
+                buffer_dtypes: IndexMap::new(),
+                arena_len: 0,
+                arena_offsets: IndexMap::new(),
+                body: vec![LoopStmt::For {
+                    var: "i".to_string(),
+                    lower: 0,
+                    upper: 4,
+                    step: 1,
+                    parallel: true,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![LoopStmt::If {
+                        cond: LoopCond::non_zero(LoopExpr::load("x", IndexExpr::var("i"))),
+                        then_body: vec![LoopStmt::Assign {
+                            dst: "out".to_string(),
+                            index: IndexExpr::var("i"),
+                            expr: LoopExpr::load("x", IndexExpr::var("i")),
+                        }],
+                        else_body: vec![],
+                    }],
+                }],
+            };
+            let compiled = emit_wgsl_with_metadata_from_loop_ir(
+                &LoopModule {
+                    name: "cond_write_mod".to_string(),
+                    kernels: vec![kernel],
+                },
+                64,
+            )
+            .expect("emit conditional WGSL");
+            let out_binding = compiled.kernels[0]
+                .bindings
+                .iter()
+                .find(|b| matches!(b.kind, WgslBindingKind::Output { .. }))
+                .expect("output binding");
+            assert!(
+                out_binding.needs_zero_init,
+                "conditional partial write must require zero init"
+            );
+
+            let executor = WgpuExecutor::compile_from_compiled_module(
+                &compiled,
+                None,
+                &WgpuDeviceOptions::default(),
+            )
+            .expect("compile conditional WGSL");
+
+            {
+                let _state = executor.lock_state();
+                let _cpu_guard = executor.lock_cpu_adapter();
+                let mut encoder =
+                    executor
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("test_clear_stats"),
+                        });
+                let stats = executor
+                    .encode_compute_stages(&mut encoder)
+                    .expect("encode conditional stages");
+                assert_eq!(stats.clear_buffer_calls, 1);
+            }
+
+            let run1 = executor
+                .execute(&[vec![10.0, 20.0, 30.0, 40.0]])
+                .expect("run 1");
+            assert_eq!(run1, vec![10.0, 20.0, 30.0, 40.0]);
+
+            // On run 2, indices 0 and 2 are skipped by the shader; without clear_buffer they would
+            // retain 10.0 and 30.0 from run 1.
+            let run2 = executor
+                .execute(&[vec![0.0, 5.0, 0.0, 6.0]])
+                .expect("run 2");
+            assert_eq!(run2, vec![0.0, 5.0, 0.0, 6.0]);
+
+            let run3 = executor
+                .execute(&[vec![0.0, 5.0, 0.0, 6.0]])
+                .expect("run 3");
+            assert_eq!(run3, run2);
+        }
+
+        #[test]
+        fn warm_context_resolution_skips_enumeration_and_refreshes_on_list_or_miss() {
+            let _enum_guard = TEST_ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let opts = WgpuDeviceOptions::default();
+
+            // Warm the cache once.
+            let ctx1 = resolve_shared_wgpu_context(&opts).expect("initial context resolution");
+            let count_after_warm = ADAPTER_ENUMERATION_COUNT.load(Ordering::SeqCst);
+
+            // Repeated resolve + compile_with_device calls with matching options must not
+            // re-enumerate Vulkan adapters.
+            let ctx2 = resolve_shared_wgpu_context(&opts).expect("warm context resolution");
+            assert!(Arc::ptr_eq(&ctx1, &ctx2));
+            assert_eq!(
+                ADAPTER_ENUMERATION_COUNT.load(Ordering::SeqCst),
+                count_after_warm,
+                "warm resolve_shared_wgpu_context must not call enumerate_adapters_with_info"
+            );
+
+            let module = crate::ir::parse_mlir(MULTI_STAGE_TEST_MLIR).expect("parse MLIR");
+            let _exec1 =
+                WgpuExecutor::compile_with_device(&module, &TargetConfig::default(), None, &opts)
+                    .expect("warm compile 1");
+            let _exec2 =
+                WgpuExecutor::compile_with_device(&module, &TargetConfig::default(), None, &opts)
+                    .expect("warm compile 2");
+            assert_eq!(
+                ADAPTER_ENUMERATION_COUNT.load(Ordering::SeqCst),
+                count_after_warm,
+                "repeated compile_with_device must reuse cached adapter snapshot and context"
+            );
+
+            // list_wgpu_devices must refresh the adapter snapshot (1 live enumeration).
+            let devices = list_wgpu_devices().expect("list devices");
+            assert!(!devices.is_empty());
+            let count_after_list = ADAPTER_ENUMERATION_COUNT.load(Ordering::SeqCst);
+            assert_eq!(count_after_list, count_after_warm + 1);
+
+            // Subsequent warm resolution still hits cache without re-enumerating.
+            let ctx3 = resolve_shared_wgpu_context(&opts).expect("post-list warm resolution");
+            assert!(Arc::ptr_eq(&ctx1, &ctx3));
+            assert_eq!(
+                ADAPTER_ENUMERATION_COUNT.load(Ordering::SeqCst),
+                count_after_list
+            );
+
+            // Cache miss refreshes the snapshot and never caches the error.
+            let missing_opts = WgpuDeviceOptions {
+                device: Some("nonexistent_adapter_for_cache_miss_test".to_string()),
+                allow_cpu_fallback: true,
+            };
+            assert!(resolve_shared_wgpu_context(&missing_opts).is_err());
+            let count_after_miss1 = ADAPTER_ENUMERATION_COUNT.load(Ordering::SeqCst);
+            assert_eq!(count_after_miss1, count_after_list + 1);
+
+            assert!(resolve_shared_wgpu_context(&missing_opts).is_err());
+            assert_eq!(
+                ADAPTER_ENUMERATION_COUNT.load(Ordering::SeqCst),
+                count_after_miss1 + 1,
+                "errors must never be cached"
+            );
+        }
     }
 }
 
@@ -2252,6 +2657,26 @@ mod imp {
 
         /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
         pub fn execute_raw_bytes(&self, _inputs: &[&[u8]]) -> Result<Vec<u8>> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_raw_bytes_profiled_all(
+            &self,
+            _inputs: &[&[u8]],
+        ) -> Result<(Vec<Vec<u8>>, Vec<OpProfileRecord>)> {
+            Err(missing_feature_error())
+        }
+
+        /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
+        pub fn execute_raw_bytes_profiled_with<F>(
+            &self,
+            _inputs: &[&[u8]],
+            _on_output: F,
+        ) -> Result<Vec<OpProfileRecord>>
+        where
+            F: FnMut(usize, &[u8], crate::codegen::WgslStorageType) -> Result<()>,
+        {
             Err(missing_feature_error())
         }
 

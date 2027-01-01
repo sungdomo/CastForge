@@ -444,6 +444,24 @@ pub unsafe extern "C" fn castforge_session_destroy(session: *mut CastForgeSessio
     }
 }
 
+/// Ends session profiling, writes collected Chrome Trace Event Format JSON to a timestamped file,
+/// disables further profiling on `session`, and writes the output path to `*out_profile_path`.
+///
+/// # Safety
+///
+/// - `session` must be a valid non-null pointer to a live `CastForgeSession`.
+/// - `out_profile_path` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_session_end_profiling(
+    session: *const CastForgeSession,
+    out_profile_path: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe { castforge::ffi::castforge_session_end_profiling(session, out_profile_path, out_error) }
+}
+
 /// Serializes session metadata (function name, execution mode, input/output tensor specs) to JSON.
 ///
 /// # Safety
