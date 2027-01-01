@@ -768,7 +768,8 @@ pub enum OnnxExternalDataMode {
     Never,
 }
 
-/// Configuration options for [`export_onnx_binary_file_with_options`].
+/// Configuration options for [`export_onnx_binary_file_with_options`] and
+/// [`export_onnx_bytes_with_options`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnnxExportOptions {
     /// Policy for external-data sidecar emission (`Auto`, `Always`, or `Never`).
@@ -783,8 +784,9 @@ pub struct OnnxExportOptions {
     /// spilling. Defaults to [`DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT`] (1.8 GiB).
     pub auto_spill_limit_bytes: u64,
     /// Optional explicit ONNX default-domain opset version override. When `None`, the exporter
-    /// selects the minimum valid opset automatically (18 by default, 19 for FP8 tensors, and 21
-    /// for 4-bit or blocked QDQ). Overrides below the required minimum opset are rejected.
+    /// selects the minimum valid opset automatically (18 by default; 19 for FP8 tensors or
+    /// `BF16` QDQ; 21 for 4-bit tensors, `I16`/`U16` QDQ, or blocked QDQ). Overrides below the
+    /// required minimum opset are rejected.
     pub target_opset: Option<i64>,
 }
 
@@ -1105,6 +1107,26 @@ fn required_opset_for_onnx_elem_type(elem_type: i32) -> i64 {
     }
 }
 
+fn required_qdq_opset(float_dtype: &DType, quant_dtype: &DType, is_blocked: bool) -> i64 {
+    let mut opset = 18;
+    if is_blocked {
+        opset = opset.max(21);
+    }
+    if matches!(float_dtype, DType::BF16 | DType::F8E4M3FN | DType::F8E5M2) {
+        opset = opset.max(19);
+    }
+    match onnx_storage_dtype(quant_dtype) {
+        DType::I16 | DType::U16 | DType::I4 | DType::U4 => {
+            opset = opset.max(21);
+        }
+        DType::F8E4M3FN | DType::F8E5M2 => {
+            opset = opset.max(19);
+        }
+        _ => {}
+    }
+    opset
+}
+
 /// Estimates total raw initializer byte size across the primary function's `stablehlo.constant`
 /// operations without materializing any tensor buffers in memory.
 fn estimate_onnx_initializer_bytes(module: &Module) -> u64 {
@@ -1165,10 +1187,27 @@ pub fn export_onnx_bytes(module: &Module) -> Result<Vec<u8>> {
 
 /// Exports a CastForge [`Module`] + [`TensorStore`] to standard binary ONNX protobuf bytes with
 /// configurable [`OnnxExportOptions`] (such as `target_opset`).
+///
+/// Returns an error if `options.external_data_mode` is [`OnnxExternalDataMode::Always`] or
+/// `options.external_data_location` is set, since in-memory byte export cannot write external-data
+/// sidecar files; use [`export_onnx_binary_file_with_options`] instead.
 pub fn export_onnx_bytes_with_options(
     module: &Module,
     options: &OnnxExportOptions,
 ) -> Result<Vec<u8>> {
+    if options.external_data_mode == OnnxExternalDataMode::Always {
+        bail!(
+            "`OnnxExternalDataMode::Always` is not supported by \
+             `export_onnx_bytes_with_options`; use `export_onnx_binary_file_with_options` for \
+             external-data sidecar export"
+        );
+    }
+    if options.external_data_location.is_some() {
+        bail!(
+            "`external_data_location` is not supported by `export_onnx_bytes_with_options`; use \
+             `export_onnx_binary_file_with_options` for external-data sidecar export"
+        );
+    }
     let est_init_bytes = estimate_onnx_initializer_bytes(module);
     if est_init_bytes > MAX_ONNX_PROTOBUF_BYTES as u64 {
         bail!(
@@ -1359,14 +1398,6 @@ fn make_float_fill_initializer(
             }
             out
         }
-        DType::F64 => {
-            let b = val.to_le_bytes();
-            let mut out = Vec::with_capacity(num_elems.saturating_mul(8));
-            for _ in 0..num_elems {
-                out.extend_from_slice(&b);
-            }
-            out
-        }
         DType::F16 => {
             let b = f32_to_f16_bits(val as f32).to_le_bytes();
             let mut out = Vec::with_capacity(num_elems.saturating_mul(2));
@@ -1421,14 +1452,14 @@ fn make_quant_zp_initializer(
                 bail!("QDQ zero-point {zp} out of range for I4 initializer `{name}`");
             }
             let unpacked = vec![(zp as i8) as u8; num_elems];
-            pack_4bit_nibbles(&unpacked)
+            pack_4bit_nibbles(&unpacked, true)?
         }
         DType::U4 => {
             if !(0..=15).contains(&zp) {
                 bail!("QDQ zero-point {zp} out of range for U4 initializer `{name}`");
             }
             let unpacked = vec![zp as u8; num_elems];
-            pack_4bit_nibbles(&unpacked)
+            pack_4bit_nibbles(&unpacked, false)?
         }
         DType::I16 => {
             if !(-32768..=32767).contains(&zp) {
@@ -1453,10 +1484,10 @@ fn make_quant_zp_initializer(
             out
         }
         DType::I32 => {
-            if !(i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&zp) {
-                bail!("QDQ zero-point {zp} out of range for I32 initializer `{name}`");
+            if zp != 0 {
+                bail!("QDQ zero-point must be 0 for I32 initializer `{name}`, got {zp}");
             }
-            let b = (zp as i32).to_le_bytes();
+            let b = 0i32.to_le_bytes();
             let mut out = Vec::with_capacity(num_elems.saturating_mul(4));
             for _ in 0..num_elems {
                 out.extend_from_slice(&b);
@@ -1492,6 +1523,12 @@ fn parse_qdq_block_params(
         bail!("{op_label} has negative `block_size` ({block_size})");
     }
     if block_size == 0 {
+        if op.attributes.contains_key("axis") {
+            bail!(
+                "{op_label} specifies `axis` without a positive `block_size` \
+                 (per-axis scalar QDQ is unsupported; set `block_size > 0` for blocked QDQ)"
+            );
+        }
         return Ok((Vec::new(), Vec::new(), false));
     }
 
@@ -1844,7 +1881,11 @@ fn resolve_initializer_payload<'a>(
                         );
                     }
                     if is_4bit {
-                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(bytes)))
+                        let signed_4bit = matches!(storage_dtype, DType::I4);
+                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                            bytes,
+                            signed_4bit,
+                        )?))
                     } else {
                         Ok(InitializerPayload::BorrowedBytes(bytes.as_slice()))
                     }
@@ -1880,7 +1921,11 @@ fn resolve_initializer_payload<'a>(
                             .with_context(|| {
                                 format!("Failed to read external tensor `{key}` for binary ONNX")
                             })?;
-                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(&slice)))
+                        let signed_4bit = matches!(storage_dtype, DType::I4);
+                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                            &slice,
+                            signed_4bit,
+                        )?))
                     } else {
                         Ok(InitializerPayload::ExternalFile {
                             key: key.as_str(),
@@ -1916,7 +1961,11 @@ fn resolve_initializer_payload<'a>(
                             );
                         }
                         let raw: Vec<u8> = data.iter().map(|&q| q as u8).collect();
-                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(&raw)))
+                        let signed_4bit = matches!(storage_dtype, DType::I4);
+                        Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                            &raw,
+                            signed_4bit,
+                        )?))
                     }
                     DType::F32 => {
                         if data.len() != num_elems {
@@ -1959,7 +2008,11 @@ fn resolve_initializer_payload<'a>(
         Attribute::DenseElements { raw_literal, .. } => {
             let raw = encode_dense_literal_bytes(raw_literal, storage_dtype, num_elems, name)?;
             if is_4bit {
-                Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(&raw)))
+                let signed_4bit = matches!(storage_dtype, DType::I4);
+                Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
+                    &raw,
+                    signed_4bit,
+                )?))
             } else {
                 Ok(InitializerPayload::OwnedBytes(raw))
             }
@@ -3449,7 +3502,7 @@ fn build_onnx_proto_model<'a>(
 
     let mut outputs = Vec::new();
     let mut output_names: HashSet<String> = HashSet::new();
-    let mut has_blocked_qdq = false;
+    let mut qdq_min_opset: i64 = 18;
 
     for (op_idx, &op_id) in block.ops.iter().enumerate() {
         let op = &module.ops[op_id];
@@ -3855,6 +3908,20 @@ fn build_onnx_proto_model<'a>(
                             out_ty.dtype
                         );
                     }
+                    if in_ty.dtype != out_ty.dtype {
+                        bail!(
+                            "`castforge.static_quantize` `{out_name}` requires matching input \
+                             and output dtypes, got {} -> {}",
+                            in_ty.dtype,
+                            out_ty.dtype
+                        );
+                    }
+                    if in_ty.shape != out_ty.shape {
+                        bail!(
+                            "`castforge.static_quantize` `{out_name}` requires matching input \
+                             and output shapes, got {in_ty} -> {out_ty}"
+                        );
+                    }
                     let scale = match op.attributes.get("scale") {
                         Some(Attribute::Float(f)) if f.is_finite() && *f > 0.0 => *f,
                         Some(other) => bail!(
@@ -3886,9 +3953,8 @@ fn build_onnx_proto_model<'a>(
                     let op_label = format!("`castforge.static_quantize` `{out_name}`");
                     let (param_dims, qdq_attrs, is_blocked) =
                         parse_qdq_block_params(op, &out_ty.shape, &op_label)?;
-                    if is_blocked {
-                        has_blocked_qdq = true;
-                    }
+                    qdq_min_opset =
+                        qdq_min_opset.max(required_qdq_opset(&out_ty.dtype, &q_dtype, is_blocked));
                     let in_name = op_inputs.into_iter().next().ok_or_else(|| {
                         anyhow!("`castforge.static_quantize` `{out_name}` missing operand")
                     })?;
@@ -3965,6 +4031,12 @@ fn build_onnx_proto_model<'a>(
                             out_ty.dtype
                         );
                     }
+                    if in_ty.shape != out_ty.shape {
+                        bail!(
+                            "`stablehlo.uniform_dequantize` `{out_name}` requires matching input \
+                             and output shapes, got {in_ty} -> {out_ty}"
+                        );
+                    }
                     let scale: f64 = scale_str.parse().with_context(|| {
                         format!(
                             "`stablehlo.uniform_dequantize` `{out_name}` has invalid scale \
@@ -3980,9 +4052,11 @@ fn build_onnx_proto_model<'a>(
                     let op_label = format!("`stablehlo.uniform_dequantize` `{out_name}`");
                     let (param_dims, dql_attrs, is_blocked) =
                         parse_qdq_block_params(op, &in_ty.shape, &op_label)?;
-                    if is_blocked {
-                        has_blocked_qdq = true;
-                    }
+                    qdq_min_opset = qdq_min_opset.max(required_qdq_opset(
+                        &out_ty.dtype,
+                        storage_type,
+                        is_blocked,
+                    ));
                     let in_name = op_inputs.into_iter().next().ok_or_else(|| {
                         anyhow!("`stablehlo.uniform_dequantize` `{out_name}` missing operand")
                     })?;
@@ -4056,9 +4130,7 @@ fn build_onnx_proto_model<'a>(
     for init in &ctx.initializers {
         min_opset = min_opset.max(required_opset_for_onnx_elem_type(init.data_type));
     }
-    if has_blocked_qdq {
-        min_opset = min_opset.max(21);
-    }
+    min_opset = min_opset.max(qdq_min_opset);
 
     let opset_version = match target_opset {
         Some(requested) => {
@@ -5392,6 +5464,344 @@ module @borrowed_backings {
         assert!(
             err_comp.to_string().contains("custom.unknown_op"),
             "unexpected error: {err_comp}"
+        );
+    }
+
+    #[test]
+    fn test_export_qdq_opset_and_validation_edge_cases() {
+        use crate::{TensorBacking, TensorEntry};
+
+        // 1. BF16 QDQ requires opset >= 19, while non-QDQ BF16 stays at opset 18.
+        let mlir_bf16_qdq = concat!(
+            "module @bf16_qdq {\n",
+            "  func.func @main(%x: tensor<2x2xbf16>) -> tensor<2x2xbf16> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.25 : f64, bits = 8 : i64} : (tensor<2x2xbf16>) -> tensor<2x2xbf16>\n",
+            "    func.return %y : tensor<2x2xbf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_bf16_qdq = parse_mlir(mlir_bf16_qdq).expect("parse bf16_qdq");
+        let bytes_bf16_qdq = export_onnx_bytes(&mod_bf16_qdq).expect("export bf16_qdq");
+        let proto_bf16_qdq =
+            super::super::onnx_proto::decode_model_proto(&bytes_bf16_qdq).expect("decode bf16_qdq");
+        assert_eq!(proto_bf16_qdq.opset_import[0].version, 19);
+        assert!(
+            export_onnx_bytes_with_options(
+                &mod_bf16_qdq,
+                &OnnxExportOptions {
+                    target_opset: Some(18),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let mlir_bf16_add = concat!(
+            "module @bf16_add {\n",
+            "  func.func @main(%x: tensor<2x2xbf16>) -> tensor<2x2xbf16> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<2x2xbf16>\n",
+            "    func.return %y : tensor<2x2xbf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_bf16_add = parse_mlir(mlir_bf16_add).expect("parse bf16_add");
+        let bytes_bf16_add = export_onnx_bytes(&mod_bf16_add).expect("export bf16_add");
+        let proto_bf16_add =
+            super::super::onnx_proto::decode_model_proto(&bytes_bf16_add).expect("decode bf16_add");
+        assert_eq!(proto_bf16_add.opset_import[0].version, 18);
+
+        // 2. I16 / U16 QDQ requires opset >= 21, while non-QDQ I16 stays at opset 18.
+        for (q_str, storage_ty) in [("i16", DType::I16), ("ui16", DType::U16)] {
+            let mlir = format!(
+                "module @udq_{q_str} {{\n\
+                 \x20 func.func @main() -> tensor<2xf32> {{\n\
+                 \x20   %wq = stablehlo.constant dense_resource<w_{q_str}> : \
+                 tensor<2x!quant.uniform<{q_str}:f32, 0.5:0>>\n\
+                 \x20   %w = stablehlo.uniform_dequantize %wq : \
+                 (tensor<2x!quant.uniform<{q_str}:f32, 0.5:0>>) -> tensor<2xf32>\n\
+                 \x20   func.return %w : tensor<2xf32>\n\
+                 \x20 }}\n\
+                 }}\n"
+            );
+            let mut m = parse_mlir(&mlir).expect("parse udq 16-bit");
+            let q_ty = TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(storage_ty),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.5".to_string(),
+                    zero_point: 0,
+                },
+            );
+            m.tensor_store.insert(TensorEntry {
+                name: format!("w_{q_str}"),
+                ty: q_ty,
+                backing: TensorBacking::InMemory(vec![1, 0, 2, 0]),
+            });
+            let bytes = export_onnx_bytes(&m).expect("export udq 16-bit");
+            let proto =
+                super::super::onnx_proto::decode_model_proto(&bytes).expect("decode udq 16-bit");
+            assert_eq!(proto.opset_import[0].version, 21);
+            assert!(
+                export_onnx_bytes_with_options(
+                    &m,
+                    &OnnxExportOptions {
+                        target_opset: Some(20),
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+            );
+        }
+
+        let mlir_i16_add = concat!(
+            "module @i16_add {\n",
+            "  func.func @main(%x: tensor<2xi16>) -> tensor<2xi16> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<2xi16>\n",
+            "    func.return %y : tensor<2xi16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_i16_add = parse_mlir(mlir_i16_add).expect("parse i16_add");
+        let bytes_i16_add = export_onnx_bytes(&mod_i16_add).expect("export i16_add");
+        let proto_i16_add =
+            super::super::onnx_proto::decode_model_proto(&bytes_i16_add).expect("decode i16_add");
+        assert_eq!(proto_i16_add.opset_import[0].version, 18);
+
+        // 3. Reject F64 QDQ scale dtypes and non-zero I32 zero-points (allow zero I32 zp).
+        let mlir_f64_qdq = concat!(
+            "module @f64_qdq {\n",
+            "  func.func @main(%x: tensor<2xf64>) -> tensor<2xf64> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64} : (tensor<2xf64>) -> tensor<2xf64>\n",
+            "    func.return %y : tensor<2xf64>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_f64_qdq = parse_mlir(mlir_f64_qdq).expect("parse f64_qdq");
+        let err_f64 = export_onnx_bytes(&mod_f64_qdq).expect_err("must reject F64 QDQ scale");
+        assert!(
+            err_f64.to_string().contains("Unsupported QDQ scale dtype"),
+            "unexpected error: {err_f64}"
+        );
+
+        let mlir_i32_nz = concat!(
+            "module @i32_nz {\n",
+            "  func.func @main() -> tensor<2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_i32> : ",
+            "tensor<2x!quant.uniform<i32:f32, 0.25:3>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x!quant.uniform<i32:f32, 0.25:3>>) -> tensor<2xf32>\n",
+            "    func.return %w : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_i32_nz = parse_mlir(mlir_i32_nz).expect("parse i32_nz");
+        mod_i32_nz.tensor_store.insert(TensorEntry {
+            name: "w_i32".to_string(),
+            ty: TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I32),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.25".to_string(),
+                    zero_point: 3,
+                },
+            ),
+            backing: TensorBacking::InMemory(vec![0; 8]),
+        });
+        let err_i32_nz =
+            export_onnx_bytes(&mod_i32_nz).expect_err("must reject non-zero I32 zero-point");
+        assert!(
+            err_i32_nz.to_string().contains("zero-point must be 0"),
+            "unexpected error: {err_i32_nz}"
+        );
+
+        let mlir_i32_zero = concat!(
+            "module @i32_zero {\n",
+            "  func.func @main() -> tensor<2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_i32> : ",
+            "tensor<2x!quant.uniform<i32:f32, 0.25:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x!quant.uniform<i32:f32, 0.25:0>>) -> tensor<2xf32>\n",
+            "    func.return %w : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_i32_zero = parse_mlir(mlir_i32_zero).expect("parse i32_zero");
+        mod_i32_zero.tensor_store.insert(TensorEntry {
+            name: "w_i32".to_string(),
+            ty: TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I32),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.25".to_string(),
+                    zero_point: 0,
+                },
+            ),
+            backing: TensorBacking::InMemory(vec![0; 8]),
+        });
+        assert!(export_onnx_bytes(&mod_i32_zero).is_ok());
+
+        // 4. Validate dtype/shape parity in static_quantize and shape parity in uniform_dequantize.
+        let mlir_dtype_mismatch = concat!(
+            "module @sq_dtype_mismatch {\n",
+            "  func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf16> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64} : (tensor<2x2xf32>) -> tensor<2x2xf16>\n",
+            "    func.return %y : tensor<2x2xf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_dm = parse_mlir(mlir_dtype_mismatch).expect("parse sq_dtype_mismatch");
+        let err_dm =
+            export_onnx_bytes(&mod_dm).expect_err("must reject static_quantize dtype mismatch");
+        assert!(
+            err_dm
+                .to_string()
+                .contains("matching input and output dtypes"),
+            "unexpected error: {err_dm}"
+        );
+
+        let mlir_sq_shape_mismatch = concat!(
+            "module @sq_shape_mismatch {\n",
+            "  func.func @main(%x: tensor<2x4xf32>) -> tensor<4x2xf32> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64} : (tensor<2x4xf32>) -> tensor<4x2xf32>\n",
+            "    func.return %y : tensor<4x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_sm = parse_mlir(mlir_sq_shape_mismatch).expect("parse sq_shape_mismatch");
+        let err_sm =
+            export_onnx_bytes(&mod_sm).expect_err("must reject static_quantize shape mismatch");
+        assert!(
+            err_sm
+                .to_string()
+                .contains("matching input and output shapes"),
+            "unexpected error: {err_sm}"
+        );
+
+        let mlir_udq_shape_mismatch = concat!(
+            "module @udq_shape_mismatch {\n",
+            "  func.func @main() -> tensor<4x2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_q8> : ",
+            "tensor<2x4x!quant.uniform<i8:f32, 0.25:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x4x!quant.uniform<i8:f32, 0.25:0>>) -> tensor<4x2xf32>\n",
+            "    func.return %w : tensor<4x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_udq_sm = parse_mlir(mlir_udq_shape_mismatch).expect("parse udq_shape_mismatch");
+        mod_udq_sm.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: TensorType::static_shape(
+                &[2, 4],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I8),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.25".to_string(),
+                    zero_point: 0,
+                },
+            ),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![0; 8],
+                scale: 0.25,
+                zero_point: 0,
+            },
+        });
+        let err_udq_sm = export_onnx_bytes(&mod_udq_sm)
+            .expect_err("must reject uniform_dequantize shape mismatch");
+        assert!(
+            err_udq_sm
+                .to_string()
+                .contains("matching input and output shapes"),
+            "unexpected error: {err_udq_sm}"
+        );
+
+        // 5. Reject out-of-range 4-bit weights, unexpected axis when block_size==0, and
+        // external_data_mode=Always / external_data_location in export_onnx_bytes_with_options.
+        let mlir_oob_i4 = concat!(
+            "module @oob_i4 {\n",
+            "  func.func @main() -> tensor<2xf32> {\n",
+            "    %wq = stablehlo.constant dense_resource<w_q4> : ",
+            "tensor<2x!quant.uniform<i4:f32, 0.5:0>>\n",
+            "    %w = stablehlo.uniform_dequantize %wq : ",
+            "(tensor<2x!quant.uniform<i4:f32, 0.5:0>>) -> tensor<2xf32>\n",
+            "    func.return %w : tensor<2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut mod_oob_i4 = parse_mlir(mlir_oob_i4).expect("parse oob_i4");
+        mod_oob_i4.tensor_store.insert(TensorEntry {
+            name: "w_q4".to_string(),
+            ty: TensorType::static_shape(
+                &[2],
+                DType::QuantUniform {
+                    storage_type: Box::new(DType::I4),
+                    expressed_type: Box::new(DType::F32),
+                    scale: "0.5".to_string(),
+                    zero_point: 0,
+                },
+            ),
+            backing: TensorBacking::QuantizedI8 {
+                data: vec![0, 8], // 8 is out of range for signed I4 (-8..=7)
+                scale: 0.5,
+                zero_point: 0,
+            },
+        });
+        let err_oob_i4 =
+            export_onnx_bytes(&mod_oob_i4).expect_err("must reject out-of-range I4 value 8");
+        assert!(
+            err_oob_i4.to_string().contains("out of range"),
+            "unexpected error: {err_oob_i4}"
+        );
+
+        let mlir_stray_axis = concat!(
+            "module @stray_axis {\n",
+            "  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.5 : f64, bits = 8 : i64, axis = 1 : i64} : ",
+            "(tensor<2x4xf32>) -> tensor<2x4xf32>\n",
+            "    func.return %y : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_stray_axis = parse_mlir(mlir_stray_axis).expect("parse stray_axis");
+        let err_axis =
+            export_onnx_bytes(&mod_stray_axis).expect_err("must reject axis when block_size == 0");
+        assert!(
+            err_axis.to_string().contains("axis"),
+            "unexpected error: {err_axis}"
+        );
+
+        let err_ext_always = export_onnx_bytes_with_options(
+            &mod_bf16_add,
+            &OnnxExportOptions {
+                external_data_mode: OnnxExternalDataMode::Always,
+                ..Default::default()
+            },
+        )
+        .expect_err("must reject external_data_mode=Always in bytes export");
+        assert!(
+            err_ext_always.to_string().contains("Always"),
+            "unexpected error: {err_ext_always}"
+        );
+
+        let err_ext_loc = export_onnx_bytes_with_options(
+            &mod_bf16_add,
+            &OnnxExportOptions {
+                external_data_location: Some("weights.data".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect_err("must reject external_data_location in bytes export");
+        assert!(
+            err_ext_loc.to_string().contains("external_data_location"),
+            "unexpected error: {err_ext_loc}"
         );
     }
 

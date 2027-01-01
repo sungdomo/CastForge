@@ -1373,17 +1373,31 @@ pub(crate) fn unpack_4bit_nibbles(raw: &[u8], num_elems: usize, signed: bool) ->
     out
 }
 
-/// Packs 1-byte-per-element 4-bit values (two's-complement `i8` bytes for `INT4` or `0..=15`
-/// `u8` bytes for `UINT4`) into ONNX opset-21 low-nibble-first packed bytes of length
+/// Packs 1-byte-per-element 4-bit values (two's-complement `i8` bytes in `-8..=7` for `INT4` or
+/// `0..=15` `u8` bytes for `UINT4`) into ONNX opset-21 low-nibble-first packed bytes of length
 /// `unpacked.len().div_ceil(2)`.
-pub(crate) fn pack_4bit_nibbles(unpacked: &[u8]) -> Vec<u8> {
+///
+/// Returns an error if any element is outside the valid 4-bit range for `signed`.
+pub(crate) fn pack_4bit_nibbles(unpacked: &[u8], signed: bool) -> Result<Vec<u8>> {
+    for (idx, &b) in unpacked.iter().enumerate() {
+        if signed {
+            let v = b as i8;
+            if !(-8..=7).contains(&v) {
+                bail!(
+                    "4-bit signed (I4) value {v} at element index {idx} is out of range (-8..=7)"
+                );
+            }
+        } else if b > 15 {
+            bail!("4-bit unsigned (U4) value {b} at element index {idx} is out of range (0..=15)");
+        }
+    }
     let mut packed = Vec::with_capacity(unpacked.len().div_ceil(2));
     for chunk in unpacked.chunks(2) {
         let lo = chunk[0] & 0x0f;
         let hi = chunk.get(1).copied().unwrap_or(0) & 0x0f;
         packed.push(lo | (hi << 4));
     }
-    packed
+    Ok(packed)
 }
 
 fn decode_from_raw_bytes(
@@ -2978,7 +2992,7 @@ mod tests {
 
         // Direct nibble pack/unpack round-trips for odd (5) and even (4) counts.
         let u4_odd_unpacked = vec![1u8, 15, 0, 9, 7];
-        let u4_odd_packed = pack_4bit_nibbles(&u4_odd_unpacked);
+        let u4_odd_packed = pack_4bit_nibbles(&u4_odd_unpacked, false).expect("pack u4 odd");
         assert_eq!(u4_odd_packed, vec![0xF1, 0x90, 0x07]);
         assert_eq!(
             unpack_4bit_nibbles(&u4_odd_packed, u4_odd_unpacked.len(), false),
@@ -2986,7 +3000,7 @@ mod tests {
         );
 
         let u4_even_unpacked = vec![0u8, 8, 15, 3];
-        let u4_even_packed = pack_4bit_nibbles(&u4_even_unpacked);
+        let u4_even_packed = pack_4bit_nibbles(&u4_even_unpacked, false).expect("pack u4 even");
         assert_eq!(u4_even_packed, vec![0x80, 0x3F]);
         assert_eq!(
             unpack_4bit_nibbles(&u4_even_packed, u4_even_unpacked.len(), false),
@@ -2994,7 +3008,7 @@ mod tests {
         );
 
         let i4_even_unpacked: Vec<u8> = [-8i8, 7, -1, 0].into_iter().map(|v| v as u8).collect();
-        let i4_even_packed = pack_4bit_nibbles(&i4_even_unpacked);
+        let i4_even_packed = pack_4bit_nibbles(&i4_even_unpacked, true).expect("pack i4 even");
         assert_eq!(i4_even_packed, vec![0x78, 0x0F]);
         assert_eq!(
             unpack_4bit_nibbles(&i4_even_packed, i4_even_unpacked.len(), true),
@@ -3002,12 +3016,17 @@ mod tests {
         );
 
         let i4_odd_unpacked: Vec<u8> = [-8i8, 7, -1, 0, -5].into_iter().map(|v| v as u8).collect();
-        let i4_odd_packed = pack_4bit_nibbles(&i4_odd_unpacked);
+        let i4_odd_packed = pack_4bit_nibbles(&i4_odd_unpacked, true).expect("pack i4 odd");
         assert_eq!(i4_odd_packed, vec![0x78, 0x0F, 0x0B]);
         assert_eq!(
             unpack_4bit_nibbles(&i4_odd_packed, i4_odd_unpacked.len(), true),
             i4_odd_unpacked
         );
+
+        // Out-of-range 4-bit values must be rejected instead of silently truncated.
+        assert!(pack_4bit_nibbles(&[16u8], false).is_err());
+        assert!(pack_4bit_nibbles(&[8i8 as u8], true).is_err());
+        assert!(pack_4bit_nibbles(&[(-9i8) as u8], true).is_err());
 
         // Build binary ONNX models containing INT4 & UINT4 initializers (odd and even counts),
         // import -> export -> re-import, and verify identical tensors & packed raw_data lengths.
