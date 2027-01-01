@@ -182,6 +182,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 calibration_data,
                 observer,
                 percentile,
+                quiet: false,
             }))
         },
     );
@@ -218,6 +219,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 calibration_data,
                 observer,
                 percentile,
+                quiet: false,
             }))
         },
     );

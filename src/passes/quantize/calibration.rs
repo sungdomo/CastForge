@@ -455,7 +455,11 @@ fn histogram_percentile_threshold(
     if total_count == 0 || range_max <= 0.0 {
         return 1e-5;
     }
-    let p = percentile.clamp(1e-6, 100.0);
+    let p = if percentile.is_nan() {
+        99.9
+    } else {
+        percentile.clamp(1e-6, 100.0)
+    };
     if p >= 100.0 {
         return max_abs.max(1e-5);
     }
@@ -507,9 +511,9 @@ fn histogram_entropy_threshold(
     let mut q_buf = vec![0.0_f64; n_bins];
     let mut quant_bins = vec![0.0_f64; num_quant_bins];
 
-    // Step candidate bin indices deterministically (stride 16 for fast, bounded search while
+    // Step candidate bin indices deterministically (stride 4 for accurate, bounded search while
     // always testing num_quant_bins and n_bins).
-    let mut candidates: Vec<usize> = (num_quant_bins..n_bins).step_by(16).collect();
+    let mut candidates: Vec<usize> = (num_quant_bins..n_bins).step_by(4).collect();
     if candidates.last().copied() != Some(n_bins) {
         candidates.push(n_bins);
     }
@@ -531,7 +535,8 @@ fn histogram_entropy_threshold(
             *val /= p_sum;
         }
 
-        // Quantize [0..i) into `num_quant_bins` uniform buckets.
+        // Quantize unclamped `bins[0..i]` into `num_quant_bins` uniform buckets so tail mass
+        // folded into `p_buf[i - 1]` is not copied verbatim into `Q`.
         quant_bins.fill(0.0);
         let merged_width = (i as f64) / (num_quant_bins as f64);
         for (q_idx, q_slot) in quant_bins.iter_mut().enumerate() {
@@ -540,17 +545,20 @@ fn histogram_entropy_threshold(
             let left = start.floor() as usize;
             let right = (end.ceil() as usize).min(i);
             let mut acc = 0.0_f64;
-            for (k, &pk) in p_buf.iter().enumerate().take(right).skip(left) {
-                let lo = (k as f64).max(start);
-                let hi = ((k + 1) as f64).min(end);
-                if hi > lo {
-                    acc += pk * (hi - lo);
+            for (k, &count) in bins.iter().enumerate().take(right).skip(left) {
+                if count > 0 {
+                    let lo = (k as f64).max(start);
+                    let hi = ((k + 1) as f64).min(end);
+                    if hi > lo {
+                        acc += (count as f64) * (hi - lo);
+                    }
                 }
             }
             *q_slot = acc;
         }
 
-        // Expand quantized buckets back to `i` bins over non-zero support of P.
+        // Expand quantized buckets back to `i` bins over the non-zero support of unclamped
+        // `bins[0..i]`.
         for val in q_buf.iter_mut().take(i) {
             *val = 0.0;
         }
@@ -563,8 +571,8 @@ fn histogram_entropy_threshold(
             let left = start.floor() as usize;
             let right = (end.ceil() as usize).min(i);
             let mut nonzero_weight = 0.0_f64;
-            for (k, &pk) in p_buf.iter().enumerate().take(right).skip(left) {
-                if pk > 0.0 {
+            for (k, &count) in bins.iter().enumerate().take(right).skip(left) {
+                if count > 0 {
                     let lo = (k as f64).max(start);
                     let hi = ((k + 1) as f64).min(end);
                     if hi > lo {
@@ -576,8 +584,8 @@ fn histogram_entropy_threshold(
                 continue;
             }
             let density = q_mass / nonzero_weight;
-            for k in left..right {
-                if p_buf[k] > 0.0 {
+            for (k, &count) in bins.iter().enumerate().take(right).skip(left) {
+                if count > 0 {
                     let lo = (k as f64).max(start);
                     let hi = ((k + 1) as f64).min(end);
                     if hi > lo {
@@ -594,8 +602,12 @@ fn histogram_entropy_threshold(
         let mut kl = 0.0_f64;
         for k in 0..i {
             let pk = p_buf[k];
-            let qk = q_buf[k] / q_sum;
-            if pk > 0.0 && qk > 0.0 {
+            if pk > 0.0 {
+                let qk = q_buf[k] / q_sum;
+                if qk <= 0.0 {
+                    kl = f64::INFINITY;
+                    break;
+                }
                 kl += pk * (pk / qk).ln();
             }
         }
@@ -806,15 +818,35 @@ fn resolve_calibration_target_func(module: &Module) -> Result<OpId> {
 mod tests {
     use super::*;
 
-    fn synthetic_outlier_distribution() -> Vec<f32> {
-        // 9980 values uniformly spaced in [-1.0, 1.0] plus 20 extreme outliers at +/- 100.0.
-        let mut vals = Vec::with_capacity(10_000);
-        for i in 0..9_980 {
-            let t = (i as f32) / 9_979.0;
-            vals.push(-1.0 + 2.0 * t);
+    fn synthetic_gaussian_distribution(n: usize) -> Vec<f32> {
+        // Deterministic Box-Muller standard normal N(0, 1) via fixed-seed LCG.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u01 = || -> f64 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+            bits.clamp(1e-12, 1.0 - 1e-12)
+        };
+        let mut vals = Vec::with_capacity(n);
+        while vals.len() < n {
+            let u1 = next_u01();
+            let u2 = next_u01();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = 2.0 * std::f64::consts::PI * u2;
+            vals.push((r * theta.cos()) as f32);
+            if vals.len() < n {
+                vals.push((r * theta.sin()) as f32);
+            }
         }
-        for i in 0..20 {
-            vals.push(if i % 2 == 0 { 100.0 } else { -100.0 });
+        vals
+    }
+
+    fn synthetic_outlier_distribution() -> Vec<f32> {
+        // 19_996 N(0, 1) samples plus 4 extreme outliers at +/- 20.0 (0.02% outlier rate).
+        let mut vals = synthetic_gaussian_distribution(19_996);
+        for i in 0..4 {
+            vals.push(if i % 2 == 0 { 20.0 } else { -20.0 });
         }
         vals
     }
@@ -827,25 +859,25 @@ mod tests {
         mm.observe(&data);
         let mm_t = mm.threshold(CalibrationObserver::MinMax, 99.9, 8);
         assert!(
-            (mm_t - 100.0).abs() < 1e-4,
-            "expected minmax ~100.0, got {mm_t}"
+            (mm_t - 20.0).abs() < 1e-4,
+            "expected minmax ~20.0, got {mm_t}"
         );
 
         let mut pct = StreamingObserver::new(CalibrationObserver::Percentile);
         pct.observe(&data);
         let pct_t = pct.threshold(CalibrationObserver::Percentile, 99.5, 8);
         assert!(
-            (0.9..5.0).contains(&pct_t),
-            "expected percentile(99.5) to clip outliers (~1.0), got {pct_t}"
+            (2.0..4.5).contains(&pct_t),
+            "expected percentile(99.5) to clip outliers (~2.5-3.5), got {pct_t}"
         );
 
         let mut ent = StreamingObserver::new(CalibrationObserver::Entropy);
         ent.observe(&data);
         let ent_t = ent.threshold(CalibrationObserver::Entropy, 99.9, 8);
         assert!(
-            ent_t < mm_t * 0.25,
-            "expected entropy observer to clip extreme outliers well below minmax ({mm_t}), \
-             got {ent_t}"
+            ent_t < mm_t * 0.25 && ent_t > 1.5,
+            "expected entropy observer to clip extreme outliers well below minmax ({mm_t}) while \
+             preserving the Gaussian core, got {ent_t}"
         );
 
         // Determinism across repeated runs on the exact same dataset.
@@ -855,6 +887,54 @@ mod tests {
             ent_t.to_bits(),
             ent2.threshold(CalibrationObserver::Entropy, 99.9, 8)
                 .to_bits()
+        );
+    }
+
+    #[test]
+    fn test_entropy_observer_uniform_distribution() {
+        let n = 20_000usize;
+        let uniform: Vec<f32> = (0..n)
+            .map(|i| -1.0 + 2.0 * (i as f32) / ((n - 1) as f32))
+            .collect();
+
+        let mut obs = StreamingObserver::new(CalibrationObserver::Entropy);
+        obs.observe(&uniform);
+
+        let t_int8 = obs.threshold(CalibrationObserver::Entropy, 99.9, 8);
+        assert!(
+            t_int8 > 0.95 && t_int8 <= 1.0,
+            "uniform [-1, 1] INT8 entropy threshold should stay near 1.0, got {t_int8}"
+        );
+
+        let t_int4 = obs.threshold(CalibrationObserver::Entropy, 99.9, 4);
+        assert!(
+            t_int4 > 0.95 && t_int4 <= 1.0,
+            "uniform [-1, 1] INT4 entropy threshold should stay near 1.0, got {t_int4}"
+        );
+    }
+
+    #[test]
+    fn test_entropy_observer_gaussian_distribution() {
+        let gaussian = synthetic_gaussian_distribution(20_000);
+        let max_abs = gaussian
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max((v as f64).abs()));
+
+        let mut obs = StreamingObserver::new(CalibrationObserver::Entropy);
+        obs.observe(&gaussian);
+
+        let t_int8 = obs.threshold(CalibrationObserver::Entropy, 99.9, 8);
+        assert!(
+            t_int8 > 2.0 && t_int8 < max_abs,
+            "Gaussian N(0, 1) INT8 entropy threshold should be in (2.0, {max_abs:.3}), \
+             got {t_int8}"
+        );
+
+        let t_int4 = obs.threshold(CalibrationObserver::Entropy, 99.9, 4);
+        assert!(
+            t_int4 > 1.5 && t_int4 < max_abs,
+            "Gaussian N(0, 1) INT4 entropy threshold should be in (1.5, {max_abs:.3}), \
+             got {t_int4}"
         );
     }
 

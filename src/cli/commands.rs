@@ -265,6 +265,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 }
             };
 
+            pm.set_quiet(quiet);
             if !calibration_data.is_empty() {
                 crate::passes::expand_calibration_paths(&calibration_data)?;
                 pm.set_calibration_data(&calibration_data);
@@ -3192,6 +3193,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     };
 
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
+    pm.set_quiet(quiet);
     if bisect {
         let numeric_baseline = baseline_eval
             .as_ref()

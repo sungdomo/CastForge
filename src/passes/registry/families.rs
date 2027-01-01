@@ -154,6 +154,7 @@ impl PassRegistry {
                     calibration_data,
                     observer,
                     percentile,
+                    quiet: false,
                 }))
             },
         );

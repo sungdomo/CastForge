@@ -43,6 +43,7 @@ pub struct QuantizePass {
     pub calibration_data: Vec<PathBuf>,
     pub observer: CalibrationObserver,
     pub percentile: f64,
+    pub quiet: bool,
 }
 
 impl Default for QuantizePass {
@@ -63,6 +64,7 @@ impl Default for QuantizePass {
             calibration_data: Vec::new(),
             observer: CalibrationObserver::MinMax,
             percentile: 99.9,
+            quiet: false,
         }
     }
 }
@@ -94,6 +96,10 @@ impl Pass for QuantizePass {
         if self.calibration_data.is_empty() && !paths.is_empty() {
             self.calibration_data = paths.to_vec();
         }
+    }
+
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
     }
 
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
@@ -151,6 +157,7 @@ impl Pass for QuantizePass {
                 calibration_data: self.calibration_data.clone(),
                 observer: self.observer,
                 percentile: self.percentile,
+                quiet: self.quiet,
             }
             .run(module)?,
             "smoothquant" | "smooth" => SmoothQuantizePass {
@@ -160,6 +167,7 @@ impl Pass for QuantizePass {
                 calibration_data: self.calibration_data.clone(),
                 observer: self.observer,
                 percentile: self.percentile,
+                quiet: self.quiet,
             }
             .run(module)?,
             "qat" | "qat_ste" | "ste" => InsertQatStePass { bits: self.bits }.run(module)?,
@@ -182,6 +190,7 @@ pub struct SmoothQuantizePass {
     pub calibration_data: Vec<PathBuf>,
     pub observer: CalibrationObserver,
     pub percentile: f64,
+    pub quiet: bool,
 }
 
 impl Default for SmoothQuantizePass {
@@ -193,6 +202,7 @@ impl Default for SmoothQuantizePass {
             calibration_data: Vec::new(),
             observer: CalibrationObserver::MinMax,
             percentile: 99.9,
+            quiet: false,
         }
     }
 }
@@ -212,6 +222,10 @@ impl Pass for SmoothQuantizePass {
         }
     }
 
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         Ok(run_smoothquant(
             module,
@@ -221,11 +235,13 @@ impl Pass for SmoothQuantizePass {
             &self.calibration_data,
             self.observer,
             self.percentile,
+            self.quiet,
         )?
         .with_name(self.name()))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_smoothquant(
     module: &mut Module,
     bits: u8,
@@ -234,8 +250,13 @@ fn run_smoothquant(
     calibration_data: &[PathBuf],
     observer: CalibrationObserver,
     percentile: f64,
+    quiet: bool,
 ) -> Result<PassResult> {
-    let alpha = alpha.clamp(0.05, 0.95);
+    let alpha = if alpha.is_nan() {
+        0.5
+    } else {
+        alpha.clamp(0.05, 0.95)
+    };
     let (bits, qmin, qmax) = symmetric_int_quant_bounds(bits);
     let (ranges, observed_samples, observer_label) = if !calibration_data.is_empty() {
         let obs = calibrate_value_ranges_observed(
@@ -249,10 +270,12 @@ fn run_smoothquant(
         )?;
         (obs.ranges, obs.batch_count, observer.as_str())
     } else {
-        eprintln!(
-            "[castforge:warn] smooth-quantize: no --calibration-data supplied; \
-             falling back to synthetic heuristic activation ranges"
-        );
+        if !quiet {
+            eprintln!(
+                "[castforge:warn] smooth-quantize: no --calibration-data supplied; \
+                 falling back to synthetic heuristic activation ranges"
+            );
+        }
         let samples = num_samples.max(1);
         (
             calibrate_value_ranges(module, samples),
@@ -943,4 +966,46 @@ fn round_fp8_mantissa(val: f32, mantissa_bits: u32, min_exp: i32, max_val: f32) 
         (abs_v / step).round() * step
     };
     (sign * q).max(-max_val).min(max_val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::parse_mlir;
+
+    #[test]
+    fn test_smoothquant_guards_nan_alpha() {
+        let mlir = concat!(
+            "module @sq_nan {\n",
+            "  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {\n",
+            "    %w = stablehlo.constant dense<[[1.0, 2.0, 3.0, 4.0], ",
+            "[0.5, 1.5, 2.5, 3.5], [1.0, 0.5, 1.0, 0.5], [2.0, 1.0, 0.5, 1.5]]> : ",
+            "tensor<4x4xf32>\n",
+            "    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0] : ",
+            "(tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>\n",
+            "    func.return %y : tensor<2x4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut module = parse_mlir(mlir).expect("parse mlir");
+        let mut pass = SmoothQuantizePass {
+            alpha: f32::NAN,
+            quiet: true,
+            ..Default::default()
+        };
+        let res = pass.run(&mut module).expect("smoothquant with NaN alpha");
+        assert!(res.changed, "expected smoothquant to modify weight op");
+
+        let mut saw_alpha = false;
+        for op in module.ops.values() {
+            if let Some(Attribute::Float(a)) = op.attributes.get("castforge.smoothquant_alpha") {
+                assert!(
+                    a.is_finite() && (*a - 0.5).abs() < 1e-6,
+                    "expected NaN alpha to fall back to 0.5, got {a}"
+                );
+                saw_alpha = true;
+            }
+        }
+        assert!(saw_alpha, "expected castforge.smoothquant_alpha attribute");
+    }
 }

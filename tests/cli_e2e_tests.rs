@@ -10469,7 +10469,8 @@ module @ptq_cal {
         "SmoothQuant output must reflect observed activation magnitudes"
     );
 
-    // 4. Backward-compatible fallback without --calibration-data emits warning and succeeds.
+    // 4. Backward-compatible fallback without --calibration-data emits warning and succeeds,
+    //    while `-q`/`--quiet` suppresses the fallback warning on stderr.
     let (ok_fb, out_fb, err_fb) = run_cli_capture(&[
         "opt",
         mlir_path.to_str().expect("utf8"),
@@ -10484,6 +10485,23 @@ module @ptq_cal {
         out_fb.contains("calibration_observer = \"synthetic\""),
         "{out_fb}"
     );
+
+    for pass_spec in [
+        "calibrate-quantize(bits=8,samples=4)",
+        "smooth-quantize(bits=8,alpha=0.5)",
+    ] {
+        let (ok_q, _out_q, err_q) = run_cli_capture(&[
+            "opt",
+            mlir_path.to_str().expect("utf8"),
+            "-q",
+            &format!("--passes={pass_spec}"),
+        ]);
+        assert!(ok_q, "quiet fallback failed for {pass_spec}: {err_q}");
+        assert!(
+            !err_q.contains("[castforge:warn]"),
+            "expected `-q` to suppress fallback warning for {pass_spec}, got: {err_q}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

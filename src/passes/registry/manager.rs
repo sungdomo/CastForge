@@ -987,6 +987,9 @@ pub trait Pass: Send + Sync {
     /// Supplies CLI-level calibration dataset paths to calibration-aware passes when no
     /// pass-local `calibration_data` option was configured.
     fn set_calibration_data(&mut self, _paths: &[PathBuf]) {}
+
+    /// Configures quiet mode so passes suppress non-fatal diagnostic warnings to stderr.
+    fn set_quiet(&mut self, _quiet: bool) {}
 }
 
 impl Translator for Box<dyn Pass> {
@@ -1274,6 +1277,13 @@ impl PassManager {
         }
         for pass in &mut self.passes {
             pass.set_calibration_data(paths);
+        }
+    }
+
+    /// Propagates quiet mode to all scheduled passes to suppress non-fatal warnings.
+    pub fn set_quiet(&mut self, quiet: bool) {
+        for pass in &mut self.passes {
+            pass.set_quiet(quiet);
         }
     }
 

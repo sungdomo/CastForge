@@ -20,6 +20,7 @@ pub struct CalibrateQuantizePass {
     pub calibration_data: Vec<PathBuf>,
     pub observer: CalibrationObserver,
     pub percentile: f64,
+    pub quiet: bool,
 }
 
 impl Default for CalibrateQuantizePass {
@@ -30,6 +31,7 @@ impl Default for CalibrateQuantizePass {
             calibration_data: Vec::new(),
             observer: CalibrationObserver::MinMax,
             percentile: 99.9,
+            quiet: false,
         }
     }
 }
@@ -49,6 +51,10 @@ impl Pass for CalibrateQuantizePass {
         }
     }
 
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (eff_bits, _qmin, qmax_f32) = symmetric_int_quant_bounds(self.bits);
         let qmax = qmax_f32 as f64;
@@ -64,10 +70,12 @@ impl Pass for CalibrateQuantizePass {
             )?;
             (obs.ranges, obs.batch_count, self.observer.as_str())
         } else {
-            eprintln!(
-                "[castforge:warn] calibrate-quantize: no --calibration-data supplied; \
-                 falling back to synthetic heuristic activation ranges"
-            );
+            if !self.quiet {
+                eprintln!(
+                    "[castforge:warn] calibrate-quantize: no --calibration-data supplied; \
+                     falling back to synthetic heuristic activation ranges"
+                );
+            }
             let samples = self.num_samples.max(1);
             (
                 calibrate_value_ranges(module, samples),
