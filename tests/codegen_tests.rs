@@ -696,7 +696,7 @@ fn compile_and_verify_c_rust_sources(
         let comp = Command::new("rustc")
             .args([
                 "--edition",
-                "2021",
+                "2024",
                 "-D",
                 "warnings",
                 "-o",
@@ -983,7 +983,7 @@ module @large_ws {
         let comp = Command::new("rustc")
             .args([
                 "--edition",
-                "2021",
+                "2024",
                 "-D",
                 "warnings",
                 "-o",
@@ -1429,7 +1429,7 @@ fn compile_and_run_c_and_rust(
         let comp = Command::new("rustc")
             .args([
                 "--edition",
-                "2021",
+                "2024",
                 "-D",
                 "warnings",
                 "-o",

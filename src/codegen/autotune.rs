@@ -2090,7 +2090,9 @@ fn compile_jit_benchmark_inner(
                     let src_path = tmp_dir.join("kernel_bench.rs");
                     fs::write(&src_path, &code)?;
                     let mut cmd = Command::new("rustc");
-                    cmd.arg("-C")
+                    cmd.arg("--edition")
+                        .arg("2024")
+                        .arg("-C")
                         .arg("opt-level=3")
                         .arg("-C")
                         .arg("target-cpu=native")
@@ -2605,16 +2607,12 @@ fn emit_rust_bench_harness(
     writeln!(code, "        std::process::exit(1);")?;
     writeln!(code, "    }}")?;
     writeln!(code, "    let mut out = Vec::with_capacity(len);")?;
-    writeln!(code, "    for chunk in bytes.chunks_exact(4) {{")?;
-    writeln!(
-        code,
-        "        out.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));"
-    )?;
+    writeln!(code, "    for &chunk in bytes.as_chunks::<4>().0 {{")?;
+    writeln!(code, "        out.push(f32::from_ne_bytes(chunk));")?;
     writeln!(code, "    }}")?;
     writeln!(code, "    out")?;
     writeln!(code, "}}")?;
     writeln!(code, "\npub fn main() {{")?;
-    writeln!(code, "    use std::convert::TryInto;")?;
     writeln!(code, "    use std::io::Write;")?;
     writeln!(
         code,
