@@ -1,7 +1,7 @@
-prefix=@PREFIX@
+prefix=${pcfiledir}/../..
 exec_prefix=${prefix}
-libdir=@LIBDIR@
-includedir=@INCLUDEDIR@
+libdir=${prefix}/lib
+includedir=${prefix}/include
 
 Name: castforge
 Description: Zero-C++ MLIR and StableHLO compiler and model surgery C ABI

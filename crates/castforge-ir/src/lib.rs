@@ -34,8 +34,8 @@ pub use diagnostic::{
     should_use_color, should_use_color_for_choice,
 };
 pub use formats::{
-    DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, GgmlType,
-    GgufExportOptions, GgufExportPreset, GgufExportReport, GgufExportTranslator,
+    DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, ExportTensorView,
+    GgmlType, GgufExportOptions, GgufExportPreset, GgufExportReport, GgufExportTranslator,
     GgufFallbackReason, GgufFallbackTensor, GgufImportTranslator, GgufMetadataValue,
     GgufOutputTensorDisposition, GgufValueType, HfConfigImportTranslator, HfModelConfig,
     MAX_ONNX_PROTOBUF_BYTES, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
