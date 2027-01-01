@@ -4,7 +4,8 @@
 pub use super::c_composites::{
     CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
     SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
-    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir, emit_c_header,
+    compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
+    emit_c_from_loop_ir_with_config, emit_c_header,
 };
 use super::c_composites::{
     emit_c_fused_attention, emit_c_fused_loop_chain, emit_c_gated_mlp, emit_c_layernorm,
@@ -622,10 +623,7 @@ pub(crate) fn emit_c_module_with_config_verified(
     let config = &mod_cfg;
     if crate::codegen::module_has_native_non_f32_signature(module) {
         let loop_mod = crate::codegen::try_lower_to_loop_ir(module, config)?;
-        return crate::codegen::targets::c_composites::emit_c_from_loop_ir_with_threshold(
-            &loop_mod,
-            config.dense_const_fast_threshold,
-        );
+        return emit_c_from_loop_ir_with_config(&loop_mod, config);
     }
     let funcs = module.functions();
     let ModuleMemoryPlanSummary {

@@ -5,23 +5,31 @@ pub mod args;
 mod bench_compare;
 pub mod chain;
 pub mod commands;
+pub mod config;
 mod diagnostics;
 pub mod doctor;
 pub mod inspect;
 mod io;
+pub mod output;
 #[cfg(feature = "serving")]
 pub mod serve;
 
 pub use args::{
     AutotuneArgs, BenchArgs, BenchCompareMetric, BytecodeEmitArgs, CacheArgs, CacheCommand, Cli,
-    CodegenArgs, Commands, DiffArgs, ExportArgs, MlirPrintArgs, OptArgs, ReduceArgs,
-    ResourceEmitArgs, RunArgs, SplitInputArgs, VerifyDiagnosticsArg,
+    CodegenArgs, ColorChoiceArg, Commands, DiffArgs, ExportArgs, MlirPrintArgs, OptArgs,
+    ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs, VerifyDiagnosticsArg,
 };
 pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,
     build_translator_chain_with_weights,
 };
 pub use commands::run;
+pub use config::{
+    AutotuneProjectConfig, BenchProjectConfig, CodegenProjectConfig, LoadedConfig,
+    LoadedProjectConfig, MAX_PROJECT_CONFIG_BYTES, OptProjectConfig, PROJECT_CONFIG_FILENAMES,
+    ParseProjectConfig, ProfileProjectConfig, ProjectConfig, RunProjectConfig, VizProjectConfig,
+    discover_project_config, load_cli_config, load_explicit_config,
+};
 pub(crate) use diagnostics::{
     InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,
     diagnostics_from_shape_errors, diagnostics_from_verify_error, load_mlir_module,
@@ -38,7 +46,7 @@ pub use inspect::{
     WeightTensorSummary, inspect_artifact_path, inspect_module, run_inspect, run_list_devices,
     run_list_targets, target_catalog,
 };
-pub(crate) use inspect::{is_external_model_path, load_any_module};
+pub(crate) use inspect::{is_external_model_path, is_safetensors_path, load_any_module};
 #[cfg(test)]
 pub(crate) use io::open_exclusive_temp;
 pub(crate) use io::{atomic_write_bytes, read_input_bytes, write_text_output};

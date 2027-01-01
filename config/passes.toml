@@ -74,6 +74,9 @@ options = [
   { name = "block_size", default = "32", desc = "Microscaling/Hadamard block size" },
   { name = "alpha", default = "0.5", desc = "SmoothQuant migration exponent" },
   { name = "hadamard", default = "false", desc = "Apply orthogonal Walsh-Hadamard rotation" },
+  { name = "calibration_data", default = "", desc = "Calibration .npy/.safetensors path or dir" },
+  { name = "observer", default = "minmax", desc = "Observer (minmax, percentile, or entropy)" },
+  { name = "percentile", default = "99.9", desc = "Percentile threshold in (0, 100]" },
 ]
 
 [[pass]]
@@ -700,6 +703,9 @@ child_passes = []
 options = [
   { name = "bits", default = "8", desc = "Quantization bit-width (4 or 8)" },
   { name = "samples", default = "4", desc = "Number of synthetic calibration samples" },
+  { name = "calibration_data", default = "", desc = "Calibration .npy/.safetensors path or dir" },
+  { name = "observer", default = "minmax", desc = "Observer (minmax, percentile, or entropy)" },
+  { name = "percentile", default = "99.9", desc = "Percentile threshold in (0, 100]" },
 ]
 
 [[pass]]
@@ -712,6 +718,9 @@ options = [
   { name = "bits", default = "8", desc = "Target quantization bit-width" },
   { name = "alpha", default = "0.5", desc = "Migration strength alpha in [0, 1]" },
   { name = "samples", default = "4", desc = "Number of calibration samples" },
+  { name = "calibration_data", default = "", desc = "Calibration .npy/.safetensors path or dir" },
+  { name = "observer", default = "minmax", desc = "Observer (minmax, percentile, or entropy)" },
+  { name = "percentile", default = "99.9", desc = "Percentile threshold in (0, 100]" },
 ]
 
 [[pass]]

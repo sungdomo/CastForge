@@ -1286,3 +1286,609 @@ module @fast_const_jit {
         );
     }
 }
+
+#[test]
+fn test_loop_ir_c99_target_config_pragmas_and_restrict_across_dtypes() {
+    use castforge::codegen::{
+        C99Backend, CodegenBackend, TargetConfig, emit_c_module_with_config, try_lower_to_loop_ir,
+    };
+    use std::process::Command;
+
+    let dtypes: &[(&str, &str)] = &[
+        ("f16", "uint16_t"),
+        ("bf16", "uint16_t"),
+        ("i32", "int32_t"),
+        ("f64", "double"),
+    ];
+
+    let par_cfg = TargetConfig {
+        vectorize: true,
+        unroll_factor: 4,
+        ..TargetConfig::default().with_intra_op_num_threads(4)
+    };
+    let single_cfg = TargetConfig {
+        vectorize: true,
+        unroll_factor: 4,
+        ..TargetConfig::default().with_intra_op_num_threads(1)
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "castforge_loop_ir_c99_pragmas_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    for &(mlir_ty, c_ty) in dtypes {
+        let mlir = format!(
+            "module @m_{mlir_ty} {{\n\
+               func.func @forward(%a: tensor<8x8x{mlir_ty}>, %b: tensor<8x8x{mlir_ty}>) \
+                 -> tensor<8x8x{mlir_ty}> {{\n\
+                 %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] \
+                   : (tensor<8x8x{mlir_ty}>, tensor<8x8x{mlir_ty}>) -> tensor<8x8x{mlir_ty}>\n\
+                 func.return %c : tensor<8x8x{mlir_ty}>\n\
+               }}\n\
+             }}\n"
+        );
+        let module = parse_mlir(&mlir).expect("parse dtype matmul");
+
+        // Multi-threaded config
+        let c_par = emit_c_module_with_config(&module, &par_cfg).expect("emit c par");
+        assert!(
+            c_par.contains(&format!("const {c_ty}* restrict ")),
+            "missing const restrict param for {mlir_ty}:\n{c_par}"
+        );
+        assert!(
+            c_par.contains(&format!("{c_ty}* restrict ")),
+            "missing output restrict param for {mlir_ty}:\n{c_par}"
+        );
+        assert!(
+            c_par.contains("static inline int cf_resolve_num_threads(int32_t requested)"),
+            "missing cf_resolve_num_threads for {mlir_ty}"
+        );
+        assert!(
+            c_par.contains("static void forward__cf_impl(")
+                && c_par.contains("int32_t cf_requested_threads)"),
+            "missing __cf_impl split for {mlir_ty}"
+        );
+        assert!(
+            c_par.contains("void forward(") && c_par.contains("forward__cf_impl("),
+            "missing public wrapper forwarding to __cf_impl for {mlir_ty}"
+        );
+        assert!(
+            c_par.contains(
+                "void forward__cf_session_entry(\
+                 const void* const* inputs, void* const* outputs, int32_t intra_op_num_threads)"
+            ),
+            "missing 3-arg __cf_session_entry for {mlir_ty}"
+        );
+        assert!(
+            c_par.contains(", intra_op_num_threads);"),
+            "missing intra_op_num_threads forwarding for {mlir_ty}"
+        );
+        assert!(
+            c_par.contains(
+                "#pragma omp parallel for schedule(static) \
+                 if(cf_num_threads != 1) num_threads(cf_num_threads)"
+            ),
+            "missing OpenMP parallel for pragma for {mlir_ty}:\n{c_par}"
+        );
+        // Collapsed dot_general reduction loops are not marked vectorized, so verify
+        // `#pragma omp simd` emission on a reduction kernel (`vec_for` inner loop) for each dtype.
+        let init_lit = if mlir_ty == "i32" { "0" } else { "0.0" };
+        let red_mlir = format!(
+            "module @m_red_{mlir_ty} {{\n\
+               func.func @forward(%a: tensor<8x8x{mlir_ty}>) -> tensor<8x{mlir_ty}> {{\n\
+                 %init = stablehlo.constant dense<{init_lit}> : tensor<{mlir_ty}>\n\
+                 %r = \"stablehlo.reduce\"(%a, %init) <{{dimensions = array<i64: 1>}}> ({{\n\
+                 ^bb0(%acc: tensor<{mlir_ty}>, %val: tensor<{mlir_ty}>):\n\
+                   %s = stablehlo.add %acc, %val : tensor<{mlir_ty}>\n\
+                   stablehlo.return %s : tensor<{mlir_ty}>\n\
+                 }}) : (tensor<8x8x{mlir_ty}>, tensor<{mlir_ty}>) -> tensor<8x{mlir_ty}>\n\
+                 func.return %r : tensor<8x{mlir_ty}>\n\
+               }}\n\
+             }}\n"
+        );
+        let red_module = parse_mlir(&red_mlir).expect("parse dtype reduce");
+        let red_c_par = emit_c_module_with_config(&red_module, &par_cfg).expect("emit red par");
+        assert!(
+            red_c_par.contains("#pragma omp simd"),
+            "missing OpenMP simd pragma for {mlir_ty} reduce:\n{red_c_par}"
+        );
+        let red_c_single =
+            emit_c_module_with_config(&red_module, &single_cfg).expect("emit red single");
+        assert!(
+            !red_c_single.contains("#pragma omp simd"),
+            "single-thread config must omit #pragma omp simd for {mlir_ty}"
+        );
+        assert!(
+            c_par.contains("#pragma clang loop unroll_count(4)")
+                && c_par.contains("#pragma GCC unroll 4"),
+            "missing compiler-guarded unroll hints for {mlir_ty}:\n{c_par}"
+        );
+
+        // Verify C99Backend::emit_from_loop_ir propagates TargetConfig identically.
+        let loop_mod = try_lower_to_loop_ir(&module, &par_cfg).expect("lower loop ir");
+        let c_backend = C99Backend
+            .emit_from_loop_ir(&loop_mod, &par_cfg)
+            .expect("C99Backend emit_from_loop_ir");
+        assert_eq!(c_par, c_backend);
+
+        // Single-threaded config (`intra_op_num_threads = Some(1)`)
+        let c_single = emit_c_module_with_config(&module, &single_cfg).expect("emit c single");
+        assert!(
+            c_single.contains(&format!("const {c_ty}* restrict "))
+                && c_single.contains(&format!("{c_ty}* restrict ")),
+            "single-thread config must keep restrict qualifiers for {mlir_ty}"
+        );
+        assert!(
+            !c_single.contains("#pragma omp parallel for"),
+            "single-thread config must omit #pragma omp parallel for for {mlir_ty}"
+        );
+        assert!(
+            !c_single.contains("#pragma omp simd"),
+            "single-thread config must omit #pragma omp simd for {mlir_ty}"
+        );
+        assert!(
+            c_single.contains("#pragma clang loop unroll_count(4)")
+                && c_single.contains("#pragma GCC unroll 4"),
+            "single-thread config must keep unroll hints for {mlir_ty}"
+        );
+
+        // Compile single-threaded C99 without -fopenmp under strict warnings.
+        let single_c = tmp_dir.join(format!("single_{mlir_ty}.c"));
+        let single_o = tmp_dir.join(format!("single_{mlir_ty}.o"));
+        std::fs::write(&single_c, &c_single).expect("write single c");
+        let status = Command::new("cc")
+            .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
+            .arg(&single_c)
+            .arg("-o")
+            .arg(&single_o)
+            .output()
+            .expect("invoke cc single");
+        assert!(
+            status.status.success(),
+            "single-thread C99 compile failed for {mlir_ty}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        // Compile multi-threaded C99 with -fopenmp under strict warnings.
+        let par_c = tmp_dir.join(format!("par_{mlir_ty}.c"));
+        let par_o = tmp_dir.join(format!("par_{mlir_ty}.o"));
+        std::fs::write(&par_c, &c_par).expect("write par c");
+        let status = Command::new("cc")
+            .args([
+                "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-fopenmp", "-c",
+            ])
+            .arg(&par_c)
+            .arg("-o")
+            .arg(&par_o)
+            .output()
+            .expect("invoke cc par");
+        assert!(
+            status.status.success(),
+            "parallel C99 compile failed for {mlir_ty}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_loop_ir_c99_unroll1_omp_pragmas_compile_without_fopenmp() {
+    use castforge::codegen::{TargetConfig, emit_c_module_with_config};
+    use std::process::Command;
+
+    let mlir = r#"
+module @m_unroll1_omp_guard {
+  func.func @forward(%a: tensor<8x8xf64>, %b: tensor<8x8xf64>) -> tensor<8x8xf64> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<8x8xf64>, tensor<8x8xf64>) -> tensor<8x8xf64>
+    func.return %c : tensor<8x8xf64>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse f64 matmul");
+    let cfg = TargetConfig {
+        vectorize: true,
+        unroll_factor: 1,
+        ..TargetConfig::default().with_intra_op_num_threads(4)
+    };
+    let c_src = emit_c_module_with_config(&module, &cfg).expect("emit c unroll=1 par");
+
+    // Both OpenMP pragmas must be emitted and guarded by `#ifdef _OPENMP ... #endif`,
+    // with no unroll pragmas since `unroll_factor == 1`.
+    assert!(
+        c_src.contains(
+            "#ifdef _OPENMP\n    #pragma omp parallel for schedule(static) \
+             if(cf_num_threads != 1) num_threads(cf_num_threads)\n#endif"
+        ),
+        "expected #ifdef _OPENMP guard around #pragma omp parallel for:\n{c_src}"
+    );
+    let red_mlir = r#"
+module @m_unroll1_omp_simd_guard {
+  func.func @forward(%a: tensor<8x8xf64>) -> tensor<8xf64> {
+    %init = stablehlo.constant dense<0.0> : tensor<f64>
+    %r = "stablehlo.reduce"(%a, %init) <{dimensions = array<i64: 1>}> ({
+    ^bb0(%acc: tensor<f64>, %val: tensor<f64>):
+      %s = stablehlo.add %acc, %val : tensor<f64>
+      stablehlo.return %s : tensor<f64>
+    }) : (tensor<8x8xf64>, tensor<f64>) -> tensor<8xf64>
+    func.return %r : tensor<8xf64>
+  }
+}
+"#;
+    let red_module = parse_mlir(red_mlir).expect("parse f64 reduce");
+    let red_c_src = emit_c_module_with_config(&red_module, &cfg).expect("emit red unroll=1 par");
+    assert!(
+        red_c_src.contains("#ifdef _OPENMP\n        #pragma omp simd\n#endif")
+            || red_c_src.contains("#ifdef _OPENMP\n    #pragma omp simd\n#endif"),
+        "expected #ifdef _OPENMP guard around #pragma omp simd:\n{red_c_src}"
+    );
+    assert!(
+        !red_c_src.contains("#pragma clang loop unroll_count")
+            && !red_c_src.contains("#pragma GCC unroll"),
+        "unexpected unroll pragma for reduce unroll_factor=1:\n{red_c_src}"
+    );
+    assert!(
+        !c_src.contains("#pragma clang loop unroll_count") && !c_src.contains("#pragma GCC unroll"),
+        "unexpected unroll pragma for unroll_factor=1:\n{c_src}"
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "castforge_loop_ir_c99_unroll1_guard_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let c_path = tmp_dir.join("unroll1_omp.c");
+    let obj_no_omp = tmp_dir.join("unroll1_no_omp.o");
+    let obj_omp = tmp_dir.join("unroll1_omp.o");
+    std::fs::write(&c_path, &c_src).expect("write unroll1 c");
+
+    // Must compile cleanly WITHOUT `-fopenmp` under `-Wall -Wextra -Werror`
+    // (no `-Wunknown-pragmas`).
+    let no_omp = Command::new("cc")
+        .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&obj_no_omp)
+        .output()
+        .expect("invoke cc without -fopenmp");
+    assert!(
+        no_omp.status.success(),
+        "non-fopenmp C99 compile failed under -Wall -Wextra -Werror:\n{}",
+        String::from_utf8_lossy(&no_omp.stderr)
+    );
+
+    // Must also compile cleanly WITH `-fopenmp` under `-Wall -Wextra -Werror`.
+    let with_omp = Command::new("cc")
+        .args([
+            "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-fopenmp", "-c",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&obj_omp)
+        .output()
+        .expect("invoke cc with -fopenmp");
+    assert!(
+        with_omp.status.success(),
+        "-fopenmp C99 compile failed under -Wall -Wextra -Werror:\n{}",
+        String::from_utf8_lossy(&with_omp.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_loop_ir_c99_pragma_safety_guards_and_no_nested_parallel() {
+    use castforge::codegen::{TargetConfig, emit_c_from_loop_ir_with_config};
+    use castforge::ir::{IndexExpr, LoopDType, LoopExpr, LoopKernel, LoopModule, LoopStmt};
+    use indexmap::IndexMap;
+
+    let par_cfg = TargetConfig {
+        vectorize: true,
+        unroll_factor: 1,
+        ..TargetConfig::default().with_intra_op_num_threads(4)
+    };
+
+    let make_module = |body: Vec<LoopStmt>| {
+        let mut buffer_dtypes = IndexMap::new();
+        buffer_dtypes.insert("x".to_string(), LoopDType::F64);
+        buffer_dtypes.insert("out".to_string(), LoopDType::F64);
+        buffer_dtypes.insert("acc".to_string(), LoopDType::F64);
+        buffer_dtypes.insert("tmp_heap".to_string(), LoopDType::F64);
+        LoopModule {
+            name: "safety_mod".to_string(),
+            kernels: vec![LoopKernel {
+                name: "k".to_string(),
+                params: vec![("x".to_string(), 16)],
+                outputs: vec![("out".to_string(), 16)],
+                body,
+                arena_len: 0,
+                arena_offsets: IndexMap::new(),
+                is_private: false,
+                buffer_dtypes,
+            }],
+        }
+    };
+
+    // 1. LoopStmt::Call inside loop body must skip OpenMP & SIMD pragmas.
+    let call_mod = make_module(vec![LoopStmt::For {
+        var: "i".to_string(),
+        lower: 0,
+        upper: 16,
+        step: 1,
+        parallel: true,
+        vectorized: true,
+        unroll: 1,
+        body: vec![LoopStmt::Call {
+            callee: "helper".to_string(),
+            args: vec!["x".to_string()],
+            dst: "out".to_string(),
+            dst_len: 16,
+        }],
+    }]);
+    let call_c = emit_c_from_loop_ir_with_config(&call_mod, &par_cfg).expect("emit call");
+    assert!(!call_c.contains("#pragma omp parallel for"));
+    assert!(!call_c.contains("#pragma omp simd"));
+
+    // 2. Heap allocation inside loop body must skip OpenMP & SIMD pragmas.
+    let heap_mod = make_module(vec![LoopStmt::For {
+        var: "i".to_string(),
+        lower: 0,
+        upper: 16,
+        step: 1,
+        parallel: true,
+        vectorized: true,
+        unroll: 1,
+        body: vec![LoopStmt::Alloc {
+            name: "tmp_heap".to_string(),
+            len: 70_000,
+        }],
+    }]);
+    let heap_c = emit_c_from_loop_ir_with_config(&heap_mod, &par_cfg).expect("emit heap");
+    assert!(!heap_c.contains("#pragma omp parallel for"));
+    assert!(!heap_c.contains("#pragma omp simd"));
+
+    // 3. Outer-scope scalar mutation inside loop body must skip OpenMP & SIMD pragmas.
+    let outer_mut_mod = make_module(vec![
+        LoopStmt::LetScalar {
+            name: "acc".to_string(),
+            init: LoopExpr::f32(0.0),
+        },
+        LoopStmt::For {
+            var: "i".to_string(),
+            lower: 0,
+            upper: 16,
+            step: 1,
+            parallel: true,
+            vectorized: true,
+            unroll: 1,
+            body: vec![LoopStmt::SetScalar {
+                name: "acc".to_string(),
+                expr: LoopExpr::load("x", IndexExpr::var("i")),
+            }],
+        },
+    ]);
+    let outer_mut_c =
+        emit_c_from_loop_ir_with_config(&outer_mut_mod, &par_cfg).expect("emit outer mut");
+    assert!(!outer_mut_c.contains("#pragma omp parallel for"));
+    assert!(!outer_mut_c.contains("#pragma omp simd"));
+
+    // 4. Inner-scope scalar declaration + mutation is thread-private and safe for OpenMP.
+    let local_mut_mod = make_module(vec![LoopStmt::For {
+        var: "i".to_string(),
+        lower: 0,
+        upper: 16,
+        step: 1,
+        parallel: true,
+        vectorized: false,
+        unroll: 1,
+        body: vec![
+            LoopStmt::LetScalar {
+                name: "acc".to_string(),
+                init: LoopExpr::f32(0.0),
+            },
+            LoopStmt::SetScalar {
+                name: "acc".to_string(),
+                expr: LoopExpr::load("x", IndexExpr::var("i")),
+            },
+            LoopStmt::Assign {
+                dst: "out".to_string(),
+                index: IndexExpr::var("i"),
+                expr: LoopExpr::var("acc"),
+            },
+        ],
+    }]);
+    let local_mut_c =
+        emit_c_from_loop_ir_with_config(&local_mut_mod, &par_cfg).expect("emit local mut");
+    assert_eq!(local_mut_c.matches("#pragma omp parallel for").count(), 1);
+
+    // 5. Nested parallel loops must emit #pragma omp parallel for only on the outer loop,
+    //    and #pragma omp simd on the safe innermost vectorized loop.
+    let nested_mod = make_module(vec![LoopStmt::For {
+        var: "i".to_string(),
+        lower: 0,
+        upper: 4,
+        step: 1,
+        parallel: true,
+        vectorized: false,
+        unroll: 1,
+        body: vec![LoopStmt::For {
+            var: "j".to_string(),
+            lower: 0,
+            upper: 4,
+            step: 1,
+            parallel: true,
+            vectorized: true,
+            unroll: 1,
+            body: vec![LoopStmt::Assign {
+                dst: "out".to_string(),
+                index: IndexExpr::var("j"),
+                expr: LoopExpr::load("x", IndexExpr::var("j")),
+            }],
+        }],
+    }]);
+    let nested_c = emit_c_from_loop_ir_with_config(&nested_mod, &par_cfg).expect("emit nested");
+    assert_eq!(nested_c.matches("#pragma omp parallel for").count(), 1);
+    assert_eq!(nested_c.matches("#pragma omp simd").count(), 1);
+}
+
+#[test]
+fn test_compiled_native_session_non_f32_single_and_multi_thread_parity() {
+    use castforge::ffi::{
+        CastForgeSession, castforge_free_string, castforge_session_create,
+        castforge_session_destroy,
+    };
+    use castforge::ir::{f32_to_bf16_bits, f32_to_f16_bits};
+    use std::ffi::{CStr, CString, c_char};
+
+    let run_with_cfg = |mlir: &str, cfg_json: &str, inputs: &[Vec<u8>]| -> Vec<Vec<u8>> {
+        let mlir_c = CString::new(mlir).expect("mlir cstr");
+        let cfg_c = CString::new(cfg_json).expect("cfg cstr");
+        let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg_c.as_ptr(),
+                &raw mut sess,
+                &raw mut err,
+            )
+        };
+        if rc != 0 {
+            let msg = if err.is_null() {
+                "unknown error".to_string()
+            } else {
+                let s = unsafe { CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { castforge_free_string(err) };
+                s
+            };
+            panic!("castforge_session_create failed ({cfg_json}): {msg}");
+        }
+        assert!(!sess.is_null());
+        let out = unsafe { &*sess }
+            .run_typed_bytes(inputs)
+            .expect("run_typed_bytes");
+        unsafe { castforge_session_destroy(sess) };
+        out
+    };
+
+    let n = 16usize;
+    let a_f16_vals: Vec<f32> = (0..n).map(|i| (i as f32 - 7.0) * 0.25).collect();
+    let b_f16_vals: Vec<f32> = (0..n).map(|i| ((i * 3) % 7) as f32 * 0.5 - 1.0).collect();
+    let a_f16: Vec<u8> = a_f16_vals
+        .iter()
+        .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+        .collect();
+    let b_f16: Vec<u8> = b_f16_vals
+        .iter()
+        .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+        .collect();
+    let ref_f16: Vec<u8> = (0..4)
+        .flat_map(|r| {
+            let a = &a_f16_vals;
+            let b = &b_f16_vals;
+            (0..4).flat_map(move |c| {
+                let sum: f32 = (0..4).map(|k| a[r * 4 + k] * b[k * 4 + c]).sum();
+                f32_to_f16_bits(sum).to_le_bytes()
+            })
+        })
+        .collect();
+
+    let a_bf16_vals: Vec<f32> = (0..n).map(|i| (i as f32 - 5.0) * 0.5).collect();
+    let b_bf16_vals: Vec<f32> = (0..n).map(|i| ((i * 5) % 9) as f32 * 0.25 - 0.5).collect();
+    let a_bf16: Vec<u8> = a_bf16_vals
+        .iter()
+        .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+        .collect();
+    let b_bf16: Vec<u8> = b_bf16_vals
+        .iter()
+        .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+        .collect();
+    let ref_bf16: Vec<u8> = (0..4)
+        .flat_map(|r| {
+            let a = &a_bf16_vals;
+            let b = &b_bf16_vals;
+            (0..4).flat_map(move |c| {
+                let sum: f32 = (0..4).map(|k| a[r * 4 + k] * b[k * 4 + c]).sum();
+                f32_to_bf16_bits(sum).to_le_bytes()
+            })
+        })
+        .collect();
+
+    let a_i32_vals: Vec<i32> = (0..n as i32).map(|i| i * 11 - 37).collect();
+    let b_i32_vals: Vec<i32> = (0..n as i32).map(|i| i * 7 - 19).collect();
+    let a_i32: Vec<u8> = a_i32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_i32: Vec<u8> = b_i32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ref_i32: Vec<u8> = (0..4)
+        .flat_map(|r| {
+            let a = &a_i32_vals;
+            let b = &b_i32_vals;
+            (0..4).flat_map(move |c| {
+                let sum: i32 = (0..4)
+                    .map(|k| a[r * 4 + k].wrapping_mul(b[k * 4 + c]))
+                    .fold(0i32, i32::wrapping_add);
+                sum.to_le_bytes()
+            })
+        })
+        .collect();
+
+    let a_f64_vals: Vec<f64> = (0..n).map(|i| (i as f64) * 0.375 - 2.125).collect();
+    let b_f64_vals: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 - 1.5).collect();
+    let a_f64: Vec<u8> = a_f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_f64: Vec<u8> = b_f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ref_f64: Vec<u8> = (0..4)
+        .flat_map(|r| {
+            let a = &a_f64_vals;
+            let b = &b_f64_vals;
+            (0..4).flat_map(move |c| {
+                let sum: f64 = (0..4).map(|k| a[r * 4 + k] * b[k * 4 + c]).sum();
+                sum.to_le_bytes()
+            })
+        })
+        .collect();
+
+    let cases = [
+        ("f16", vec![a_f16, b_f16], vec![ref_f16]),
+        ("bf16", vec![a_bf16, b_bf16], vec![ref_bf16]),
+        ("i32", vec![a_i32, b_i32], vec![ref_i32]),
+        ("f64", vec![a_f64, b_f64], vec![ref_f64]),
+    ];
+
+    for (mlir_ty, inputs, ref_out) in &cases {
+        let mlir = format!(
+            "module @sess_{mlir_ty} {{\n\
+               func.func @forward(%a: tensor<4x4x{mlir_ty}>, %b: tensor<4x4x{mlir_ty}>) \
+                 -> tensor<4x4x{mlir_ty}> {{\n\
+                 %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0] \
+                   : (tensor<4x4x{mlir_ty}>, tensor<4x4x{mlir_ty}>) -> tensor<4x4x{mlir_ty}>\n\
+                 func.return %c : tensor<4x4x{mlir_ty}>\n\
+               }}\n\
+             }}\n"
+        );
+        let t1_out = run_with_cfg(
+            &mlir,
+            r#"{"execution_mode": "compiled", "intra_op_num_threads": 1}"#,
+            inputs,
+        );
+        let t4_out = run_with_cfg(
+            &mlir,
+            r#"{"execution_mode": "compiled", "intra_op_num_threads": 4}"#,
+            inputs,
+        );
+        assert_eq!(
+            &t1_out, ref_out,
+            "{mlir_ty} single-threaded compiled session mismatch vs reference"
+        );
+        assert_eq!(
+            &t4_out, ref_out,
+            "{mlir_ty} multi-threaded compiled session mismatch vs reference"
+        );
+    }
+}

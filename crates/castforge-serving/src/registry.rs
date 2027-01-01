@@ -8,8 +8,9 @@ use crate::{ServingError, ServingResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
-/// Controls whether runtime model load/unload endpoints are enabled.
+/// Controls whether runtime model load/unload endpoints or periodic polling are enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModelControlMode {
     /// Load models at startup and reject runtime `/load` and `/unload` requests.
@@ -17,6 +18,8 @@ pub enum ModelControlMode {
     None,
     /// Enable runtime `POST /v2/repository/models/<model>/load` and `/unload` endpoints.
     Explicit,
+    /// Periodically poll the model repository to load, reload, and unload changes automatically.
+    Poll,
 }
 
 impl ModelControlMode {
@@ -25,8 +28,46 @@ impl ModelControlMode {
         match self {
             Self::None => "none",
             Self::Explicit => "explicit",
+            Self::Poll => "poll",
         }
     }
+}
+
+/// Lightweight metadata fingerprint for a single discovered model version on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionFingerprint {
+    /// Positive-integer version directory name (e.g. `"1"`, `"2"`).
+    pub version: String,
+    /// File name of the discovered `.so` artifact (empty if missing or ambiguous).
+    pub artifact_name: String,
+    /// Byte length of the `.so` artifact, if stat succeeded.
+    pub artifact_len: Option<u64>,
+    /// Last-modified timestamp of the `.so` artifact, if stat succeeded.
+    pub artifact_modified: Option<SystemTime>,
+    /// Byte length of the `.castforge.json` sidecar, if present.
+    pub sidecar_len: Option<u64>,
+    /// Last-modified timestamp of the `.castforge.json` sidecar, if present.
+    pub sidecar_modified: Option<SystemTime>,
+}
+
+/// Lightweight fingerprint of all versions currently discovered for a model in the repository.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelFingerprint {
+    /// Version fingerprints sorted in canonical numeric version order.
+    pub versions: Vec<VersionFingerprint>,
+}
+
+/// Summary of actions taken during a single repository poll reconciliation pass.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// Models newly loaded or reloaded during this pass.
+    pub loaded: Vec<String>,
+    /// Models unloaded because they were removed from the repository.
+    pub unloaded: Vec<String>,
+    /// Models skipped because their on-disk fingerprint was unchanged.
+    pub unchanged: Vec<String>,
+    /// Models that failed to load or reload, paired with their error message.
+    pub failed: Vec<(String, String)>,
 }
 
 /// A single loaded model version returned by a [`ModelLoader`].
@@ -47,6 +88,33 @@ pub trait ModelLoader: Send + Sync + 'static {
 
     /// Validates and loads all available versions for `model_name` from the repository.
     fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>>;
+
+    /// Discovers repository models with lightweight per-model fingerprints for polling.
+    ///
+    /// The default implementation groups [`Self::list_repository_models`] by model name with
+    /// version-name-only fingerprints so existing custom loaders remain source-compatible.
+    fn discover_model_fingerprints(&self) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+        let mut by_model: BTreeMap<String, Vec<VersionFingerprint>> = BTreeMap::new();
+        for (model_name, version) in self.list_repository_models()? {
+            by_model
+                .entry(model_name)
+                .or_default()
+                .push(VersionFingerprint {
+                    version,
+                    artifact_name: String::new(),
+                    artifact_len: None,
+                    artifact_modified: None,
+                    sidecar_len: None,
+                    sidecar_modified: None,
+                });
+        }
+        let mut out = BTreeMap::new();
+        for (model_name, mut versions) in by_model {
+            versions.sort_by(|a, b| cmp_version_str(&a.version, &b.version));
+            out.insert(model_name, ModelFingerprint { versions });
+        }
+        Ok(out)
+    }
 }
 
 /// Returns `true` if `version` is a canonical positive integer directory name (e.g. `"1"`, `"2"`).
@@ -172,7 +240,9 @@ type ModelMap = HashMap<String, BTreeMap<String, Arc<dyn InferenceBackend>>>;
 pub struct ModelRegistry {
     models: RwLock<ModelMap>,
     model_locks: Vec<Mutex<()>>,
+    reconcile_lock: Mutex<()>,
     model_reasons: RwLock<HashMap<String, String>>,
+    model_fingerprints: RwLock<HashMap<String, ModelFingerprint>>,
     loader: Option<Arc<dyn ModelLoader>>,
     control_mode: ModelControlMode,
     has_repository: bool,
@@ -191,7 +261,9 @@ impl ModelRegistry {
         Self {
             models: RwLock::new(HashMap::new()),
             model_locks: new_lock_stripes(),
+            reconcile_lock: Mutex::new(()),
             model_reasons: RwLock::new(HashMap::new()),
+            model_fingerprints: RwLock::new(HashMap::new()),
             loader: None,
             control_mode: ModelControlMode::None,
             has_repository: false,
@@ -224,7 +296,9 @@ impl ModelRegistry {
         Self {
             models: RwLock::new(HashMap::new()),
             model_locks: new_lock_stripes(),
+            reconcile_lock: Mutex::new(()),
             model_reasons: RwLock::new(HashMap::new()),
+            model_fingerprints: RwLock::new(HashMap::new()),
             loader: Some(loader),
             control_mode,
             has_repository: true,
@@ -281,6 +355,9 @@ impl ModelRegistry {
             .or_default()
             .insert(version, backend);
         drop(guard);
+        if let Ok(mut fps) = self.model_fingerprints.write() {
+            fps.remove(&model_name);
+        }
         if let Ok(mut reasons) = self.model_reasons.write() {
             reasons.remove(&model_name);
         }
@@ -506,6 +583,9 @@ impl ModelRegistry {
         guard.insert(model_name.to_string(), version_map);
         drop(guard);
 
+        if let Ok(mut fps) = self.model_fingerprints.write() {
+            fps.remove(model_name);
+        }
         if let Ok(mut reasons) = self.model_reasons.write() {
             reasons.remove(model_name);
         }
@@ -547,8 +627,148 @@ impl ModelRegistry {
             )));
         }
 
+        if let Ok(mut fps) = self.model_fingerprints.write() {
+            fps.remove(model_name);
+        }
         self.record_unavailable(model_name, "unloaded");
         Ok(())
+    }
+
+    /// Reconciles the in-memory registry with the backing repository's current on-disk state.
+    ///
+    /// Acquires per-model striped locks without holding the global `models` write lock during
+    /// filesystem I/O or library loading. Unchanged models are skipped via their cached
+    /// [`ModelFingerprint`], modified or newly added models have their version maps atomically
+    /// swapped, failed reloads preserve the previously loaded version map, and removed models
+    /// are unloaded while in-flight requests retain their cloned backend handles.
+    pub fn reconcile_repository(&self) -> ServingResult<ReconcileReport> {
+        let Some(ref loader) = self.loader else {
+            return Err(ServingError::invalid_arg(
+                "repository polling requires a configured --model-repository",
+            ));
+        };
+
+        let _reconcile_guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let discovered = loader.discover_model_fingerprints()?;
+        let mut report = ReconcileReport::default();
+
+        for (model_name, fingerprint) in &discovered {
+            if validate_decoded_model_name(model_name).is_err() {
+                continue;
+            }
+            let _op_guard = self.model_locks[model_lock_stripe(model_name)]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let already_loaded = self
+                .models
+                .read()
+                .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?
+                .contains_key(model_name);
+
+            let is_unchanged = already_loaded
+                && self
+                    .model_fingerprints
+                    .read()
+                    .map_err(|_| ServingError::invalid_state("model fingerprints lock poisoned"))?
+                    .get(model_name)
+                    == Some(fingerprint);
+
+            if is_unchanged {
+                report.unchanged.push(model_name.clone());
+                continue;
+            }
+
+            let loaded = match loader.load_model(model_name) {
+                Ok(versions) if !versions.is_empty() => versions,
+                Ok(_) => {
+                    let msg = format!("no valid model versions found for `{model_name}`");
+                    if !already_loaded {
+                        self.record_unavailable(model_name, &msg);
+                    }
+                    report.failed.push((model_name.clone(), msg));
+                    continue;
+                }
+                Err(err) => {
+                    if !already_loaded && !matches!(err, ServingError::NotFound(_)) {
+                        self.record_unavailable(model_name, err.message());
+                    }
+                    report
+                        .failed
+                        .push((model_name.clone(), err.message().to_string()));
+                    continue;
+                }
+            };
+
+            let mut version_map = BTreeMap::new();
+            for item in loaded {
+                version_map.insert(item.version, item.backend);
+            }
+
+            {
+                let mut guard = self
+                    .models
+                    .write()
+                    .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?;
+                guard.insert(model_name.clone(), version_map);
+            }
+            {
+                let mut fps = self
+                    .model_fingerprints
+                    .write()
+                    .map_err(|_| ServingError::invalid_state("model fingerprints lock poisoned"))?;
+                fps.insert(model_name.clone(), fingerprint.clone());
+            }
+            if let Ok(mut reasons) = self.model_reasons.write() {
+                reasons.remove(model_name);
+            }
+            report.loaded.push(model_name.clone());
+        }
+
+        let mut loaded_names: Vec<String> = self
+            .models
+            .read()
+            .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?
+            .keys()
+            .cloned()
+            .collect();
+        loaded_names.sort();
+
+        for model_name in loaded_names {
+            if discovered.contains_key(&model_name) {
+                continue;
+            }
+            let _op_guard = self.model_locks[model_lock_stripe(&model_name)]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let removed = {
+                let mut guard = self
+                    .models
+                    .write()
+                    .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?;
+                guard.remove(&model_name)
+            };
+            if let Ok(mut fps) = self.model_fingerprints.write() {
+                fps.remove(&model_name);
+            }
+            if let Ok(mut reasons) = self.model_reasons.write() {
+                reasons.remove(&model_name);
+            }
+            if removed.is_some() {
+                report.unloaded.push(model_name);
+            }
+        }
+
+        if let Ok(mut reasons) = self.model_reasons.write() {
+            reasons.retain(|name, _| discovered.contains_key(name));
+        }
+
+        Ok(report)
     }
 }
 
@@ -865,5 +1085,312 @@ mod tests {
             .register("beta", "1", Arc::new(DummyBackend::new("beta", "1", 2.0)))
             .expect("register beta");
         assert!(empty.has_loaded_models());
+    }
+
+    type PollMockEntry = (ModelFingerprint, Result<Vec<(String, f32)>, String>);
+
+    struct PollMockLoader {
+        models: Mutex<HashMap<String, PollMockEntry>>,
+        load_calls: AtomicUsize,
+    }
+
+    impl PollMockLoader {
+        fn new() -> Self {
+            Self {
+                models: Mutex::new(HashMap::new()),
+                load_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn set_ok(&self, name: &str, artifact_len: u64, versions: Vec<(String, f32)>) {
+            let fp = ModelFingerprint {
+                versions: versions
+                    .iter()
+                    .map(|(ver, _)| VersionFingerprint {
+                        version: ver.clone(),
+                        artifact_name: format!("lib{name}.so"),
+                        artifact_len: Some(artifact_len),
+                        artifact_modified: None,
+                        sidecar_len: Some(128),
+                        sidecar_modified: None,
+                    })
+                    .collect(),
+            };
+            self.models
+                .lock()
+                .expect("lock models")
+                .insert(name.to_string(), (fp, Ok(versions)));
+        }
+
+        fn set_err(&self, name: &str, artifact_len: u64, err: &str) {
+            let fp = ModelFingerprint {
+                versions: vec![VersionFingerprint {
+                    version: "1".to_string(),
+                    artifact_name: format!("lib{name}.so"),
+                    artifact_len: Some(artifact_len),
+                    artifact_modified: None,
+                    sidecar_len: None,
+                    sidecar_modified: None,
+                }],
+            };
+            self.models
+                .lock()
+                .expect("lock models")
+                .insert(name.to_string(), (fp, Err(err.to_string())));
+        }
+
+        fn remove(&self, name: &str) {
+            self.models.lock().expect("lock models").remove(name);
+        }
+    }
+
+    impl ModelLoader for PollMockLoader {
+        fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+            let guard = self.models.lock().expect("lock models");
+            let mut out = Vec::new();
+            for (name, (fp, _)) in guard.iter() {
+                for v in &fp.versions {
+                    out.push((name.clone(), v.version.clone()));
+                }
+            }
+            Ok(out)
+        }
+
+        fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+            self.load_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let guard = self.models.lock().expect("lock models");
+            match guard.get(model_name) {
+                Some((_, Ok(versions))) => Ok(versions
+                    .iter()
+                    .map(|(ver, tag)| LoadedModelVersion {
+                        version: ver.clone(),
+                        backend: Arc::new(DummyBackend::new(model_name, ver, *tag)),
+                    })
+                    .collect()),
+                Some((_, Err(msg))) => Err(ServingError::invalid_arg(msg.clone())),
+                None => Err(ServingError::not_found(format!(
+                    "model `{model_name}` not found"
+                ))),
+            }
+        }
+
+        fn discover_model_fingerprints(&self) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+            let guard = self.models.lock().expect("lock models");
+            Ok(guard
+                .iter()
+                .map(|(name, (fp, _))| (name.clone(), fp.clone()))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn test_poll_mode_reconcile_skips_unchanged_preserves_healthy_and_unloads() {
+        assert_eq!(ModelControlMode::Poll.as_str(), "poll");
+
+        let loader = Arc::new(PollMockLoader::new());
+        loader.set_ok("alpha", 100, vec![("1".to_string(), 1.0)]);
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+
+        // /load and /unload must be rejected in poll mode.
+        assert!(matches!(
+            registry.load_model("alpha"),
+            Err(ServingError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            registry.unload_model("alpha"),
+            Err(ServingError::InvalidArgument(_))
+        ));
+
+        // 1. Initial reconcile loads alpha v1.
+        let r1 = registry.reconcile_repository().expect("initial reconcile");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert!(r1.unchanged.is_empty());
+        assert!(r1.unloaded.is_empty());
+        assert!(r1.failed.is_empty());
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Unchanged fingerprint skips reload.
+        let r2 = registry.reconcile_repository().expect("second reconcile");
+        assert!(r2.loaded.is_empty());
+        assert_eq!(r2.unchanged, vec!["alpha"]);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 3. Corrupt update to alpha fails but preserves healthy v1; never-loaded `broken` records
+        //    an unavailability reason.
+        loader.set_err("alpha", 101, "integrity_mismatch");
+        loader.set_err("broken", 50, "missing_sidecar");
+        let r3 = registry.reconcile_repository().expect("failure reconcile");
+        assert!(r3.loaded.is_empty());
+        assert_eq!(r3.failed.len(), 2);
+        let (ver, backend) = registry.resolve("alpha", None).expect("v1 still serving");
+        assert_eq!(ver, "1");
+        assert_eq!(backend.infer(&[]).expect("infer")[0], 1.0f32.to_le_bytes());
+
+        let idx = registry.repository_index(false).expect("index");
+        let alpha_entry = idx
+            .iter()
+            .find(|e| e.name == "alpha")
+            .expect("alpha in index");
+        assert_eq!(alpha_entry.state, MODEL_STATE_READY);
+        assert_eq!(alpha_entry.reason, None);
+        let broken_entry = idx
+            .iter()
+            .find(|e| e.name == "broken")
+            .expect("broken in index");
+        assert_eq!(broken_entry.state, MODEL_STATE_UNAVAILABLE);
+        assert_eq!(broken_entry.reason.as_deref(), Some("missing_sidecar"));
+
+        // 4. Valid v2 replaces alpha while cloned handle to v1 continues to work.
+        let (_, in_flight_v1) = registry.resolve("alpha", None).expect("clone v1 handle");
+        loader.set_ok(
+            "alpha",
+            200,
+            vec![("1".to_string(), 1.0), ("2".to_string(), 2.0)],
+        );
+        let r4 = registry.reconcile_repository().expect("recovery reconcile");
+        assert_eq!(r4.loaded, vec!["alpha"]);
+        let (ver, backend_v2) = registry.resolve("alpha", None).expect("resolve v2");
+        assert_eq!(ver, "2");
+        assert_eq!(
+            backend_v2.infer(&[]).expect("infer v2")[0],
+            2.0f32.to_le_bytes()
+        );
+        assert_eq!(
+            in_flight_v1.infer(&[]).expect("in-flight v1")[0],
+            1.0f32.to_le_bytes()
+        );
+
+        // 5. Deleting models unloads alpha and clears stale unavailable reasons for broken.
+        loader.remove("alpha");
+        loader.remove("broken");
+        let r5 = registry.reconcile_repository().expect("unload reconcile");
+        assert_eq!(r5.unloaded, vec!["alpha"]);
+        assert!(registry.resolve("alpha", None).is_none());
+        assert!(
+            registry
+                .repository_index(false)
+                .expect("empty index")
+                .is_empty()
+        );
+        assert_eq!(
+            in_flight_v1.infer(&[]).expect("in-flight after unload")[0],
+            1.0f32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn test_reconcile_repository_serializes_concurrent_calls() {
+        struct TrackingLoader {
+            active_discovers: AtomicUsize,
+            max_concurrent_discovers: AtomicUsize,
+        }
+
+        impl ModelLoader for TrackingLoader {
+            fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+                Ok(vec![("alpha".to_string(), "1".to_string())])
+            }
+
+            fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+                Ok(vec![LoadedModelVersion {
+                    version: "1".to_string(),
+                    backend: Arc::new(DummyBackend::new(model_name, "1", 1.0)),
+                }])
+            }
+
+            fn discover_model_fingerprints(
+                &self,
+            ) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+                let in_flight = self.active_discovers.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                self.max_concurrent_discovers
+                    .fetch_max(in_flight, AtomicOrdering::SeqCst);
+                thread::sleep(std::time::Duration::from_millis(20));
+                self.active_discovers.fetch_sub(1, AtomicOrdering::SeqCst);
+
+                let mut map = BTreeMap::new();
+                map.insert(
+                    "alpha".to_string(),
+                    ModelFingerprint {
+                        versions: vec![VersionFingerprint {
+                            version: "1".to_string(),
+                            artifact_name: "libalpha.so".to_string(),
+                            artifact_len: Some(100),
+                            artifact_modified: None,
+                            sidecar_len: Some(64),
+                            sidecar_modified: None,
+                        }],
+                    },
+                );
+                Ok(map)
+            }
+        }
+
+        let loader = Arc::new(TrackingLoader {
+            active_discovers: AtomicUsize::new(0),
+            max_concurrent_discovers: AtomicUsize::new(0),
+        });
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        ));
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let reg = Arc::clone(&registry);
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                reg.reconcile_repository().expect("serialized reconcile");
+            }));
+        }
+        for h in handles {
+            h.join().expect("join");
+        }
+        assert_eq!(
+            loader.max_concurrent_discovers.load(AtomicOrdering::SeqCst),
+            1,
+            "concurrent reconcile_repository calls must serialize"
+        );
+    }
+
+    #[test]
+    fn test_register_and_load_decoded_model_invalidate_stale_fingerprints() {
+        let loader = Arc::new(PollMockLoader::new());
+        loader.set_ok("alpha", 100, vec![("1".to_string(), 1.0)]);
+
+        let poll_registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+        let r1 = poll_registry.reconcile_repository().expect("r1");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Manual re-registration must invalidate the cached fingerprint so the next reconcile
+        // reloads from the repository instead of skipping as unchanged.
+        poll_registry
+            .register("alpha", "1", Arc::new(DummyBackend::new("alpha", "1", 9.0)))
+            .expect("manual register");
+        let r2 = poll_registry.reconcile_repository().expect("r2");
+        assert_eq!(r2.loaded, vec!["alpha"]);
+        assert!(r2.unchanged.is_empty());
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Explicit load_decoded_model must also invalidate any cached fingerprint.
+        let explicit_registry = ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+        let e1 = explicit_registry.reconcile_repository().expect("e1");
+        assert_eq!(e1.loaded, vec!["alpha"]);
+        explicit_registry
+            .load_decoded_model("alpha")
+            .expect("explicit reload");
+        let e2 = explicit_registry.reconcile_repository().expect("e2");
+        assert_eq!(e2.loaded, vec!["alpha"]);
+        assert!(e2.unchanged.is_empty());
     }
 }
