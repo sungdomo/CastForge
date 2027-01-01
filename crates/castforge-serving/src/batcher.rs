@@ -28,10 +28,62 @@ pub(crate) enum BatchSubmitError {
     ShuttingDown,
 }
 
+/// Owned or shared-slice output tensor byte buffer passed without intermediate copies from
+/// backend or dynamic batcher execution to vectored HTTP response writes.
+#[derive(Debug, Clone)]
+pub(crate) enum OutputBuffer {
+    Owned(Vec<u8>),
+    SharedSlice {
+        data: Arc<[u8]>,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl OutputBuffer {
+    /// Constructs a shared slice over `data[start..end]`, returning `None` if bounds are invalid.
+    pub(crate) fn from_shared_range(data: Arc<[u8]>, start: usize, end: usize) -> Option<Self> {
+        (start <= end && end <= data.len()).then_some(Self::SharedSlice { data, start, end })
+    }
+
+    /// Borrows the underlying byte slice.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(buf) => buf.as_slice(),
+            Self::SharedSlice { data, start, end } => data.get(*start..*end).unwrap_or(&[]),
+        }
+    }
+
+    /// Returns the byte length of this output buffer.
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl From<Vec<u8>> for OutputBuffer {
+    fn from(buf: Vec<u8>) -> Self {
+        Self::Owned(buf)
+    }
+}
+
+impl PartialEq for OutputBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for OutputBuffer {}
+
+impl PartialEq<Vec<u8>> for OutputBuffer {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// Successful batched execution outcome delivered to an individual caller.
 #[derive(Debug)]
 pub(crate) struct BatchSuccess {
-    pub outputs: Vec<Vec<u8>>,
+    pub outputs: Vec<OutputBuffer>,
     pub batch_wait: Duration,
     pub compute_infer: Duration,
     /// `1` for the single leader item in a coalesced batch, `0` for followers so aggregate
@@ -428,7 +480,7 @@ fn execute_single_item<C>(
             metadata,
         ) {
             Ok(()) => Ok(BatchSuccess {
-                outputs,
+                outputs: outputs.into_iter().map(OutputBuffer::Owned).collect(),
                 batch_wait,
                 compute_infer,
                 execution_count_delta: 1,
@@ -560,6 +612,11 @@ fn execute_and_deliver_batch<C>(
         return;
     }
 
+    let shared_outputs: Vec<Arc<[u8]>> = combined_outputs
+        .into_iter()
+        .map(Arc::<[u8]>::from)
+        .collect();
+
     let mut sample_offset = 0usize;
     for (item_idx, item) in batch.into_iter().enumerate() {
         let batch_wait = dispatch_time.saturating_duration_since(item.enqueued_at);
@@ -577,7 +634,7 @@ fn execute_and_deliver_batch<C>(
         };
         let mut item_outputs = Vec::with_capacity(num_outputs);
         let mut slice_error: Option<&'static str> = None;
-        for (out_idx, combined) in combined_outputs.iter().enumerate() {
+        for (out_idx, combined) in shared_outputs.iter().enumerate() {
             let stride = per_sample_output_bytes[out_idx];
             let (Some(start), Some(end)) = (
                 sample_offset.checked_mul(stride),
@@ -586,11 +643,12 @@ fn execute_and_deliver_batch<C>(
                 slice_error = Some("batch output slice offset overflow");
                 break;
             };
-            let Some(slice) = combined.get(start..end) else {
+            let Some(buf) = OutputBuffer::from_shared_range(Arc::clone(combined), start, end)
+            else {
                 slice_error = Some("batch output slice out of bounds");
                 break;
             };
-            item_outputs.push(slice.to_vec());
+            item_outputs.push(buf);
         }
         sample_offset = next_offset;
         let reply = match slice_error {
@@ -939,6 +997,138 @@ mod tests {
             "compute_infer must measure backend execution only, got {:?}",
             ok.compute_infer
         );
+
+        drop(submitter);
+        handle.join().expect("clean exit");
+    }
+
+    #[test]
+    fn test_coalesced_batch_delivers_shared_arc_slices_without_copying() {
+        let shared_buf: Arc<[u8]> = Arc::from(vec![1u8, 2, 3, 4]);
+        assert!(OutputBuffer::from_shared_range(Arc::clone(&shared_buf), 2, 1).is_none());
+        assert!(OutputBuffer::from_shared_range(Arc::clone(&shared_buf), 0, 5).is_none());
+        let empty = OutputBuffer::from_shared_range(Arc::clone(&shared_buf), 2, 2)
+            .expect("empty in-bounds range");
+        assert_eq!(empty.as_slice(), &[] as &[u8]);
+        assert_eq!(empty.len(), 0);
+
+        let metadata = ModelMetadataResponse {
+            name: "shared_slice_model".to_string(),
+            versions: vec!["1".to_string()],
+            platform: CASTFORGE_PLATFORM.to_string(),
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: KSERVE_DATATYPE_FP32.to_string(),
+                shape: vec![-1, 2],
+            }],
+            outputs: vec![
+                TensorMetadata {
+                    name: "y_double".to_string(),
+                    datatype: KSERVE_DATATYPE_FP32.to_string(),
+                    shape: vec![-1, 2],
+                },
+                TensorMetadata {
+                    name: "y_neg".to_string(),
+                    datatype: KSERVE_DATATYPE_FP32.to_string(),
+                    shape: vec![-1, 2],
+                },
+            ],
+        };
+
+        struct MultiOutNativeBackend {
+            metadata: ModelMetadataResponse,
+        }
+
+        impl InferenceBackend for MultiOutNativeBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                &self.metadata
+            }
+
+            fn supports_native_batching(&self) -> bool {
+                true
+            }
+
+            fn infer_batch(
+                &self,
+                inputs: &[Vec<u8>],
+                _batch_size: usize,
+            ) -> Result<Vec<Vec<u8>>, String> {
+                let mut doubled = Vec::with_capacity(inputs[0].len());
+                let mut negated = Vec::with_capacity(inputs[0].len());
+                for &chunk in inputs[0].as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(chunk);
+                    doubled.extend_from_slice(&(v * 2.0).to_le_bytes());
+                    negated.extend_from_slice(&(-v).to_le_bytes());
+                }
+                Ok(vec![doubled, negated])
+            }
+        }
+
+        let cfg = BatchCoordinatorConfig {
+            max_batch_size: 4,
+            max_batch_delay: Duration::from_millis(200),
+            preferred_batch_sizes: Vec::new(),
+            max_queue_size: 8,
+        };
+        let shared = BatchCoordinatorShared::<usize>::new(cfg, &metadata).expect("shared");
+        let submitter = shared.new_submitter();
+        let backend = Arc::new(MultiOutNativeBackend { metadata });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(8);
+        let shared_thread = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_batch_coordinator(&shared_thread, backend.as_ref(), reply_tx);
+        });
+
+        let mut item1_in = encode_f32_pair(3.0, 4.0);
+        item1_in.extend_from_slice(&encode_f32_pair(5.0, 6.0));
+        submitter
+            .try_submit(vec![encode_f32_pair(1.0, 2.0)], 1, 0)
+            .expect("submit 0");
+        submitter
+            .try_submit(vec![item1_in], 2, 1)
+            .expect("submit 1");
+        submitter
+            .try_submit(vec![encode_f32_pair(7.0, 8.0)], 1, 2)
+            .expect("submit 2");
+
+        let mut done = [
+            reply_rx.recv().expect("r0"),
+            reply_rx.recv().expect("r1"),
+            reply_rx.recv().expect("r2"),
+        ];
+        done.sort_by_key(|d| d.context);
+
+        let ok0 = done[0].reply.as_ref().expect("item 0 ok");
+        let ok1 = done[1].reply.as_ref().expect("item 1 ok");
+        let ok2 = done[2].reply.as_ref().expect("item 2 ok");
+
+        for out_idx in 0..2 {
+            let (arc0, s0, e0) = match &ok0.outputs[out_idx] {
+                OutputBuffer::SharedSlice { data, start, end } => (data, *start, *end),
+                OutputBuffer::Owned(_) => panic!("expected SharedSlice for item 0"),
+            };
+            let (arc1, s1, e1) = match &ok1.outputs[out_idx] {
+                OutputBuffer::SharedSlice { data, start, end } => (data, *start, *end),
+                OutputBuffer::Owned(_) => panic!("expected SharedSlice for item 1"),
+            };
+            let (arc2, s2, e2) = match &ok2.outputs[out_idx] {
+                OutputBuffer::SharedSlice { data, start, end } => (data, *start, *end),
+                OutputBuffer::Owned(_) => panic!("expected SharedSlice for item 2"),
+            };
+            assert!(Arc::ptr_eq(arc0, arc1));
+            assert!(Arc::ptr_eq(arc0, arc2));
+            assert_eq!((s0, e0), (0, 8));
+            assert_eq!((s1, e1), (8, 24));
+            assert_eq!((s2, e2), (24, 32));
+        }
+
+        assert_eq!(ok0.outputs[0].as_slice(), encode_f32_pair(2.0, 4.0));
+        assert_eq!(ok0.outputs[1].as_slice(), encode_f32_pair(-1.0, -2.0));
+        let mut expected_1_double = encode_f32_pair(6.0, 8.0);
+        expected_1_double.extend_from_slice(&encode_f32_pair(10.0, 12.0));
+        assert_eq!(ok1.outputs[0].as_slice(), expected_1_double);
+        assert_eq!(ok2.outputs[0].as_slice(), encode_f32_pair(14.0, 16.0));
+        assert_eq!(ok2.outputs[1].as_slice(), encode_f32_pair(-7.0, -8.0));
 
         drop(submitter);
         handle.join().expect("clean exit");

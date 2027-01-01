@@ -3,7 +3,7 @@
 
 use crate::batcher::{
     BatchCoordinatorConfig, BatchCoordinatorShared, BatchSubmitError, BatchSubmitter,
-    CompletedBatchItem, run_batch_coordinator,
+    CompletedBatchItem, OutputBuffer, run_batch_coordinator,
 };
 use crate::metrics::{ActiveRequestGuard, PROMETHEUS_CONTENT_TYPE, ServingMetrics};
 use crate::protocol::{
@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, IoSlice, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
@@ -1107,19 +1107,44 @@ struct ParsedRequest {
     keep_alive: bool,
 }
 
+struct BinaryResponsePayload {
+    header_len: usize,
+    segments: Vec<OutputBuffer>,
+}
+
 struct HttpResponse {
     status: u16,
     reason: &'static str,
     content_type: &'static str,
     allow: Option<&'static str>,
     retry_after_secs: Option<u16>,
-    inference_header_content_length: Option<usize>,
     www_authenticate: Option<&'static str>,
     is_preflight: bool,
     body: Vec<u8>,
+    binary_payload: Option<Box<BinaryResponsePayload>>,
 }
 
 impl HttpResponse {
+    fn binary_segments(&self) -> &[OutputBuffer] {
+        self.binary_payload
+            .as_deref()
+            .map_or(&[], |payload| payload.segments.as_slice())
+    }
+
+    fn inference_header_content_length(&self) -> Option<usize> {
+        self.binary_payload
+            .as_deref()
+            .map(|payload| payload.header_len)
+    }
+
+    fn content_length(&self) -> Option<usize> {
+        let mut total = self.body.len();
+        for seg in self.binary_segments() {
+            total = total.checked_add(seg.len())?;
+        }
+        Some(total)
+    }
+
     fn json<T: Serialize>(status: u16, reason: &'static str, payload: &T) -> Self {
         let body = serde_json::to_vec(payload)
             .unwrap_or_else(|_| b"{\"error\":\"failed to serialize JSON response\"}".to_vec());
@@ -1129,10 +1154,10 @@ impl HttpResponse {
             content_type: "application/json",
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: false,
             body,
+            binary_payload: None,
         }
     }
 
@@ -1140,24 +1165,37 @@ impl HttpResponse {
         status: u16,
         reason: &'static str,
         payload: &T,
-        binary_body: &[u8],
+        binary_segments: Vec<OutputBuffer>,
     ) -> Self {
-        let mut body = match serde_json::to_vec(payload) {
+        let body = match serde_json::to_vec(payload) {
             Ok(b) => b,
             Err(e) => return Self::error(500, "Internal Server Error", e.to_string()),
         };
         let header_len = body.len();
-        body.extend_from_slice(binary_body);
+        let mut total_len = header_len;
+        for seg in &binary_segments {
+            let Some(next) = total_len.checked_add(seg.len()) else {
+                return Self::error(
+                    500,
+                    "Internal Server Error",
+                    "binary inference response content length overflow",
+                );
+            };
+            total_len = next;
+        }
         Self {
             status,
             reason,
             content_type: "application/octet-stream",
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: Some(header_len),
             www_authenticate: None,
             is_preflight: false,
             body,
+            binary_payload: Some(Box::new(BinaryResponsePayload {
+                header_len,
+                segments: binary_segments,
+            })),
         }
     }
 
@@ -1168,10 +1206,10 @@ impl HttpResponse {
             content_type,
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: false,
             body: body.into_bytes(),
+            binary_payload: None,
         }
     }
 
@@ -1182,10 +1220,10 @@ impl HttpResponse {
             content_type: "",
             allow: None,
             retry_after_secs: None,
-            inference_header_content_length: None,
             www_authenticate: None,
             is_preflight: true,
             body: Vec::new(),
+            binary_payload: None,
         }
     }
 
@@ -2261,6 +2299,7 @@ fn handle_infer_sync(
         }
     };
     let compute_infer_dur = compute_start.elapsed();
+    let raw_outputs: Vec<OutputBuffer> = raw_outputs.into_iter().map(OutputBuffer::Owned).collect();
     finalize_infer_response(
         raw_outputs,
         metadata,
@@ -2463,7 +2502,7 @@ fn handle_infer_with_batching(
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_infer_response(
-    raw_outputs: Vec<Vec<u8>>,
+    raw_outputs: Vec<OutputBuffer>,
     metadata: &ModelMetadataResponse,
     resolved_model_name: Option<&str>,
     requested_version: Option<&str>,
@@ -2512,14 +2551,57 @@ fn finalize_infer_response(
     }
 
     let output_start = Instant::now();
+    let mut raw_outputs = raw_outputs;
+    let binary_count = selected_specs.iter().filter(|spec| spec.binary).count();
+    let mut binary_segments = Vec::with_capacity(binary_count);
+    let mut taken_mask = 0u64;
+    let mut taken_extra: Vec<bool> = Vec::new();
+    for selected in selected_specs {
+        if selected.binary {
+            let already_taken = if selected.index < 64 {
+                let bit = 1u64 << selected.index;
+                let was_set = (taken_mask & bit) != 0;
+                taken_mask |= bit;
+                was_set
+            } else {
+                if taken_extra.is_empty() {
+                    taken_extra.resize(raw_outputs.len(), false);
+                }
+                let slot = taken_extra.get_mut(selected.index);
+                match slot {
+                    Some(flag) => {
+                        let was_set = *flag;
+                        *flag = true;
+                        was_set
+                    }
+                    None => true,
+                }
+            };
+            let Some(slot) = (!already_taken)
+                .then(|| raw_outputs.get_mut(selected.index))
+                .flatten()
+            else {
+                record_fail();
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!(
+                        "output `{}` selected more than once or out of range",
+                        metadata.outputs[selected.index].name
+                    ),
+                );
+            };
+            binary_segments.push(std::mem::replace(slot, OutputBuffer::Owned(Vec::new())));
+        }
+    }
+
     let mut outputs = Vec::with_capacity(selected_specs.len());
-    let mut response_binary = Vec::new();
-    let mut has_binary_output = false;
+    let mut binary_cursor = 0usize;
+    let has_binary_output = !binary_segments.is_empty();
     let mut total_json_elems = 0usize;
 
     for selected in selected_specs {
         let out_spec = &metadata.outputs[selected.index];
-        let raw_bytes = &raw_outputs[selected.index];
         let dtype = match KServeDataType::parse(&out_spec.datatype) {
             Ok(d) => d,
             Err(e) => {
@@ -2554,6 +2636,18 @@ fn finalize_infer_response(
             (elems, Cow::Borrowed(out_spec.shape.as_slice()))
         };
         if selected.binary {
+            let Some(raw_bytes) = binary_segments
+                .get(binary_cursor)
+                .map(OutputBuffer::as_slice)
+            else {
+                record_fail();
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!("missing binary output buffer for `{}`", out_spec.name),
+                );
+            };
+            binary_cursor += 1;
             let Some(expected_bytes) = expected_elems.checked_mul(dtype.byte_size()) else {
                 record_fail();
                 return HttpResponse::error(
@@ -2587,9 +2681,16 @@ fn finalize_infer_response(
                 parameters: Some(params),
                 data: None,
             });
-            response_binary.extend_from_slice(raw_bytes);
-            has_binary_output = true;
         } else {
+            let Some(raw_bytes) = raw_outputs.get(selected.index).map(OutputBuffer::as_slice)
+            else {
+                record_fail();
+                return HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!("missing JSON output buffer for `{}`", out_spec.name),
+                );
+            };
             let data =
                 match StreamingTensorData::new(dtype, raw_bytes, &out_spec.name, expected_elems) {
                     Ok(d) => d,
@@ -2617,7 +2718,7 @@ fn finalize_infer_response(
         outputs,
     };
     let http_resp = if has_binary_output {
-        HttpResponse::binary_inference(200, "OK", &response, &response_binary)
+        HttpResponse::binary_inference(200, "OK", &response, binary_segments)
     } else {
         let estimated_cap = total_json_elems
             .saturating_mul(8)
@@ -2631,10 +2732,10 @@ fn finalize_infer_response(
                 content_type: "application/json",
                 allow: None,
                 retry_after_secs: None,
-                inference_header_content_length: None,
                 www_authenticate: None,
                 is_preflight: false,
                 body: response_body,
+                binary_payload: None,
             },
             Err(e) => HttpResponse::error(500, "Internal Server Error", e.to_string()),
         }
@@ -3214,8 +3315,88 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\r\n")
 }
 
+const MAX_IO_SLICES: usize = 32;
+
+fn write_all_vectored<W: Write>(writer: &mut W, segments: &[&[u8]]) -> std::io::Result<()> {
+    let mut seg_idx = 0usize;
+    let mut seg_offset = 0usize;
+
+    while seg_idx < segments.len() {
+        while seg_idx < segments.len() && seg_offset >= segments[seg_idx].len() {
+            seg_idx += 1;
+            seg_offset = 0;
+        }
+        if seg_idx >= segments.len() {
+            break;
+        }
+
+        let mut io_slices = [IoSlice::new(&[]); MAX_IO_SLICES];
+        let mut count = 0usize;
+        let mut scan_idx = seg_idx;
+        let mut scan_offset = seg_offset;
+        while scan_idx < segments.len() && count < MAX_IO_SLICES {
+            let slice = segments[scan_idx].get(scan_offset..).unwrap_or(&[]);
+            if !slice.is_empty() {
+                io_slices[count] = IoSlice::new(slice);
+                count += 1;
+            }
+            scan_idx += 1;
+            scan_offset = 0;
+        }
+        if count == 0 {
+            break;
+        }
+
+        match writer.write_vectored(&io_slices[..count]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::WriteZero,
+                    "failed to write whole response via vectored I/O",
+                ));
+            }
+            Ok(mut written) => {
+                while written > 0 && seg_idx < segments.len() {
+                    let rem = segments[seg_idx].len().saturating_sub(seg_offset);
+                    if written < rem {
+                        seg_offset = seg_offset.checked_add(written).ok_or_else(|| {
+                            std::io::Error::new(
+                                ErrorKind::InvalidData,
+                                "vectored write offset overflow",
+                            )
+                        })?;
+                        written = 0;
+                    } else {
+                        written -= rem;
+                        seg_idx += 1;
+                        seg_offset = 0;
+                    }
+                }
+                if written > 0 {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "vectored write reported more bytes than remaining slices",
+                    ));
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(())
+}
+
 fn write_response(
     stream: &mut TcpStream,
+    resp: &HttpResponse,
+    keep_alive: Option<KeepAliveHeader>,
+    cors_allow_origin: Option<&str>,
+) -> std::io::Result<()> {
+    write_response_to(stream, resp, keep_alive, cors_allow_origin)
+}
+
+fn write_response_to<W: Write>(
+    stream: &mut W,
     resp: &HttpResponse,
     keep_alive: Option<KeepAliveHeader>,
     cors_allow_origin: Option<&str>,
@@ -3229,7 +3410,7 @@ fn write_response(
         .map(|secs| format!("Retry-After: {secs}\r\n"))
         .unwrap_or_default();
     let infer_header = resp
-        .inference_header_content_length
+        .inference_header_content_length()
         .map(|len| format!("Inference-Header-Content-Length: {len}\r\n"))
         .unwrap_or_default();
     let www_auth_header = resp
@@ -3276,24 +3457,38 @@ fn write_response(
             resp.status, resp.reason
         )
     } else {
+        let content_length = resp.content_length().ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidInput, "response Content-Length overflow")
+        })?;
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{infer_header}Content-Length: {}\r\n\
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{infer_header}\
+             Content-Length: {content_length}\r\n\
              {allow_header}{retry_after_header}{www_auth_header}{cors_headers}\
              Connection: {connection}\r\n{keep_alive_header}\r\n",
-            resp.status,
-            resp.reason,
-            resp.content_type,
-            resp.body.len()
+            resp.status, resp.reason, resp.content_type
         )
     };
-    if head.len() + resp.body.len() <= SOCKET_READ_BUF_BYTES {
-        let mut packet = Vec::with_capacity(head.len() + resp.body.len());
-        packet.extend_from_slice(head.as_bytes());
-        packet.extend_from_slice(&resp.body);
-        stream.write_all(&packet)?;
+    let binary_segments = resp.binary_segments();
+    if resp.status == 204 {
+        write_all_vectored(stream, &[head.as_bytes()])?;
+    } else if binary_segments.is_empty() {
+        write_all_vectored(stream, &[head.as_bytes(), &resp.body])?;
+    } else if binary_segments.len() <= MAX_IO_SLICES - 2 {
+        let mut stack_segments: [&[u8]; MAX_IO_SLICES] = [&[]; MAX_IO_SLICES];
+        stack_segments[0] = head.as_bytes();
+        stack_segments[1] = &resp.body;
+        for (idx, seg) in binary_segments.iter().enumerate() {
+            stack_segments[2 + idx] = seg.as_slice();
+        }
+        write_all_vectored(stream, &stack_segments[..2 + binary_segments.len()])?;
     } else {
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(&resp.body)?;
+        let mut segments = Vec::with_capacity(2 + binary_segments.len());
+        segments.push(head.as_bytes());
+        segments.push(resp.body.as_slice());
+        for seg in binary_segments {
+            segments.push(seg.as_slice());
+        }
+        write_all_vectored(stream, &segments)?;
     }
     stream.flush()
 }
@@ -8400,5 +8595,426 @@ mod tests {
         drop(slow_stream);
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_write_all_vectored_handles_short_writes_interrupted_write_zero_and_many_slices() {
+        struct ShortVectoredWriter {
+            out: Vec<u8>,
+            max_bytes_per_call: usize,
+            interrupt_every: usize,
+            calls: usize,
+            max_slices_seen: usize,
+        }
+
+        impl Write for ShortVectoredWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.max_bytes_per_call);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.calls += 1;
+                self.max_slices_seen = self.max_slices_seen.max(bufs.len());
+                if self.interrupt_every > 0 && self.calls.is_multiple_of(self.interrupt_every) {
+                    return Err(std::io::Error::new(
+                        ErrorKind::Interrupted,
+                        "simulated eintr",
+                    ));
+                }
+                let mut remaining = self.max_bytes_per_call;
+                let mut written = 0usize;
+                for slice in bufs {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = slice.len().min(remaining);
+                    self.out.extend_from_slice(&slice[..take]);
+                    written += take;
+                    remaining -= take;
+                }
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Build a binary response with > MAX_IO_SLICES segments including empty segments.
+        let mut segments = Vec::new();
+        let mut expected_binary = Vec::new();
+        for idx in 0..40usize {
+            if idx % 7 == 0 {
+                segments.push(OutputBuffer::Owned(Vec::new()));
+            } else {
+                let data: Vec<u8> = (0..(idx % 11) + 1)
+                    .map(|j| ((idx * 13 + j) & 0xff) as u8)
+                    .collect();
+                expected_binary.extend_from_slice(&data);
+                if idx % 2 == 0 {
+                    segments.push(OutputBuffer::Owned(data));
+                } else {
+                    let mut padded = vec![0xAAu8; 3];
+                    let start = padded.len();
+                    padded.extend_from_slice(&data);
+                    let end = padded.len();
+                    padded.extend_from_slice(&[0xBBu8; 2]);
+                    let shared: Arc<[u8]> = Arc::from(padded);
+                    segments.push(
+                        OutputBuffer::from_shared_range(shared, start, end).expect("valid range"),
+                    );
+                }
+            }
+        }
+        let header_payload = json!({"model_name": "many_seg", "outputs": []});
+        let resp = HttpResponse::binary_inference(200, "OK", &header_payload, segments);
+        assert_eq!(
+            resp.content_length(),
+            Some(resp.body.len() + expected_binary.len())
+        );
+
+        let mut writer = ShortVectoredWriter {
+            out: Vec::new(),
+            max_bytes_per_call: 7,
+            interrupt_every: 3,
+            calls: 0,
+            max_slices_seen: 0,
+        };
+        write_response_to(&mut writer, &resp, None, None).expect("vectored write");
+        assert!(writer.calls > 10, "expected many short writes");
+        assert!(
+            writer.max_slices_seen <= MAX_IO_SLICES,
+            "exceeded MAX_IO_SLICES: {}",
+            writer.max_slices_seen
+        );
+
+        let hdr_end = find_header_end(&writer.out).expect("header end");
+        let head_str = std::str::from_utf8(&writer.out[..hdr_end]).expect("utf8 head");
+        let body = &writer.out[hdr_end + 4..];
+        let ihcl: usize = header_value(head_str, "Inference-Header-Content-Length")
+            .expect("ihcl")
+            .parse()
+            .expect("ihcl usize");
+        let cl: usize = header_value(head_str, "Content-Length")
+            .expect("cl")
+            .parse()
+            .expect("cl usize");
+        assert_eq!(ihcl, resp.body.len());
+        assert_eq!(cl, resp.body.len() + expected_binary.len());
+        assert_eq!(body.len(), cl);
+        assert_eq!(&body[..ihcl], resp.body.as_slice());
+        assert_eq!(&body[ihcl..], expected_binary.as_slice());
+
+        // Zero-byte write must return WriteZero rather than looping forever.
+        struct ZeroWriter;
+        impl Write for ZeroWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn write_vectored(&mut self, _bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                Ok(0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut zero_writer = ZeroWriter;
+        let err = write_all_vectored(&mut zero_writer, &[b"hello", b"world"])
+            .expect_err("zero write must fail");
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn test_vectored_binary_responses_byte_for_byte_matrix() {
+        fn send_and_parse_binary(
+            addr: SocketAddr,
+            model: &str,
+            req_json: &Value,
+        ) -> (u16, String, Value, Vec<u8>) {
+            let body = serde_json::to_vec(req_json).expect("serialize req");
+            let raw_req = format!(
+                "POST /v2/models/{model}/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            );
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            stream.write_all(raw_req.as_bytes()).expect("write head");
+            stream.write_all(&body).expect("write body");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).expect("read resp");
+
+            let hdr_end = find_header_end(&raw).expect("hdr end");
+            let head = String::from_utf8(raw[..hdr_end].to_vec()).expect("utf8 head");
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|s| s.parse().ok())
+                .expect("status");
+            let payload = &raw[hdr_end + 4..];
+            let cl: usize = header_value(&head, "Content-Length")
+                .expect("cl")
+                .parse()
+                .expect("cl usize");
+            assert_eq!(payload.len(), cl);
+            let ihcl: usize = header_value(&head, "Inference-Header-Content-Length")
+                .expect("ihcl")
+                .parse()
+                .expect("ihcl usize");
+            let json_hdr: Value = serde_json::from_slice(&payload[..ihcl]).expect("json hdr");
+            let bin = payload[ihcl..].to_vec();
+            (status, head, json_hdr, bin)
+        }
+
+        struct MatrixBackend {
+            meta: ModelMetadataResponse,
+            out_a_bytes: usize,
+            out_b_bytes: usize,
+            batched: bool,
+        }
+
+        impl MatrixBackend {
+            fn new(name: &str, out_a_bytes: usize, out_b_bytes: usize, batched: bool) -> Self {
+                let shape_in = if batched { vec![-1, 1] } else { vec![1] };
+                let shape_a = if batched {
+                    vec![-1, out_a_bytes as i64]
+                } else {
+                    vec![out_a_bytes as i64]
+                };
+                let shape_b = if batched {
+                    vec![-1, out_b_bytes as i64]
+                } else {
+                    vec![out_b_bytes as i64]
+                };
+                Self {
+                    meta: ModelMetadataResponse {
+                        name: name.to_string(),
+                        versions: vec!["1".to_string()],
+                        platform: CASTFORGE_PLATFORM.to_string(),
+                        inputs: vec![TensorMetadata {
+                            name: "seed".to_string(),
+                            datatype: "UINT8".to_string(),
+                            shape: shape_in,
+                        }],
+                        outputs: vec![
+                            TensorMetadata {
+                                name: "out_a".to_string(),
+                                datatype: "UINT8".to_string(),
+                                shape: shape_a,
+                            },
+                            TensorMetadata {
+                                name: "out_b".to_string(),
+                                datatype: "UINT8".to_string(),
+                                shape: shape_b,
+                            },
+                        ],
+                    },
+                    out_a_bytes,
+                    out_b_bytes,
+                    batched,
+                }
+            }
+
+            fn pattern(seed: u8, salt: u8, len: usize) -> Vec<u8> {
+                (0..len)
+                    .map(|i| seed.wrapping_add(salt).wrapping_add((i & 0xff) as u8))
+                    .collect()
+            }
+        }
+
+        impl InferenceBackend for MatrixBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                &self.meta
+            }
+
+            fn infer(&self, inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+                let seed = inputs[0][0];
+                Ok(vec![
+                    Self::pattern(seed, 1, self.out_a_bytes),
+                    Self::pattern(seed, 100, self.out_b_bytes),
+                ])
+            }
+
+            fn supports_native_batching(&self) -> bool {
+                self.batched
+            }
+
+            fn infer_batch(
+                &self,
+                inputs: &[Vec<u8>],
+                batch_size: usize,
+            ) -> Result<Vec<Vec<u8>>, String> {
+                let mut a = Vec::with_capacity(self.out_a_bytes * batch_size);
+                let mut b = Vec::with_capacity(self.out_b_bytes * batch_size);
+                for &seed in &inputs[0] {
+                    a.extend_from_slice(&Self::pattern(seed, 1, self.out_a_bytes));
+                    b.extend_from_slice(&Self::pattern(seed, 100, self.out_b_bytes));
+                }
+                Ok(vec![a, b])
+            }
+        }
+
+        // 1. Direct small (< 16 KiB): single-output, multi-output, and mixed JSON + binary.
+        let small_backend = Arc::new(MatrixBackend::new("small_m", 64, 4, false));
+        let small_srv = HttpServer::bind(
+            HttpServerConfig {
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            small_backend,
+        )
+        .expect("bind small");
+        let small_addr = small_srv.local_addr();
+        let small_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&small_stop);
+        let small_handle = thread::spawn(move || small_srv.serve(stop_flag));
+
+        // Single-output small binary.
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            small_addr,
+            "small_m",
+            &json!({
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [7]}],
+                "outputs": [{"name": "out_a", "parameters": {"binary_data": true}}]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], 64);
+        assert_eq!(bin, MatrixBackend::pattern(7, 1, 64));
+
+        // Multi-output small binary.
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            small_addr,
+            "small_m",
+            &json!({
+                "parameters": {"binary_data_output": true},
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [11]}]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], 64);
+        assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], 4);
+        let mut expected_multi = MatrixBackend::pattern(11, 1, 64);
+        expected_multi.extend_from_slice(&MatrixBackend::pattern(11, 100, 4));
+        assert_eq!(bin, expected_multi);
+
+        // Mixed JSON (out_b) + binary (out_a).
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            small_addr,
+            "small_m",
+            &json!({
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [5]}],
+                "outputs": [
+                    {"name": "out_b", "parameters": {"binary_data": false}},
+                    {"name": "out_a", "parameters": {"binary_data": true}}
+                ]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["name"], "out_b");
+        assert_eq!(
+            hdr["outputs"][0]["data"],
+            json!(MatrixBackend::pattern(5, 100, 4))
+        );
+        assert_eq!(hdr["outputs"][1]["name"], "out_a");
+        assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], 64);
+        assert_eq!(bin, MatrixBackend::pattern(5, 1, 64));
+
+        small_stop.store(true, Ordering::Release);
+        small_handle.join().expect("join small").expect("clean");
+
+        // 2. Direct large (> 16 KiB) binary response.
+        let large_a = 40 * 1024;
+        let large_b = 24 * 1024;
+        let large_backend = Arc::new(MatrixBackend::new("large_m", large_a, large_b, false));
+        let large_srv = HttpServer::bind(
+            HttpServerConfig {
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            large_backend,
+        )
+        .expect("bind large");
+        let large_addr = large_srv.local_addr();
+        let large_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&large_stop);
+        let large_handle = thread::spawn(move || large_srv.serve(stop_flag));
+
+        let (st, _, hdr, bin) = send_and_parse_binary(
+            large_addr,
+            "large_m",
+            &json!({
+                "parameters": {"binary_data_output": true},
+                "inputs": [{"name": "seed", "shape": [1], "datatype": "UINT8", "data": [19]}]
+            }),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], large_a);
+        assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], large_b);
+        let mut expected_large = MatrixBackend::pattern(19, 1, large_a);
+        expected_large.extend_from_slice(&MatrixBackend::pattern(19, 100, large_b));
+        assert_eq!(bin, expected_large);
+
+        large_stop.store(true, Ordering::Release);
+        large_handle.join().expect("join large").expect("clean");
+
+        // 3. Coalesced dynamic batch binary response across 3 concurrent clients.
+        let batch_backend = Arc::new(MatrixBackend::new("batch_m", 128, 32, true));
+        let batch_srv = HttpServer::bind(
+            HttpServerConfig {
+                port: 0,
+                workers: 4,
+                max_batch_size: Some(3),
+                max_batch_delay: Some(Duration::from_millis(100)),
+                ..HttpServerConfig::default()
+            },
+            batch_backend,
+        )
+        .expect("bind batch");
+        let batch_addr = batch_srv.local_addr();
+        let batch_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&batch_stop);
+        let batch_handle = thread::spawn(move || batch_srv.serve(stop_flag));
+
+        let seeds = [3u8, 17u8, 42u8];
+        let mut clients = Vec::new();
+        for seed in seeds {
+            clients.push(thread::spawn(move || {
+                let (st, _, hdr, bin) = send_and_parse_binary(
+                    batch_addr,
+                    "batch_m",
+                    &json!({
+                        "parameters": {"binary_data_output": true},
+                        "inputs": [{
+                            "name": "seed",
+                            "shape": [1, 1],
+                            "datatype": "UINT8",
+                            "data": [[seed]]
+                        }]
+                    }),
+                );
+                (seed, st, hdr, bin)
+            }));
+        }
+        for c in clients {
+            let (seed, st, hdr, bin) = c.join().expect("join client");
+            assert_eq!(st, 200);
+            assert_eq!(hdr["outputs"][0]["parameters"]["binary_data_size"], 128);
+            assert_eq!(hdr["outputs"][1]["parameters"]["binary_data_size"], 32);
+            let mut expected = MatrixBackend::pattern(seed, 1, 128);
+            expected.extend_from_slice(&MatrixBackend::pattern(seed, 100, 32));
+            assert_eq!(bin, expected);
+        }
+
+        batch_stop.store(true, Ordering::Release);
+        batch_handle.join().expect("join batch").expect("clean");
     }
 }

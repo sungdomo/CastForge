@@ -20,3 +20,8 @@ subtle = "2.6"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "binary_response_bench"
+harness = false
+
