@@ -63,7 +63,7 @@ pub use loops::{
 };
 pub use mlir::{
     Attribute, Block, BlockId, BlockPositionIndex, BlockRewriter, DType, Dim, Location, Module,
-    OpId, OpName, Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId,
+    OpDesc, OpId, OpName, Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId,
     VerifyContext, VerifyError,
 };
 pub use parser::{
