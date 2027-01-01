@@ -25,8 +25,8 @@ pub use chain::{
 pub use commands::run;
 pub use config::{
     AutotuneProjectConfig, BenchProjectConfig, CodegenProjectConfig, LoadedConfig,
-    LoadedProjectConfig, OptProjectConfig, PROJECT_CONFIG_FILENAMES, ParseProjectConfig,
-    ProfileProjectConfig, ProjectConfig, RunProjectConfig, VizProjectConfig,
+    LoadedProjectConfig, MAX_PROJECT_CONFIG_BYTES, OptProjectConfig, PROJECT_CONFIG_FILENAMES,
+    ParseProjectConfig, ProfileProjectConfig, ProjectConfig, RunProjectConfig, VizProjectConfig,
     discover_project_config, load_cli_config, load_explicit_config,
 };
 pub(crate) use diagnostics::{
@@ -45,7 +45,7 @@ pub use inspect::{
     WeightTensorSummary, inspect_artifact_path, inspect_module, run_inspect, run_list_devices,
     run_list_targets, target_catalog,
 };
-pub(crate) use inspect::{is_external_model_path, load_any_module};
+pub(crate) use inspect::{is_external_model_path, is_safetensors_path, load_any_module};
 #[cfg(test)]
 pub(crate) use io::open_exclusive_temp;
 pub(crate) use io::{atomic_write_bytes, read_input_bytes, write_text_output};

@@ -790,18 +790,21 @@ mod tests {
         assert_eq!(exp_first_in, "text");
         assert_eq!(exp_last_out, "bytes");
         assert_eq!(bin_out_chain.describe_stages().len(), 2);
-        assert!(
-            Cli::try_parse_from([
-                "castforge",
-                "opt",
-                "model.mlir",
-                "-c",
-                "examples/pipeline.toml",
-                "-p",
-                "dce",
-            ])
-            .is_err()
-        );
+        let cli_opt_cfg = Cli::try_parse_from([
+            "castforge",
+            "--config",
+            "castforge.toml",
+            "opt",
+            "model.mlir",
+            "-p",
+            "dce",
+        ])
+        .expect("opt accepts global --config alongside -p/--passes");
+        assert_eq!(cli_opt_cfg.config, Some(PathBuf::from("castforge.toml")));
+        match cli_opt_cfg.command {
+            Commands::Opt(args) => assert_eq!(args.passes.as_deref(), Some("dce")),
+            _ => panic!("expected Commands::Opt"),
+        }
 
         let cli_bench = Cli::try_parse_from([
             "castforge",

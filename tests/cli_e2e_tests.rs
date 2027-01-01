@@ -10752,6 +10752,173 @@ fn test_project_config_errors_and_legacy_opt_pipeline_compat() {
         "expected legacy pipeline dce to run"
     );
 
+    // 5. Global `--config castforge.toml opt <file> -p dce` works (CLI `-p` overrides config).
+    let override_cfg = root.join("project_override.toml");
+    fs::write(&override_cfg, "passes = \"canonicalize\"\n").expect("write project_override.toml");
+    let opt_override = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "--config",
+            override_cfg.to_str().expect("override utf8"),
+            "opt",
+            mlir_s,
+            "-p",
+            "dce",
+        ])
+        .output()
+        .expect("run --config castforge.toml opt -p dce");
+    assert!(
+        opt_override.status.success(),
+        "--config project.toml opt -p dce failed: {}",
+        String::from_utf8_lossy(&opt_override.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&opt_override.stdout).contains("%dead"),
+        "expected CLI -p dce to override project config"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_review_hardening_boundaries_scoping_direct_pass_and_st() {
+    use castforge::ir::{DType, Dim, TensorEntry, TensorStore, TensorType};
+
+    let root = unique_tmp_path("proj_cfg_review", "dir");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create root dir");
+
+    let mlir_path = root.join("model.mlir");
+    fs::write(
+        &mlir_path,
+        "module {\n\
+         \x20 func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n\
+         \x20   %dead = stablehlo.add %arg0, %arg0 : tensor<2xf32>\n\
+         \x20   return %arg0 : tensor<2xf32>\n\
+         \x20 }\n\
+         }\n",
+    )
+    .expect("write model.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    // 1. Top-level `target = "cuda"` does not break `bench` (filtered to rust|c|wgsl), and
+    //    `[run].threads = 4` is gated to `artifact.is_some()` so `run model.mlir` succeeds.
+    fs::write(
+        root.join("castforge.toml"),
+        "target = \"cuda\"\npasses = \"dce\"\n\n[run]\nthreads = 4\n",
+    )
+    .expect("write castforge.toml");
+
+    let run_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["run", mlir_s, "--inputs", "1,2"])
+        .output()
+        .expect("run with [run].threads in config");
+    assert!(
+        run_out.status.success(),
+        "run without --artifact should ignore [run].threads: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let bench_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "bench",
+            mlir_s,
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+            "--skip-verify",
+            "--json",
+        ])
+        .output()
+        .expect("bench with top-level target = cuda");
+    assert!(
+        bench_out.status.success(),
+        "bench should ignore non-JIT top-level target = cuda: {}",
+        String::from_utf8_lossy(&bench_out.stderr)
+    );
+
+    // 2. `inspect` on `.st` skips project config `passes`/`weights` via `is_safetensors_path`.
+    let st_path = root.join("weights.st");
+    let mut store = TensorStore::new();
+    store.insert(TensorEntry::from_f32(
+        "w",
+        TensorType::new(vec![Dim::Static(2)], DType::F32),
+        vec![1.0, 2.0],
+    ));
+    store
+        .save_safetensors_file(&st_path)
+        .expect("save weights.st");
+    let inspect_st = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["inspect", st_path.to_str().expect("st utf8"), "--json"])
+        .output()
+        .expect("inspect .st with project config passes");
+    assert!(
+        inspect_st.status.success(),
+        "inspect on .st should not apply config passes: {}",
+        String::from_utf8_lossy(&inspect_st.stderr)
+    );
+
+    // 3. `DirectPass` handles `--no-config` and `--config` placed after the pass name.
+    let bad_dir = root.join("bad_direct");
+    fs::create_dir_all(&bad_dir).expect("create bad_direct");
+    fs::write(bad_dir.join("castforge.toml"), "target = [broken\n")
+        .expect("write broken castforge.toml");
+
+    let dp_no_cfg = Command::new(bin_path())
+        .current_dir(&bad_dir)
+        .args(["dce", mlir_s, "--no-config"])
+        .output()
+        .expect("run direct pass with --no-config");
+    assert!(
+        dp_no_cfg.status.success(),
+        "direct pass --no-config should skip broken config: {}",
+        String::from_utf8_lossy(&dp_no_cfg.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&dp_no_cfg.stdout).contains("%dead"),
+        "expected direct pass dce to eliminate %dead"
+    );
+
+    let custom_cfg = root.join("direct_custom.toml");
+    fs::write(&custom_cfg, "verify_shapes = true\n").expect("write direct_custom.toml");
+    let dp_with_cfg = Command::new(bin_path())
+        .current_dir(&bad_dir)
+        .args([
+            "dce",
+            mlir_s,
+            "--config",
+            custom_cfg.to_str().expect("custom utf8"),
+        ])
+        .output()
+        .expect("run direct pass with --config");
+    assert!(
+        dp_with_cfg.status.success(),
+        "direct pass --config should load custom config: {}",
+        String::from_utf8_lossy(&dp_with_cfg.stderr)
+    );
+
+    let dp_conflict = Command::new(bin_path())
+        .current_dir(&bad_dir)
+        .args([
+            "--config",
+            custom_cfg.to_str().expect("custom utf8"),
+            "dce",
+            mlir_s,
+            "--no-config",
+        ])
+        .output()
+        .expect("run direct pass with conflicting --config and --no-config");
+    assert!(!dp_conflict.status.success());
+    let dp_conflict_err = String::from_utf8_lossy(&dp_conflict.stderr);
+    assert!(
+        dp_conflict_err.contains("--no-config"),
+        "expected conflict error for direct pass: {dp_conflict_err}"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }
 

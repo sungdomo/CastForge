@@ -22,9 +22,9 @@ use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
 use crate::cli::{
     InputChunk, ObservedDiagnostic, atomic_write_bytes, diagnostic_from_parse_error,
     diagnostics_from_anyhow_error, diagnostics_from_shape_errors, diagnostics_from_verify_error,
-    is_external_model_path, load_any_module, load_mlir_module, parse_mlir_bytes_with_diagnostics,
-    parse_mlir_with_diagnostics_at_offset, read_input_bytes, source_label, split_input_chunks,
-    verify_chunk_diagnostics, write_text_output,
+    is_external_model_path, is_safetensors_path, load_any_module, load_mlir_module,
+    parse_mlir_bytes_with_diagnostics, parse_mlir_with_diagnostics_at_offset, read_input_bytes,
+    source_label, split_input_chunks, verify_chunk_diagnostics, write_text_output,
 };
 use crate::codegen::config::target_catalog;
 use crate::codegen::{
@@ -82,13 +82,17 @@ fn is_explicit_cli_arg(sub_matches: Option<&ArgMatches>, arg_id: &str) -> bool {
     sub_matches.is_some_and(|m| m.value_source(arg_id) == Some(ValueSource::CommandLine))
 }
 
+fn is_jit_bench_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    trimmed.eq_ignore_ascii_case("rust")
+        || trimmed.eq_ignore_ascii_case("c")
+        || trimmed.eq_ignore_ascii_case("wgsl")
+}
+
 fn inspect_input_disallows_ir_flags(input: Option<&PathBuf>) -> bool {
     input.is_some_and(|p| {
         let lower = p.to_string_lossy().to_ascii_lowercase();
-        lower.ends_with(".so")
-            || lower.ends_with(".castforge.json")
-            || lower.ends_with(".safetensors")
-            || TensorStore::is_safetensors_index_path(p)
+        lower.ends_with(".so") || lower.ends_with(".castforge.json") || is_safetensors_path(p)
     })
 }
 
@@ -108,6 +112,11 @@ fn run_cli(cli: Cli) -> Result<()> {
 }
 
 fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) -> Result<()> {
+    if let Commands::DirectPass(args) = cli.command {
+        let registry = PassRegistry::with_builtin_passes();
+        return run_direct_pass(&registry, &args, cli.config.as_deref(), cli.no_config, cwd);
+    }
+
     let allow_legacy_pipeline = matches!(cli.command, Commands::Opt(_));
     let loaded_config = match load_cli_config(
         cli.config.as_deref(),
@@ -648,9 +657,10 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let (passes, weights, target, device, tolerance, threads) =
                 if let Some(cfg) = project_cfg {
                     let threads = threads.or_else(|| {
-                        cfg.run
-                            .threads
-                            .or_else(|| artifact.is_some().then_some(cfg.threads).flatten())
+                        artifact
+                            .is_some()
+                            .then(|| cfg.run.threads.or(cfg.threads))
+                            .flatten()
                     });
                     if artifact.is_some() {
                         (passes, weights, target, device, tolerance, threads)
@@ -1514,8 +1524,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                             target, passes, weights, arch, threads, tolerance, cache_dir, device,
                         )
                     } else {
-                        let target = target
-                            .or_else(|| cfg.bench.target.clone().or_else(|| cfg.target.clone()));
+                        let target = target.or_else(|| {
+                            cfg.bench.target.clone().or_else(|| {
+                                cfg.target
+                                    .as_ref()
+                                    .filter(|t| is_jit_bench_target(t))
+                                    .cloned()
+                            })
+                        });
                         let passes = passes
                             .or_else(|| cfg.bench.passes.clone().or_else(|| cfg.passes.clone()));
                         let weights = weights
@@ -1961,8 +1977,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     .or_else(|| cfg.autotune.weights.clone().or_else(|| cfg.weights.clone()));
                 let arch = arch.or_else(|| cfg.autotune.arch.clone().or_else(|| cfg.arch.clone()));
                 if bench_jit {
-                    let target = target
-                        .or_else(|| cfg.autotune.target.clone().or_else(|| cfg.target.clone()));
+                    let target = target.or_else(|| {
+                        cfg.autotune.target.clone().or_else(|| {
+                            cfg.target
+                                .as_ref()
+                                .filter(|t| is_jit_bench_target(t))
+                                .cloned()
+                        })
+                    });
                     let cache_dir = resolve_config_cache_dir(
                         cache_dir,
                         no_cache,
@@ -2902,10 +2924,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             write_text_output(None, &script)?;
         }
 
-        Commands::DirectPass(args) => {
-            let registry = PassRegistry::with_builtin_passes();
-            run_direct_pass(&registry, &args)?;
-        }
+        Commands::DirectPass(_) => unreachable!("DirectPass handled before config loading"),
 
         Commands::Serve(args) => {
             #[cfg(feature = "serving")]
@@ -3106,6 +3125,14 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     let _ = writeln!(out, "Direct-Pass Flags:");
     let _ = writeln!(
         out,
+        "  -c, --config <PATH>        Path to a project configuration TOML file"
+    );
+    let _ = writeln!(
+        out,
+        "      --no-config            Disable automatic upward discovery of project configs"
+    );
+    let _ = writeln!(
+        out,
         "  -o, --output <PATH>        Output MLIR file path (defaults to stdout)"
     );
     let _ = writeln!(
@@ -3163,7 +3190,13 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
 
 /// Executes a pass invoked directly as a top-level subcommand
 /// (`castforge <pass-spec> [key=val ...] [input] [-o <output>] [-w <weights>]`).
-fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
+fn run_direct_pass(
+    registry: &PassRegistry,
+    args: &[String],
+    cli_config: Option<&Path>,
+    cli_no_config: bool,
+    cwd: &Path,
+) -> Result<()> {
     let Some(pass_name) = args.first() else {
         anyhow::bail!("Missing pass name for direct pass invocation");
     };
@@ -3225,6 +3258,10 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
         return print_direct_pass_help(registry, base_name);
     }
 
+    let mut explicit_config: Option<PathBuf> = cli_config.map(Path::to_path_buf);
+    let mut no_config = cli_no_config;
+    let mut explicit_verify_shapes = false;
+    let mut explicit_tolerance = false;
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut weights_path: Option<PathBuf> = None;
@@ -3250,6 +3287,23 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
     let mut idx = 1usize;
     while idx < args.len() {
         match args[idx].as_str() {
+            "-c" | "--config" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing file path after `-c`/`--config`"))?;
+                explicit_config = Some(PathBuf::from(val));
+            }
+            arg if arg.starts_with("--config=") => {
+                let val = arg.strip_prefix("--config=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing file path after `--config=`");
+                }
+                explicit_config = Some(PathBuf::from(val));
+            }
+            "--no-config" => {
+                no_config = true;
+            }
             "-o" | "--output" => {
                 idx += 1;
                 let val = args
@@ -3300,6 +3354,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                 tolerance = val
                     .parse()
                     .with_context(|| format!("Invalid tolerance `{val}`"))?;
+                explicit_tolerance = true;
             }
             arg if arg.starts_with("--tolerance=") => {
                 let val = arg.strip_prefix("--tolerance=").unwrap_or("");
@@ -3309,6 +3364,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
                 tolerance = val
                     .parse()
                     .with_context(|| format!("Invalid tolerance `{val}`"))?;
+                explicit_tolerance = true;
             }
             "--atol" => {
                 idx += 1;
@@ -3416,6 +3472,7 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             }
             "--verify-shapes" => {
                 verify_shapes = true;
+                explicit_verify_shapes = true;
             }
             "-q" | "--quiet" => {
                 quiet = true;
@@ -3453,6 +3510,22 @@ fn run_direct_pass(registry: &PassRegistry, args: &[String]) -> Result<()> {
             }
         }
         idx += 1;
+    }
+
+    let loaded_config = load_cli_config(explicit_config.as_deref(), no_config, cwd, false)?;
+    if let Some(cfg) = loaded_config.project() {
+        weights_path =
+            weights_path.or_else(|| cfg.opt.weights.clone().or_else(|| cfg.weights.clone()));
+        if !explicit_verify_shapes {
+            verify_shapes = cfg
+                .opt
+                .verify_shapes
+                .or(cfg.verify_shapes)
+                .unwrap_or(verify_shapes);
+        }
+        if !explicit_tolerance && (verify_numerics || bisect) {
+            tolerance = cfg.opt.tolerance.or(cfg.tolerance).unwrap_or(tolerance);
+        }
     }
 
     let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;

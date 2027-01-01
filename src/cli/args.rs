@@ -257,7 +257,7 @@ pub struct OptArgs {
     pub input: Option<PathBuf>,
 
     /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
-    #[arg(short = 'p', long = "passes", conflicts_with = "config")]
+    #[arg(short = 'p', long = "passes")]
     pub passes: Option<String>,
 
     /// Output MLIR file path (defaults to stdout)

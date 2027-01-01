@@ -5,15 +5,21 @@
 //! the config file's directory, and preserves backward compatibility with legacy `opt` pipeline
 //! TOML files (`[settings]` / `[[pipeline]]`).
 
-use crate::codegen::{CACHE_DIR_ENV, WGPU_DEVICE_ENV, is_cache_disabled_by_env};
+use crate::codegen::{
+    CACHE_DIR_ENV, WGPU_DEVICE_ENV, is_cache_disabled_by_env, read_regular_file_bounded,
+};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Candidate configuration filenames checked in priority order within each directory.
 pub const PROJECT_CONFIG_FILENAMES: [&str; 3] =
     ["castforge.toml", ".castforge.toml", "pyproject.toml"];
+
+/// Maximum allowed configuration file size in bytes (`1 MiB`).
+pub const MAX_PROJECT_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Top-level `castforge` project configuration schema.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -305,19 +311,103 @@ fn parse_pyproject_castforge_table(
     Ok(Some(cfg))
 }
 
-/// Walks upward from `start_dir` to the filesystem root, checking `castforge.toml`,
-/// `.castforge.toml`, and `pyproject.toml` (only when `[tool.castforge]` exists) in that priority
-/// order within each directory.
+fn read_discovered_config_bounded(path: &Path, lmeta: &fs::Metadata) -> Result<String> {
+    if lmeta.len() > MAX_PROJECT_CONFIG_BYTES {
+        bail!(
+            "Project config `{}` exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_PROJECT_CONFIG_BYTES
+        );
+    }
+    let bytes = read_regular_file_bounded(path, Some(MAX_PROJECT_CONFIG_BYTES))
+        .with_context(|| format!("Failed to read project config `{}`", path.display()))?;
+    String::from_utf8(bytes).with_context(|| {
+        format!(
+            "Project config `{}` is not valid UTF-8 text",
+            path.display()
+        )
+    })
+}
+
+fn read_explicit_config_bounded(path: &Path) -> Result<String> {
+    let file = fs::File::open(path)
+        .with_context(|| format!("Failed to read config `{}`", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect config `{}`", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "Failed to read config `{}`: path is not a regular file",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_PROJECT_CONFIG_BYTES {
+        bail!(
+            "Config `{}` exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_PROJECT_CONFIG_BYTES
+        );
+    }
+    let mut buf = Vec::with_capacity((meta.len().min(MAX_PROJECT_CONFIG_BYTES)) as usize);
+    file.take(MAX_PROJECT_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed to read config `{}`", path.display()))?;
+    if buf.len() as u64 > MAX_PROJECT_CONFIG_BYTES {
+        bail!(
+            "Config `{}` exceeds maximum allowed size of {} bytes",
+            path.display(),
+            MAX_PROJECT_CONFIG_BYTES
+        );
+    }
+    String::from_utf8(buf)
+        .with_context(|| format!("Config `{}` is not valid UTF-8 text", path.display()))
+}
+
+/// Walks upward from `start_dir`, checking `castforge.toml`, `.castforge.toml`, and
+/// `pyproject.toml` (only when `[tool.castforge]` exists) in that priority order within each
+/// directory.
+///
+/// Upward traversal stops at repository (`.git`) boundaries as well as Unix filesystem mount
+/// (`dev`) and owner (`uid`) boundaries. Discovered candidates must be regular files (symlinks and
+/// special files are skipped via `symlink_metadata` / `O_NOFOLLOW`) and must not exceed
+/// [`MAX_PROJECT_CONFIG_BYTES`].
 pub fn discover_project_config(start_dir: &Path) -> Result<Option<LoadedProjectConfig>> {
+    #[cfg(unix)]
+    let start_boundary = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(start_dir)
+            .ok()
+            .map(|meta| (meta.dev(), meta.uid()))
+    };
+
     for dir in start_dir.ancestors() {
+        #[cfg(unix)]
+        if let Some((start_dev, start_uid)) = start_boundary {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(dir_meta) = fs::metadata(dir) else {
+                break;
+            };
+            if dir_meta.dev() != start_dev || dir_meta.uid() != start_uid {
+                break;
+            }
+        }
+
         for filename in PROJECT_CONFIG_FILENAMES {
             let candidate = dir.join(filename);
-            if !candidate.is_file() {
+            let Ok(lmeta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if !lmeta.file_type().is_file() {
                 continue;
             }
-            let content = fs::read_to_string(&candidate).with_context(|| {
-                format!("Failed to read project config `{}`", candidate.display())
-            })?;
+            #[cfg(unix)]
+            if let Some((_, start_uid)) = start_boundary {
+                use std::os::unix::fs::MetadataExt;
+                if lmeta.uid() != start_uid {
+                    continue;
+                }
+            }
+            let content = read_discovered_config_bounded(&candidate, &lmeta)?;
             if filename == "pyproject.toml" {
                 if let Some(config) = parse_pyproject_castforge_table(&candidate, &content, dir)? {
                     return Ok(Some(LoadedProjectConfig {
@@ -333,6 +423,10 @@ pub fn discover_project_config(start_dir: &Path) -> Result<Option<LoadedProjectC
                 config,
             }));
         }
+
+        if fs::symlink_metadata(dir.join(".git")).is_ok() {
+            break;
+        }
     }
     Ok(None)
 }
@@ -347,8 +441,7 @@ pub fn load_explicit_config(
     cwd: &Path,
     allow_legacy_pipeline: bool,
 ) -> Result<LoadedConfig> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read config `{}`", path.display()))?;
+    let content = read_explicit_config_bounded(path)?;
     let base_dir = config_base_dir(path, cwd);
 
     if is_pyproject_path(path) {
@@ -663,6 +756,93 @@ mod tests {
         let conflict = load_cli_config(Some(&cfg_path), true, &root, false)
             .expect_err("config + no-config must conflict");
         assert!(conflict.to_string().contains("--no-config"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_discover_stops_at_git_boundary() {
+        let root = make_temp_dir("git_boundary");
+        fs::write(root.join("castforge.toml"), "target = \"c\"\n").expect("write outer config");
+
+        // 1. Directory `.git` blocks escaping to outer config.
+        let repo_dir = root.join("repo");
+        let sub_dir = repo_dir.join("nested").join("dir");
+        fs::create_dir_all(repo_dir.join(".git")).expect("create .git dir");
+        fs::create_dir_all(&sub_dir).expect("create sub dir");
+        let none = discover_project_config(&sub_dir).expect("discover in repo");
+        assert!(none.is_none(), "must not escape past .git directory");
+
+        // 2. Config placed at the `.git` root itself IS discovered.
+        fs::write(repo_dir.join("castforge.toml"), "target = \"rust\"\n")
+            .expect("write repo config");
+        let found = discover_project_config(&sub_dir)
+            .expect("discover repo config")
+            .expect("expected config at repo root");
+        assert_eq!(found.path, repo_dir.join("castforge.toml"));
+        assert_eq!(found.config.target.as_deref(), Some("rust"));
+
+        // 3. File `.git` (worktree/submodule) also bounds upward discovery.
+        let worktree = root.join("worktree");
+        let wt_sub = worktree.join("pkg");
+        fs::create_dir_all(&wt_sub).expect("create worktree sub");
+        fs::write(worktree.join(".git"), "gitdir: ../.git/worktrees/wt\n")
+            .expect("write .git file");
+        let wt_none = discover_project_config(&wt_sub).expect("discover in worktree");
+        assert!(wt_none.is_none(), "must not escape past .git file");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_discover_skips_symlinks_and_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = make_temp_dir("symlink_skip");
+        let real_cfg = root.join("real.toml");
+        fs::write(&real_cfg, "target = \"c\"\n").expect("write real.toml");
+        symlink(&real_cfg, root.join("castforge.toml")).expect("create castforge.toml symlink");
+        fs::create_dir_all(root.join(".castforge.toml")).expect("create dir named .castforge.toml");
+
+        let found = discover_project_config(&root).expect("discover");
+        assert!(
+            found.is_none(),
+            "symlinked or directory config candidates must be skipped"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_config_size_cap_enforced() {
+        let root = make_temp_dir("size_cap");
+        let big_cfg = root.join("castforge.toml");
+        let oversized = vec![b'#'; (MAX_PROJECT_CONFIG_BYTES as usize) + 1];
+        fs::write(&big_cfg, &oversized).expect("write oversized config");
+
+        let disc_err = discover_project_config(&root).expect_err("oversized discovered config");
+        let disc_msg = format!("{disc_err:#}");
+        assert!(
+            disc_msg.contains("castforge.toml"),
+            "missing path: {disc_msg}"
+        );
+        assert!(
+            disc_msg.contains("maximum allowed size"),
+            "missing size cap detail: {disc_msg}"
+        );
+
+        let exp_err =
+            load_explicit_config(&big_cfg, &root, false).expect_err("oversized explicit config");
+        let exp_msg = format!("{exp_err:#}");
+        assert!(
+            exp_msg.contains("castforge.toml"),
+            "missing path: {exp_msg}"
+        );
+        assert!(
+            exp_msg.contains("maximum allowed size"),
+            "missing size cap detail: {exp_msg}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
