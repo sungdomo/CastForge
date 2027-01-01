@@ -125,7 +125,8 @@ Optional pure-Rust KV-cache codecs and AEAD/HKDF framing utilities live in `cast
 - **`quantize` (`QuantizePass` — `schemes.rs`)**
   - *Options*: `scheme=weight|groupwise|awq|fp8|nvfp4|f16|bf16|w8a8|smoothquant|hadamard|qat_ste`,
     `bits=8|4`, `group_size=32`, `salient_ratio=0.01`, `format=e4m3|e5m2`, `mxfp8=true`,
-    `alpha=0.5`, `hadamard=true|false`
+    `alpha=0.5`, `hadamard=true|false`, `calibration_data=path`,
+    `observer=minmax|percentile|entropy`, `percentile=99.9`
   - *Effect*: Unified quantization suite supporting per-tensor `INT8`/`INT4` PTQ, group-wise
     AWQ/GPTQ (`scheme=groupwise|awq`), Hopper/Blackwell `FP8`/`MXFP8`, 4-bit microscaling
     `NVFP4`/`MXFP4`, `F16`/`BF16` mixed precision, calibrated `W8A8`, SmoothQuant migration,
