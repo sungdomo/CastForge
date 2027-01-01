@@ -1451,6 +1451,91 @@ fn test_loop_ir_c99_target_config_pragmas_and_restrict_across_dtypes() {
 }
 
 #[test]
+fn test_loop_ir_c99_unroll1_omp_pragmas_compile_without_fopenmp() {
+    use castforge::codegen::{TargetConfig, emit_c_module_with_config};
+    use std::process::Command;
+
+    let mlir = r#"
+module @m_unroll1_omp_guard {
+  func.func @forward(%a: tensor<8x8xf64>, %b: tensor<8x8xf64>) -> tensor<8x8xf64> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<8x8xf64>, tensor<8x8xf64>) -> tensor<8x8xf64>
+    func.return %c : tensor<8x8xf64>
+  }
+}
+"#;
+    let module = parse_mlir(mlir).expect("parse f64 matmul");
+    let cfg = TargetConfig {
+        vectorize: true,
+        unroll_factor: 1,
+        ..TargetConfig::default().with_intra_op_num_threads(4)
+    };
+    let c_src = emit_c_module_with_config(&module, &cfg).expect("emit c unroll=1 par");
+
+    // Both OpenMP pragmas must be emitted and guarded by `#ifdef _OPENMP ... #endif`,
+    // with no unroll pragmas since `unroll_factor == 1`.
+    assert!(
+        c_src.contains(
+            "#ifdef _OPENMP\n    #pragma omp parallel for schedule(static) \
+             if(cf_num_threads != 1) num_threads(cf_num_threads)\n#endif"
+        ),
+        "expected #ifdef _OPENMP guard around #pragma omp parallel for:\n{c_src}"
+    );
+    assert!(
+        c_src.contains("#ifdef _OPENMP\n        #pragma omp simd\n#endif")
+            || c_src.contains("#ifdef _OPENMP\n    #pragma omp simd\n#endif"),
+        "expected #ifdef _OPENMP guard around #pragma omp simd:\n{c_src}"
+    );
+    assert!(
+        !c_src.contains("#pragma clang loop unroll_count") && !c_src.contains("#pragma GCC unroll"),
+        "unexpected unroll pragma for unroll_factor=1:\n{c_src}"
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "castforge_loop_ir_c99_unroll1_guard_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let c_path = tmp_dir.join("unroll1_omp.c");
+    let obj_no_omp = tmp_dir.join("unroll1_no_omp.o");
+    let obj_omp = tmp_dir.join("unroll1_omp.o");
+    std::fs::write(&c_path, &c_src).expect("write unroll1 c");
+
+    // Must compile cleanly WITHOUT `-fopenmp` under `-Wall -Wextra -Werror`
+    // (no `-Wunknown-pragmas`).
+    let no_omp = Command::new("cc")
+        .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-c"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&obj_no_omp)
+        .output()
+        .expect("invoke cc without -fopenmp");
+    assert!(
+        no_omp.status.success(),
+        "non-fopenmp C99 compile failed under -Wall -Wextra -Werror:\n{}",
+        String::from_utf8_lossy(&no_omp.stderr)
+    );
+
+    // Must also compile cleanly WITH `-fopenmp` under `-Wall -Wextra -Werror`.
+    let with_omp = Command::new("cc")
+        .args([
+            "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-fopenmp", "-c",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&obj_omp)
+        .output()
+        .expect("invoke cc with -fopenmp");
+    assert!(
+        with_omp.status.success(),
+        "-fopenmp C99 compile failed under -Wall -Wextra -Werror:\n{}",
+        String::from_utf8_lossy(&with_omp.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
 fn test_loop_ir_c99_pragma_safety_guards_and_no_nested_parallel() {
     use castforge::codegen::{TargetConfig, emit_c_from_loop_ir_with_config};
     use castforge::ir::{IndexExpr, LoopDType, LoopExpr, LoopKernel, LoopModule, LoopStmt};

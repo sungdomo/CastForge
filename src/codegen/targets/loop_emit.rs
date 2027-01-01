@@ -2853,21 +2853,18 @@ fn write_c99_omp_or_unroll_pragma(
     omp_pragma: &str,
     unroll: usize,
 ) -> Result<()> {
+    writeln!(out, "#ifdef _OPENMP")?;
+    write_indent(out, indent);
+    writeln!(out, "{omp_pragma}")?;
     if unroll > 1 {
-        writeln!(out, "#ifdef _OPENMP")?;
-        write_indent(out, indent);
-        writeln!(out, "{omp_pragma}")?;
         writeln!(out, "#elif defined(__clang__)")?;
         write_indent(out, indent);
         writeln!(out, "#pragma clang loop unroll_count({unroll})")?;
         writeln!(out, "#elif defined(__GNUC__)")?;
         write_indent(out, indent);
         writeln!(out, "#pragma GCC unroll {unroll}")?;
-        writeln!(out, "#endif")?;
-    } else {
-        write_indent(out, indent);
-        writeln!(out, "{omp_pragma}")?;
     }
+    writeln!(out, "#endif")?;
     Ok(())
 }
 
