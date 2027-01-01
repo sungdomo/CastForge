@@ -1447,27 +1447,6 @@ pub(crate) fn validate_and_extract_streaming_inputs_with_batching(
     Ok((result, selected_outputs, batch_size))
 }
 
-/// Validates a borrowed [`StreamingInferenceRequest`] against `metadata`, resolving requested
-/// [`SelectedOutputSpec`] entries and extracting ordered little-endian input byte buffers.
-///
-/// When `binary_payload` is `Some(bytes)`, inputs declaring `parameters.binary_data_size` slice
-/// contiguous little-endian bytes from `bytes` in the order inputs appear in `request.inputs`.
-#[cfg(test)]
-pub(crate) fn validate_and_extract_streaming_inputs(
-    request: StreamingInferenceRequest<'_>,
-    metadata: &ModelMetadataResponse,
-    binary_payload: Option<&[u8]>,
-) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>)> {
-    let (inputs, selected_outputs, _batch_size) =
-        validate_and_extract_streaming_inputs_with_batching(
-            request,
-            metadata,
-            binary_payload,
-            None,
-        )?;
-    Ok((inputs, selected_outputs))
-}
-
 /// Validates a KServe v2 [`InferenceRequest`] against `metadata` and extracts ordered
 /// little-endian raw byte buffers matching `metadata.inputs`.
 ///
@@ -2292,6 +2271,21 @@ fn flatten_f32_data_inner(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn validate_and_extract_streaming_inputs(
+        request: StreamingInferenceRequest<'_>,
+        metadata: &ModelMetadataResponse,
+        binary_payload: Option<&[u8]>,
+    ) -> ServingResult<(Vec<Vec<u8>>, Vec<SelectedOutputSpec>)> {
+        let (inputs, selected_outputs, _batch_size) =
+            validate_and_extract_streaming_inputs_with_batching(
+                request,
+                metadata,
+                binary_payload,
+                None,
+            )?;
+        Ok((inputs, selected_outputs))
+    }
 
     fn sample_metadata() -> ModelMetadataResponse {
         ModelMetadataResponse {

@@ -366,8 +366,8 @@ pub fn autotune_module_with_search_space(
     let baseline_cfg = TargetConfig::default();
     let baseline_cand = score_candidate(
         &baseline_cfg,
-        &base_cost.total_flops,
-        &base_cost.total_memory_traffic_bytes,
+        base_cost.total_flops,
+        base_cost.total_memory_traffic_bytes,
         (max_m, max_n, max_k),
         roofline,
         None,
@@ -414,8 +414,8 @@ pub fn autotune_module_with_search_space(
                                     };
                                     let cand = score_candidate(
                                         &cfg,
-                                        &base_cost.total_flops,
-                                        &base_cost.total_memory_traffic_bytes,
+                                        base_cost.total_flops,
+                                        base_cost.total_memory_traffic_bytes,
                                         (max_m, max_n, max_k),
                                         roofline,
                                         Some(baseline_ns),
@@ -451,14 +451,14 @@ pub fn autotune_module_with_search_space(
 
 fn score_candidate(
     cfg: &TargetConfig,
-    total_flops: &u64,
-    base_bytes: &u64,
+    total_flops: u64,
+    base_bytes: u64,
     (m, n, k): (usize, usize, usize),
     roofline: &HardwareRoofline,
     baseline_ns: Option<f64>,
 ) -> AutotuneCandidate {
-    let flops = (*total_flops).max(1) as f64;
-    let raw_bytes = (*base_bytes).max(1) as f64;
+    let flops = total_flops.max(1) as f64;
+    let raw_bytes = base_bytes.max(1) as f64;
 
     // 1. Model memory traffic reduction from register blocking (mr x nr), L1 tiling, and L2 tiling
     let mut mem_factor = 1.0_f64;
@@ -1720,7 +1720,7 @@ fn verify_jit_benchmark_outputs(
     fn_op_id: OpId,
     eval_inputs: &[Vec<f32>],
     outputs: &[Vec<f32>],
-    verify: JitVerificationConfig,
+    verify: &JitVerificationConfig,
     eval_ctx: Option<&AutotuneEvalContext>,
 ) -> Result<JitVerificationOutcome> {
     if verify.skip_verify {
@@ -1777,6 +1777,14 @@ fn compile_jit_benchmark_with_context(
     eval_ctx: Option<&AutotuneEvalContext>,
 ) -> Result<CompiledJitBinary> {
     compile_jit_benchmark_inner(module, target, config, options, eval_ctx, false)
+}
+
+fn jit_compiler_flags(target: CodegenTarget) -> &'static str {
+    match target {
+        CodegenTarget::Rust => "--edition=2024,opt-level=3,target-cpu=native",
+        CodegenTarget::C => "-std=c99,-O3,-march=native",
+        _ => "",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1971,11 +1979,7 @@ fn compile_jit_benchmark_inner(
     let iters_str = iters.to_string();
     let reps_str = reps.to_string();
     let min_time_bits = min_time_ns.to_bits().to_string();
-    let compiler_flags = match target {
-        CodegenTarget::Rust => "opt-level=3,target-cpu=native",
-        CodegenTarget::C => "-std=c99,-O3,-march=native",
-        _ => "",
-    };
+    let compiler_flags = jit_compiler_flags(target);
     let compiler_bin = match target {
         CodegenTarget::Rust => Some("rustc"),
         CodegenTarget::C => Some("cc"),
@@ -2090,7 +2094,9 @@ fn compile_jit_benchmark_inner(
                     let src_path = tmp_dir.join("kernel_bench.rs");
                     fs::write(&src_path, &code)?;
                     let mut cmd = Command::new("rustc");
-                    cmd.arg("-C")
+                    cmd.arg("--edition")
+                        .arg("2024")
+                        .arg("-C")
                         .arg("opt-level=3")
                         .arg("-C")
                         .arg("target-cpu=native")
@@ -2332,7 +2338,7 @@ fn execute_compiled_jit_benchmark_with_context(
         compiled.fn_op_id,
         &compiled.eval_inputs,
         std::slice::from_ref(&outputs),
-        JitVerificationConfig {
+        &JitVerificationConfig {
             skip_verify: compiled.skip_verify,
             atol: compiled.atol,
             rtol: compiled.rtol,
@@ -2482,7 +2488,7 @@ fn benchmark_wgsl_jit_result_with_context(
         fn_op_id,
         &eval_inputs,
         &result.all_outputs,
-        JitVerificationConfig {
+        &JitVerificationConfig {
             skip_verify: options.skip_verify,
             atol: options.atol,
             rtol: options.rtol,
@@ -2605,16 +2611,12 @@ fn emit_rust_bench_harness(
     writeln!(code, "        std::process::exit(1);")?;
     writeln!(code, "    }}")?;
     writeln!(code, "    let mut out = Vec::with_capacity(len);")?;
-    writeln!(code, "    for chunk in bytes.chunks_exact(4) {{")?;
-    writeln!(
-        code,
-        "        out.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));"
-    )?;
+    writeln!(code, "    for &chunk in bytes.as_chunks::<4>().0 {{")?;
+    writeln!(code, "        out.push(f32::from_ne_bytes(chunk));")?;
     writeln!(code, "    }}")?;
     writeln!(code, "    out")?;
     writeln!(code, "}}")?;
     writeln!(code, "\npub fn main() {{")?;
-    writeln!(code, "    use std::convert::TryInto;")?;
     writeln!(code, "    use std::io::Write;")?;
     writeln!(
         code,
@@ -3227,8 +3229,8 @@ fn build_wgsl_autotune_report(
     let baseline_cfg = TargetConfig::default();
     let baseline_cand = score_candidate(
         &baseline_cfg,
-        &base_cost.total_flops,
-        &base_cost.total_memory_traffic_bytes,
+        base_cost.total_flops,
+        base_cost.total_memory_traffic_bytes,
         (max_m, max_n, max_k),
         roofline,
         None,
@@ -3244,8 +3246,8 @@ fn build_wgsl_autotune_report(
         };
         let mut cand = score_candidate(
             &cfg,
-            &base_cost.total_flops,
-            &base_cost.total_memory_traffic_bytes,
+            base_cost.total_flops,
+            base_cost.total_memory_traffic_bytes,
             (max_m, max_n, max_k),
             roofline,
             Some(baseline_ns),
@@ -3263,32 +3265,6 @@ fn build_wgsl_autotune_report(
         candidates,
         total_evaluated,
     }
-}
-
-#[cfg(test)]
-fn measure_or_load_cached<F>(
-    db: &mut TuningDatabase,
-    ctx: &JitCacheContext<'_>,
-    config: &TargetConfig,
-    runner: &mut F,
-) -> Result<(AutotuneCandidateStatus, Option<f64>)>
-where
-    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
-{
-    measure_or_load_cached_phases(db, ctx, config, &|_| Ok(()), &mut |cfg, ()| runner(cfg))
-}
-
-#[cfg(test)]
-fn autotune_module_jit_with_runner<F>(
-    module: &Module,
-    roofline: &HardwareRoofline,
-    options: &JitAutotuneOptions<'_>,
-    mut runner: F,
-) -> Result<AutotuneReport>
-where
-    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
-{
-    autotune_module_jit_with_phases(module, roofline, options, |_| Ok(()), |cfg, ()| runner(cfg))
 }
 
 fn autotune_module_jit_with_phases<A, B, E>(
@@ -3507,6 +3483,36 @@ where
 mod tests {
     use super::*;
     use crate::ir::parse_mlir;
+
+    fn measure_or_load_cached<F>(
+        db: &mut TuningDatabase,
+        ctx: &JitCacheContext<'_>,
+        config: &TargetConfig,
+        runner: &mut F,
+    ) -> Result<(AutotuneCandidateStatus, Option<f64>)>
+    where
+        F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
+    {
+        measure_or_load_cached_phases(db, ctx, config, &|_| Ok(()), &mut |cfg, ()| runner(cfg))
+    }
+
+    fn autotune_module_jit_with_runner<F>(
+        module: &Module,
+        roofline: &HardwareRoofline,
+        options: &JitAutotuneOptions<'_>,
+        mut runner: F,
+    ) -> Result<AutotuneReport>
+    where
+        F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
+    {
+        autotune_module_jit_with_phases(
+            module,
+            roofline,
+            options,
+            |_| Ok(()),
+            |cfg, ()| runner(cfg),
+        )
+    }
 
     const SAMPLE_MATMUL: &str = concat!(
         "module @m {\n",
@@ -5234,7 +5240,12 @@ module @two_funcs {
             "C compiler version change must produce distinct jit_cache_key"
         );
 
-        let k_rs1 = jit_cache_key_with_compiler_version(
+        let rust_flags = jit_compiler_flags(CodegenTarget::Rust);
+        assert!(
+            rust_flags.contains("--edition=2024"),
+            "Rust JIT compiler_flags must include --edition=2024"
+        );
+        let k_rs_legacy = jit_cache_key_with_compiler_version(
             &module,
             CodegenTarget::Rust,
             &cfg,
@@ -5250,12 +5261,32 @@ module @two_funcs {
             "0",
             None,
         );
+        let k_rs1 = jit_cache_key_with_compiler_version(
+            &module,
+            CodegenTarget::Rust,
+            &cfg,
+            false,
+            rust_flags,
+            "rustc 1.85.0",
+            "matmul",
+            "16,16",
+            "16",
+            "1",
+            "3",
+            "1",
+            "0",
+            None,
+        );
+        assert_ne!(
+            k_rs_legacy, k_rs1,
+            "Edition 2024 compiler_flags must invalidate cached Edition 2015 .bench keys"
+        );
         let k_rs2 = jit_cache_key_with_compiler_version(
             &module,
             CodegenTarget::Rust,
             &cfg,
             false,
-            "opt-level=3,target-cpu=native",
+            rust_flags,
             "rustc 1.86.0",
             "matmul",
             "16,16",

@@ -19,6 +19,7 @@ use crate::cli::config::{
 };
 use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
+use crate::cli::output::{CliOutputConfig, set_output_config, status_eprintln, verbose_eprintln};
 use crate::cli::{
     InputChunk, ObservedDiagnostic, atomic_write_bytes, diagnostic_from_parse_error,
     diagnostics_from_anyhow_error, diagnostics_from_shape_errors, diagnostics_from_verify_error,
@@ -48,7 +49,7 @@ use crate::ir::viz::{
     render_module, render_shared_timeline_html,
 };
 use crate::ir::{
-    BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
+    BytecodeWriteOptions, ColorChoice, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
     DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, ExportTensorView, GgmlType, GgufExportOptions,
     GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor,
     MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
@@ -57,8 +58,8 @@ use crate::ir::{
     export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
     export_onnx_file, format_shape_verify_errors, import_gguf_file,
     import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
-    load_npy_f32_file, load_npy_typed_file, load_safetensors_f32_file, load_safetensors_typed_file,
-    parse_mlir_bytecode, parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
+    load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
+    parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
     verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
 use crate::passes::{
@@ -105,16 +106,29 @@ pub fn run() -> Result<()> {
     run_cli_with_matches(cli, sub_matches, &cwd)
 }
 
-#[cfg(all(test, not(feature = "serving")))]
+#[cfg(test)]
 fn run_cli(cli: Cli) -> Result<()> {
     let cwd = std::env::current_dir().context("Failed to determine current working directory")?;
     run_cli_with_matches(cli, None, &cwd)
 }
 
 fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) -> Result<()> {
+    if cli.quiet && cli.verbose {
+        anyhow::bail!("the argument '--quiet' cannot be used with '--verbose'");
+    }
+    let output_cfg = CliOutputConfig::new(cli.color.into(), cli.quiet, cli.verbose);
+    set_output_config(output_cfg);
+
     if let Commands::DirectPass(args) = cli.command {
         let registry = PassRegistry::with_builtin_passes();
-        return run_direct_pass(&registry, &args, cli.config.as_deref(), cli.no_config, cwd);
+        return run_direct_pass(
+            &registry,
+            &args,
+            cli.config.as_deref(),
+            cli.no_config,
+            cwd,
+            output_cfg,
+        );
     }
 
     let allow_legacy_pipeline = matches!(cli.command, Commands::Opt(_));
@@ -161,7 +175,6 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     },
                 verify_shapes,
                 stats,
-                quiet,
                 verify_numerics,
                 bisect,
                 bisect_cmd,
@@ -184,6 +197,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 rtol,
                 inputs: raw_inputs,
                 input_files,
+                calibration_data,
                 verify_diagnostics,
                 split_input:
                     SplitInputArgs {
@@ -225,7 +239,13 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             } else {
                 (passes, weights, verify_shapes, tolerance)
             };
-            let show_stats = stats && !quiet;
+            let show_stats = stats && !cli.quiet;
+            verbose_eprintln!(
+                "[castforge:verbose] opt: input={}, passes={}, color={:?}",
+                source_label(input.as_ref()),
+                passes.as_deref().unwrap_or("<default>"),
+                output_cfg.color,
+            );
             let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
             let emit_bytecode = emit_bytecode || inferred_mlirbc;
             validate_emit_bytecode_flags(
@@ -351,6 +371,12 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     return Err(err);
                 }
             };
+
+            pm.set_quiet(crate::cli::output::is_quiet());
+            if !calibration_data.is_empty() {
+                crate::passes::expand_calibration_paths(&calibration_data)?;
+                pm.set_calibration_data(&calibration_data);
+            }
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
@@ -577,7 +603,9 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 }
                 Err(exec_err) => {
                     if let Err(flush_err) = flush_result {
-                        eprintln!("[castforge:warn] Failed to flush pass telemetry: {flush_err}");
+                        status_eprintln!(
+                            "[castforge:warn] Failed to flush pass telemetry: {flush_err}"
+                        );
                     }
                     if let (Some(repro_path), Some(slot)) = (crash_reproducer, crash_repro_slot) {
                         match slot
@@ -596,11 +624,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                                         false,
                                     );
                                     match atomic_write_bytes(&repro_path, repro_text.as_bytes()) {
-                                        Ok(()) => eprintln!(
+                                        Ok(()) => status_eprintln!(
                                             "[castforge:reproducer] Saved crash reproducer to {}",
                                             repro_path.display()
                                         ),
-                                        Err(repro_err) => eprintln!(
+                                        Err(repro_err) => status_eprintln!(
                                             "[castforge:warn] Failed to write crash reproducer \
                                              {}: {repro_err}",
                                             repro_path.display()
@@ -610,7 +638,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                                     note_no_crash_reproducer(&repro_path);
                                 }
                             }
-                            Err(lock_err) => eprintln!(
+                            Err(lock_err) => status_eprintln!(
                                 "[castforge:warn] Failed to write crash reproducer: {lock_err}"
                             ),
                         }
@@ -1091,7 +1119,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             write_text_output(output.as_ref(), &rendered)?;
             if let Some(out_path) = &output {
-                eprintln!(
+                status_eprintln!(
                     "[castforge:viz] Wrote {} visualization to {}",
                     format,
                     out_path.display()
@@ -1459,7 +1487,12 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                              cuda, msl, hip, opencl, header, loop-ir, or lib).{hint}"
                         );
                     };
-                    eprintln!(
+                    verbose_eprintln!(
+                        "[castforge:verbose] codegen: target={:?}, input={}",
+                        tgt,
+                        source_label(input.as_ref()),
+                    );
+                    status_eprintln!(
                         "[castforge:codegen] Target: {:?} | Constant Weights: {} B | \
                          Activation Workspace: {} B (Naive: {} B, Saved: {} B across {} slots)",
                         tgt,
@@ -1845,7 +1878,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 }
             } else if csv {
                 if let Some(trace_path) = written_trace {
-                    eprintln!("Chrome Trace written to: {}", trace_path.display());
+                    status_eprintln!("Chrome Trace written to: {}", trace_path.display());
                 }
                 let mut s = format_bench_csv(&bench);
                 if let (Some(base), Some(cmp)) = (baseline_result.as_ref(), comparison.as_ref()) {
@@ -2271,7 +2304,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 "safetensors" | "st" => import_safetensors_file(&input)?,
                 "hf" | "huggingface" | "config.json" => {
                     if synthetic_weights {
-                        eprintln!(
+                        status_eprintln!(
                             "Notice: --synthetic-weights enabled; generating deterministic \
                              synthetic weights for missing HuggingFace tensors."
                         );
@@ -2530,8 +2563,13 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     Payload::Text(text)
                 }
             };
-            for (idx, desc) in chain.describe_stages().iter().enumerate() {
-                eprintln!("[castforge:chain] stage #{}: {desc}", idx + 1);
+            let stage_descs = chain.describe_stages();
+            verbose_eprintln!(
+                "[castforge:verbose] chain: executing {} stage(s)",
+                stage_descs.len(),
+            );
+            for (idx, desc) in stage_descs.iter().enumerate() {
+                status_eprintln!("[castforge:chain] stage #{}: {desc}", idx + 1);
             }
             let result = chain.execute(initial)?;
             match result {
@@ -2898,7 +2936,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         return Ok(InterestingnessResult::Interesting);
                     }
                     if !is_baseline && cmd_out.status == ExternalCmdStatus::TimedOut {
-                        eprintln!(
+                        status_eprintln!(
                             "[castforge:reduce] warning: test command timed out after {}s",
                             timeout_dur.as_secs()
                         );
@@ -3182,10 +3220,29 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(
         out,
-        "  -q, --quiet                Suppress pass statistics logging to stderr"
+        "      --color <WHEN>         Control ANSI color output: auto, always, or never"
+    );
+    let _ = writeln!(
+        out,
+        "  -q, --quiet                Suppress non-fatal status and warning output on stderr"
+    );
+    let _ = writeln!(
+        out,
+        "  -v, --verbose              Emit additional verbose execution details on stderr"
     );
     let _ = writeln!(out, "  -h, --help                 Print help for this pass");
     write_text_output(None, &out)
+}
+
+fn parse_direct_pass_color_arg(raw: &str) -> Result<ColorChoice> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ColorChoice::Auto),
+        "always" => Ok(ColorChoice::Always),
+        "never" => Ok(ColorChoice::Never),
+        other => {
+            anyhow::bail!("Invalid `--color` value `{other}` (expected: auto, always, or never)")
+        }
+    }
 }
 
 /// Executes a pass invoked directly as a top-level subcommand
@@ -3196,6 +3253,7 @@ fn run_direct_pass(
     cli_config: Option<&Path>,
     cli_no_config: bool,
     cwd: &Path,
+    initial_output: CliOutputConfig,
 ) -> Result<()> {
     let Some(pass_name) = args.first() else {
         anyhow::bail!("Missing pass name for direct pass invocation");
@@ -3273,7 +3331,10 @@ fn run_direct_pass(
     let mut locations = false;
     let mut emit_resources = ResourceEmitPolicy::Auto;
     let mut max_inline_resource_bytes = DEFAULT_MAX_INLINE_RESOURCE_BYTES;
-    let mut quiet = false;
+    let mut color = initial_output.color;
+    let mut quiet = initial_output.verbosity.is_quiet();
+    let mut verbose = initial_output.verbosity.is_verbose();
+    let mut stats_enabled = true;
     let mut verify_shapes = false;
     let mut verify_numerics = false;
     let mut bisect = false;
@@ -3474,8 +3535,22 @@ fn run_direct_pass(
                 verify_shapes = true;
                 explicit_verify_shapes = true;
             }
+            "--color" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing value after `--color`"))?;
+                color = parse_direct_pass_color_arg(val)?;
+            }
+            arg if arg.starts_with("--color=") => {
+                let val = arg.strip_prefix("--color=").unwrap_or("");
+                color = parse_direct_pass_color_arg(val)?;
+            }
             "-q" | "--quiet" => {
                 quiet = true;
+            }
+            "-v" | "--verbose" => {
+                verbose = true;
             }
             "--verify-numerics" => {
                 verify_numerics = true;
@@ -3491,10 +3566,10 @@ fn run_direct_pass(
                 bisect_cmd = Some(val.clone());
             }
             "--stats=false" => {
-                quiet = true;
+                stats_enabled = false;
             }
             "--stats" | "--stats=true" => {
-                quiet = false;
+                stats_enabled = true;
             }
             kv if !kv.starts_with('-') && kv.contains('=') && !Path::new(kv).exists() => {
                 extra_opts.push(kv.to_string());
@@ -3511,6 +3586,12 @@ fn run_direct_pass(
         }
         idx += 1;
     }
+
+    if quiet && verbose {
+        anyhow::bail!("the argument '--quiet' cannot be used with '--verbose'");
+    }
+    set_output_config(CliOutputConfig::new(color, quiet, verbose));
+    let show_stats = stats_enabled && !quiet;
 
     let loaded_config = load_cli_config(explicit_config.as_deref(), no_config, cwd, false)?;
     if let Some(cfg) = loaded_config.project() {
@@ -3547,8 +3628,15 @@ fn run_direct_pass(
         format!("{pass_name}({})", extra_opts.join(","))
     };
 
+    verbose_eprintln!(
+        "[castforge:verbose] direct-pass: spec={}, input={}, color={:?}",
+        full_spec,
+        source_label(input_path.as_ref()),
+        color,
+    );
+
     let mut module = load_mlir_module(input_path.as_ref())?;
-    load_optional_weights(&mut module, weights_path.as_ref(), !quiet)?;
+    load_optional_weights(&mut module, weights_path.as_ref(), show_stats)?;
     let baseline_eval = if verify_numerics {
         let inputs = resolve_eval_inputs(&module, None, raw_inputs.as_deref(), &input_files)?;
         let out_before = evaluate_module(&module, &inputs)?;
@@ -3564,7 +3652,7 @@ fn run_direct_pass(
             {
                 Ok(pair) => Some(pair),
                 Err(err) => {
-                    eprintln!(
+                    status_eprintln!(
                         "[castforge:bisect] note: skipping numeric baseline ({err}); \
                          bisecting pass/verifier errors only"
                     );
@@ -3577,6 +3665,7 @@ fn run_direct_pass(
     };
 
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
+    pm.set_quiet(quiet);
     if bisect {
         let numeric_baseline = baseline_eval
             .as_ref()
@@ -3591,11 +3680,11 @@ fn run_direct_pass(
             rtol_val,
             verify_shapes,
             bisect_cmd.as_deref(),
-            !quiet,
+            show_stats,
         )?;
     } else {
         let results = pm.run(&mut module)?;
-        if !quiet {
+        if show_stats {
             log_pass_results(registry, &results);
             warn_non_rewrite_tiers(registry, &results);
         }
@@ -3613,7 +3702,7 @@ fn run_direct_pass(
     }
     let saved_weights = save_weights_path.is_some();
     if let Some(sw_path) = save_weights_path {
-        save_weights_to_path(&module.tensor_store, &sw_path, !quiet)?;
+        save_weights_to_path(&module.tensor_store, &sw_path, show_stats)?;
     }
     emit_module_output(
         "direct-pass",
@@ -4296,41 +4385,13 @@ fn format_actual_shape(shape: &[usize]) -> String {
 }
 
 fn load_input_tensor_file(path: &Path) -> Result<Vec<LoadedInputTensor>> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("npy") => {
-            let (shape, values) = load_npy_f32_file(path)
-                .with_context(|| format!("Failed to load .npy input {}", path.display()))?;
-            Ok(vec![LoadedInputTensor {
-                shape: Some(shape),
-                values,
-            }])
-        }
-        Some("safetensors") => {
-            let loaded = load_safetensors_f32_file(path)
-                .with_context(|| format!("Failed to load .safetensors input {}", path.display()))?;
-            if loaded.is_empty() {
-                anyhow::bail!(
-                    "SafeTensors input file {} contains no tensors",
-                    path.display()
-                );
-            }
-            Ok(loaded
-                .into_iter()
-                .map(|(_, shape, values)| LoadedInputTensor {
-                    shape: Some(shape),
-                    values,
-                })
-                .collect())
-        }
-        _ => anyhow::bail!(
-            "Unsupported input tensor file extension for {} (expected .npy or .safetensors)",
-            path.display()
-        ),
-    }
+    Ok(crate::passes::load_f32_tensor_file(path)?
+        .into_iter()
+        .map(|t| LoadedInputTensor {
+            shape: t.shape,
+            values: t.values,
+        })
+        .collect())
 }
 
 fn parse_cli_inputs(spec: &str) -> Result<Vec<LoadedInputTensor>> {
@@ -5254,7 +5315,7 @@ fn load_optional_weights(
             .load_safetensors_path(w_path)
             .with_context(|| format!("Failed to load weights {}", w_path.display()))?;
         if log_stats {
-            eprintln!(
+            status_eprintln!(
                 "[castforge:weights] Loaded {} tensors from {}",
                 count,
                 w_path.display()
@@ -5334,10 +5395,15 @@ fn log_single_pass_result(registry: &PassRegistry, r: &PassResult) {
         "hint" | "simulation" => format!(" [{tier}]"),
         _ => String::new(),
     };
-    eprintln!(
+    status_eprintln!(
         "[castforge:pass] {:<18}{} | changed: {:<5} | \
          removed: {:<3} | modified: {:<3} | created: {:<3}",
-        r.pass_name, tier_tag, r.changed, r.ops_removed, r.ops_modified, r.ops_created
+        r.pass_name,
+        tier_tag,
+        r.changed,
+        r.ops_removed,
+        r.ops_modified,
+        r.ops_created
     );
 }
 
@@ -5362,14 +5428,14 @@ fn warn_non_rewrite_tiers(registry: &PassRegistry, results: &[PassResult]) {
         }
     }
     if !hint_passes.is_empty() {
-        eprintln!(
+        status_eprintln!(
             "[castforge:warn] Executed `hint` pass(es) ({}): metadata attributes stamped by \
              hint passes are not lowered by `src/codegen/`.",
             hint_passes.join(", ")
         );
     }
     if !sim_passes.is_empty() {
-        eprintln!(
+        status_eprintln!(
             "[castforge:warn] Executed `simulation` pass(es) ({}): fake-quantization passes \
              emulate precision loss without emitting packed hardware types.",
             sim_passes.join(", ")
@@ -5439,14 +5505,14 @@ fn validate_ir_print_pass_names(
             if !enclosing.is_empty() {
                 let parents = enclosing.join(", ");
                 let first_parent = enclosing[0];
-                eprintln!(
+                status_eprintln!(
                     "[castforge:warn] Pass `{name}` specified in {flag} runs inside \
                      scheduled composite pass `{parents}` and is not instrumented \
                      individually. Target `{flag}={first_parent}` or expand the pipeline \
                      (e.g. `-p {name}` or explicit child passes) to dump IR around `{name}`."
                 );
             } else {
-                eprintln!(
+                status_eprintln!(
                     "[castforge:warn] Pass `{name}` specified in {flag} \
                      is not scheduled in the active pipeline"
                 );
@@ -5568,15 +5634,27 @@ fn resolve_schedule_from_records_or_autotune(
     fallback_to_autotune: bool,
     arch: Option<&str>,
 ) -> Result<()> {
-    resolve_schedule_from_records_or_autotune_with_warn(
-        module,
-        cfg,
-        records_path,
-        target,
-        fallback_to_autotune,
-        arch,
-        std::io::stderr(),
-    )
+    if crate::cli::output::is_quiet() {
+        resolve_schedule_from_records_or_autotune_with_warn(
+            module,
+            cfg,
+            records_path,
+            target,
+            fallback_to_autotune,
+            arch,
+            std::io::sink(),
+        )
+    } else {
+        resolve_schedule_from_records_or_autotune_with_warn(
+            module,
+            cfg,
+            records_path,
+            target,
+            fallback_to_autotune,
+            arch,
+            std::io::stderr(),
+        )
+    }
 }
 
 fn resolve_schedule_from_records_or_autotune_with_warn<W: Write>(
@@ -5690,7 +5768,7 @@ struct OptExecConfig<'a> {
 }
 
 fn note_no_crash_reproducer(repro_path: &Path) {
-    eprintln!(
+    status_eprintln!(
         "[castforge:reproducer] No crash reproducer written to {}: no pass or post-pass \
          verification failure was captured",
         repro_path.display()
@@ -5745,7 +5823,7 @@ fn execute_opt_module(
             {
                 Ok(pair) => Some(pair),
                 Err(err) => {
-                    eprintln!(
+                    status_eprintln!(
                         "[castforge:bisect] note: skipping numeric baseline ({err}); \
                          bisecting pass/verifier errors only"
                     );
@@ -5790,7 +5868,7 @@ fn execute_opt_module(
                 )?;
                 if rep.passed {
                     if cfg.show_stats {
-                        eprintln!(
+                        status_eprintln!(
                             "[castforge:verify] passed: true | max_abs_diff: {:.6e} | \
                              max_rel_diff: {:.6e} (atol: {:.2e}, rtol: {:.2e}, \
                              checked {} elements)",
@@ -6082,22 +6160,6 @@ enum ResourceWarningMode<'a> {
     Reproducer(Option<&'a Path>),
 }
 
-#[cfg(test)]
-fn format_omitted_resources_warning(
-    cmd_label: &str,
-    report: &ResourcePrintReport,
-    saved_weights: bool,
-    supports_save_weights: bool,
-    is_bytecode: bool,
-) -> Option<String> {
-    let mode = if supports_save_weights {
-        ResourceWarningMode::SaveWeights
-    } else {
-        ResourceWarningMode::InlineOnly
-    };
-    format_omitted_resources_warning_with_mode(cmd_label, report, saved_weights, mode, is_bytecode)
-}
-
 fn format_omitted_resources_warning_with_mode(
     cmd_label: &str,
     report: &ResourcePrintReport,
@@ -6225,7 +6287,7 @@ fn warn_omitted_resources(
         mode,
         is_bytecode,
     ) {
-        eprintln!("{msg}");
+        status_eprintln!("{msg}");
     }
 }
 
@@ -6283,7 +6345,7 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
 
 fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
     if let Some(msg) = format_gguf_export_summary(report) {
-        eprintln!("{msg}");
+        status_eprintln!("{msg}");
     }
 }
 
@@ -6391,11 +6453,11 @@ fn report_safetensors_save(
 ) {
     if log_summary {
         for line in format_safetensors_save_summary(prefix, requested_path, report) {
-            eprintln!("{line}");
+            status_eprintln!("{line}");
         }
     }
     for warn in format_stale_removal_warnings(report) {
-        eprintln!("{warn}");
+        status_eprintln!("{warn}");
     }
 }
 
@@ -6413,7 +6475,7 @@ fn save_weights_to_path(store: &TensorStore, sw_path: &Path, log_summary: bool) 
             .save_safetensors_file(sw_path)
             .with_context(|| format!("Failed to save weights {}", sw_path.display()))?;
         if log_summary {
-            eprintln!(
+            status_eprintln!(
                 "[castforge:weights] Saved {} tensors to {}",
                 store.len(),
                 sw_path.display()
@@ -6857,6 +6919,27 @@ mod tests {
     use clap::{CommandFactory, Parser};
     use std::fs;
     use std::path::PathBuf;
+
+    fn format_omitted_resources_warning(
+        cmd_label: &str,
+        report: &crate::ir::ResourcePrintReport,
+        saved_weights: bool,
+        supports_save_weights: bool,
+        is_bytecode: bool,
+    ) -> Option<String> {
+        let mode = if supports_save_weights {
+            super::ResourceWarningMode::SaveWeights
+        } else {
+            super::ResourceWarningMode::InlineOnly
+        };
+        super::format_omitted_resources_warning_with_mode(
+            cmd_label,
+            report,
+            saved_weights,
+            mode,
+            is_bytecode,
+        )
+    }
 
     #[test]
     fn test_cli_clap_command_debug_assert() {
@@ -7378,7 +7461,6 @@ mod tests {
 
     #[test]
     fn test_format_omitted_resources_warning_reason_and_format_aware() {
-        use super::format_omitted_resources_warning;
         use crate::ir::{OmittedResource, OmittedResourceReason, ResourcePrintReport};
 
         let make_report = |reasons: &[OmittedResourceReason]| ResourcePrintReport {
@@ -7945,5 +8027,184 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_global_color_quiet_verbose_flags_parsing() {
+        use super::run_direct_pass;
+        use crate::cli::args::{ColorChoiceArg, Commands};
+        use crate::cli::output::CliOutputConfig;
+        use crate::ir::ColorChoice;
+        use crate::passes::PassRegistry;
+
+        // Defaults on any subcommand.
+        let default_opt = Cli::try_parse_from(["castforge", "opt", "m.mlir"]).expect("default opt");
+        assert_eq!(default_opt.color, ColorChoiceArg::Auto);
+        assert!(!default_opt.quiet);
+        assert!(!default_opt.verbose);
+
+        // Before subcommand (`opt`, `chain`, `DirectPass`).
+        let before_opt = Cli::try_parse_from([
+            "castforge",
+            "--color",
+            "always",
+            "-q",
+            "opt",
+            "m.mlir",
+            "--stats=false",
+        ])
+        .expect("global flags before opt");
+        assert_eq!(before_opt.color, ColorChoiceArg::Always);
+        assert!(before_opt.quiet);
+        assert!(!before_opt.verbose);
+        match before_opt.command {
+            Commands::Opt(args) => assert!(!args.stats),
+            _ => panic!("expected Opt subcommand"),
+        }
+
+        let before_chain = Cli::try_parse_from([
+            "castforge",
+            "--color=never",
+            "-v",
+            "chain",
+            "m.mlir",
+            "-s",
+            "parse-mlir | print-mlir",
+        ])
+        .expect("global flags before chain");
+        assert_eq!(before_chain.color, ColorChoiceArg::Never);
+        assert!(!before_chain.quiet);
+        assert!(before_chain.verbose);
+        assert!(matches!(before_chain.command, Commands::Chain { .. }));
+
+        let before_direct = Cli::try_parse_from([
+            "castforge",
+            "-q",
+            "--color",
+            "never",
+            "canonicalize",
+            "m.mlir",
+        ])
+        .expect("global flags before DirectPass");
+        assert_eq!(before_direct.color, ColorChoiceArg::Never);
+        assert!(before_direct.quiet);
+        assert!(!before_direct.verbose);
+        match before_direct.command {
+            Commands::DirectPass(args) => {
+                assert_eq!(args, vec!["canonicalize", "m.mlir"]);
+            }
+            _ => panic!("expected DirectPass subcommand"),
+        }
+
+        // After subcommand (`opt`, `chain`, `DirectPass`).
+        let after_opt =
+            Cli::try_parse_from(["castforge", "opt", "m.mlir", "--quiet", "--color", "never"])
+                .expect("global flags after opt");
+        assert_eq!(after_opt.color, ColorChoiceArg::Never);
+        assert!(after_opt.quiet);
+        assert!(!after_opt.verbose);
+
+        let after_chain = Cli::try_parse_from([
+            "castforge",
+            "chain",
+            "m.mlir",
+            "-s",
+            "parse-mlir | print-mlir",
+            "--verbose",
+            "--color=always",
+        ])
+        .expect("global flags after chain");
+        assert_eq!(after_chain.color, ColorChoiceArg::Always);
+        assert!(!after_chain.quiet);
+        assert!(after_chain.verbose);
+
+        let after_direct = Cli::try_parse_from([
+            "castforge",
+            "canonicalize",
+            "m.mlir",
+            "--color=always",
+            "-v",
+        ])
+        .expect("trailing flags after DirectPass");
+        match after_direct.command {
+            Commands::DirectPass(args) => {
+                assert_eq!(args, vec!["canonicalize", "m.mlir", "--color=always", "-v"]);
+            }
+            _ => panic!("expected DirectPass subcommand"),
+        }
+
+        // Mutually exclusive -q / -v rejected at parse time when at the same level.
+        for conflicting in [
+            vec!["castforge", "-q", "-v", "opt", "m.mlir"],
+            vec!["castforge", "opt", "m.mlir", "--quiet", "--verbose"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&conflicting).is_err(),
+                "expected conflict error for {conflicting:?}"
+            );
+        }
+
+        // Split global -q / -v across subcommand boundary is rejected cleanly by run_cli.
+        for split_conflict in [
+            vec!["castforge", "-q", "opt", "m.mlir", "-v"],
+            vec![
+                "castforge",
+                "-v",
+                "chain",
+                "m.mlir",
+                "-s",
+                "parse-mlir",
+                "-q",
+            ],
+        ] {
+            match Cli::try_parse_from(&split_conflict) {
+                Err(_) => {}
+                Ok(parsed) => {
+                    let err = super::run_cli(parsed)
+                        .expect_err("split -q / -v must be rejected by run_cli");
+                    assert!(err.to_string().contains("--quiet"));
+                }
+            }
+        }
+
+        // DirectPass rejects conflicting trailing or top-level + trailing quiet/verbose.
+        use std::path::Path;
+        let registry = PassRegistry::with_builtin_passes();
+        let err_trailing = run_direct_pass(
+            &registry,
+            &[
+                "canonicalize".to_string(),
+                "-q".to_string(),
+                "-v".to_string(),
+            ],
+            None,
+            true,
+            Path::new("."),
+            CliOutputConfig::default(),
+        )
+        .expect_err("DirectPass must reject -q -v");
+        assert!(err_trailing.to_string().contains("--quiet"));
+
+        let err_mixed = run_direct_pass(
+            &registry,
+            &["canonicalize".to_string(), "-v".to_string()],
+            None,
+            true,
+            Path::new("."),
+            CliOutputConfig::new(ColorChoice::Auto, true, false),
+        )
+        .expect_err("DirectPass must reject global -q with trailing -v");
+        assert!(err_mixed.to_string().contains("--quiet"));
+
+        let err_bad_color = run_direct_pass(
+            &registry,
+            &["canonicalize".to_string(), "--color=bogus".to_string()],
+            None,
+            true,
+            Path::new("."),
+            CliOutputConfig::default(),
+        )
+        .expect_err("DirectPass must reject invalid --color");
+        assert!(err_bad_color.to_string().contains("Invalid `--color`"));
     }
 }

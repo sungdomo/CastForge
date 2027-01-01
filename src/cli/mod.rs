@@ -10,13 +10,14 @@ mod diagnostics;
 pub mod doctor;
 pub mod inspect;
 mod io;
+pub mod output;
 #[cfg(feature = "serving")]
 pub mod serve;
 
 pub use args::{
     AutotuneArgs, BenchArgs, BenchCompareMetric, BytecodeEmitArgs, CacheArgs, CacheCommand, Cli,
-    CodegenArgs, Commands, DiffArgs, ExportArgs, MlirPrintArgs, OptArgs, ReduceArgs,
-    ResourceEmitArgs, RunArgs, SplitInputArgs, VerifyDiagnosticsArg,
+    CodegenArgs, ColorChoiceArg, Commands, DiffArgs, ExportArgs, MlirPrintArgs, OptArgs,
+    ReduceArgs, ResourceEmitArgs, RunArgs, SplitInputArgs, VerifyDiagnosticsArg,
 };
 pub use chain::{
     LoadWeightsTranslator, build_translator_chain, build_translator_chain_with_input,

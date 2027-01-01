@@ -1112,16 +1112,6 @@ pub(crate) fn validate_static_dims(dims: &[i64], context: &str) -> Result<usize>
     usize::try_from(prod).map_err(|_| anyhow!("ONNX {context} element count overflows usize"))
 }
 
-/// Decodes an [`OnnxTensorProto`] into a CastForge [`TensorEntry`] plus optional small-integer
-/// values (for shape/axis/split inference when the tensor is `I64` or `I32`).
-#[cfg(test)]
-pub(crate) fn decode_tensor_entry(
-    tensor: &OnnxTensorProto,
-    store_key: String,
-) -> Result<(TensorEntry, Option<Vec<i64>>)> {
-    decode_tensor_entry_with_base_dir(tensor, store_key, None)
-}
-
 /// Decodes an [`OnnxTensorProto`] with an optional canonicalized base directory for resolving
 /// `TensorProto.data_location == EXTERNAL` sidecar weight files into lazy
 /// [`TensorBacking::ExternalFile`] slices.
@@ -1383,17 +1373,31 @@ pub(crate) fn unpack_4bit_nibbles(raw: &[u8], num_elems: usize, signed: bool) ->
     out
 }
 
-/// Packs 1-byte-per-element 4-bit values (two's-complement `i8` bytes for `INT4` or `0..=15`
-/// `u8` bytes for `UINT4`) into ONNX opset-21 low-nibble-first packed bytes of length
+/// Packs 1-byte-per-element 4-bit values (two's-complement `i8` bytes in `-8..=7` for `INT4` or
+/// `0..=15` `u8` bytes for `UINT4`) into ONNX opset-21 low-nibble-first packed bytes of length
 /// `unpacked.len().div_ceil(2)`.
-pub(crate) fn pack_4bit_nibbles(unpacked: &[u8]) -> Vec<u8> {
+///
+/// Returns an error if any element is outside the valid 4-bit range for `signed`.
+pub(crate) fn pack_4bit_nibbles(unpacked: &[u8], signed: bool) -> Result<Vec<u8>> {
+    for (idx, &b) in unpacked.iter().enumerate() {
+        if signed {
+            let v = b as i8;
+            if !(-8..=7).contains(&v) {
+                bail!(
+                    "4-bit signed (I4) value {v} at element index {idx} is out of range (-8..=7)"
+                );
+            }
+        } else if b > 15 {
+            bail!("4-bit unsigned (U4) value {b} at element index {idx} is out of range (0..=15)");
+        }
+    }
     let mut packed = Vec::with_capacity(unpacked.len().div_ceil(2));
     for chunk in unpacked.chunks(2) {
         let lo = chunk[0] & 0x0f;
         let hi = chunk.get(1).copied().unwrap_or(0) & 0x0f;
         packed.push(lo | (hi << 4));
     }
-    packed
+    Ok(packed)
 }
 
 fn decode_from_raw_bytes(
@@ -1609,6 +1613,7 @@ pub(crate) fn ir_dtype_to_onnx(dtype: &DType) -> Result<i32> {
         DType::F8E5M2 => Ok(19),
         DType::U4 => Ok(21),
         DType::I4 => Ok(22),
+        DType::QuantUniform { storage_type, .. } => ir_dtype_to_onnx(storage_type),
         other => bail!("Unsupported dtype `{other}` for binary ONNX protobuf export"),
     }
 }
@@ -2044,17 +2049,6 @@ pub(crate) fn encode_model_proto_to_writer<W: Write>(
     write_model_proto(model, &mut w)
 }
 
-/// Encodes an [`OnnxModelProto`] into standard binary ONNX protobuf v3 bytes using a single
-/// pre-sized buffer.
-#[cfg(test)]
-pub(crate) fn encode_model_proto(model: &OnnxModelProto<'_>) -> Vec<u8> {
-    let total_len = encoded_model_proto_len(model);
-    let mut buf = Vec::with_capacity(total_len);
-    let _ = encode_model_proto_to_writer(model, &mut buf);
-    debug_assert_eq!(buf.len(), total_len);
-    buf
-}
-
 fn write_model_proto<W: Write>(
     model: &OnnxModelProto<'_>,
     w: &mut WireWriter<W>,
@@ -2257,6 +2251,21 @@ fn write_value_info<W: Write>(
 mod tests {
     use super::*;
     use crate::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
+
+    fn decode_tensor_entry(
+        tensor: &OnnxTensorProto,
+        store_key: String,
+    ) -> Result<(TensorEntry, Option<Vec<i64>>)> {
+        decode_tensor_entry_with_base_dir(tensor, store_key, None)
+    }
+
+    fn encode_model_proto(model: &OnnxModelProto<'_>) -> Vec<u8> {
+        let total_len = encoded_model_proto_len(model);
+        let mut buf = Vec::with_capacity(total_len);
+        let _ = encode_model_proto_to_writer(model, &mut buf);
+        debug_assert_eq!(buf.len(), total_len);
+        buf
+    }
 
     fn enc_varint(buf: &mut Vec<u8>, mut val: u64) {
         loop {
@@ -2983,7 +2992,7 @@ mod tests {
 
         // Direct nibble pack/unpack round-trips for odd (5) and even (4) counts.
         let u4_odd_unpacked = vec![1u8, 15, 0, 9, 7];
-        let u4_odd_packed = pack_4bit_nibbles(&u4_odd_unpacked);
+        let u4_odd_packed = pack_4bit_nibbles(&u4_odd_unpacked, false).expect("pack u4 odd");
         assert_eq!(u4_odd_packed, vec![0xF1, 0x90, 0x07]);
         assert_eq!(
             unpack_4bit_nibbles(&u4_odd_packed, u4_odd_unpacked.len(), false),
@@ -2991,7 +3000,7 @@ mod tests {
         );
 
         let u4_even_unpacked = vec![0u8, 8, 15, 3];
-        let u4_even_packed = pack_4bit_nibbles(&u4_even_unpacked);
+        let u4_even_packed = pack_4bit_nibbles(&u4_even_unpacked, false).expect("pack u4 even");
         assert_eq!(u4_even_packed, vec![0x80, 0x3F]);
         assert_eq!(
             unpack_4bit_nibbles(&u4_even_packed, u4_even_unpacked.len(), false),
@@ -2999,7 +3008,7 @@ mod tests {
         );
 
         let i4_even_unpacked: Vec<u8> = [-8i8, 7, -1, 0].into_iter().map(|v| v as u8).collect();
-        let i4_even_packed = pack_4bit_nibbles(&i4_even_unpacked);
+        let i4_even_packed = pack_4bit_nibbles(&i4_even_unpacked, true).expect("pack i4 even");
         assert_eq!(i4_even_packed, vec![0x78, 0x0F]);
         assert_eq!(
             unpack_4bit_nibbles(&i4_even_packed, i4_even_unpacked.len(), true),
@@ -3007,12 +3016,17 @@ mod tests {
         );
 
         let i4_odd_unpacked: Vec<u8> = [-8i8, 7, -1, 0, -5].into_iter().map(|v| v as u8).collect();
-        let i4_odd_packed = pack_4bit_nibbles(&i4_odd_unpacked);
+        let i4_odd_packed = pack_4bit_nibbles(&i4_odd_unpacked, true).expect("pack i4 odd");
         assert_eq!(i4_odd_packed, vec![0x78, 0x0F, 0x0B]);
         assert_eq!(
             unpack_4bit_nibbles(&i4_odd_packed, i4_odd_unpacked.len(), true),
             i4_odd_unpacked
         );
+
+        // Out-of-range 4-bit values must be rejected instead of silently truncated.
+        assert!(pack_4bit_nibbles(&[16u8], false).is_err());
+        assert!(pack_4bit_nibbles(&[8i8 as u8], true).is_err());
+        assert!(pack_4bit_nibbles(&[(-9i8) as u8], true).is_err());
 
         // Build binary ONNX models containing INT4 & UINT4 initializers (odd and even counts),
         // import -> export -> re-import, and verify identical tensors & packed raw_data lengths.
