@@ -5060,33 +5060,104 @@ function panBy(dx, dy) {
   applyViewportTransform();
 }
 
+function getVisibleMinimapObstacle(pad) {
+  const mm = document.getElementById('graphMinimap');
+  if (!mm) return null;
+  const style = window.getComputedStyle ? window.getComputedStyle(mm) : null;
+  if (style && (style.display === 'none' || style.visibility === 'hidden')) {
+    return null;
+  }
+  const rect = mm.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  return {
+    left: rect.left - pad,
+    right: rect.right + pad,
+    top: rect.top - pad,
+    bottom: rect.bottom + pad
+  };
+}
+
+function rectsIntersect(a, b) {
+  return a.right > b.left && a.left < b.right
+    && a.bottom > b.top && a.top < b.bottom;
+}
+
+function ensureRectInViewportSafeArea(vp, targetRect) {
+  if (!vp || !targetRect) return;
+  const vpRect = vp.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0) return;
+  if (targetRect.width <= 0 || targetRect.height <= 0) return;
+  const margin = 24;
+  const safeLeft = vpRect.left + margin;
+  const safeRight = vpRect.right - margin;
+  const safeTop = vpRect.top + margin;
+  const safeBottom = vpRect.bottom - margin;
+  const outX = targetRect.left < safeLeft || targetRect.right > safeRight;
+  const outY = targetRect.top < safeTop || targetRect.bottom > safeBottom;
+  const minimapObs = getVisibleMinimapObstacle(12);
+  const hitsMinimap = Boolean(minimapObs && rectsIntersect(targetRect, minimapObs));
+  if (!outX && !outY && !hitsMinimap) return;
+
+  let dx = 0;
+  let dy = 0;
+  const targetCx = targetRect.left + targetRect.width / 2;
+  const targetCy = targetRect.top + targetRect.height / 2;
+  const vpCx = vpRect.left + vpRect.width / 2;
+  const vpCy = vpRect.top + vpRect.height / 2;
+  if (outX) {
+    dx = targetRect.width > (safeRight - safeLeft)
+      ? safeLeft - targetRect.left
+      : vpCx - targetCx;
+  }
+  if (outY) {
+    dy = targetRect.height > (safeBottom - safeTop)
+      ? safeTop - targetRect.top
+      : vpCy - targetCy;
+  }
+
+  if (minimapObs) {
+    const nextRect = {
+      left: targetRect.left + dx,
+      right: targetRect.right + dx,
+      top: targetRect.top + dy,
+      bottom: targetRect.bottom + dy
+    };
+    if (rectsIntersect(nextRect, minimapObs)) {
+      const shiftUp = minimapObs.top - nextRect.bottom;
+      const shiftLeft = minimapObs.left - nextRect.right;
+      const fitsUp = nextRect.top + shiftUp >= safeTop;
+      const fitsLeft = nextRect.left + shiftLeft >= safeLeft;
+      if (fitsUp && fitsLeft) {
+        if (Math.abs(shiftUp) <= Math.abs(shiftLeft)) {
+          dy += shiftUp;
+        } else {
+          dx += shiftLeft;
+        }
+      } else if (fitsUp) {
+        dy += shiftUp;
+      } else if (fitsLeft) {
+        dx += shiftLeft;
+      } else {
+        dx = safeLeft - targetRect.left;
+        dy = safeTop - targetRect.top;
+      }
+    }
+  }
+  if (dx === 0 && dy === 0) return;
+  panX += dx;
+  panY += dy;
+  applyViewportTransform();
+}
+
 function ensureCardInViewport(card) {
   const vp = document.getElementById('graphViewport');
   if (!vp || !card) return;
-  const vpRect = vp.getBoundingClientRect();
-  if (vpRect.width <= 0 || vpRect.height <= 0) return;
-  const cardRect = card.getBoundingClientRect();
-  if (cardRect.width <= 0 || cardRect.height <= 0) return;
-  const margin = 24;
-  const outX = cardRect.left < vpRect.left + margin
-    || cardRect.right > vpRect.right - margin;
-  const outY = cardRect.top < vpRect.top + margin
-    || cardRect.bottom > vpRect.bottom - margin;
-  if (!outX && !outY) return;
-  const cardCx = cardRect.left + cardRect.width / 2;
-  const cardCy = cardRect.top + cardRect.height / 2;
-  const vpCx = vpRect.left + vpRect.width / 2;
-  const vpCy = vpRect.top + vpRect.height / 2;
-  if (outX) panX += vpCx - cardCx;
-  if (outY) panY += vpCy - cardCy;
-  applyViewportTransform();
+  ensureRectInViewportSafeArea(vp, card.getBoundingClientRect());
 }
 
 function ensureEdgeInViewport(edge) {
   const vp = document.getElementById('graphViewport');
   if (!vp || !edge || isGraphOverlayActive()) return;
-  const vpRect = vp.getBoundingClientRect();
-  if (vpRect.width <= 0 || vpRect.height <= 0) return;
 
   let targetRect = null;
   const pill = findRenderedEdgeLabelByKey(makeEdgeKey(edge));
@@ -5118,19 +5189,7 @@ function ensureEdgeInViewport(edge) {
       height: bottom - top
     };
   }
-  const margin = 24;
-  const outX = targetRect.left < vpRect.left + margin
-    || targetRect.right > vpRect.right - margin;
-  const outY = targetRect.top < vpRect.top + margin
-    || targetRect.bottom > vpRect.bottom - margin;
-  if (!outX && !outY) return;
-  const targetCx = targetRect.left + targetRect.width / 2;
-  const targetCy = targetRect.top + targetRect.height / 2;
-  const vpCx = vpRect.left + vpRect.width / 2;
-  const vpCy = vpRect.top + vpRect.height / 2;
-  if (outX) panX += vpCx - targetCx;
-  if (outY) panY += vpCy - targetCy;
-  applyViewportTransform();
+  ensureRectInViewportSafeArea(vp, targetRect);
 }
 
 function setupViewportPanZoom() {
