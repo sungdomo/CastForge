@@ -3265,32 +3265,6 @@ fn build_wgsl_autotune_report(
     }
 }
 
-#[cfg(test)]
-fn measure_or_load_cached<F>(
-    db: &mut TuningDatabase,
-    ctx: &JitCacheContext<'_>,
-    config: &TargetConfig,
-    runner: &mut F,
-) -> Result<(AutotuneCandidateStatus, Option<f64>)>
-where
-    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
-{
-    measure_or_load_cached_phases(db, ctx, config, &|_| Ok(()), &mut |cfg, ()| runner(cfg))
-}
-
-#[cfg(test)]
-fn autotune_module_jit_with_runner<F>(
-    module: &Module,
-    roofline: &HardwareRoofline,
-    options: &JitAutotuneOptions<'_>,
-    mut runner: F,
-) -> Result<AutotuneReport>
-where
-    F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
-{
-    autotune_module_jit_with_phases(module, roofline, options, |_| Ok(()), |cfg, ()| runner(cfg))
-}
-
 fn autotune_module_jit_with_phases<A, B, E>(
     module: &Module,
     roofline: &HardwareRoofline,
@@ -3507,6 +3481,36 @@ where
 mod tests {
     use super::*;
     use crate::ir::parse_mlir;
+
+    fn measure_or_load_cached<F>(
+        db: &mut TuningDatabase,
+        ctx: &JitCacheContext<'_>,
+        config: &TargetConfig,
+        runner: &mut F,
+    ) -> Result<(AutotuneCandidateStatus, Option<f64>)>
+    where
+        F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
+    {
+        measure_or_load_cached_phases(db, ctx, config, &|_| Ok(()), &mut |cfg, ()| runner(cfg))
+    }
+
+    fn autotune_module_jit_with_runner<F>(
+        module: &Module,
+        roofline: &HardwareRoofline,
+        options: &JitAutotuneOptions<'_>,
+        mut runner: F,
+    ) -> Result<AutotuneReport>
+    where
+        F: FnMut(&TargetConfig) -> Result<JitBenchmarkResult>,
+    {
+        autotune_module_jit_with_phases(
+            module,
+            roofline,
+            options,
+            |_| Ok(()),
+            |cfg, ()| runner(cfg),
+        )
+    }
 
     const SAMPLE_MATMUL: &str = concat!(
         "module @m {\n",
