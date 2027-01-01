@@ -785,8 +785,8 @@ pub struct OnnxExportOptions {
     pub auto_spill_limit_bytes: u64,
     /// Optional explicit ONNX default-domain opset version override. When `None`, the exporter
     /// selects the minimum valid opset automatically (18 by default; 19 for FP8 tensors or
-    /// `BF16` QDQ; 21 for 4-bit tensors, `I16`/`U16` QDQ, or blocked QDQ). Overrides below the
-    /// required minimum opset are rejected.
+    /// `F16`/`BF16` QDQ; 21 for 4-bit tensors, `I16`/`U16` QDQ, or blocked QDQ). Overrides below
+    /// the required minimum opset are rejected.
     pub target_opset: Option<i64>,
 }
 
@@ -1112,7 +1112,10 @@ fn required_qdq_opset(float_dtype: &DType, quant_dtype: &DType, is_blocked: bool
     if is_blocked {
         opset = opset.max(21);
     }
-    if matches!(float_dtype, DType::BF16 | DType::F8E4M3FN | DType::F8E5M2) {
+    if matches!(
+        float_dtype,
+        DType::F16 | DType::BF16 | DType::F8E4M3FN | DType::F8E5M2
+    ) {
         opset = opset.max(19);
     }
     match onnx_storage_dtype(quant_dtype) {
@@ -5471,7 +5474,46 @@ module @borrowed_backings {
     fn test_export_qdq_opset_and_validation_edge_cases() {
         use crate::{TensorBacking, TensorEntry};
 
-        // 1. BF16 QDQ requires opset >= 19, while non-QDQ BF16 stays at opset 18.
+        // 1. F16 / BF16 QDQ requires opset >= 19, while non-QDQ F16/BF16 stays at opset 18.
+        let mlir_f16_qdq = concat!(
+            "module @f16_qdq {\n",
+            "  func.func @main(%x: tensor<2x2xf16>) -> tensor<2x2xf16> {\n",
+            "    %y = \"stablehlo.composite\"(%x) {name = \"castforge.static_quantize\", ",
+            "scale = 0.25 : f64, bits = 8 : i64} : (tensor<2x2xf16>) -> tensor<2x2xf16>\n",
+            "    func.return %y : tensor<2x2xf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_f16_qdq = parse_mlir(mlir_f16_qdq).expect("parse f16_qdq");
+        let bytes_f16_qdq = export_onnx_bytes(&mod_f16_qdq).expect("export f16_qdq");
+        let proto_f16_qdq =
+            super::super::onnx_proto::decode_model_proto(&bytes_f16_qdq).expect("decode f16_qdq");
+        assert_eq!(proto_f16_qdq.opset_import[0].version, 19);
+        assert!(
+            export_onnx_bytes_with_options(
+                &mod_f16_qdq,
+                &OnnxExportOptions {
+                    target_opset: Some(18),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+
+        let mlir_f16_add = concat!(
+            "module @f16_add {\n",
+            "  func.func @main(%x: tensor<2x2xf16>) -> tensor<2x2xf16> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<2x2xf16>\n",
+            "    func.return %y : tensor<2x2xf16>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mod_f16_add = parse_mlir(mlir_f16_add).expect("parse f16_add");
+        let bytes_f16_add = export_onnx_bytes(&mod_f16_add).expect("export f16_add");
+        let proto_f16_add =
+            super::super::onnx_proto::decode_model_proto(&bytes_f16_add).expect("decode f16_add");
+        assert_eq!(proto_f16_add.opset_import[0].version, 18);
+
         let mlir_bf16_qdq = concat!(
             "module @bf16_qdq {\n",
             "  func.func @main(%x: tensor<2x2xbf16>) -> tensor<2x2xbf16> {\n",

@@ -5877,6 +5877,7 @@ fn test_quantize_passes_qdq_binary_onnx_export_and_roundtrip() {
         let res = CalibrateQuantizePass {
             bits,
             num_samples: 2,
+            ..Default::default()
         }
         .run(&mut m)
         .expect("run CalibrateQuantizePass");
@@ -5942,6 +5943,7 @@ fn test_quantize_passes_qdq_binary_onnx_export_and_roundtrip() {
     CalibrateQuantizePass {
         bits: 8,
         num_samples: 2,
+        ..Default::default()
     }
     .run(&mut combined)
     .expect("run CalibrateQuantizePass");
