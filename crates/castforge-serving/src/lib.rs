@@ -31,7 +31,8 @@ pub use protocol::{
     parse_bool_parameter, validate_and_extract_f32_inputs, validate_and_extract_inputs,
 };
 pub use registry::{
-    LoadedModelVersion, ModelControlMode, ModelLoader, ModelRegistry,
-    decode_and_validate_http_model_name, validate_decoded_model_name, validate_version_dir_name,
+    LoadedModelVersion, ModelControlMode, ModelFingerprint, ModelLoader, ModelRegistry,
+    ReconcileReport, VersionFingerprint, decode_and_validate_http_model_name,
+    validate_decoded_model_name, validate_version_dir_name,
 };
 pub use security::*;

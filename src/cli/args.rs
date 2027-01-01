@@ -56,6 +56,9 @@ const DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS: u64 = 5;
 /// Default maximum requests served per keep-alive connection for `castforge serve`.
 const DEFAULT_SERVE_MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
 
+/// Default model repository polling interval in seconds for `castforge serve`.
+const DEFAULT_SERVE_REPOSITORY_POLL_SECS: u64 = 15;
+
 #[cfg(feature = "serving")]
 const _: () = {
     assert!(DEFAULT_SERVE_MAX_BODY_BYTES == castforge_serving::DEFAULT_MAX_BODY_BYTES);
@@ -81,6 +84,16 @@ fn parse_cors_allow_origin_arg(raw: &str) -> Result<String, String> {
 
 fn parse_positive_usize_arg(raw: &str) -> Result<usize, String> {
     let parsed: usize = raw
+        .parse()
+        .map_err(|_| format!("Invalid integer `{raw}`: expected an integer >= 1"))?;
+    if parsed == 0 {
+        return Err("value must be >= 1".to_string());
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_u64_arg(raw: &str) -> Result<u64, String> {
+    let parsed: u64 = raw
         .parse()
         .map_err(|_| format!("Invalid integer `{raw}`: expected an integer >= 1"))?;
     if parsed == 0 {
@@ -1586,6 +1599,8 @@ pub enum ModelControlModeArg {
     None,
     /// Enable runtime `POST /v2/repository/models/<model>/load` and `/unload` endpoints.
     Explicit,
+    /// Periodically poll `--model-repository` to load, reload, and unload changes automatically.
+    Poll,
 }
 
 /// CLI arguments for `castforge serve`.
@@ -1618,13 +1633,24 @@ pub struct ServeArgs {
     )]
     pub metadata: Option<PathBuf>,
 
-    /// Model repository lifecycle control mode (`none` or `explicit`)
+    /// Model repository lifecycle control mode (`none`, `explicit`, or `poll`)
     #[arg(
         long = "model-control-mode",
         value_enum,
         default_value_t = ModelControlModeArg::None
     )]
     pub model_control_mode: ModelControlModeArg,
+
+    /// Model repository polling interval in seconds when `--model-control-mode poll` is active
+    /// (must be >= 1; only valid with `--model-repository`)
+    #[arg(
+        long = "repository-poll-secs",
+        default_value_t = DEFAULT_SERVE_REPOSITORY_POLL_SECS,
+        value_parser = parse_positive_u64_arg,
+        requires = "model_repository",
+        conflicts_with = "model"
+    )]
+    pub repository_poll_secs: u64,
 
     /// Exit immediately at startup if any model in `--model-repository` fails to load
     #[arg(
@@ -1999,6 +2025,71 @@ mod tests {
         assert!(
             Cli::try_parse_from(["castforge", "serve", "--model", "m.so", "--exit-on-error"])
                 .is_err()
+        );
+
+        // Poll control mode defaults to 15s and accepts custom positive --repository-poll-secs
+        let poll_default = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model-repository",
+            "/srv/models",
+            "--model-control-mode",
+            "poll",
+        ])
+        .expect("serve with poll mode should parse");
+        match poll_default.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.model_control_mode, ModelControlModeArg::Poll);
+                assert_eq!(args.repository_poll_secs, 15);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let poll_custom = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model-repository",
+            "/srv/models",
+            "--model-control-mode",
+            "poll",
+            "--repository-poll-secs",
+            "3",
+        ])
+        .expect("serve with custom --repository-poll-secs should parse");
+        match poll_custom.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.model_control_mode, ModelControlModeArg::Poll);
+                assert_eq!(args.repository_poll_secs, 3);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        // --repository-poll-secs 0 -> error
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model-repository",
+                "/srv/models",
+                "--model-control-mode",
+                "poll",
+                "--repository-poll-secs",
+                "0",
+            ])
+            .is_err()
+        );
+
+        // --repository-poll-secs with --model -> error
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--repository-poll-secs",
+                "5",
+            ])
+            .is_err()
         );
 
         let batched = Cli::try_parse_from([

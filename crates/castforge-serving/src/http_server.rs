@@ -1782,7 +1782,10 @@ fn check_auth(
 
 fn is_server_ready(ready: &AtomicBool, registry: &ModelRegistry) -> bool {
     ready.load(Ordering::Acquire)
-        && (registry.control_mode() == ModelControlMode::Explicit || registry.has_loaded_models())
+        && (matches!(
+            registry.control_mode(),
+            ModelControlMode::Explicit | ModelControlMode::Poll
+        ) || registry.has_loaded_models())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7704,6 +7707,51 @@ mod tests {
         );
         assert_eq!(st, 200);
         assert_eq!(live["live"], true);
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_readiness_probes_stay_ready_and_load_unload_rejected_in_poll_mode() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            loader,
+        ));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server =
+            HttpServer::bind_registry(config, registry).expect("bind empty poll-mode registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let (st, ready) = send_raw_http(
+            addr,
+            b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(ready["ready"], true);
+
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/demo/load HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 400);
+
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/demo/unload HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 400);
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");

@@ -1790,3 +1790,254 @@ fn test_castforge_serve_explicit_empty_readiness_and_structured_load_errors() {
         );
     }
 }
+
+#[test]
+fn test_castforge_serve_poll_cli_validation_errors() {
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let repo = fresh_temp_dir("poll_cli_validation");
+    let _cleanup = DirCleanup(repo.clone());
+
+    let single_poll = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--model-control-mode",
+            "poll",
+        ])
+        .output()
+        .expect("run castforge serve --model --model-control-mode poll");
+    assert!(!single_poll.status.success());
+    let stderr = String::from_utf8_lossy(&single_poll.stderr);
+    assert!(
+        stderr.contains("--model-control-mode poll requires --model-repository"),
+        "unexpected stderr: {stderr}"
+    );
+
+    let single_poll_secs = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--repository-poll-secs",
+            "5",
+        ])
+        .output()
+        .expect("run castforge serve --model --repository-poll-secs 5");
+    assert!(!single_poll_secs.status.success());
+
+    let zero_poll_secs = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--model-control-mode",
+            "poll",
+            "--repository-poll-secs",
+            "0",
+        ])
+        .output()
+        .expect("run castforge serve --repository-poll-secs 0");
+    assert!(!zero_poll_secs.status.success());
+}
+
+#[test]
+fn test_castforge_serve_poll_mode_e2e_lifecycle_failure_recovery_and_sigterm() {
+    let repo = fresh_temp_dir("repo_poll_e2e");
+    let _cleanup = DirCleanup(repo.clone());
+    let staging = fresh_temp_dir("repo_poll_staging");
+    let _staging_cleanup = DirCleanup(staging.clone());
+
+    // Precompile add and sub artifacts outside the watched repository so we can drop them in
+    // atomically during polling.
+    let add_src = compile_mlir_artifact(&staging.join("add"), ADD_MLIR, "libmodel.so");
+    let add_sidecar = sidecar_path_for_lib(&add_src);
+    let sub_src = compile_mlir_artifact(&staging.join("sub"), SUB_MLIR, "libmodel.so");
+    let sub_sidecar = sidecar_path_for_lib(&sub_src);
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--model-control-mode",
+            "poll",
+            "--repository-poll-secs",
+            "1",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve --model-control-mode poll");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    assert!(
+        startup_line.contains("control-mode: poll, poll-interval: 1s"),
+        "expected poll interval in startup banner, got: {startup_line}"
+    );
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // 1. Empty repository starts cleanly and reports ready on /v2/health/ready.
+    let (st, ready) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(ready["ready"], true);
+
+    // 2. /load and /unload return 400 Bad Request in poll mode.
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/dyn_model/load HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 400);
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/dyn_model/unload HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 400);
+
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": "a", "shape": [4], "datatype": "FP32", "data": [5.0, 6.0, 7.0, 8.0]},
+            {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+        ]
+    }))
+    .expect("serialize payload");
+    let infer_req = format!(
+        "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+
+    // 3. Drop dyn_model/1 (add) into the repository and wait for poll to load it.
+    let v1_dir = repo.join("dyn_model/1");
+    fs::create_dir_all(&v1_dir).expect("create v1 dir");
+    fs::copy(&add_src, v1_dir.join("libmodel.so")).expect("copy add so");
+    fs::copy(&add_sidecar, v1_dir.join("libmodel.so.castforge.json")).expect("copy add sidecar");
+
+    let mut loaded_v1 = false;
+    for _ in 0..40 {
+        let (st, resp) = send_http(addr, infer_req.as_bytes());
+        if st == 200 && resp["outputs"][0]["data"] == json!([6.0, 8.0, 10.0, 12.0]) {
+            loaded_v1 = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(loaded_v1, "expected poll to load dyn_model v1");
+
+    // 4. Write a corrupt/tampered dyn_model/2 artifact; v1 must remain healthy and serving.
+    let v2_dir = repo.join("dyn_model/2");
+    fs::create_dir_all(&v2_dir).expect("create v2 dir");
+    let mut corrupt_bytes = fs::read(&sub_src).expect("read sub so");
+    corrupt_bytes.push(0xFF);
+    fs::write(v2_dir.join("libmodel.so"), corrupt_bytes).expect("write corrupt v2 so");
+    fs::copy(&sub_sidecar, v2_dir.join("libmodel.so.castforge.json")).expect("copy v2 sidecar");
+
+    thread::sleep(std::time::Duration::from_millis(1500));
+    let (st, resp) = send_http(addr, infer_req.as_bytes());
+    assert_eq!(st, 200, "healthy v1 must keep serving after corrupt v2");
+    assert_eq!(resp["model_version"], "1");
+    assert_eq!(resp["outputs"][0]["data"], json!([6.0, 8.0, 10.0, 12.0]));
+
+    // 5. Replace dyn_model/2 with valid sub artifact; poll swaps to v2 automatically.
+    fs::copy(&sub_src, v2_dir.join("libmodel.so")).expect("copy valid sub so");
+    let mut loaded_v2 = false;
+    for _ in 0..40 {
+        let (st, resp) = send_http(addr, infer_req.as_bytes());
+        if st == 200
+            && resp["model_version"] == "2"
+            && resp["outputs"][0]["data"] == json!([4.0, 4.0, 4.0, 4.0])
+        {
+            loaded_v2 = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(loaded_v2, "expected poll to recover and load valid v2");
+
+    // 6. Delete dyn_model from disk; poll unloads it and clears /v2/repository/index.
+    fs::remove_dir_all(repo.join("dyn_model")).expect("remove dyn_model dir");
+    let mut unloaded = false;
+    for _ in 0..40 {
+        let (st, _) = send_http(addr, infer_req.as_bytes());
+        if st == 404 {
+            unloaded = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(unloaded, "expected poll to unload deleted dyn_model");
+
+    let (st, idx) = send_http(
+        addr,
+        b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(idx, json!([]));
+
+    // 7. Verify SIGTERM stops a long-interval poll server promptly without waiting 60s.
+    #[cfg(unix)]
+    {
+        let mut long_poll_child = Command::new(bin)
+            .args([
+                "serve",
+                "--model-repository",
+                repo.to_str().expect("utf8 repo"),
+                "--model-control-mode",
+                "poll",
+                "--repository-poll-secs",
+                "60",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--workers",
+                "1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn long-poll server");
+        let stdout2 = long_poll_child.stdout.take().expect("capture stdout2");
+        let mut reader2 = BufReader::new(stdout2);
+        let mut line2 = String::new();
+        reader2.read_line(&mut line2).expect("read banner2");
+        assert!(line2.contains("poll-interval: 60s"));
+
+        let pid = long_poll_child.id();
+        let start = std::time::Instant::now();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(kill_status.success());
+
+        let exit_status = long_poll_child.wait().expect("wait for SIGTERM exit");
+        assert!(
+            exit_status.success(),
+            "expected clean exit on SIGTERM, got: {exit_status}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "SIGTERM shutdown waited too long: {:?}",
+            start.elapsed()
+        );
+    }
+}

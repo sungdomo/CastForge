@@ -2576,12 +2576,16 @@ fn run_cli(cli: Cli) -> Result<()> {
                     crate::cli::args::ModelControlModeArg::Explicit => {
                         castforge_serving::ModelControlMode::Explicit
                     }
+                    crate::cli::args::ModelControlModeArg::Poll => {
+                        castforge_serving::ModelControlMode::Poll
+                    }
                 };
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
                     model: args.model.as_deref(),
                     model_repository: args.model_repository.as_deref(),
                     metadata: args.metadata.as_deref(),
                     model_control_mode,
+                    repository_poll_secs: args.repository_poll_secs,
                     exit_on_error: args.exit_on_error,
                     host: &args.host,
                     port: args.port,
