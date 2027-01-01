@@ -368,7 +368,7 @@ fn send_batch_error<C>(
     }
 }
 
-fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
     } else if let Some(s) = payload.downcast_ref::<String>() {
@@ -454,7 +454,7 @@ fn execute_single_item<C>(
         Err(payload) => Err(BatchFailure {
             message: format!(
                 "inference execution panicked: {}",
-                panic_payload_message(payload)
+                panic_payload_message(payload.as_ref())
             ),
             batch_wait,
             compute_infer,

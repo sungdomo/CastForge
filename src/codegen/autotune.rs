@@ -366,8 +366,8 @@ pub fn autotune_module_with_search_space(
     let baseline_cfg = TargetConfig::default();
     let baseline_cand = score_candidate(
         &baseline_cfg,
-        &base_cost.total_flops,
-        &base_cost.total_memory_traffic_bytes,
+        base_cost.total_flops,
+        base_cost.total_memory_traffic_bytes,
         (max_m, max_n, max_k),
         roofline,
         None,
@@ -414,8 +414,8 @@ pub fn autotune_module_with_search_space(
                                     };
                                     let cand = score_candidate(
                                         &cfg,
-                                        &base_cost.total_flops,
-                                        &base_cost.total_memory_traffic_bytes,
+                                        base_cost.total_flops,
+                                        base_cost.total_memory_traffic_bytes,
                                         (max_m, max_n, max_k),
                                         roofline,
                                         Some(baseline_ns),
@@ -451,14 +451,14 @@ pub fn autotune_module_with_search_space(
 
 fn score_candidate(
     cfg: &TargetConfig,
-    total_flops: &u64,
-    base_bytes: &u64,
+    total_flops: u64,
+    base_bytes: u64,
     (m, n, k): (usize, usize, usize),
     roofline: &HardwareRoofline,
     baseline_ns: Option<f64>,
 ) -> AutotuneCandidate {
-    let flops = (*total_flops).max(1) as f64;
-    let raw_bytes = (*base_bytes).max(1) as f64;
+    let flops = total_flops.max(1) as f64;
+    let raw_bytes = base_bytes.max(1) as f64;
 
     // 1. Model memory traffic reduction from register blocking (mr x nr), L1 tiling, and L2 tiling
     let mut mem_factor = 1.0_f64;
@@ -1720,7 +1720,7 @@ fn verify_jit_benchmark_outputs(
     fn_op_id: OpId,
     eval_inputs: &[Vec<f32>],
     outputs: &[Vec<f32>],
-    verify: JitVerificationConfig,
+    verify: &JitVerificationConfig,
     eval_ctx: Option<&AutotuneEvalContext>,
 ) -> Result<JitVerificationOutcome> {
     if verify.skip_verify {
@@ -2332,7 +2332,7 @@ fn execute_compiled_jit_benchmark_with_context(
         compiled.fn_op_id,
         &compiled.eval_inputs,
         std::slice::from_ref(&outputs),
-        JitVerificationConfig {
+        &JitVerificationConfig {
             skip_verify: compiled.skip_verify,
             atol: compiled.atol,
             rtol: compiled.rtol,
@@ -2482,7 +2482,7 @@ fn benchmark_wgsl_jit_result_with_context(
         fn_op_id,
         &eval_inputs,
         &result.all_outputs,
-        JitVerificationConfig {
+        &JitVerificationConfig {
             skip_verify: options.skip_verify,
             atol: options.atol,
             rtol: options.rtol,
@@ -3227,8 +3227,8 @@ fn build_wgsl_autotune_report(
     let baseline_cfg = TargetConfig::default();
     let baseline_cand = score_candidate(
         &baseline_cfg,
-        &base_cost.total_flops,
-        &base_cost.total_memory_traffic_bytes,
+        base_cost.total_flops,
+        base_cost.total_memory_traffic_bytes,
         (max_m, max_n, max_k),
         roofline,
         None,
@@ -3244,8 +3244,8 @@ fn build_wgsl_autotune_report(
         };
         let mut cand = score_candidate(
             &cfg,
-            &base_cost.total_flops,
-            &base_cost.total_memory_traffic_bytes,
+            base_cost.total_flops,
+            base_cost.total_memory_traffic_bytes,
             (max_m, max_n, max_k),
             roofline,
             Some(baseline_ns),
