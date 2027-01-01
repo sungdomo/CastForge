@@ -1531,7 +1531,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }}
-  #graphViewport:focus-visible {{
+  #graphViewport:focus-visible,
+  #graphMinimapSvg:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: -2px;
   }}
@@ -4034,8 +4035,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
               id="graphMinimapSvg"
               class="graph-minimap-svg"
               viewBox="0 0 184 112"
-              role="img"
-              aria-label="Graph layout overview. Click or drag to pan."
+              role="application"
+              tabindex="0"
+              aria-roledescription="interactive minimap"
+              aria-label="Graph overview: click, drag, arrow keys, Page Up/Down, or Home to pan."
             >
               <g id="minimapNodes"></g>
               <rect
@@ -7027,6 +7030,42 @@ function setupMinimap() {{
     svg.addEventListener('pointerup', stopDrag);
     svg.addEventListener('pointercancel', stopDrag);
     svg.addEventListener('lostpointercapture', stopDrag);
+    svg.addEventListener('keydown', e => {{
+      if (isGraphOverlayActive() || !minimapState.hasNodes) return;
+      if (handleGraphZoomKey(e)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const step = e.shiftKey ? PAN_SHIFT_STEP_PX : PAN_STEP_PX;
+      const pageStep = e.shiftKey ? PAN_SHIFT_STEP_PX * 2 : PAN_SHIFT_STEP_PX;
+      if (e.key === 'ArrowLeft') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(step, 0);
+      }} else if (e.key === 'ArrowRight') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(-step, 0);
+      }} else if (e.key === 'ArrowUp') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, step);
+      }} else if (e.key === 'ArrowDown') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, -step);
+      }} else if (e.key === 'PageUp') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, pageStep);
+      }} else if (e.key === 'PageDown') {{
+        e.preventDefault();
+        e.stopPropagation();
+        panBy(0, -pageStep);
+      }} else if (e.key === 'Home') {{
+        e.preventDefault();
+        e.stopPropagation();
+        fitGraphToViewport();
+      }}
+    }});
   }}
   const vp = document.getElementById('graphViewport');
   if (vp) {{
@@ -10789,6 +10828,14 @@ module @minimap_zoom_test {
             r#"aria-controls="graphMinimapBody""#,
             r#"id="graphMinimapBody""#,
             r#"id="graphMinimapSvg""#,
+            r#"role="application""#,
+            r#"tabindex="0""#,
+            r#"aria-roledescription="interactive minimap""#,
+            concat!(
+                r#"aria-label="Graph overview: click, drag, arrow keys, "#,
+                r#"Page Up/Down, or Home to pan.""#,
+            ),
+            "#graphMinimapSvg:focus-visible {",
             r#"id="minimapNodes""#,
             r#"id="minimapViewportRect""#,
             "function handleGraphZoomKey(e)",
@@ -10797,6 +10844,11 @@ module @minimap_zoom_test {
             "function updateMinimapViewport()",
             "function updateMinimapHighlights()",
             "function setupMinimap()",
+            "svg.addEventListener('keydown', e => {",
+            "if (isGraphOverlayActive() || !minimapState.hasNodes) return;",
+            "} else if (e.key === 'PageUp') {",
+            "} else if (e.key === 'PageDown') {",
+            "} else if (e.key === 'Home') {",
             "if (e.target.closest('#graphMinimap')) return;",
             "if (handleGraphZoomKey(e)) return;",
             "const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));",
@@ -10814,6 +10866,7 @@ module @minimap_zoom_test {
         for forbidden in [
             r#"aria-keyshortcuts="+ = Control++ Control+=""#,
             "handleGraphZoomKey(e, false)",
+            r#"aria-label="Graph layout overview. Click or drag to pan.""#,
         ] {
             assert!(
                 !html.contains(forbidden),
