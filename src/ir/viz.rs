@@ -7415,6 +7415,17 @@ function renderEdgeOverlays() {{
             selectEdge(e, true);
           }}
         }});
+        grp.addEventListener('focus', () => {{
+          updateEdgeLabelVisibility();
+        }});
+        grp.addEventListener('blur', () => {{
+          const active = document.activeElement;
+          if (active && (active === grp || grp.contains(active))) {{
+            queueMicrotask(updateEdgeLabelVisibility);
+          }} else {{
+            updateEdgeLabelVisibility();
+          }}
+        }});
         labelLayer.appendChild(grp);
       }}
     }});
@@ -7440,6 +7451,12 @@ function renderEdgeOverlays() {{
 }}
 
 function isEdgeLabelPriority(el) {{
+  if (
+    document.activeElement === el
+    || (document.activeElement && el.contains(document.activeElement))
+  ) {{
+    return true;
+  }}
   const key = el.dataset.edgeKey || '';
   if (key && ((selectedEdgePresent && key === selectedEdgeKey) || key === hoveredEdgeKey)) {{
     return true;
@@ -7464,7 +7481,18 @@ function updateEdgeLabelVisibility() {{
   labelOverlays.forEach(svg => {{
     const labels = Array.from(svg.querySelectorAll('g.edge-label'));
     if (!showEdgeLabels) {{
-      labels.forEach(lbl => lbl.classList.add('is-hidden'));
+      const active = document.activeElement;
+      const focusedLabel = active && svg.contains(active) && active.closest
+        ? active.closest('g.edge-label')
+        : null;
+      const hideLabels = () => {{
+        labels.forEach(lbl => lbl.classList.add('is-hidden'));
+      }};
+      if (focusedLabel) {{
+        withFocusHandoff(active, hideLabels, ['#graphViewport']);
+      }} else {{
+        hideLabels();
+      }}
       return;
     }}
     if (belowMinZoom) {{
@@ -10551,10 +10579,34 @@ mod tests {
             panic!("rendered HTML missing isEdgeLabelPriority after renderEdgeOverlays");
         };
         let render_body = &html[render_start..render_start + render_end];
-        assert!(
-            render_body.contains("lastEdgeLabelBelowMinZoom = null;"),
-            "renderEdgeOverlays must reset lastEdgeLabelBelowMinZoom"
-        );
+        for needle in [
+            "lastEdgeLabelBelowMinZoom = null;",
+            "grp.addEventListener('focus', () => {",
+            "grp.addEventListener('blur', () => {",
+            "updateEdgeLabelVisibility();",
+        ] {
+            assert!(
+                render_body.contains(needle),
+                "renderEdgeOverlays missing focus/visibility invariant `{needle}`"
+            );
+        }
+
+        let Some(priority_start) = html.find("function isEdgeLabelPriority(el)") else {
+            panic!("rendered HTML missing isEdgeLabelPriority");
+        };
+        let Some(priority_end) = html[priority_start..].find("function rectsOverlap(") else {
+            panic!("rendered HTML missing rectsOverlap after isEdgeLabelPriority");
+        };
+        let priority_body = &html[priority_start..priority_start + priority_end];
+        for needle in [
+            "document.activeElement === el",
+            "el.contains(document.activeElement)",
+        ] {
+            assert!(
+                priority_body.contains(needle),
+                "isEdgeLabelPriority missing keyboard focus check `{needle}`"
+            );
+        }
 
         let Some(vis_start) = html.find("function updateEdgeLabelVisibility()") else {
             panic!("rendered HTML missing updateEdgeLabelVisibility");
@@ -10566,10 +10618,11 @@ mod tests {
         for needle in [
             "const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;",
             "lastEdgeLabelBelowMinZoom = showEdgeLabels ? belowMinZoom : null;",
+            "withFocusHandoff(active, hideLabels, ['#graphViewport']);",
         ] {
             assert!(
                 vis_body.contains(needle),
-                "updateEdgeLabelVisibility missing cache sync `{needle}`"
+                "updateEdgeLabelVisibility missing invariant `{needle}`"
             );
         }
     }
