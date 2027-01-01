@@ -8159,13 +8159,7 @@ function serializeGraphToSvg() {{
   return {{ svg, width: totalW, height: totalH, nodeCount, labelCount }};
 }}
 
-let exportToastTimer = null;
-
 function hideExportToast() {{
-  if (exportToastTimer) {{
-    clearTimeout(exportToastTimer);
-    exportToastTimer = null;
-  }}
   const toast = document.getElementById('exportToast');
   const active = document.activeElement;
   const insideToast = Boolean(toast && active && toast.contains(active));
@@ -8188,10 +8182,6 @@ function showExportToast(formatLabel, nodeCount, labelCount, triggerBtnId) {{
   const toast = document.getElementById('exportToast');
   const msgEl = document.getElementById('exportToastMsg');
   if (!toast || !msgEl) return;
-  if (exportToastTimer) {{
-    clearTimeout(exportToastTimer);
-    exportToastTimer = null;
-  }}
   const nodeWord = nodeCount === 1 ? 'node' : 'nodes';
   const labelWord = labelCount === 1 ? 'label' : 'labels';
   const message = `Exported clean ${{formatLabel}} \u00b7 `
@@ -8203,7 +8193,6 @@ function showExportToast(formatLabel, nodeCount, labelCount, triggerBtnId) {{
   }});
   toast.hidden = false;
   announceStatus(message);
-  exportToastTimer = setTimeout(hideExportToast, 4000);
 }}
 
 function exportGraphSvg() {{
@@ -8903,6 +8892,13 @@ window.addEventListener('keydown', e => {{
   ) {{
     e.preventDefault();
     focusGraphSearch();
+    return;
+  }}
+  const exportToastEl = document.getElementById('exportToast');
+  const hasExportToast = Boolean(exportToastEl && !exportToastEl.hidden);
+  if (e.key === 'Escape' && !inTextInput && hasExportToast) {{
+    e.preventDefault();
+    hideExportToast();
     return;
   }}
   const hasActiveSearch = searchQuery.trim().length > 0;
@@ -10862,6 +10858,9 @@ mod tests {
             "showExportToast('PNG', payload.nodeCount, payload.labelCount, 'exportPngBtn');",
             "return { svg, width: totalW, height: totalH, nodeCount, labelCount };",
             "['#exportSvgBtn', '#exportPngBtn', '#graphViewport']",
+            "const hasExportToast = Boolean(exportToastEl && !exportToastEl.hidden);",
+            "if (e.key === 'Escape' && !inTextInput && hasExportToast)",
+            "hideExportToast();",
             "const opMaxCh = Math.max(6, Math.floor((opW - 4) / 6.4));",
         ] {
             assert!(
@@ -10911,6 +10910,8 @@ mod tests {
             "g.edge-label:not(.is-hidden)",
             "exp-arrow-active-",
             "exp-arrow-dim-",
+            "setTimeout(hideExportToast, 4000)",
+            "exportToastTimer",
         ] {
             assert!(
                 !html.contains(forbidden),
