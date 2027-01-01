@@ -1230,14 +1230,6 @@ impl ConnBuf {
         }
     }
 
-    #[cfg(test)]
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap),
-            cursor: 0,
-        }
-    }
-
     fn unread(&self) -> &[u8] {
         &self.buf[self.cursor..]
     }
@@ -2206,25 +2198,6 @@ fn handle_repository_index(body: &[u8], registry: &ModelRegistry) -> HttpRespons
         Ok(entries) => HttpResponse::json(200, "OK", &entries),
         Err(e) => HttpResponse::error(500, "Internal Server Error", e.message()),
     }
-}
-
-#[cfg(test)]
-fn handle_infer(
-    body: &[u8],
-    inference_header_content_length: Option<usize>,
-    backend: &dyn InferenceBackend,
-    resolved_model_name: Option<&str>,
-    requested_version: Option<&str>,
-) -> HttpResponse {
-    handle_infer_sync(
-        body,
-        inference_header_content_length,
-        backend,
-        resolved_model_name,
-        requested_version,
-        None,
-        Duration::ZERO,
-    )
 }
 
 struct InferFailureRecorder<'a> {
@@ -3396,6 +3369,10 @@ mod tests {
     use crate::protocol::TensorMetadata;
     use serde_json::json;
 
+    fn handle_infer(body: &[u8], backend: &dyn InferenceBackend) -> HttpResponse {
+        handle_infer_sync(body, None, backend, None, None, None, Duration::ZERO)
+    }
+
     struct AddBackend {
         metadata: ModelMetadataResponse,
     }
@@ -4408,7 +4385,7 @@ mod tests {
     #[test]
     fn test_multi_chunk_body_cursor_compaction_and_keep_alive_followup() {
         // Directly verify ConnBuf cursor advancement and threshold compaction.
-        let mut cb = ConnBuf::with_capacity(128);
+        let mut cb = ConnBuf::new();
         cb.extend_from_slice(&vec![b'a'; COMPACT_THRESHOLD_BYTES + 1024]);
         cb.consume(COMPACT_THRESHOLD_BYTES);
         assert_eq!(cb.cursor, 0, "expected compaction after threshold");
@@ -4561,7 +4538,7 @@ mod tests {
             "outputs": [{"name": "does_not_exist"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&unknown_req, None, &backend, None, None);
+        let resp = handle_infer(&unknown_req, &backend);
         assert_eq!(resp.status, 400);
         assert_eq!(backend.infer_calls.load(Ordering::Acquire), 0);
         let body: Value = serde_json::from_slice(&resp.body).expect("json error");
@@ -4577,7 +4554,7 @@ mod tests {
             "outputs": [{"name": "doubled"}, {"name": "doubled"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&dup_req, None, &backend, None, None);
+        let resp = handle_infer(&dup_req, &backend);
         assert_eq!(resp.status, 400);
         assert_eq!(backend.infer_calls.load(Ordering::Acquire), 0);
         let body: Value = serde_json::from_slice(&resp.body).expect("json error");
@@ -4594,7 +4571,7 @@ mod tests {
             "outputs": [{"name": "doubled"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&filtered_req, None, &backend, None, None);
+        let resp = handle_infer(&filtered_req, &backend);
         assert_eq!(resp.status, 200);
         assert_eq!(backend.infer_calls.load(Ordering::Acquire), 1);
         let body: Value = serde_json::from_slice(&resp.body).expect("json ok");
@@ -4609,7 +4586,7 @@ mod tests {
             "outputs": [{"name": "scaled"}]
         }))
         .expect("serialize");
-        let resp = handle_infer(&nan_req, None, &backend, None, None);
+        let resp = handle_infer(&nan_req, &backend);
         assert_eq!(resp.status, 500);
         let body: Value = serde_json::from_slice(&resp.body).expect("valid json error");
         assert!(
@@ -5544,8 +5521,8 @@ mod tests {
              canonical: &[u8],
              reordered: &[u8],
              expected_substr: &str| {
-                let resp_a = handle_infer(canonical, None, backend, None, None);
-                let resp_b = handle_infer(reordered, None, backend, None, None);
+                let resp_a = handle_infer(canonical, backend);
+                let resp_b = handle_infer(reordered, backend);
                 assert_eq!(resp_a.status, 400);
                 assert_eq!(resp_b.status, 400);
                 let body_a: Value = serde_json::from_slice(&resp_a.body).expect("json error a");
@@ -5647,7 +5624,7 @@ mod tests {
             br#"{"inputs":[{"name":"x","datatype":"INT32","data":[1,2]}]}"#.as_slice(),
             br#"{"inputs":[{"name":"x","shape":[2],"data":[1,2]}]}"#.as_slice(),
         ] {
-            let resp = handle_infer(bad_json, None, &int_backend, None, None);
+            let resp = handle_infer(bad_json, &int_backend);
             assert_eq!(resp.status, 400);
             let body: Value = serde_json::from_slice(&resp.body).expect("json error");
             let err = body["error"].as_str().expect("error string");
