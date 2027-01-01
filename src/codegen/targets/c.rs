@@ -1217,6 +1217,27 @@ fn emit_c_profiler_prelude(out: &mut String, num_slots: usize) -> Result<()> {
     writeln!(out, "        }}")?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}\n")?;
+    writeln!(out, "void castforge_prof_api_reset(int32_t enabled) {{")?;
+    writeln!(out, "    castforge_prof_reset((int)enabled);")?;
+    writeln!(out, "}}\n")?;
+    writeln!(out, "int32_t castforge_prof_api_num_slots(void) {{")?;
+    writeln!(out, "    return {num_slots};")?;
+    writeln!(out, "}}\n")?;
+    writeln!(
+        out,
+        "int32_t castforge_prof_api_read_slot(\
+         int32_t idx, uint64_t *out_calls, double *out_min_ns, double *out_total_ns) {{"
+    )?;
+    writeln!(out, "    if (idx < 0 || idx >= {num_slots}) return 0;")?;
+    writeln!(
+        out,
+        "    castforge_op_prof_slot_t* s = &castforge_op_prof_slots[idx];"
+    )?;
+    writeln!(out, "    if (out_calls) *out_calls = (uint64_t)s->calls;")?;
+    writeln!(out, "    if (out_min_ns) *out_min_ns = s->min_ns;")?;
+    writeln!(out, "    if (out_total_ns) *out_total_ns = s->total_ns;")?;
+    writeln!(out, "    return 1;")?;
+    writeln!(out, "}}\n")?;
     Ok(())
 }
 

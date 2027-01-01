@@ -215,8 +215,11 @@ typedef struct CastForgeTensor {
  * shared library when `config_json` sets `"execution_mode": "compiled"`. `config_json` also
  * accepts `TargetConfig` overrides including `"intra_op_num_threads"` (`>= 1`) to bound OpenMP
  * worker threads per compiled session, `"cache_dir"` (string path) to specify an explicit
- * persistent disk cache directory, and `"no_cache"` (boolean) to disable persistent disk caching
- * for the session (`"no_cache": true` cannot be combined with a non-empty `"cache_dir"`).
+ * persistent disk cache directory, `"no_cache"` (boolean) to disable persistent disk caching
+ * for the session (`"no_cache": true` cannot be combined with a non-empty `"cache_dir"`),
+ * `"enable_profiling"` (boolean, default `false`) to collect per-operator / execution spans, and
+ * `"profile_file_prefix"` (non-empty string, default `"castforge_profile"`) for the Chrome Trace
+ * output path prefix written by `castforge_session_end_profiling`.
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_create(
@@ -306,6 +309,20 @@ int32_t castforge_session_create_from_lib_with_config(
  * Safe to call with NULL.
  */
 void castforge_session_destroy(CastForgeSession *session);
+
+/**
+ * Ends session profiling, writes collected Chrome Trace Event Format JSON to a timestamped file
+ * using the session's `profile_file_prefix`, disables further profiling on `session`, and writes
+ * the exported file path into `*out_profile_path` (free with `castforge_free_string`).
+ * Returns `CASTFORGE_ERR` if profiling was never enabled, has already ended, or file creation
+ * fails.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_session_end_profiling(
+    const CastForgeSession *session,
+    char **out_profile_path,
+    char **out_error
+);
 
 /**
  * Serializes session metadata (target function name, execution mode, and input/output tensor
