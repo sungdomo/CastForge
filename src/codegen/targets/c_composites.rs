@@ -1,7 +1,9 @@
 //! Composite operation emitters, C/C++ header generator, shared-library compiler, and Loop-IR
 //! C99 backend.
 
-use super::c::{c_idx, checked_mul_i32, checked_tensor_len, ensure_positive_i32_extent};
+use super::c::{
+    c_idx, checked_mul_i32, checked_tensor_len, ensure_positive_i32_extent, write_omp_parallel_for,
+};
 use crate::codegen::config::{ArchProfileSpec, target_catalog};
 use crate::codegen::targets::loop_emit::{
     C99LoopEmitOptions, LoopDialect, emit_c_family_loop_stmt_with_options,
@@ -15,7 +17,7 @@ use crate::codegen::{
     norm_params, parse_fused_loop_chain_steps, qmatmul_params, resolve_fused_loop_args,
     run_command_with_timeout, sanitize_ident, value_ident,
 };
-use crate::ir::{LoopModule, Module, Payload, Translator, ValueId};
+use crate::ir::{Attribute, LoopModule, Module, Payload, Translator, ValueId};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -37,6 +39,7 @@ pub(super) fn emit_c_fused_attention(
     counter: &mut usize,
     heap_temps: &[String],
     heap_arena: bool,
+    config: &TargetConfig,
     out: &mut String,
 ) -> Result<()> {
     let op_name = "castforge.fused_attention";
@@ -80,16 +83,21 @@ pub(super) fn emit_c_fused_attention(
     let k = value_ident(module, k_id, names, counter);
     let v = value_ident(module, v_id, names, counter);
     let sc_s = format_c_f32(scale);
+    let kv_tile = 64usize.min(seq_kv).max(1);
+    ensure_positive_i32_extent(op_name, "kv tile", kv_tile)?;
     writeln!(
         out,
-        "    /* [attention:flash_online_softmax(O(1)_workspace, d_v={d_v})] */"
+        "    /* [attention:flash_online_softmax(O(1)_workspace, d_v={d_v}, kv_tile={kv_tile})] */"
     )?;
     if d_v == 0 {
         return Ok(());
     }
     let use_heap = d_v > STACK_ARENA_MAX_ELEMS;
-    let ind = if use_heap { "        " } else { "    " };
-    if use_heap {
+    let use_omp = config.uses_openmp_parallel();
+    let heap_outside = use_heap && !use_omp;
+    let heap_per_thread = use_heap && use_omp;
+    let ind = if heap_outside { "        " } else { "    " };
+    if heap_outside {
         writeln!(out, "    {{")?;
         writeln!(
             out,
@@ -109,24 +117,47 @@ pub(super) fn emit_c_fused_attention(
             writeln!(out, "{ind}}}")?;
         }
     }
+    if use_omp {
+        write_omp_parallel_for(out, config, false)?;
+    }
     writeln!(out, "{ind}for (int r = 0; r < {seq_q}; ++r) {{")?;
-    if use_heap {
+    let body_ind = if heap_per_thread {
+        writeln!(
+            out,
+            "{ind}    float* o_acc = (float*)calloc({d_v}, sizeof(float));"
+        )?;
+        writeln!(out, "{ind}    if (o_acc) {{")?;
+        "            "
+    } else if heap_outside {
         if seq_q > 1 {
             writeln!(
                 out,
                 "{ind}    if (r > 0) {{ for (int d = 0; d < {d_v}; ++d) o_acc[d] = 0.0f; }}"
             )?;
         }
+        "            "
     } else {
         writeln!(out, "{ind}    float o_acc[{d_v}] = {{0}};")?;
-    }
-    writeln!(out, "{ind}    float m_prev = -1e30f;")?;
-    writeln!(out, "{ind}    float l_prev = 0.0f;")?;
-    writeln!(out, "{ind}    for (int c = 0; c < {seq_kv}; ++c) {{")?;
-    writeln!(out, "{ind}        float acc = 0.0f;")?;
+        "        "
+    };
+    writeln!(out, "{body_ind}float m_prev = -1e30f;")?;
+    writeln!(out, "{body_ind}float l_prev = 0.0f;")?;
+    writeln!(out, "{body_ind}float s_tile[{kv_tile}];")?;
     writeln!(
         out,
-        "{ind}        for (int kd = 0; kd < {d_k}; ++kd) acc += {q}[r * {d_k} + kd] * {k}[{k_idx}];"
+        "{body_ind}for (int c0 = 0; c0 < {seq_kv}; c0 += {kv_tile}) {{"
+    )?;
+    writeln!(
+        out,
+        "{body_ind}    int c_end = ({seq_kv} - c0 < {kv_tile}) ? {seq_kv} : (c0 + {kv_tile});"
+    )?;
+    writeln!(out, "{body_ind}    float m_tile = -1e30f;")?;
+    writeln!(out, "{body_ind}    for (int c = c0; c < c_end; ++c) {{")?;
+    writeln!(out, "{body_ind}        float acc = 0.0f;")?;
+    writeln!(
+        out,
+        "{body_ind}        for (int kd = 0; kd < {d_k}; ++kd) \
+         acc += {q}[r * {d_k} + kd] * {k}[{k_idx}];"
     )?;
     if let Some((m_ident, m_len)) = mask_info {
         let m_idx = if m_len >= score_ext {
@@ -136,28 +167,47 @@ pub(super) fn emit_c_fused_attention(
         };
         writeln!(
             out,
-            "{ind}        float s = acc * {sc_s} + {m_ident}[{m_idx}];"
+            "{body_ind}        float s = acc * {sc_s} + {m_ident}[{m_idx}];"
         )?;
     } else {
-        writeln!(out, "{ind}        float s = acc * {sc_s};")?;
+        writeln!(out, "{body_ind}        float s = acc * {sc_s};")?;
     }
-    writeln!(out, "{ind}        float m_new = fmaxf(m_prev, s);")?;
-    writeln!(out, "{ind}        float alpha = expf(m_prev - m_new);")?;
-    writeln!(out, "{ind}        float beta = expf(s - m_new);")?;
-    writeln!(out, "{ind}        l_prev = l_prev * alpha + beta;")?;
+    writeln!(out, "{body_ind}        s_tile[c - c0] = s;")?;
+    writeln!(out, "{body_ind}        m_tile = fmaxf(m_tile, s);")?;
+    writeln!(out, "{body_ind}    }}")?;
+    writeln!(out, "{body_ind}    float m_new = fmaxf(m_prev, m_tile);")?;
+    writeln!(out, "{body_ind}    if (c0 > 0) {{")?;
+    writeln!(out, "{body_ind}        float alpha = expf(m_prev - m_new);")?;
+    writeln!(out, "{body_ind}        l_prev *= alpha;")?;
     writeln!(
         out,
-        "{ind}        for (int d = 0; d < {d_v}; ++d) \
-         o_acc[d] = o_acc[d] * alpha + beta * {v}[c * {d_v} + d];"
+        "{body_ind}        for (int d = 0; d < {d_v}; ++d) o_acc[d] *= alpha;"
     )?;
-    writeln!(out, "{ind}        m_prev = m_new;")?;
-    writeln!(out, "{ind}    }}")?;
+    writeln!(out, "{body_ind}    }}")?;
+    writeln!(out, "{body_ind}    for (int c = c0; c < c_end; ++c) {{")?;
     writeln!(
         out,
-        "{ind}    for (int d = 0; d < {d_v}; ++d) {res_name}[r * {d_v} + d] = o_acc[d] / l_prev;"
+        "{body_ind}        float w = expf(s_tile[c - c0] - m_new);"
     )?;
+    writeln!(out, "{body_ind}        l_prev += w;")?;
+    writeln!(
+        out,
+        "{body_ind}        for (int d = 0; d < {d_v}; ++d) \
+         o_acc[d] += w * {v}[c * {d_v} + d];"
+    )?;
+    writeln!(out, "{body_ind}    }}")?;
+    writeln!(out, "{body_ind}    m_prev = m_new;")?;
+    writeln!(out, "{body_ind}}}")?;
+    writeln!(
+        out,
+        "{body_ind}for (int d = 0; d < {d_v}; ++d) {res_name}[r * {d_v} + d] = o_acc[d] / l_prev;"
+    )?;
+    if heap_per_thread {
+        writeln!(out, "{body_ind}free(o_acc);")?;
+        writeln!(out, "{ind}    }}")?;
+    }
     writeln!(out, "{ind}}}")?;
-    if use_heap {
+    if heap_outside {
         writeln!(out, "{ind}free(o_acc);")?;
         writeln!(out, "    }}")?;
     }
@@ -214,6 +264,28 @@ pub(super) fn emit_c_fused_loop_chain(
     Ok(())
 }
 
+fn qmatmul_epilogue_expr(epilogue: &str, z_info: Option<&str>) -> String {
+    match epilogue {
+        "bias_relu" | "relu" => {
+            let floor_e = z_info.unwrap_or("0.0f");
+            format!("fmaxf(qval, {floor_e})")
+        }
+        "bias_tanh" | "tanh" => "tanhf(qval)".to_string(),
+        "bias_silu" | "silu" => "(qval / (1.0f + expf(-qval)))".to_string(),
+        "bias_gelu" | "gelu" => "(0.5f * qval * (1.0f + tanhf(0.79788456f * \
+             (qval + 0.044715f * qval * qval * qval))))"
+            .to_string(),
+        "bias_scale" => {
+            if let Some(z_e) = z_info {
+                format!("(qval * {z_e})")
+            } else {
+                "qval".to_string()
+            }
+        }
+        _ => "qval".to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_c_qmatmul(
     module: &Module,
@@ -223,9 +295,14 @@ pub(super) fn emit_c_qmatmul(
     res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    config: &TargetConfig,
     out: &mut String,
 ) -> Result<()> {
     let op_name = "castforge.fused_qmatmul";
+    let packed_rhs = op
+        .attributes
+        .get("packed_rhs")
+        .is_some_and(|a| matches!(a, Attribute::Bool(true)));
     let QMatmulParams {
         m,
         k,
@@ -280,47 +357,160 @@ pub(super) fn emit_c_qmatmul(
     let a = value_ident(module, inputs[0], names, counter);
     let w_q = value_ident(module, inputs[1], names, counter);
     let sc_s = format_c_f32(scale);
+    let ep_expr = qmatmul_epilogue_expr(epilogue, z_info.as_deref());
     writeln!(
         out,
         "    /* [qmatmul:on-the-fly dequant(scale={scale:.6}, zp={zp})] */"
     )?;
-    writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-    writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-    writeln!(out, "            float acc = 0.0f;")?;
-    writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
-    writeln!(
-        out,
-        "                float w_val = ((float)((int){w_q}[{b_idx}] - {zp})) * {sc_s};"
-    )?;
-    writeln!(out, "                acc += {a}[m * {k} + k] * w_val;")?;
-    writeln!(out, "            }}")?;
-    if let Some((bias, bias_idx)) = bias_info {
-        writeln!(out, "            float qval = acc + {bias}[{bias_idx}];")?;
-        let out_expr = match epilogue {
-            "bias_relu" | "relu" => {
-                let floor_e = z_info.as_deref().unwrap_or("0.0f");
-                format!("fmaxf(qval, {floor_e})")
-            }
-            "bias_tanh" | "tanh" => "tanhf(qval)".to_string(),
-            "bias_silu" | "silu" => "(qval / (1.0f + expf(-qval)))".to_string(),
-            "bias_gelu" | "gelu" => "(0.5f * qval * (1.0f + tanhf(0.79788456f * \
-                 (qval + 0.044715f * qval * qval * qval))))"
-                .to_string(),
-            "bias_scale" => {
-                if let Some(z_e) = z_info.as_deref() {
-                    format!("(qval * {z_e})")
-                } else {
-                    "qval".to_string()
-                }
-            }
-            _ => "qval".to_string(),
-        };
-        writeln!(out, "            {res_name}[m * {n} + n] = {out_expr};")?;
+    if config.is_tiled() {
+        let (tm, tn, tk) = (config.tile_m, config.tile_n, config.tile_k);
+        ensure_positive_i32_extent(op_name, "tile_m", tm)?;
+        ensure_positive_i32_extent(op_name, "tile_n", tn)?;
+        ensure_positive_i32_extent(op_name, "tile_k", tk)?;
+        write_omp_parallel_for(out, config, true)?;
+        writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
+        writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
+        writeln!(
+            out,
+            "            int m_end = ({m} - m0 < {tm}) ? {m} : (m0 + {tm});"
+        )?;
+        writeln!(
+            out,
+            "            int n_end = ({n} - n0 < {tn}) ? {n} : (n0 + {tn});"
+        )?;
+        writeln!(out, "            for (int m = m0; m < m_end; ++m) {{")?;
+        writeln!(
+            out,
+            "                for (int n = n0; n < n_end; ++n) {res_name}[m * {n} + n] = 0.0f;"
+        )?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for (int k0 = 0; k0 < {k}; k0 += {tk}) {{")?;
+        writeln!(
+            out,
+            "                int k_end = ({k} - k0 < {tk}) ? {k} : (k0 + {tk});"
+        )?;
+        if packed_rhs {
+            writeln!(out, "                for (int m = m0; m < m_end; ++m) {{")?;
+            writeln!(
+                out,
+                "                    for (int n = n0; n < n_end; ++n) {{"
+            )?;
+            writeln!(
+                out,
+                "                        float acc = {res_name}[m * {n} + n];"
+            )?;
+            writeln!(
+                out,
+                "                        for (int k = k0; k < k_end; ++k) {{"
+            )?;
+            writeln!(
+                out,
+                "                            float w_val = \
+                 ((float)((int){w_q}[{b_idx}] - {zp})) * {sc_s};"
+            )?;
+            writeln!(
+                out,
+                "                            acc += {a}[m * {k} + k] * w_val;"
+            )?;
+            writeln!(out, "                        }}")?;
+            writeln!(
+                out,
+                "                        {res_name}[m * {n} + n] = acc;"
+            )?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        } else {
+            writeln!(out, "                for (int m = m0; m < m_end; ++m) {{")?;
+            writeln!(
+                out,
+                "                    for (int k = k0; k < k_end; ++k) {{"
+            )?;
+            writeln!(out, "                        float a_s = {a}[m * {k} + k];")?;
+            writeln!(
+                out,
+                "                        for (int n = n0; n < n_end; ++n) {{"
+            )?;
+            writeln!(
+                out,
+                "                            float w_val = \
+                 ((float)((int){w_q}[{b_idx}] - {zp})) * {sc_s};"
+            )?;
+            writeln!(
+                out,
+                "                            {res_name}[m * {n} + n] += a_s * w_val;"
+            )?;
+            writeln!(out, "                        }}")?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        }
+        writeln!(out, "            }}")?;
+        if let Some((bias, bias_idx)) = bias_info {
+            writeln!(out, "            for (int m = m0; m < m_end; ++m) {{")?;
+            writeln!(out, "                for (int n = n0; n < n_end; ++n) {{")?;
+            writeln!(
+                out,
+                "                    float qval = {res_name}[m * {n} + n] + {bias}[{bias_idx}];"
+            )?;
+            writeln!(
+                out,
+                "                    {res_name}[m * {n} + n] = {ep_expr};"
+            )?;
+            writeln!(out, "                }}")?;
+            writeln!(out, "            }}")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
+    } else if packed_rhs {
+        write_omp_parallel_for(out, config, true)?;
+        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+        writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+        writeln!(out, "            float acc = 0.0f;")?;
+        writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
+        writeln!(
+            out,
+            "                float w_val = ((float)((int){w_q}[{b_idx}] - {zp})) * {sc_s};"
+        )?;
+        writeln!(out, "                acc += {a}[m * {k} + k] * w_val;")?;
+        writeln!(out, "            }}")?;
+        if let Some((bias, bias_idx)) = bias_info {
+            writeln!(out, "            float qval = acc + {bias}[{bias_idx}];")?;
+            writeln!(out, "            {res_name}[m * {n} + n] = {ep_expr};")?;
+        } else {
+            writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
     } else {
-        writeln!(out, "            {res_name}[m * {n} + n] = acc;")?;
+        write_omp_parallel_for(out, config, false)?;
+        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+        writeln!(
+            out,
+            "        for (int n = 0; n < {n}; ++n) {res_name}[m * {n} + n] = 0.0f;"
+        )?;
+        writeln!(out, "        for (int k = 0; k < {k}; ++k) {{")?;
+        writeln!(out, "            float a_s = {a}[m * {k} + k];")?;
+        writeln!(out, "            for (int n = 0; n < {n}; ++n) {{")?;
+        writeln!(
+            out,
+            "                float w_val = ((float)((int){w_q}[{b_idx}] - {zp})) * {sc_s};"
+        )?;
+        writeln!(
+            out,
+            "                {res_name}[m * {n} + n] += a_s * w_val;"
+        )?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+        if let Some((bias, bias_idx)) = bias_info {
+            writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+            writeln!(
+                out,
+                "            float qval = {res_name}[m * {n} + n] + {bias}[{bias_idx}];"
+            )?;
+            writeln!(out, "            {res_name}[m * {n} + n] = {ep_expr};")?;
+            writeln!(out, "        }}")?;
+        }
+        writeln!(out, "    }}")?;
     }
-    writeln!(out, "        }}")?;
-    writeln!(out, "    }}")?;
     Ok(())
 }
 
@@ -333,6 +523,7 @@ pub(super) fn emit_c_residual_rmsnorm(
     res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    config: &TargetConfig,
     out: &mut String,
 ) -> Result<()> {
     let op_name = "castforge.fused_residual_rmsnorm";
@@ -367,6 +558,7 @@ pub(super) fn emit_c_residual_rmsnorm(
     };
     let x = value_ident(module, inputs[0], names, counter);
     let res_in = value_ident(module, inputs[1], names, counter);
+    write_omp_parallel_for(out, config, false)?;
     writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
     writeln!(out, "        float sq = 0.0f;")?;
     writeln!(out, "        for (int c = 0; c < {cols}; ++c) {{")?;
@@ -408,6 +600,7 @@ pub(super) fn emit_c_layernorm(
     res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    config: &TargetConfig,
     out: &mut String,
 ) -> Result<()> {
     let op_name = "castforge.fused_layernorm";
@@ -455,6 +648,7 @@ pub(super) fn emit_c_layernorm(
         let b = value_ident(module, b_id, names, counter);
         expr = format!("{expr} + {b}[{b_idx}]");
     }
+    write_omp_parallel_for(out, config, false)?;
     writeln!(out, "    for (int r = 0; r < {rows}; ++r) {{")?;
     writeln!(out, "        float sum = 0.0f;")?;
     writeln!(
@@ -481,6 +675,19 @@ pub(super) fn emit_c_layernorm(
     Ok(())
 }
 
+fn write_c_gated_mlp_activation(out: &mut String, ind: &str, act: &str) -> Result<()> {
+    if act == "geglu" {
+        writeln!(
+            out,
+            "{ind}float g_act = 0.5f * gate * \
+             (1.0f + tanhf(0.79788456f * (gate + 0.044715f * gate * gate * gate)));"
+        )?;
+    } else {
+        writeln!(out, "{ind}float g_act = gate / (1.0f + expf(-gate));")?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_c_gated_mlp(
     module: &Module,
@@ -491,9 +698,14 @@ pub(super) fn emit_c_gated_mlp(
     res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    config: &TargetConfig,
     out: &mut String,
 ) -> Result<()> {
     let op_name = "castforge.fused_gated_mlp";
+    let packed_rhs = op
+        .attributes
+        .get("packed_rhs")
+        .is_some_and(|a| matches!(a, Attribute::Bool(true)));
     let FusedGatedMlpParams {
         m,
         k,
@@ -520,30 +732,185 @@ pub(super) fn emit_c_gated_mlp(
     }
     let a = value_ident(module, x_id, names, counter);
     let w = value_ident(module, w_id, names, counter);
-    writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
-    writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
-    writeln!(out, "            float gate = 0.0f;")?;
-    writeln!(out, "            float up = 0.0f;")?;
-    writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
-    writeln!(out, "                float xv = {a}[m * {k} + k];")?;
-    writeln!(out, "                gate += xv * {w}[{wg_idx}];")?;
-    writeln!(out, "                up += xv * {w}[{wu_idx}];")?;
-    writeln!(out, "            }}")?;
-    if act == "geglu" {
+    if config.is_tiled() {
+        let mut tm = config.tile_m;
+        let mut tn = config.tile_n;
+        let tk = config.tile_k;
+        ensure_positive_i32_extent(op_name, "tile_m", tm)?;
+        ensure_positive_i32_extent(op_name, "tile_n", tn)?;
+        ensure_positive_i32_extent(op_name, "tile_k", tk)?;
+        let tm_cap = tm.min(m).max(1);
+        let tn_cap = tn.min(n).max(1);
+        let fits_stack = tm_cap
+            .checked_mul(tn_cap)
+            .and_then(|v| v.checked_mul(2))
+            .is_some_and(|v| v <= STACK_ARENA_MAX_ELEMS);
+        if !fits_stack {
+            tn = tn_cap.clamp(1, 256);
+            tm = tm_cap.min((STACK_ARENA_MAX_ELEMS / 2) / tn).max(1);
+        }
+        let tm_eff = tm.min(m).max(1);
+        let tn_eff = tn.min(n).max(1);
+        let tile_elems = checked_mul_i32(op_name, "tile buffer (tm * tn)", tm_eff, tn_eff)?;
+        write_omp_parallel_for(out, config, true)?;
+        writeln!(out, "    for (int m0 = 0; m0 < {m}; m0 += {tm}) {{")?;
+        writeln!(out, "        for (int n0 = 0; n0 < {n}; n0 += {tn}) {{")?;
         writeln!(
             out,
-            "            float g_act = 0.5f * gate * \
-             (1.0f + tanhf(0.79788456f * (gate + 0.044715f * gate * gate * gate)));"
+            "            int m_end = ({m} - m0 < {tm}) ? {m} : (m0 + {tm});"
         )?;
+        writeln!(
+            out,
+            "            int n_end = ({n} - n0 < {tn}) ? {n} : (n0 + {tn});"
+        )?;
+        writeln!(out, "            float gate_tile[{tile_elems}];")?;
+        writeln!(out, "            float up_tile[{tile_elems}];")?;
+        writeln!(out, "            for (int m = m0; m < m_end; ++m) {{")?;
+        writeln!(out, "                for (int n = n0; n < n_end; ++n) {{")?;
+        writeln!(
+            out,
+            "                    int tidx = (m - m0) * {tn_eff} + (n - n0);"
+        )?;
+        writeln!(out, "                    gate_tile[tidx] = 0.0f;")?;
+        writeln!(out, "                    up_tile[tidx] = 0.0f;")?;
+        writeln!(out, "                }}")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for (int k0 = 0; k0 < {k}; k0 += {tk}) {{")?;
+        writeln!(
+            out,
+            "                int k_end = ({k} - k0 < {tk}) ? {k} : (k0 + {tk});"
+        )?;
+        if packed_rhs {
+            writeln!(out, "                for (int m = m0; m < m_end; ++m) {{")?;
+            writeln!(
+                out,
+                "                    for (int n = n0; n < n_end; ++n) {{"
+            )?;
+            writeln!(
+                out,
+                "                        int tidx = (m - m0) * {tn_eff} + (n - n0);"
+            )?;
+            writeln!(out, "                        float gate = gate_tile[tidx];")?;
+            writeln!(out, "                        float up = up_tile[tidx];")?;
+            writeln!(
+                out,
+                "                        for (int k = k0; k < k_end; ++k) {{"
+            )?;
+            writeln!(
+                out,
+                "                            float xv = {a}[m * {k} + k];"
+            )?;
+            writeln!(
+                out,
+                "                            gate += xv * {w}[{wg_idx}];"
+            )?;
+            writeln!(out, "                            up += xv * {w}[{wu_idx}];")?;
+            writeln!(out, "                        }}")?;
+            writeln!(out, "                        gate_tile[tidx] = gate;")?;
+            writeln!(out, "                        up_tile[tidx] = up;")?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        } else {
+            writeln!(out, "                for (int m = m0; m < m_end; ++m) {{")?;
+            writeln!(
+                out,
+                "                    int row_off = (m - m0) * {tn_eff};"
+            )?;
+            writeln!(
+                out,
+                "                    for (int k = k0; k < k_end; ++k) {{"
+            )?;
+            writeln!(out, "                        float xv = {a}[m * {k} + k];")?;
+            writeln!(
+                out,
+                "                        for (int n = n0; n < n_end; ++n) {{"
+            )?;
+            writeln!(
+                out,
+                "                            gate_tile[row_off + (n - n0)] += xv * {w}[{wg_idx}];"
+            )?;
+            writeln!(
+                out,
+                "                            up_tile[row_off + (n - n0)] += xv * {w}[{wu_idx}];"
+            )?;
+            writeln!(out, "                        }}")?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        }
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for (int m = m0; m < m_end; ++m) {{")?;
+        writeln!(out, "                for (int n = n0; n < n_end; ++n) {{")?;
+        writeln!(
+            out,
+            "                    int tidx = (m - m0) * {tn_eff} + (n - n0);"
+        )?;
+        writeln!(out, "                    float gate = gate_tile[tidx];")?;
+        writeln!(out, "                    float up = up_tile[tidx];")?;
+        write_c_gated_mlp_activation(out, "                    ", act)?;
+        writeln!(
+            out,
+            "                    {res_name}[m * {n} + n] = g_act * up;"
+        )?;
+        writeln!(out, "                }}")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
+    } else if packed_rhs {
+        write_omp_parallel_for(out, config, true)?;
+        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
+        writeln!(out, "        for (int n = 0; n < {n}; ++n) {{")?;
+        writeln!(out, "            float gate = 0.0f;")?;
+        writeln!(out, "            float up = 0.0f;")?;
+        writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
+        writeln!(out, "                float xv = {a}[m * {k} + k];")?;
+        writeln!(out, "                gate += xv * {w}[{wg_idx}];")?;
+        writeln!(out, "                up += xv * {w}[{wu_idx}];")?;
+        writeln!(out, "            }}")?;
+        write_c_gated_mlp_activation(out, "            ", act)?;
+        writeln!(out, "            {res_name}[m * {n} + n] = g_act * up;")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
     } else {
+        let n_strip = 64usize.min(n).max(1);
+        ensure_positive_i32_extent(op_name, "n strip", n_strip)?;
+        write_omp_parallel_for(out, config, true)?;
+        writeln!(out, "    for (int m = 0; m < {m}; ++m) {{")?;
         writeln!(
             out,
-            "            float g_act = gate / (1.0f + expf(-gate));"
+            "        for (int n0 = 0; n0 < {n}; n0 += {n_strip}) {{"
         )?;
+        writeln!(
+            out,
+            "            int n_end = ({n} - n0 < {n_strip}) ? {n} : (n0 + {n_strip});"
+        )?;
+        writeln!(out, "            float gate_buf[{n_strip}];")?;
+        writeln!(out, "            float up_buf[{n_strip}];")?;
+        writeln!(out, "            for (int n = n0; n < n_end; ++n) {{")?;
+        writeln!(out, "                gate_buf[n - n0] = 0.0f;")?;
+        writeln!(out, "                up_buf[n - n0] = 0.0f;")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for (int k = 0; k < {k}; ++k) {{")?;
+        writeln!(out, "                float xv = {a}[m * {k} + k];")?;
+        writeln!(out, "                for (int n = n0; n < n_end; ++n) {{")?;
+        writeln!(
+            out,
+            "                    gate_buf[n - n0] += xv * {w}[{wg_idx}];"
+        )?;
+        writeln!(
+            out,
+            "                    up_buf[n - n0] += xv * {w}[{wu_idx}];"
+        )?;
+        writeln!(out, "                }}")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for (int n = n0; n < n_end; ++n) {{")?;
+        writeln!(out, "                float gate = gate_buf[n - n0];")?;
+        writeln!(out, "                float up = up_buf[n - n0];")?;
+        write_c_gated_mlp_activation(out, "                ", act)?;
+        writeln!(out, "                {res_name}[m * {n} + n] = g_act * up;")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
     }
-    writeln!(out, "            {res_name}[m * {n} + n] = g_act * up;")?;
-    writeln!(out, "        }}")?;
-    writeln!(out, "    }}")?;
     Ok(())
 }
 

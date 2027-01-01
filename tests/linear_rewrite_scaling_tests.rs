@@ -5,11 +5,14 @@
 use castforge::codegen::evaluate_module;
 use castforge::ir::{import_hf_config_json_with_options, parse_mlir, print_mlir};
 use castforge::passes::{
-    AutodiffPass, CoalesceAllReducePass, DecomposeCompositesPass, FlattenElementwisePass,
+    AutodiffPass, BakeLoraPass, CoalesceAllReducePass, DecomposeCompositesPass,
+    FlattenElementwisePass, FoldViewsPass, FuseAddMaxPass, FuseGemmPass, InlineCallsPass,
     InstrumentProfilingPass, LowerMixedPrecisionPass, Pass, PassManager, PassRegistry,
     QuantizeWeightsPass, RotateHadamardPass, SanitizeNumericsPass, ShardSpmdPass,
+    SimplifyAlgebraicPass,
 };
 use std::fmt::Write as _;
+use std::time::Instant;
 
 fn llama_config_json(num_layers: usize) -> String {
     format!(
@@ -316,4 +319,304 @@ fn test_five_migrated_passes_verify_on_64l_llama() {
         "expected <= 4 cached Hadamard matrices for 64L LLaMA, got {h_mat_count}"
     );
     m_had.verify().expect("hadamard 64L module must verify");
+}
+
+fn build_inline_calls_ir(n: usize) -> String {
+    let mut ir = String::from(
+        "module @inline_scale {\n  \
+         func.func private @helper(%a: tensor<4xf32>) -> tensor<4xf32> {\n    \
+           %t = stablehlo.tanh %a : tensor<4xf32>\n    \
+           %e = stablehlo.exponential %t : tensor<4xf32>\n    \
+           func.return %e : tensor<4xf32>\n  \
+         }\n  \
+         func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+    );
+    let mut cur = "%x".to_string();
+    for i in 0..n {
+        let _ = writeln!(
+            ir,
+            "    %c{i} = func.call @helper({cur}) : (tensor<4xf32>) -> tensor<4xf32>"
+        );
+        cur = format!("%c{i}");
+    }
+    let _ = writeln!(ir, "    func.return {cur} : tensor<4xf32>\n  }}\n}}");
+    ir
+}
+
+fn build_gemm_epilogue_ir(n: usize) -> String {
+    let mut ir = String::from(
+        "module @gemm_epi_scale {\n  \
+         func.func @main(\
+         %x: tensor<2x4xf32>, %w: tensor<4x4xf32>, %b: tensor<2x4xf32>\
+         ) -> tensor<2x4xf32> {\n    \
+         %zero = stablehlo.constant dense<0.0> : tensor<2x4xf32>\n",
+    );
+    let mut cur = "%x".to_string();
+    for i in 0..n {
+        let _ = writeln!(
+            ir,
+            "    %d{i} = stablehlo.dot_general {cur}, %w, contracting_dims = [1] x [0] \
+             : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>"
+        );
+        let _ = writeln!(ir, "    %a{i} = stablehlo.add %d{i}, %b : tensor<2x4xf32>");
+        let _ = writeln!(
+            ir,
+            "    %r{i} = stablehlo.maximum %a{i}, %zero : tensor<2x4xf32>"
+        );
+        cur = format!("%r{i}");
+    }
+    let _ = writeln!(ir, "    func.return {cur} : tensor<2x4xf32>\n  }}\n}}");
+    ir
+}
+
+fn build_add_max_ir(n: usize) -> String {
+    let mut ir = String::from(
+        "module @add_max_scale {\n  \
+         func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>, %z: tensor<4xf32>) \
+         -> tensor<4xf32> {\n",
+    );
+    let mut cur = "%x".to_string();
+    for i in 0..n {
+        let _ = writeln!(ir, "    %a{i} = stablehlo.add {cur}, %y : tensor<4xf32>");
+        let _ = writeln!(
+            ir,
+            "    %m{i} = stablehlo.maximum %a{i}, %z : tensor<4xf32>"
+        );
+        cur = format!("%m{i}");
+    }
+    let _ = writeln!(ir, "    func.return {cur} : tensor<4xf32>\n  }}\n}}");
+    ir
+}
+
+fn build_bake_lora_ir(n: usize) -> String {
+    let mut ir = String::from(
+        "module @lora_scale {\n  \
+         func.func @main(%x: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+    );
+    let mut cur = "%x".to_string();
+    for i in 0..n {
+        let _ = writeln!(
+            ir,
+            "    %w{i} = stablehlo.constant dense<[[1.0, 0.0], [0.0, 1.0]]> : tensor<2x2xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %a{i} = stablehlo.constant dense<[[0.5], [0.25]]> : tensor<2x1xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %b{i} = stablehlo.constant dense<[[0.5, 0.25]]> : tensor<1x2xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %base{i} = stablehlo.dot_general {cur}, %w{i}, contracting_dims = [1] x [0] \
+             : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %la{i} = stablehlo.dot_general {cur}, %a{i}, contracting_dims = [1] x [0] \
+             : (tensor<2x2xf32>, tensor<2x1xf32>) -> tensor<2x1xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %lb{i} = stablehlo.dot_general %la{i}, %b{i}, contracting_dims = [1] x [0] \
+             : (tensor<2x1xf32>, tensor<1x2xf32>) -> tensor<2x2xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %out{i} = stablehlo.add %base{i}, %lb{i} : tensor<2x2xf32>"
+        );
+        cur = format!("%out{i}");
+    }
+    let _ = writeln!(ir, "    func.return {cur} : tensor<2x2xf32>\n  }}\n}}");
+    ir
+}
+
+fn build_fold_views_ir(n: usize) -> String {
+    let mut ir = String::from(
+        "module @views_scale {\n  \
+         func.func @main(%x: tensor<4x4xf32>, %y: tensor<4x4xf32>) -> tensor<4x4xf32> {\n",
+    );
+    let mut cur = "%x".to_string();
+    for i in 0..n {
+        let _ = writeln!(ir, "    %s{i} = stablehlo.add {cur}, %y : tensor<4x4xf32>");
+        let _ = writeln!(
+            ir,
+            "    %t{i} = stablehlo.transpose %s{i}, dims = [1, 0] \
+             : (tensor<4x4xf32>) -> tensor<4x4xf32>"
+        );
+        cur = format!("%t{i}");
+    }
+    let _ = writeln!(ir, "    func.return {cur} : tensor<4x4xf32>\n  }}\n}}");
+    ir
+}
+
+fn build_simplify_algebraic_ir(n: usize) -> String {
+    let mut ir = String::from(
+        "module @alg_scale {\n  \
+         func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>, %z: tensor<4xf32>) \
+         -> tensor<4xf32> {\n    \
+         %zero = stablehlo.constant dense<0.0> : tensor<4xf32>\n",
+    );
+    let mut cur = "%x".to_string();
+    for i in 0..n {
+        let _ = writeln!(
+            ir,
+            "    %m1_{i} = stablehlo.multiply {cur}, %y : tensor<4xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %m2_{i} = stablehlo.multiply {cur}, %z : tensor<4xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %f_{i} = stablehlo.add %m1_{i}, %m2_{i} : tensor<4xf32>"
+        );
+        let _ = writeln!(
+            ir,
+            "    %id_{i} = stablehlo.add %f_{i}, %zero : tensor<4xf32>"
+        );
+        cur = format!("%id_{i}");
+    }
+    let _ = writeln!(ir, "    func.return {cur} : tensor<4xf32>\n  }}\n}}");
+    ir
+}
+
+#[test]
+fn test_six_migrated_passes_batch_rewrite_linear_scaling_and_strict_verify() {
+    let n_small = 250usize;
+    let n_large = 1000usize;
+
+    let run_checked = |label: &str, ir: &str, pass: &mut dyn Pass| -> (f64, usize, usize) {
+        let mut m = parse_mlir(ir).expect("parse synthetic IR");
+        let t0 = Instant::now();
+        let res = pass.run(&mut m).expect("pass run");
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        assert!(res.changed, "{label} should report changed=true");
+        m.verify_strict()
+            .unwrap_or_else(|e| panic!("{label} verify_strict failed: {e}"));
+        assert_eq!(
+            m.audit_orphans(),
+            (0, 0),
+            "{label} left orphan ops or values"
+        );
+        (elapsed_s, res.ops_created, res.ops_removed)
+    };
+
+    // 1. InlineCallsPass
+    let (t_s, _, rem_s) = run_checked(
+        "inline-calls(250)",
+        &build_inline_calls_ir(n_small),
+        &mut InlineCallsPass,
+    );
+    let (t_l, cr_l, rem_l) = run_checked(
+        "inline-calls(1000)",
+        &build_inline_calls_ir(n_large),
+        &mut InlineCallsPass,
+    );
+    assert_eq!(rem_s, n_small);
+    assert_eq!(rem_l, n_large);
+    assert_eq!(cr_l, n_large * 2);
+    assert!(
+        t_l / t_s.max(0.002) < 12.0,
+        "inline-calls scaling regressed: 250={t_s:.4}s, 1000={t_l:.4}s"
+    );
+
+    // 2. FuseGemmPass (epilogue fusion)
+    let mut gemm_pass = FuseGemmPass {
+        kind: "epilogue".to_string(),
+        pack_horizontal_weights: false,
+    };
+    let (t_s, _, rem_s) = run_checked(
+        "fuse-gemm(250)",
+        &build_gemm_epilogue_ir(n_small),
+        &mut gemm_pass,
+    );
+    let (t_l, _, rem_l) = run_checked(
+        "fuse-gemm(1000)",
+        &build_gemm_epilogue_ir(n_large),
+        &mut gemm_pass,
+    );
+    assert_eq!(rem_s, n_small * 2);
+    assert_eq!(rem_l, n_large * 2);
+    assert!(
+        t_l / t_s.max(0.002) < 12.0,
+        "fuse-gemm scaling regressed: 250={t_s:.4}s, 1000={t_l:.4}s"
+    );
+
+    // 3. FuseAddMaxPass
+    let (t_s, _, rem_s) = run_checked(
+        "fuse-add-max(250)",
+        &build_add_max_ir(n_small),
+        &mut FuseAddMaxPass,
+    );
+    let (t_l, _, rem_l) = run_checked(
+        "fuse-add-max(1000)",
+        &build_add_max_ir(n_large),
+        &mut FuseAddMaxPass,
+    );
+    assert_eq!(rem_s, n_small);
+    assert_eq!(rem_l, n_large);
+    assert!(
+        t_l / t_s.max(0.002) < 12.0,
+        "fuse-add-max scaling regressed: 250={t_s:.4}s, 1000={t_l:.4}s"
+    );
+
+    // 4. BakeLoraPass
+    let (t_s, _, _) = run_checked(
+        "bake-lora(250)",
+        &build_bake_lora_ir(n_small),
+        &mut BakeLoraPass::default(),
+    );
+    let (t_l, _, rem_l) = run_checked(
+        "bake-lora(1000)",
+        &build_bake_lora_ir(n_large),
+        &mut BakeLoraPass::default(),
+    );
+    assert!(rem_l >= n_large);
+    assert!(
+        t_l / t_s.max(0.002) < 12.0,
+        "bake-lora scaling regressed: 250={t_s:.4}s, 1000={t_l:.4}s"
+    );
+
+    // 5. FoldViewsPass
+    let (t_s, _, _) = run_checked(
+        "fold-views(250)",
+        &build_fold_views_ir(n_small),
+        &mut FoldViewsPass::default(),
+    );
+    let (t_l, cr_l, _) = run_checked(
+        "fold-views(1000)",
+        &build_fold_views_ir(n_large),
+        &mut FoldViewsPass::default(),
+    );
+    assert!(cr_l >= n_large);
+    assert!(
+        t_l / t_s.max(0.002) < 12.0,
+        "fold-views scaling regressed: 250={t_s:.4}s, 1000={t_l:.4}s"
+    );
+
+    // 6. SimplifyAlgebraicPass (e-graph factoring + identity removal)
+    let mut alg_pass = SimplifyAlgebraicPass {
+        fold_constants: true,
+        include_conditional: false,
+        egraph: true,
+        fuse_fma: false,
+    };
+    let (t_s, _, _) = run_checked(
+        "simplify-algebraic(250)",
+        &build_simplify_algebraic_ir(n_small),
+        &mut alg_pass,
+    );
+    let (t_l, cr_l, rem_l) = run_checked(
+        "simplify-algebraic(1000)",
+        &build_simplify_algebraic_ir(n_large),
+        &mut alg_pass,
+    );
+    assert_eq!(cr_l, n_large);
+    assert!(rem_l >= n_large);
+    assert!(
+        t_l / t_s.max(0.002) < 12.0,
+        "simplify-algebraic scaling regressed: 250={t_s:.4}s, 1000={t_l:.4}s"
+    );
 }

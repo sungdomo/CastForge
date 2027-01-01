@@ -314,6 +314,53 @@ pub fn build_function_memory_plan(module: &Module, fn_op_id: OpId) -> MemoryPlan
     build_memory_plan_from_liveness(module, reg_id, &liveness)
 }
 
+/// Per-function [`MemoryPlan`]s and saturating module-level summary totals.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModuleMemoryPlanSummary {
+    pub(crate) fn_plans: Vec<MemoryPlan>,
+    pub(crate) total_constant_bytes: usize,
+    pub(crate) total_activation_bytes: usize,
+    pub(crate) naive_activation_bytes: usize,
+    pub(crate) reusable_slot_count: usize,
+    pub(crate) saved_activation_bytes: usize,
+}
+
+fn summarize_function_memory_plans(fn_plans: Vec<MemoryPlan>) -> ModuleMemoryPlanSummary {
+    let mut total_constant_bytes = 0usize;
+    let mut total_activation_bytes = 0usize;
+    let mut naive_activation_bytes = 0usize;
+    let mut reusable_slot_count = 0usize;
+    for fn_plan in &fn_plans {
+        total_constant_bytes = total_constant_bytes.saturating_add(fn_plan.total_constant_bytes);
+        total_activation_bytes =
+            total_activation_bytes.saturating_add(fn_plan.total_activation_bytes);
+        naive_activation_bytes =
+            naive_activation_bytes.saturating_add(fn_plan.naive_activation_bytes);
+        reusable_slot_count = reusable_slot_count.saturating_add(fn_plan.reusable_slot_count);
+    }
+    let saved_activation_bytes = naive_activation_bytes.saturating_sub(total_activation_bytes);
+    ModuleMemoryPlanSummary {
+        fn_plans,
+        total_constant_bytes,
+        total_activation_bytes,
+        naive_activation_bytes,
+        reusable_slot_count,
+        saved_activation_bytes,
+    }
+}
+
+/// Builds per-function [`MemoryPlan`]s for `funcs` and aggregates saturating module totals.
+pub(crate) fn build_module_function_memory_plans(
+    module: &Module,
+    funcs: &[OpId],
+) -> ModuleMemoryPlanSummary {
+    let fn_plans: Vec<MemoryPlan> = funcs
+        .iter()
+        .map(|&fn_op_id| build_function_memory_plan(module, fn_op_id))
+        .collect();
+    summarize_function_memory_plans(fn_plans)
+}
+
 fn collect_ordered_region_values(
     module: &Module,
     region_id: RegionId,
@@ -1005,5 +1052,87 @@ mod tests {
         assert!(f1_ids.is_disjoint(&f2_ids));
         assert_eq!(f1_plan.arena_workspace_bytes, 32);
         assert_eq!(f2_plan.arena_workspace_bytes, 128);
+    }
+
+    #[test]
+    fn test_build_module_function_memory_plans_aggregates_and_saturates() {
+        let mlir = concat!(
+            "module @agg_fns {\n",
+            "  func.func @f1(%x: tensor<8xf32>) -> tensor<8xf32> {\n",
+            "    %k = stablehlo.constant dense<1.0> : tensor<4xf32>\n",
+            "    %a = stablehlo.tanh %x : tensor<8xf32>\n",
+            "    %b = stablehlo.exponential %a : tensor<8xf32>\n",
+            "    %c = stablehlo.negate %b : tensor<8xf32>\n",
+            "    func.return %c : tensor<8xf32>\n",
+            "  }\n",
+            "  func.func @f2(%y: tensor<16xf32>) -> tensor<16xf32> {\n",
+            "    %k2 = stablehlo.constant dense<2.0> : tensor<8xf32>\n",
+            "    %d = stablehlo.tanh %y : tensor<16xf32>\n",
+            "    %e = stablehlo.negate %d : tensor<16xf32>\n",
+            "    func.return %e : tensor<16xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = parse_mlir(mlir).expect("parse agg_fns");
+        let fns = module.functions();
+        let f1_plan = build_function_memory_plan(&module, fns[0]);
+        let f2_plan = build_function_memory_plan(&module, fns[1]);
+
+        let summary = build_module_function_memory_plans(&module, &fns);
+        assert_eq!(summary.fn_plans.len(), 2);
+        assert_eq!(
+            summary.total_constant_bytes,
+            f1_plan.total_constant_bytes + f2_plan.total_constant_bytes
+        );
+        assert_eq!(
+            summary.total_activation_bytes,
+            f1_plan.total_activation_bytes + f2_plan.total_activation_bytes
+        );
+        assert_eq!(
+            summary.naive_activation_bytes,
+            f1_plan.naive_activation_bytes + f2_plan.naive_activation_bytes
+        );
+        assert_eq!(
+            summary.reusable_slot_count,
+            f1_plan.reusable_slot_count + f2_plan.reusable_slot_count
+        );
+        assert_eq!(
+            summary.saved_activation_bytes,
+            summary
+                .naive_activation_bytes
+                .saturating_sub(summary.total_activation_bytes)
+        );
+        assert!(summary.total_constant_bytes > 0);
+        assert!(summary.saved_activation_bytes > 0);
+
+        let empty = build_module_function_memory_plans(&module, &[]);
+        assert!(empty.fn_plans.is_empty());
+        assert_eq!(empty.total_constant_bytes, 0);
+        assert_eq!(empty.total_activation_bytes, 0);
+        assert_eq!(empty.naive_activation_bytes, 0);
+        assert_eq!(empty.reusable_slot_count, 0);
+        assert_eq!(empty.saved_activation_bytes, 0);
+
+        let saturated = summarize_function_memory_plans(vec![
+            MemoryPlan {
+                total_constant_bytes: usize::MAX - 4,
+                total_activation_bytes: 100,
+                naive_activation_bytes: usize::MAX - 2,
+                reusable_slot_count: usize::MAX - 1,
+                ..MemoryPlan::default()
+            },
+            MemoryPlan {
+                total_constant_bytes: 16,
+                total_activation_bytes: 50,
+                naive_activation_bytes: 16,
+                reusable_slot_count: 8,
+                ..MemoryPlan::default()
+            },
+        ]);
+        assert_eq!(saturated.total_constant_bytes, usize::MAX);
+        assert_eq!(saturated.total_activation_bytes, 150);
+        assert_eq!(saturated.naive_activation_bytes, usize::MAX);
+        assert_eq!(saturated.reusable_slot_count, usize::MAX);
+        assert_eq!(saturated.saved_activation_bytes, usize::MAX - 150);
     }
 }

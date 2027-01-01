@@ -3,7 +3,7 @@
 
 use crate::codegen::{compute_strides, matmul_dims_ex, tensor_len, tensor_shape_dims};
 use crate::ir::{Attribute, Module, Operation, ValueId};
-use crate::stablehlo::DotDimensionNumbers;
+use crate::stablehlo::{DotDimensionNumbers, ResolvedGatherSpec};
 use anyhow::{Result, anyhow, bail};
 
 /// A single resolved argument token in a `castforge.fused_loop_chain` step.
@@ -1034,12 +1034,218 @@ pub(crate) fn reduce_window_general_plan(
     build_reduce_window_general_plan(reducer, in_dims, out_dims, norm)
 }
 
+/// Result-dimension coordinate decomposition descriptor for `StableHloOp::Gather`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GatherResultCoord {
+    pub(crate) res_dim: usize,
+    pub(crate) stride: usize,
+    pub(crate) dim: usize,
+}
+
+impl GatherResultCoord {
+    /// Formats the target coordinate decomposition expression in loop variable `i`.
+    ///
+    /// Pass `lit_suffix = ""` for Rust/C99 and `lit_suffix = "u"` for WGSL.
+    pub(crate) fn index_expr(&self, lit_suffix: &str) -> String {
+        let stride = self.stride;
+        let dim = self.dim;
+        if stride == 1 && self.res_dim == 0 {
+            "i".to_string()
+        } else if stride == 1 {
+            format!("i % {dim}{lit_suffix}")
+        } else if self.res_dim == 0 {
+            format!("i / {stride}{lit_suffix}")
+        } else {
+            format!("(i / {stride}{lit_suffix}) % {dim}{lit_suffix}")
+        }
+    }
+}
+
+/// Single `c_{res_dim} * stride` term contributing to `si_base` for `StableHloOp::Gather`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GatherSiTerm {
+    pub(crate) res_dim: usize,
+    pub(crate) stride: usize,
+}
+
+/// Clamped start-index lookup descriptor for one operand dimension in `StableHloOp::Gather`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GatherStartIndexTerm {
+    pub(crate) index_pos: usize,
+    pub(crate) si_offset: usize,
+    pub(crate) max_start: usize,
+}
+
+impl GatherStartIndexTerm {
+    /// Formats the flat `start_indices` lookup expression relative to `si_base`.
+    pub(crate) fn si_index_expr(&self, lit_suffix: &str) -> String {
+        let off = self.si_offset;
+        if off == 0 {
+            "si_base".to_string()
+        } else {
+            format!("si_base + {off}{lit_suffix}")
+        }
+    }
+}
+
+/// Per-operand-dimension coordinate terms and stride for `StableHloOp::Gather`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GatherOperandDimTerm {
+    pub(crate) operand_dim: usize,
+    pub(crate) batch_result_dim: Option<usize>,
+    pub(crate) start_index: Option<GatherStartIndexTerm>,
+    pub(crate) offset_result_dim: Option<usize>,
+    pub(crate) operand_stride: usize,
+}
+
+impl GatherOperandDimTerm {
+    /// Formats the combined coordinate expression for this operand dimension, if non-empty.
+    pub(crate) fn coord_expr(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(rd) = self.batch_result_dim {
+            parts.push(format!("c_{rd}"));
+        }
+        if let Some(si) = self.start_index {
+            let j = si.index_pos;
+            parts.push(format!("s_{j}"));
+        }
+        if let Some(rd) = self.offset_result_dim {
+            parts.push(format!("c_{rd}"));
+        }
+        if parts.is_empty() {
+            None
+        } else if parts.len() == 1 {
+            Some(parts.remove(0))
+        } else {
+            Some(format!("({})", parts.join(" + ")))
+        }
+    }
+}
+
+/// General-case index lowering plan for `StableHloOp::Gather` shared across Rust, C99, and WGSL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GatherIndexPlan {
+    pub(crate) need_si: bool,
+    pub(crate) has_op_contrib: bool,
+    pub(crate) result_coords: Vec<GatherResultCoord>,
+    pub(crate) si_base_terms: Vec<GatherSiTerm>,
+    pub(crate) ivd_stride: usize,
+    pub(crate) operand_dims: Vec<GatherOperandDimTerm>,
+}
+
+impl GatherIndexPlan {
+    /// Formats the `si_base` initialization expression for the target language.
+    pub(crate) fn si_base_expr(&self, zero_lit: &str, lit_suffix: &str) -> String {
+        if self.si_base_terms.is_empty() {
+            return zero_lit.to_string();
+        }
+        self.si_base_terms
+            .iter()
+            .map(|term| {
+                let rd = term.res_dim;
+                let s = term.stride;
+                if s == 1 {
+                    format!("c_{rd}")
+                } else {
+                    format!("c_{rd} * {s}{lit_suffix}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
+/// Validates operand/`start_indices` lengths and builds a target-independent `GatherIndexPlan`.
+pub(crate) fn gather_index_plan(
+    spec: &ResolvedGatherSpec,
+    tbl_len: usize,
+    idx_len: usize,
+) -> Result<GatherIndexPlan> {
+    if tbl_len == 0 {
+        bail!("stablehlo.gather: operand table cannot be empty for non-empty result");
+    }
+    let need_si = !spec.start_index_map.is_empty();
+    if need_si && idx_len == 0 {
+        bail!("stablehlo.gather: start_indices cannot be empty");
+    }
+    let mut used_res_dims = vec![false; spec.result_shape.len()];
+    if need_si {
+        for &rd in &spec.result_batch_dims {
+            used_res_dims[rd] = true;
+        }
+    }
+    for dim_plan in &spec.operand_dim_plans {
+        if let Some(rd) = dim_plan.batch_result_dim {
+            used_res_dims[rd] = true;
+        }
+        if let Some(rd) = dim_plan.offset_result_dim {
+            used_res_dims[rd] = true;
+        }
+    }
+    let has_op_contrib = spec.operand_dim_plans.iter().any(|p| {
+        p.batch_result_dim.is_some() || p.start_index_pos.is_some() || p.offset_result_dim.is_some()
+    });
+    let result_coords: Vec<GatherResultCoord> = used_res_dims
+        .iter()
+        .enumerate()
+        .filter_map(|(res_dim, &used)| {
+            used.then_some(GatherResultCoord {
+                res_dim,
+                stride: spec.result_strides[res_dim],
+                dim: spec.result_shape[res_dim],
+            })
+        })
+        .collect();
+    let si_base_terms = if need_si {
+        spec.result_batch_dims
+            .iter()
+            .zip(&spec.si_batch_dims)
+            .map(|(&res_dim, &sd)| GatherSiTerm {
+                res_dim,
+                stride: spec.start_indices_strides[sd],
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let ivd_stride = if spec.index_vector_dim == spec.start_indices_shape.len() {
+        0
+    } else {
+        spec.start_indices_strides[spec.index_vector_dim]
+    };
+    let operand_dims = spec
+        .operand_dim_plans
+        .iter()
+        .enumerate()
+        .map(|(operand_dim, dim_plan)| GatherOperandDimTerm {
+            operand_dim,
+            batch_result_dim: dim_plan.batch_result_dim,
+            start_index: dim_plan.start_index_pos.map(|(index_pos, max_start)| {
+                GatherStartIndexTerm {
+                    index_pos,
+                    si_offset: index_pos * ivd_stride,
+                    max_start,
+                }
+            }),
+            offset_result_dim: dim_plan.offset_result_dim,
+            operand_stride: spec.operand_strides[operand_dim],
+        })
+        .collect();
+    Ok(GatherIndexPlan {
+        need_si,
+        has_op_contrib,
+        result_coords,
+        si_base_terms,
+        ivd_stride,
+        operand_dims,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{DType, Location, OpName, TensorType, Type};
+    use crate::ir::{DType, OpDesc, OpName, TensorType, Type};
     use indexmap::IndexMap;
-    use smallvec::SmallVec;
 
     fn make_tensor_val(module: &mut Module, shape: &[i64]) -> ValueId {
         let block = module.body_block();
@@ -1055,13 +1261,11 @@ mod tests {
         let block = module.body_block();
         let op_id = module.add_operation(
             block,
-            OpName::new("castforge", "test"),
-            SmallVec::new(),
-            Vec::new(),
-            attributes,
-            Vec::new(),
-            false,
-            Location::Unknown,
+            OpDesc {
+                attributes,
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("castforge", "test"))
+            },
         );
         module.ops[op_id].clone()
     }
@@ -1845,5 +2049,184 @@ mod tests {
                 win_total: 3,
             }
         );
+    }
+
+    #[test]
+    fn test_gather_index_plan_general_coords_terms_and_formatting() {
+        // Operand [2, 5, 4], start_indices [2, 3, 2] (index_vector_dim = 2),
+        // operand_batching_dims = [0], start_indices_batching_dims = [0],
+        // start_index_map = [1, 2], collapsed_slice_dims = [1],
+        // offset_dims = [2], slice_sizes = [1, 1, 2] -> result [2, 3, 2].
+        let spec = ResolvedGatherSpec::from_shapes_and_attrs(
+            &[2, 5, 4],
+            &[2, 3, 2],
+            &[2, 3, 2],
+            true,
+            &[2],
+            &[1],
+            &[0],
+            &[0],
+            &[1, 2],
+            Some(2),
+            Some(&[1, 1, 2]),
+        )
+        .expect("resolve gather spec");
+
+        let plan = gather_index_plan(&spec, 40, 12).expect("build gather plan");
+        assert!(plan.need_si);
+        assert!(plan.has_op_contrib);
+        assert_eq!(plan.ivd_stride, 1);
+        assert_eq!(
+            plan.result_coords,
+            vec![
+                GatherResultCoord {
+                    res_dim: 0,
+                    stride: 6,
+                    dim: 2,
+                },
+                GatherResultCoord {
+                    res_dim: 1,
+                    stride: 2,
+                    dim: 3,
+                },
+                GatherResultCoord {
+                    res_dim: 2,
+                    stride: 1,
+                    dim: 2,
+                },
+            ]
+        );
+        assert_eq!(plan.result_coords[0].index_expr(""), "i / 6");
+        assert_eq!(plan.result_coords[1].index_expr(""), "(i / 2) % 3");
+        assert_eq!(plan.result_coords[2].index_expr(""), "i % 2");
+        assert_eq!(plan.result_coords[0].index_expr("u"), "i / 6u");
+        assert_eq!(plan.result_coords[1].index_expr("u"), "(i / 2u) % 3u");
+        assert_eq!(plan.result_coords[2].index_expr("u"), "i % 2u");
+
+        assert_eq!(
+            plan.si_base_terms,
+            vec![
+                GatherSiTerm {
+                    res_dim: 0,
+                    stride: 6,
+                },
+                GatherSiTerm {
+                    res_dim: 1,
+                    stride: 2,
+                },
+            ]
+        );
+        assert_eq!(plan.si_base_expr("0usize", ""), "c_0 * 6 + c_1 * 2");
+        assert_eq!(plan.si_base_expr("0u", "u"), "c_0 * 6u + c_1 * 2u");
+
+        assert_eq!(
+            plan.operand_dims,
+            vec![
+                GatherOperandDimTerm {
+                    operand_dim: 0,
+                    batch_result_dim: Some(0),
+                    start_index: None,
+                    offset_result_dim: None,
+                    operand_stride: 20,
+                },
+                GatherOperandDimTerm {
+                    operand_dim: 1,
+                    batch_result_dim: None,
+                    start_index: Some(GatherStartIndexTerm {
+                        index_pos: 0,
+                        si_offset: 0,
+                        max_start: 4,
+                    }),
+                    offset_result_dim: None,
+                    operand_stride: 4,
+                },
+                GatherOperandDimTerm {
+                    operand_dim: 2,
+                    batch_result_dim: None,
+                    start_index: Some(GatherStartIndexTerm {
+                        index_pos: 1,
+                        si_offset: 1,
+                        max_start: 2,
+                    }),
+                    offset_result_dim: Some(2),
+                    operand_stride: 1,
+                },
+            ]
+        );
+        assert_eq!(plan.operand_dims[0].coord_expr().as_deref(), Some("c_0"));
+        assert_eq!(plan.operand_dims[1].coord_expr().as_deref(), Some("s_0"));
+        assert_eq!(
+            plan.operand_dims[2].coord_expr().as_deref(),
+            Some("(s_1 + c_2)")
+        );
+        let si0 = plan.operand_dims[1].start_index.expect("si0");
+        let si1 = plan.operand_dims[2].start_index.expect("si1");
+        assert_eq!(si0.si_index_expr(""), "si_base");
+        assert_eq!(si1.si_index_expr(""), "si_base + 1");
+        assert_eq!(si1.si_index_expr("u"), "si_base + 1u");
+    }
+
+    #[test]
+    fn test_gather_index_plan_implicit_ivd_empty_start_map_and_errors() {
+        // Implicit index_vector_dim == start_indices.len() and scalar start_indices -> si_base 0.
+        let implicit_spec = ResolvedGatherSpec::from_shapes_and_attrs(
+            &[4, 3],
+            &[],
+            &[3],
+            true,
+            &[0],
+            &[0],
+            &[],
+            &[],
+            &[0],
+            Some(0),
+            Some(&[1, 3]),
+        )
+        .expect("resolve implicit ivd gather");
+        let implicit_plan = gather_index_plan(&implicit_spec, 12, 1).expect("implicit plan");
+        assert!(implicit_plan.need_si);
+        assert_eq!(implicit_plan.ivd_stride, 0);
+        assert!(implicit_plan.si_base_terms.is_empty());
+        assert_eq!(implicit_plan.si_base_expr("0usize", ""), "0usize");
+        assert_eq!(implicit_plan.si_base_expr("0", ""), "0");
+        assert_eq!(implicit_plan.si_base_expr("0u", "u"), "0u");
+        assert_eq!(implicit_plan.result_coords[0].index_expr(""), "i");
+
+        let Err(err_tbl) = gather_index_plan(&implicit_spec, 0, 1) else {
+            panic!("expected empty operand error");
+        };
+        assert_eq!(
+            err_tbl.to_string(),
+            "stablehlo.gather: operand table cannot be empty for non-empty result"
+        );
+        let Err(err_idx) = gather_index_plan(&implicit_spec, 12, 0) else {
+            panic!("expected empty start_indices error");
+        };
+        assert_eq!(
+            err_idx.to_string(),
+            "stablehlo.gather: start_indices cannot be empty"
+        );
+
+        // Empty start_index_map: idx_len == 0 is permitted, need_si and has_op_contrib are false.
+        let no_si_spec = ResolvedGatherSpec::from_shapes_and_attrs(
+            &[4],
+            &[2, 0],
+            &[2],
+            true,
+            &[],
+            &[0],
+            &[],
+            &[],
+            &[],
+            Some(1),
+            Some(&[1]),
+        )
+        .expect("resolve empty start_index_map gather");
+        let no_si_plan = gather_index_plan(&no_si_spec, 4, 0).expect("no-si plan");
+        assert!(!no_si_plan.need_si);
+        assert!(!no_si_plan.has_op_contrib);
+        assert!(no_si_plan.result_coords.is_empty());
+        assert!(no_si_plan.si_base_terms.is_empty());
+        assert_eq!(no_si_plan.operand_dims[0].coord_expr(), None);
     }
 }

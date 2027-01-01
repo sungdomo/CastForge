@@ -293,12 +293,6 @@ fn resolve_cache_max_bytes_from_str_with_warn(
     }
 }
 
-#[cfg(test)]
-fn resolve_cache_max_bytes_from_str(raw: Option<&str>) -> Option<u64> {
-    let dummy = AtomicBool::new(false);
-    resolve_cache_max_bytes_from_str_with_warn(raw, &dummy, |_| {})
-}
-
 /// Resolves the configured maximum persistent disk cache size in bytes from
 /// [`CACHE_MAX_BYTES_ENV`] (`CASTFORGE_CACHE_MAX_BYTES`).
 ///
@@ -389,26 +383,6 @@ fn resolve_cache_dir_detailed_from_env(
         let _ = (home, local_app_data);
         None
     }
-}
-
-#[cfg(test)]
-fn resolve_cache_dir_from_env(
-    explicit: Option<&Path>,
-    no_cache_env: Option<&str>,
-    cache_dir_env: Option<std::ffi::OsString>,
-    xdg_cache_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-    local_app_data: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    resolve_cache_dir_detailed_from_env(
-        explicit,
-        no_cache_env,
-        cache_dir_env,
-        xdg_cache_home,
-        home,
-        local_app_data,
-    )
-    .map(|resolved| resolved.path)
 }
 
 /// Resolves the effective disk cache directory together with whether it was explicitly
@@ -2335,6 +2309,9 @@ impl DiskArtifactCache {
     /// Safely removes the cached artifact `<key>.<ext>` and its companion integrity sidecar
     /// without failing when either file is already absent. Never deletes symlinks or directories.
     pub fn evict(&self, key: &str, ext: &str) -> Result<()> {
+        if !self.validate_existing_root_dir_if_present()? {
+            return Ok(());
+        }
         let artifact = self.validated_artifact_path(key, ext)?;
         let sidecar = self.validated_sidecar_path(key, ext)?;
         let _ = remove_regular_file_if_present(&artifact)?;
@@ -2839,6 +2816,9 @@ impl DiskArtifactCache {
             cache_dir: self.root.clone(),
             ..DiskCacheReport::default()
         };
+        if !self.validate_existing_root_dir_if_present()? {
+            return Ok(report);
+        }
         let read_dir = match fs::read_dir(&self.root) {
             Ok(rd) => {
                 report.exists = true;
@@ -2933,6 +2913,9 @@ impl DiskArtifactCache {
     /// from the cache directory. Leaves symlinks, subdirectories, and unrelated files untouched.
     pub fn clear(&self) -> Result<DiskCacheCleanReport> {
         let mut report = DiskCacheCleanReport::default();
+        if !self.validate_existing_root_dir_if_present()? {
+            return Ok(report);
+        }
         let read_dir = match fs::read_dir(&self.root) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
@@ -3021,6 +3004,9 @@ impl DiskArtifactCache {
         max_bytes: Option<u64>,
     ) -> Result<DiskCacheCleanReport> {
         let mut report = DiskCacheCleanReport::default();
+        if !self.validate_existing_root_dir_if_present()? {
+            return Ok(report);
+        }
         let read_dir = match fs::read_dir(&self.root) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
@@ -3352,6 +3338,30 @@ impl ArtifactMetadata {
 mod tests {
     use super::*;
 
+    fn resolve_cache_max_bytes_from_str(raw: Option<&str>) -> Option<u64> {
+        let dummy = AtomicBool::new(false);
+        resolve_cache_max_bytes_from_str_with_warn(raw, &dummy, |_| {})
+    }
+
+    fn resolve_cache_dir_from_env(
+        explicit: Option<&Path>,
+        no_cache_env: Option<&str>,
+        cache_dir_env: Option<std::ffi::OsString>,
+        xdg_cache_home: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+        local_app_data: Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
+        resolve_cache_dir_detailed_from_env(
+            explicit,
+            no_cache_env,
+            cache_dir_env,
+            xdg_cache_home,
+            home,
+            local_app_data,
+        )
+        .map(|resolved| resolved.path)
+    }
+
     fn temp_cache_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3530,6 +3540,135 @@ mod tests {
 
         // Private 0o700 owned directory succeeds.
         assert!(DiskArtifactCache::new(&real_dir).ensure_root_dir().is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cleanup_inspection_and_evict_reject_unsafe_root_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_cache_dir("unsafe_root_cleanup");
+        let canary_key = "c".repeat(64);
+        let canary_payload = b"\x7fELFcanary_payload";
+
+        // 1. Symlinked cache root pointing to a private 0o700 victim directory with canary files.
+        let victim_dir = base.join("victim_0700");
+        fs::create_dir(&victim_dir).expect("create victim_dir");
+        fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod 0o700 victim_dir");
+        let victim_cache = DiskArtifactCache::new(&victim_dir);
+        let canary_art = victim_cache
+            .put_atomic(&canary_key, "so", canary_payload, true)
+            .expect("populate victim canary");
+        let canary_sc = victim_cache.sidecar_path(&canary_key, "so");
+        let extra_so = victim_dir.join("libcanary_extra.so");
+        fs::write(&extra_so, b"inert-canary-so\n").expect("write extra canary");
+
+        let link_root = base.join("symlink_root");
+        std::os::unix::fs::symlink(&victim_dir, &link_root).expect("create root symlink");
+        let link_cache = DiskArtifactCache::new(&link_root);
+
+        for (op, res) in [
+            ("inspect", link_cache.inspect_with_verify(false).map(|_| ())),
+            (
+                "inspect_verify",
+                link_cache.inspect_with_verify(true).map(|_| ()),
+            ),
+            ("clear", link_cache.clear().map(|_| ())),
+            ("prune", link_cache.prune(None, Some(0)).map(|_| ())),
+            ("evict", link_cache.evict(&canary_key, "so")),
+            (
+                "evict_path",
+                DiskArtifactCache::evict_path(&link_root.join(format!("{canary_key}.so"))),
+            ),
+        ] {
+            let err = res.expect_err(&format!("{op} must reject symlinked cache root"));
+            assert!(
+                err.to_string().contains("non-directory or symlinked"),
+                "{op} unexpected error: {err}"
+            );
+        }
+        assert!(canary_art.is_file(), "victim canary artifact must survive");
+        assert!(canary_sc.is_file(), "victim canary sidecar must survive");
+        assert!(extra_so.is_file(), "victim extra .so file must survive");
+
+        // 2. Group-writable (0o775) and world-writable (0o777) roots must be rejected with
+        //    files preserved.
+        for (name, mode) in [("group_775", 0o775), ("world_777", 0o777)] {
+            let unsafe_dir = base.join(name);
+            fs::create_dir(&unsafe_dir).expect("create unsafe_dir");
+            let unsafe_canary = unsafe_dir.join(format!("{canary_key}.so"));
+            fs::write(&unsafe_canary, canary_payload).expect("write unsafe canary");
+            fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(mode))
+                .expect("chmod unsafe_dir");
+            let unsafe_cache = DiskArtifactCache::new(&unsafe_dir);
+
+            for (op, res) in [
+                (
+                    "inspect",
+                    unsafe_cache.inspect_with_verify(false).map(|_| ()),
+                ),
+                ("clear", unsafe_cache.clear().map(|_| ())),
+                ("prune", unsafe_cache.prune(None, Some(0)).map(|_| ())),
+                ("evict", unsafe_cache.evict(&canary_key, "so")),
+            ] {
+                let err = res.expect_err(&format!("{op} must reject {name} cache root"));
+                assert!(
+                    err.to_string().contains("group- or world-writable"),
+                    "{op} ({name}) unexpected error: {err}"
+                );
+            }
+            assert!(
+                unsafe_canary.is_file(),
+                "canary in {name} dir must remain untouched"
+            );
+        }
+
+        // 3. Regular file at cache root path must be rejected.
+        let file_root = base.join("regular_file_root");
+        fs::write(&file_root, b"not-a-dir").expect("write file_root");
+        let file_cache = DiskArtifactCache::new(&file_root);
+        assert!(file_cache.inspect_with_verify(false).is_err());
+        assert!(file_cache.clear().is_err());
+        assert!(file_cache.prune(None, None).is_err());
+        assert!(file_cache.evict(&canary_key, "so").is_err());
+
+        // 4. Foreign-UID directory (e.g. `/` owned by root when running unprivileged) must be
+        //    rejected before reading or modifying anything.
+        if current_euid() != 0 {
+            let root_cache = DiskArtifactCache::new(Path::new("/"));
+            for (op, res) in [
+                ("inspect", root_cache.inspect_with_verify(false).map(|_| ())),
+                ("clear", root_cache.clear().map(|_| ())),
+                ("prune", root_cache.prune(None, Some(0)).map(|_| ())),
+                ("evict", root_cache.evict(&canary_key, "so")),
+            ] {
+                let err = res.expect_err(&format!("{op} must reject foreign-UID cache root"));
+                assert!(
+                    err.to_string().contains("owned by uid"),
+                    "{op} unexpected foreign-UID error: {err}"
+                );
+            }
+        }
+
+        // 5. Missing cache root remains a clean no-op across inspect/clear/prune/evict.
+        let missing_cache = DiskArtifactCache::new(base.join("does_not_exist"));
+        let report = missing_cache
+            .inspect_with_verify(false)
+            .expect("inspect missing root");
+        assert!(!report.exists);
+        assert_eq!(report.entry_count, 0);
+        let clear_rep = missing_cache.clear().expect("clear missing root");
+        assert_eq!(clear_rep.removed_files, 0);
+        let prune_rep = missing_cache
+            .prune(None, Some(0))
+            .expect("prune missing root");
+        assert_eq!(prune_rep.removed_files, 0);
+        missing_cache
+            .evict(&canary_key, "so")
+            .expect("evict missing root");
 
         let _ = fs::remove_dir_all(&base);
     }

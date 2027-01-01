@@ -238,7 +238,8 @@ pub struct Cli {
 /// Command-line arguments for `castforge opt`.
 #[derive(Args, Debug)]
 pub struct OptArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Comma- or pipe-separated pass pipeline (e.g. "fold-views | cse | dce")
@@ -410,7 +411,8 @@ pub struct OptArgs {
 /// Command-line arguments for `castforge run`.
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Optional pass pipeline to run and numerically verify against the unoptimized module
@@ -505,7 +507,8 @@ pub struct RunArgs {
 /// Command-line arguments for `castforge codegen`.
 #[derive(Args, Debug)]
 pub struct CodegenArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Codegen target: rust, c, wgsl, cuda, msl, hip, opencl, header, loop-ir, or lib
@@ -705,7 +708,8 @@ impl BenchCompareMetric {
 /// Command-line arguments for `castforge bench`.
 #[derive(Args, Debug)]
 pub struct BenchArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Native JIT target to benchmark: rust, c, or wgsl (defaults to rust in JIT mode)
@@ -866,7 +870,8 @@ pub struct BenchArgs {
 /// Command-line arguments for `castforge autotune`.
 #[derive(Args, Debug)]
 pub struct AutotuneArgs {
-    /// Input MLIR file path (reads from stdin if omitted or "-")
+    /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+    /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
     pub input: Option<PathBuf>,
 
     /// Optional pass pipeline to run before schedule auto-tuning
@@ -1330,7 +1335,8 @@ pub enum Commands {
 
     /// Analyze FLOPs, memory bandwidth traffic, arithmetic intensity, and Roofline bottlenecks
     Profile {
-        /// Input MLIR file path (reads from stdin if omitted or "-")
+        /// Input model or MLIR file (`.mlir`, `.mlirbc`, `.onnx`, `.onnx.json`, `.gguf`,
+        /// `.safetensors`, `.st`, HuggingFace model directory, or `-` / stdin if omitted)
         input: Option<PathBuf>,
 
         /// Optional pass pipeline to compare before vs. after Roofline metrics

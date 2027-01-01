@@ -1,7 +1,7 @@
 //! Spatial & Matrix Layout Conversion Pass (`convert-layout`).
 
 use super::fold_all_views_single_pass;
-use crate::ir::{Attribute, Module, OpName, TensorType, Type, ValueDef};
+use crate::ir::{Attribute, Module, OpDesc, OpName, TensorType, Type, ValueDef};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -104,26 +104,26 @@ pub(crate) fn run_convert_layout(
                 let t1_id = module.insert_operation_before(
                     block_id,
                     op_id,
-                    OpName::new("stablehlo", "transpose"),
-                    smallvec![in_val],
-                    vec![(Some("layout_in".to_string()), mid_ty)],
-                    p_attrs.clone(),
-                    Vec::new(),
-                    true,
-                    op_loc.clone(),
+                    OpDesc {
+                        operands: smallvec![in_val],
+                        result_types: vec![(Some("layout_in".to_string()), mid_ty)],
+                        attributes: p_attrs.clone(),
+                        location: op_loc.clone(),
+                        ..OpDesc::new(OpName::new("stablehlo", "transpose"))
+                    },
                 );
                 let t1_res = module.ops[t1_id].results[0];
 
                 let t2_id = module.insert_operation_before(
                     block_id,
                     op_id,
-                    OpName::new("stablehlo", "transpose"),
-                    smallvec![t1_res],
-                    vec![(Some("layout_restored".to_string()), orig_ty)],
-                    p_attrs,
-                    Vec::new(),
-                    true,
-                    op_loc,
+                    OpDesc {
+                        operands: smallvec![t1_res],
+                        result_types: vec![(Some("layout_restored".to_string()), orig_ty)],
+                        attributes: p_attrs,
+                        location: op_loc,
+                        ..OpDesc::new(OpName::new("stablehlo", "transpose"))
+                    },
                 );
                 let t2_res = module.ops[t2_id].results[0];
 
