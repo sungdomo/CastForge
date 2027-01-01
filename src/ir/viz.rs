@@ -1992,10 +1992,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .graph-viewport-hint {{
     position: absolute;
-    right: 14px;
+    left: 14px;
     bottom: 12px;
     z-index: 4;
-    max-width: calc(100% - 28px);
+    max-width: calc(100% - 238px);
     overflow: hidden;
     text-overflow: ellipsis;
     padding: 4px 10px;
@@ -2011,8 +2011,142 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     user-select: none;
     box-shadow: 0 1px 4px rgba(2, 6, 23, 0.35);
   }}
-  .graph-viewport.has-overlay .graph-viewport-hint {{
+  .graph-viewport.minimap-collapsed .graph-viewport-hint {{
+    max-width: calc(100% - 134px);
+  }}
+  .graph-viewport.has-overlay .graph-viewport-hint,
+  .graph-viewport.has-overlay .graph-minimap {{
     display: none;
+  }}
+  .graph-minimap {{
+    position: absolute;
+    right: 14px;
+    bottom: 12px;
+    z-index: 5;
+    width: 198px;
+    border-radius: 8px;
+    border: 1px solid var(--border-interactive);
+    background: rgba(15, 23, 42, 0.94);
+    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.55);
+    overflow: hidden;
+    user-select: none;
+  }}
+  .graph-minimap.is-collapsed {{
+    width: auto;
+  }}
+  .graph-minimap-header {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-height: 28px;
+    padding: 2px 6px 2px 10px;
+    background: rgba(30, 41, 59, 0.94);
+    border-bottom: 1px solid var(--border);
+  }}
+  .graph-minimap.is-collapsed .graph-minimap-header {{
+    padding: 2px;
+    border-bottom: none;
+  }}
+  .graph-minimap-title {{
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text);
+  }}
+  .graph-minimap.is-collapsed .graph-minimap-title {{
+    display: none;
+  }}
+  .graph-minimap-toggle {{
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px 5px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s, color 0.15s;
+  }}
+  .graph-minimap.is-collapsed .graph-minimap-toggle {{
+    padding: 4px 8px;
+    color: var(--text);
+  }}
+  .graph-minimap-toggle:hover {{
+    color: var(--text);
+    background: rgba(148, 163, 184, 0.14);
+    border-color: var(--border-interactive);
+  }}
+  .graph-minimap-toggle:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }}
+  .graph-minimap-chip-label {{
+    display: none;
+  }}
+  .graph-minimap.is-collapsed .graph-minimap-chip-label {{
+    display: inline;
+  }}
+  .graph-minimap-chevron {{
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    transition: transform 0.15s ease;
+  }}
+  .graph-minimap.is-collapsed .graph-minimap-chevron {{
+    transform: rotate(180deg);
+  }}
+  .graph-minimap-body {{
+    padding: 6px;
+    background: #080e1c;
+  }}
+  .graph-minimap-body[hidden] {{
+    display: none;
+  }}
+  .graph-minimap-svg {{
+    display: block;
+    width: 100%;
+    height: 112px;
+    cursor: crosshair;
+    touch-action: none;
+  }}
+  .graph-minimap-svg.is-dragging {{
+    cursor: grabbing;
+  }}
+  .minimap-node {{
+    opacity: 0.88;
+  }}
+  .minimap-node.is-dimmed {{
+    opacity: 0.22;
+  }}
+  .minimap-node.is-search-match {{
+    fill: #7dd3fc;
+    opacity: 1;
+  }}
+  .minimap-node.is-search-active {{
+    fill: #fbbf24;
+    stroke: #fef3c7;
+    stroke-width: 1.2;
+    opacity: 1;
+  }}
+  .minimap-node.is-selected {{
+    fill: #38bdf8;
+    stroke: #e0f2fe;
+    stroke-width: 1.3;
+    opacity: 1;
+  }}
+  .minimap-viewport-rect {{
+    fill: rgba(56, 189, 248, 0.16);
+    stroke: #38bdf8;
+    stroke-width: 1.5;
+    pointer-events: none;
   }}
   .graph-viewport.has-search-banner .graph-stage {{
     padding-top: 64px;
@@ -2096,7 +2230,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .export-toast {{
     position: absolute;
     right: 14px;
-    bottom: 44px;
+    bottom: 176px;
     z-index: 6;
     display: inline-flex;
     align-items: center;
@@ -2111,6 +2245,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-weight: 500;
     line-height: 1.3;
     box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  }}
+  .graph-viewport.minimap-collapsed .export-toast {{
+    bottom: 52px;
+  }}
+  .graph-viewport.has-overlay .export-toast {{
+    bottom: 16px;
   }}
   .export-toast[hidden] {{
     display: none;
@@ -3483,6 +3623,35 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       overflow: auto;
       touch-action: pan-x pan-y;
     }}
+    .graph-viewport-hint {{
+      left: 10px;
+      bottom: 10px;
+      max-width: calc(100% - 204px);
+    }}
+    .graph-viewport.minimap-collapsed .graph-viewport-hint {{
+      max-width: calc(100% - 120px);
+    }}
+    .export-toast {{
+      right: 10px;
+      bottom: 160px;
+      max-width: calc(100% - 20px);
+    }}
+    .graph-viewport.minimap-collapsed .export-toast {{
+      bottom: 48px;
+    }}
+    .graph-minimap {{
+      right: 10px;
+      bottom: 10px;
+      width: 174px;
+      max-width: calc(100% - 20px);
+    }}
+    .graph-minimap.is-collapsed {{
+      width: auto;
+    }}
+    .graph-minimap-svg {{
+      width: 100%;
+      height: 98px;
+    }}
     .pane-splitter {{
       display: none;
     }}
@@ -3694,7 +3863,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom out"
-                title="Zoom out (Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="- Control+- Meta+-"
+                title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)"
               >&minus;</button>
               <span
                 id="zoomLevelLabel"
@@ -3707,21 +3877,24 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom in"
-                title="Zoom in (Ctrl/Cmd + scroll)"
+                aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+="
+                title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)"
               >+</button>
               <button
                 id="zoomFitBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Fit graph to view"
-                title="Fit graph to view"
+                aria-keyshortcuts="Shift+1"
+                title="Fit graph to view (Shift+1)"
               >Fit</button>
               <button
                 id="zoomResetBtn"
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Reset zoom and pan"
-                title="Reset zoom and pan (100%)"
+                aria-keyshortcuts="0 Control+0 Meta+0 Backspace"
+                title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)"
               >Reset</button>
             </div>
             <button
@@ -3823,6 +3996,60 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
           id="graphViewportHint"
           aria-hidden="true"
         >Scroll to pan &middot; Ctrl/Cmd + scroll to zoom &middot; Drag any card</div>
+        <aside
+          class="graph-minimap"
+          id="graphMinimap"
+          aria-label="Graph overview minimap"
+        >
+          <div class="graph-minimap-header">
+            <span class="graph-minimap-title">Overview</span>
+            <button
+              id="minimapToggleBtn"
+              type="button"
+              class="graph-minimap-toggle"
+              aria-expanded="true"
+              aria-controls="graphMinimapBody"
+              aria-label="Collapse overview minimap"
+              title="Collapse overview minimap"
+            >
+              <span class="graph-minimap-chip-label" aria-hidden="true">Minimap</span>
+              <svg
+                class="graph-minimap-chevron"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4 6l4 4 4-4"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
+          <div class="graph-minimap-body" id="graphMinimapBody">
+            <svg
+              id="graphMinimapSvg"
+              class="graph-minimap-svg"
+              viewBox="0 0 184 112"
+              role="img"
+              aria-label="Graph layout overview. Click or drag to pan."
+            >
+              <g id="minimapNodes"></g>
+              <rect
+                id="minimapViewportRect"
+                class="minimap-viewport-rect"
+                x="0"
+                y="0"
+                width="0"
+                height="0"
+                rx="2"
+              />
+            </svg>
+          </div>
+        </aside>
       </div>
     </section>
     <div
@@ -3987,6 +4214,9 @@ const PAN_SHIFT_STEP_PX = 240;
 const PAN_DRAG_THRESHOLD_PX = 5;
 const EDGE_LABEL_MIN_ZOOM = 0.65;
 const EDGE_LABEL_MAX_CHARS = 24;
+const MINIMAP_W = 184;
+const MINIMAP_H = 112;
+const MINIMAP_PAD = 6;
 const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
 const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
@@ -4019,6 +4249,16 @@ let zoomScale = 1;
 let panX = 0;
 let panY = 0;
 let edgeOverlayRaf = null;
+let minimapCollapsed = false;
+let minimapUserToggled = false;
+const minimapState = {{
+  worldW: 1,
+  worldH: 1,
+  scale: 1,
+  offsetX: 0,
+  offsetY: 0,
+  hasNodes: false
+}};
 
 function updateInspectorTabBadge(label) {{
   const tab = document.getElementById('tabInspector');
@@ -4063,6 +4303,9 @@ function syncCompactTabpanelSemantics() {{
     hint.textContent = isCompact
       ? 'Ctrl/Cmd + scroll to zoom'
       : 'Scroll to pan \u00b7 Ctrl/Cmd + scroll to zoom \u00b7 Drag any card';
+  }}
+  if (!minimapUserToggled) {{
+    setMinimapCollapsed(isCompact, false);
   }}
 }}
 
@@ -4212,6 +4455,7 @@ function syncActiveSearchMatch(shouldPan) {{
   document.querySelectorAll('.node-card, .arg-chip').forEach(el => {{
     el.classList.toggle('search-active-match', Boolean(activeId && el.dataset.nodeId === activeId));
   }});
+  updateMinimapHighlights();
   const f = FRAMES[currentIdx];
   const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
   const hasQuery = searchQuery.trim().length > 0;
@@ -4991,6 +5235,7 @@ function clearSelection() {{
   hoveredMlirNodeId = null;
   focusedMlirNodeId = null;
   clearNodeHighlights();
+  updateMinimapHighlights();
   const codeEl = document.getElementById('mlirCode');
   if (codeEl) {{
     codeEl.querySelectorAll('.mlir-line-match').forEach(el => {{
@@ -5287,6 +5532,7 @@ function selectNode(node, cardEl, shouldScroll) {{
   updateMlirActionBar();
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
   updateEdgeSelectionStyles();
+  updateMinimapHighlights();
   scheduleEdgeOverlayUpdate();
 }}
 
@@ -6184,6 +6430,7 @@ function applyViewportTransform() {{
   if (showEdgeLabels && belowMinZoom !== lastEdgeLabelBelowMinZoom) {{
     updateEdgeLabelVisibility();
   }}
+  updateMinimapViewport();
 }}
 
 function zoomAroundPoint(nextScale, viewX, viewY) {{
@@ -6409,6 +6656,7 @@ function setupViewportPanZoom() {{
     let onNodeTrigger = false;
     if (e.target && typeof e.target.closest === 'function') {{
       if (e.target.closest('#searchZeroMatchBanner, #exportToast')) return;
+      if (e.target.closest('#graphMinimap')) return;
       if (e.target.closest('input, textarea, select, a')) return;
       const btn = e.target.closest('button');
       if (btn) {{
@@ -6461,6 +6709,7 @@ function setupViewportPanZoom() {{
 
   vp.addEventListener('keydown', e => {{
     if (isGraphOverlayActive()) return;
+    if (handleGraphZoomKey(e)) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.target && typeof e.target.closest === 'function') {{
       if (e.target.closest('input, textarea, select')) return;
@@ -6515,6 +6764,279 @@ function setupViewportPanZoom() {{
   if (zoomFitBtn) zoomFitBtn.onclick = () => fitGraphToViewport();
   if (zoomResetBtn) zoomResetBtn.onclick = () => resetViewport();
   applyViewportTransform();
+}}
+
+function isEventInTextInput(e) {{
+  const target = e && e.target && typeof e.target.closest === 'function' ? e.target : null;
+  if (target && (target.closest('input, textarea, select') || target.isContentEditable)) {{
+    return true;
+  }}
+  const active = document.activeElement;
+  return Boolean(
+    active
+    && typeof active.closest === 'function'
+    && (active.closest('input, textarea, select') || active.isContentEditable)
+  );
+}}
+
+function handleGraphZoomKey(e) {{
+  if (isGraphOverlayActive()) return false;
+  if (e.altKey) return false;
+  if (
+    compactViewportQuery
+    && compactViewportQuery.matches
+    && activeCompactPane !== 'graph'
+  ) {{
+    return false;
+  }}
+  if (isEventInTextInput(e)) return false;
+  const key = String(e.key || '');
+  const hasMod = Boolean(e.ctrlKey || e.metaKey);
+  if (key === '+' || key === '=') {{
+    e.preventDefault();
+    e.stopPropagation();
+    zoomByFactor(ZOOM_BUTTON_FACTOR);
+    return true;
+  }}
+  if (key === '-' && !e.shiftKey) {{
+    e.preventDefault();
+    e.stopPropagation();
+    zoomByFactor(1 / ZOOM_BUTTON_FACTOR);
+    return true;
+  }}
+  if (
+    (key === '0' && !e.shiftKey)
+    || (key === 'Backspace' && !hasMod && !e.shiftKey)
+  ) {{
+    e.preventDefault();
+    e.stopPropagation();
+    resetViewport();
+    return true;
+  }}
+  if (
+    !hasMod
+    && e.shiftKey
+    && (key === '!' || key === '1' || e.code === 'Digit1')
+  ) {{
+    e.preventDefault();
+    e.stopPropagation();
+    fitGraphToViewport();
+    return true;
+  }}
+  return false;
+}}
+
+function setMinimapCollapsed(collapsed, fromUser) {{
+  minimapCollapsed = Boolean(collapsed);
+  if (fromUser) minimapUserToggled = true;
+  const vp = document.getElementById('graphViewport');
+  const card = document.getElementById('graphMinimap');
+  const body = document.getElementById('graphMinimapBody');
+  const btn = document.getElementById('minimapToggleBtn');
+  if (vp) vp.classList.toggle('minimap-collapsed', minimapCollapsed);
+  if (card) card.classList.toggle('is-collapsed', minimapCollapsed);
+  if (body) body.hidden = minimapCollapsed;
+  if (btn) {{
+    btn.setAttribute('aria-expanded', minimapCollapsed ? 'false' : 'true');
+    const lbl = minimapCollapsed ? 'Expand overview minimap' : 'Collapse overview minimap';
+    btn.setAttribute('aria-label', lbl);
+    btn.title = lbl;
+  }}
+  if (!minimapCollapsed) {{
+    renderMinimap();
+  }}
+}}
+
+function updateMinimapHighlights() {{
+  const group = document.getElementById('minimapNodes');
+  if (!group) return;
+  const activeId = (activeMatchIdx >= 0 && activeMatchIdx < searchMatchIds.length)
+    ? searchMatchIds[activeMatchIdx]
+    : null;
+  const matchSet = new Set(searchMatchIds);
+  const hasQuery = searchQuery.trim().length > 0;
+  group.querySelectorAll('rect.minimap-node').forEach(rect => {{
+    const nid = rect.dataset.nodeId || '';
+    const isSel = Boolean(selectedNodeId && nid === selectedNodeId);
+    const isActiveMatch = Boolean(activeId && nid === activeId);
+    const isMatch = Boolean(hasQuery && matchSet.has(nid));
+    const isDim = Boolean(hasQuery && !isMatch && !isSel);
+    rect.classList.toggle('is-selected', isSel);
+    rect.classList.toggle('is-search-active', isActiveMatch && !isSel);
+    rect.classList.toggle('is-search-match', isMatch && !isActiveMatch && !isSel);
+    rect.classList.toggle('is-dimmed', isDim);
+  }});
+}}
+
+function updateMinimapViewport() {{
+  const vp = document.getElementById('graphViewport');
+  const rectEl = document.getElementById('minimapViewportRect');
+  if (!vp || !rectEl) return;
+  if (!minimapState.hasNodes || isGraphOverlayActive()) {{
+    rectEl.setAttribute('width', '0');
+    rectEl.setAttribute('height', '0');
+    return;
+  }}
+  const vpRect = vp.getBoundingClientRect();
+  if (vpRect.width <= 0 || vpRect.height <= 0) return;
+  const safeZoom = Math.max(MIN_ZOOM, zoomScale || 1);
+  const visWorldX = (vp.scrollLeft - panX) / safeZoom;
+  const visWorldY = (vp.scrollTop - panY) / safeZoom;
+  const visWorldW = vpRect.width / safeZoom;
+  const visWorldH = vpRect.height / safeZoom;
+  const rawX = minimapState.offsetX + visWorldX * minimapState.scale;
+  const rawY = minimapState.offsetY + visWorldY * minimapState.scale;
+  const rawW = visWorldW * minimapState.scale;
+  const rawH = visWorldH * minimapState.scale;
+  const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));
+  const y1 = Math.max(1, Math.min(MINIMAP_H - 7, rawY));
+  const x2 = Math.max(x1 + 6, Math.min(MINIMAP_W - 1, rawX + rawW));
+  const y2 = Math.max(y1 + 6, Math.min(MINIMAP_H - 1, rawY + rawH));
+  rectEl.setAttribute('x', x1.toFixed(1));
+  rectEl.setAttribute('y', y1.toFixed(1));
+  rectEl.setAttribute('width', (x2 - x1).toFixed(1));
+  rectEl.setAttribute('height', (y2 - y1).toFixed(1));
+}}
+
+function renderMinimap() {{
+  const group = document.getElementById('minimapNodes');
+  const stage = document.getElementById('graphStage');
+  const canvas = document.getElementById('canvasContent');
+  if (!group || !stage || !canvas) return;
+  group.innerHTML = '';
+  if (isGraphOverlayActive()) {{
+    minimapState.hasNodes = false;
+    updateMinimapViewport();
+    return;
+  }}
+  const items = canvas.querySelectorAll('.node-card, .arg-chip');
+  const worldW = Math.max(1, stage.scrollWidth, stage.offsetWidth);
+  const worldH = Math.max(1, stage.scrollHeight, stage.offsetHeight);
+  const stRect = stage.getBoundingClientRect();
+  if (items.length === 0 || stRect.width <= 0 || stRect.height <= 0) {{
+    minimapState.hasNodes = false;
+    updateMinimapViewport();
+    return;
+  }}
+  const sx = stage.offsetWidth > 0 ? stRect.width / stage.offsetWidth : (zoomScale || 1);
+  const sy = stage.offsetHeight > 0 ? stRect.height / stage.offsetHeight : (zoomScale || 1);
+  const availW = MINIMAP_W - MINIMAP_PAD * 2;
+  const availH = MINIMAP_H - MINIMAP_PAD * 2;
+  const mmScale = Math.min(availW / worldW, availH / worldH);
+  const offsetX = (MINIMAP_W - worldW * mmScale) / 2;
+  const offsetY = (MINIMAP_H - worldH * mmScale) / 2;
+  minimapState.worldW = worldW;
+  minimapState.worldH = worldH;
+  minimapState.scale = mmScale;
+  minimapState.offsetX = offsetX;
+  minimapState.offsetY = offsetY;
+  minimapState.hasNodes = true;
+
+  const frag = document.createDocumentFragment();
+  items.forEach(el => {{
+    const nid = el.dataset.nodeId || '';
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const wx = (r.left - stRect.left) / sx;
+    const wy = (r.top - stRect.top) / sy;
+    const ww = r.width / sx;
+    const wh = r.height / sy;
+    const catMatch = (el.className || '').match(/\bcat-([a-z]+)\b/);
+    const catKey = el.classList.contains('arg-chip')
+      ? 'arg'
+      : (catMatch ? catMatch[1] : 'compute');
+    const palette = EXPORT_CAT_COLORS[catKey] || EXPORT_CAT_COLORS.compute;
+    const rect = document.createElementNS(SVG_NS, 'rect');
+    rect.setAttribute('class', 'minimap-node');
+    if (nid) rect.dataset.nodeId = nid;
+    rect.setAttribute('x', (offsetX + wx * mmScale).toFixed(1));
+    rect.setAttribute('y', (offsetY + wy * mmScale).toFixed(1));
+    rect.setAttribute('width', Math.max(3, ww * mmScale).toFixed(1));
+    rect.setAttribute('height', Math.max(2.5, wh * mmScale).toFixed(1));
+    rect.setAttribute('rx', '1.5');
+    rect.setAttribute('fill', palette.stroke);
+    frag.appendChild(rect);
+  }});
+  group.appendChild(frag);
+  updateMinimapHighlights();
+  updateMinimapViewport();
+}}
+
+function panViewportFromMinimapEvent(e) {{
+  const svg = document.getElementById('graphMinimapSvg');
+  const vp = document.getElementById('graphViewport');
+  if (!svg || !vp || !minimapState.hasNodes || isGraphOverlayActive()) return;
+  const svgRect = svg.getBoundingClientRect();
+  if (svgRect.width <= 0 || svgRect.height <= 0) return;
+  const mx = ((e.clientX - svgRect.left) / svgRect.width) * MINIMAP_W;
+  const my = ((e.clientY - svgRect.top) / svgRect.height) * MINIMAP_H;
+  const wx = (mx - minimapState.offsetX) / minimapState.scale;
+  const wy = (my - minimapState.offsetY) / minimapState.scale;
+  const vpRect = vp.getBoundingClientRect();
+  vp.scrollLeft = 0;
+  vp.scrollTop = 0;
+  panX = vpRect.width / 2 - wx * zoomScale;
+  panY = vpRect.height / 2 - wy * zoomScale;
+  applyViewportTransform();
+}}
+
+function setupMinimap() {{
+  const btn = document.getElementById('minimapToggleBtn');
+  const svg = document.getElementById('graphMinimapSvg');
+  if (btn) {{
+    btn.onclick = () => setMinimapCollapsed(!minimapCollapsed, true);
+  }}
+  if (svg) {{
+    let dragging = false;
+    let activeId = null;
+    const stopDrag = (e) => {{
+      if (activeId !== null && e && e.pointerId !== undefined && e.pointerId !== activeId) {{
+        return;
+      }}
+      if (!dragging) return;
+      dragging = false;
+      activeId = null;
+      svg.classList.remove('is-dragging');
+      if (e && typeof svg.releasePointerCapture === 'function') {{
+        try {{ svg.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+      }}
+    }};
+    svg.addEventListener('pointerdown', e => {{
+      if (e.button !== 0 || isGraphOverlayActive()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragging = true;
+      activeId = e.pointerId;
+      svg.classList.add('is-dragging');
+      if (typeof svg.setPointerCapture === 'function') {{
+        try {{ svg.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+      }}
+      panViewportFromMinimapEvent(e);
+    }});
+    svg.addEventListener('pointermove', e => {{
+      if (!dragging) return;
+      if (activeId !== null && e.pointerId !== activeId) return;
+      if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {{
+        stopDrag(e);
+        return;
+      }}
+      e.preventDefault();
+      e.stopPropagation();
+      panViewportFromMinimapEvent(e);
+    }});
+    svg.addEventListener('pointerup', stopDrag);
+    svg.addEventListener('pointercancel', stopDrag);
+    svg.addEventListener('lostpointercapture', stopDrag);
+  }}
+  const vp = document.getElementById('graphViewport');
+  if (vp) {{
+    vp.addEventListener('scroll', () => {{
+      if (!minimapCollapsed) updateMinimapViewport();
+    }}, {{ passive: true }});
+  }}
+  window.addEventListener('resize', () => {{
+    if (!minimapCollapsed) renderMinimap();
+  }});
 }}
 
 function scheduleEdgeOverlayUpdate() {{
@@ -6914,6 +7436,7 @@ function renderEdgeOverlays() {{
       if (fallback) fallback.focus({{ preventScroll: true }});
     }}
   }}
+  renderMinimap();
 }}
 
 function isEdgeLabelPriority(el) {{
@@ -8314,6 +8837,7 @@ if (compactViewportQuery) {{
 syncCompactTabpanelSemantics();
 setupPaneSplitter();
 setupViewportPanZoom();
+setupMinimap();
 setupGraphExportControls();
 if (typeof ResizeObserver === 'function') {{
   const canvasHost = document.getElementById('canvasContent');
@@ -9922,8 +10446,8 @@ mod tests {
             "pointer-events: none;",
             "touch-action: pan-x pan-y;",
             r#"id="graphViewportHint""#,
-            r#"title="Zoom out (Ctrl/Cmd + scroll)""#,
-            r#"title="Zoom in (Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)""#,
             "Ctrl/Cmd + scroll to zoom",
             "Scroll to pan",
             "if (e.ctrlKey || e.metaKey) {",
@@ -10222,6 +10746,78 @@ mod tests {
             assert!(
                 !html.contains(forbidden),
                 "clean graph export must not contain transient state pattern `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_timeline_html_minimap_and_keyboard_zoom_shortcuts() {
+        let src = r#"
+module @minimap_zoom_test {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %y = stablehlo.add %x, %x : tensor<4xf32>
+    func.return %y : tensor<4xf32>
+  }
+}
+"#;
+        let m = crate::ir::parser::parse_mlir(src).expect("parse minimap_zoom_test");
+        let html = render_timeline_html(&[TimelineFrame {
+            step_index: 0,
+            pass_name: "Initial IR".to_string(),
+            preset: None,
+            changed: false,
+            ops_removed: 0,
+            ops_modified: 0,
+            ops_created: 0,
+            mlir_text: print_mlir(&m),
+            graph: build_graph_json(&m),
+            memory_plan: build_memory_plan(&m),
+        }]);
+
+        for needle in [
+            r#"aria-keyshortcuts="- Control+- Meta+-""#,
+            r#"aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+=""#,
+            r#"aria-keyshortcuts="Shift+1""#,
+            r#"aria-keyshortcuts="0 Control+0 Meta+0 Backspace""#,
+            r#"title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)""#,
+            r#"title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)""#,
+            r#"title="Fit graph to view (Shift+1)""#,
+            r#"title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)""#,
+            r#"id="graphMinimap""#,
+            r#"id="minimapToggleBtn""#,
+            r#"aria-expanded="true""#,
+            r#"aria-controls="graphMinimapBody""#,
+            r#"id="graphMinimapBody""#,
+            r#"id="graphMinimapSvg""#,
+            r#"id="minimapNodes""#,
+            r#"id="minimapViewportRect""#,
+            "function handleGraphZoomKey(e)",
+            "function setMinimapCollapsed(collapsed, fromUser)",
+            "function renderMinimap()",
+            "function updateMinimapViewport()",
+            "function updateMinimapHighlights()",
+            "function setupMinimap()",
+            "if (e.target.closest('#graphMinimap')) return;",
+            "if (handleGraphZoomKey(e)) return;",
+            "const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));",
+            "const y1 = Math.max(1, Math.min(MINIMAP_H - 7, rawY));",
+            "vp.addEventListener('scroll', () => {",
+            ".graph-viewport.minimap-collapsed .export-toast {",
+            ".graph-viewport.minimap-collapsed .graph-viewport-hint {",
+            "updateMinimapViewport();",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing minimap/keyboard-zoom invariant `{needle}`"
+            );
+        }
+        for forbidden in [
+            r#"aria-keyshortcuts="+ = Control++ Control+=""#,
+            "handleGraphZoomKey(e, false)",
+        ] {
+            assert!(
+                !html.contains(forbidden),
+                "rendered HTML must not contain `{forbidden}`"
             );
         }
     }

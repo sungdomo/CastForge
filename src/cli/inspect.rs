@@ -496,7 +496,7 @@ fn emit_inspection_report(
     write_text_output(output, &text)
 }
 
-fn is_safetensors_path(path: &Path) -> bool {
+pub(crate) fn is_safetensors_path(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.ends_with(".safetensors")
         || lower.ends_with(".st")
