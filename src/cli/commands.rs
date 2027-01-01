@@ -5669,22 +5669,6 @@ enum ResourceWarningMode<'a> {
     Reproducer(Option<&'a Path>),
 }
 
-#[cfg(test)]
-fn format_omitted_resources_warning(
-    cmd_label: &str,
-    report: &ResourcePrintReport,
-    saved_weights: bool,
-    supports_save_weights: bool,
-    is_bytecode: bool,
-) -> Option<String> {
-    let mode = if supports_save_weights {
-        ResourceWarningMode::SaveWeights
-    } else {
-        ResourceWarningMode::InlineOnly
-    };
-    format_omitted_resources_warning_with_mode(cmd_label, report, saved_weights, mode, is_bytecode)
-}
-
 fn format_omitted_resources_warning_with_mode(
     cmd_label: &str,
     report: &ResourcePrintReport,
@@ -6445,6 +6429,27 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
+    fn format_omitted_resources_warning(
+        cmd_label: &str,
+        report: &crate::ir::ResourcePrintReport,
+        saved_weights: bool,
+        supports_save_weights: bool,
+        is_bytecode: bool,
+    ) -> Option<String> {
+        let mode = if supports_save_weights {
+            super::ResourceWarningMode::SaveWeights
+        } else {
+            super::ResourceWarningMode::InlineOnly
+        };
+        super::format_omitted_resources_warning_with_mode(
+            cmd_label,
+            report,
+            saved_weights,
+            mode,
+            is_bytecode,
+        )
+    }
+
     #[test]
     fn test_cli_clap_command_debug_assert() {
         Cli::command().debug_assert();
@@ -6965,7 +6970,6 @@ mod tests {
 
     #[test]
     fn test_format_omitted_resources_warning_reason_and_format_aware() {
-        use super::format_omitted_resources_warning;
         use crate::ir::{OmittedResource, OmittedResourceReason, ResourcePrintReport};
 
         let make_report = |reasons: &[OmittedResourceReason]| ResourcePrintReport {

@@ -372,7 +372,7 @@ pub fn import_safetensors_bytes(bytes: &[u8]) -> Result<Module> {
 }
 
 fn module_from_tensor_store(store: TensorStore) -> Module {
-    use crate::{Attribute, Location, OpName, Type};
+    use crate::{Attribute, OpDesc, OpName, Type};
     let mut module = Module::new(Some("safetensors_model".to_string()));
 
     let fn_blk = module.create_block(None);
@@ -399,13 +399,11 @@ fn module_from_tensor_store(store: TensorStore) -> Module {
         let res_ty = Type::Tensor(entry.ty.clone());
         let op_id = module.add_operation(
             fn_blk,
-            OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(Some(ssa), res_ty.clone())],
-            attrs,
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                result_types: vec![(Some(ssa), res_ty.clone())],
+                attributes: attrs,
+                ..OpDesc::new(OpName::new("stablehlo", "constant"))
+            },
         );
         return_vals.push(module.ops[op_id].results[0]);
         return_tys.push(res_ty);
@@ -413,13 +411,10 @@ fn module_from_tensor_store(store: TensorStore) -> Module {
 
     module.add_operation(
         fn_blk,
-        OpName::new("func", "return"),
-        return_vals,
-        Vec::new(),
-        IndexMap::new(),
-        Vec::new(),
-        true,
-        Location::Unknown,
+        OpDesc {
+            operands: return_vals,
+            ..OpDesc::new(OpName::new("func", "return"))
+        },
     );
 
     let mut fn_attrs = IndexMap::new();
@@ -437,13 +432,11 @@ fn module_from_tensor_store(store: TensorStore) -> Module {
     let root_blk = module.body_block();
     module.add_operation(
         root_blk,
-        OpName::new("func", "func"),
-        SmallVec::new(),
-        Vec::new(),
-        fn_attrs,
-        vec![fn_reg],
-        true,
-        Location::Unknown,
+        OpDesc {
+            attributes: fn_attrs,
+            regions: vec![fn_reg],
+            ..OpDesc::new(OpName::new("func", "func"))
+        },
     );
     module.tensor_store = store;
     module
@@ -514,7 +507,7 @@ mod tests {
         GgmlType, GgufExportOptions, encode_ggml_blocks, export_gguf_bytes,
         export_gguf_file_with_report, export_gguf_writer,
     };
-    use crate::{Attribute, Dim, GgmlBlockStorage, Location, OpName, Payload, Translator, Type};
+    use crate::{Attribute, Dim, GgmlBlockStorage, OpName, Payload, Translator, Type};
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -537,13 +530,11 @@ mod tests {
         let root_blk = module.body_block();
         module.add_operation(
             root_blk,
-            OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![fn_reg],
-            true,
-            Location::Unknown,
+            crate::OpDesc {
+                attributes: fn_attrs,
+                regions: vec![fn_reg],
+                ..crate::OpDesc::new(OpName::new("func", "func"))
+            },
         );
         (module, fn_blk)
     }
@@ -565,13 +556,11 @@ mod tests {
         );
         module.add_operation(
             blk,
-            OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(ssa_name.map(str::to_string), Type::Tensor(ty))],
-            attrs,
-            Vec::new(),
-            true,
-            Location::Unknown,
+            crate::OpDesc {
+                result_types: vec![(ssa_name.map(str::to_string), Type::Tensor(ty))],
+                attributes: attrs,
+                ..crate::OpDesc::new(OpName::new("stablehlo", "constant"))
+            },
         );
     }
 

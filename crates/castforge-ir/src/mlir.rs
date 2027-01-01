@@ -858,6 +858,34 @@ pub struct Value {
     pub def: ValueDef,
 }
 
+/// Descriptor bundling the fields needed to construct a new [`Operation`].
+#[derive(Debug, Clone)]
+pub struct OpDesc {
+    pub name: OpName,
+    pub operands: SmallVec<[ValueId; 4]>,
+    pub result_types: Vec<(Option<String>, Type)>,
+    pub attributes: IndexMap<String, Attribute>,
+    pub regions: Vec<RegionId>,
+    pub custom_syntax: bool,
+    pub location: Location,
+}
+
+impl OpDesc {
+    /// Creates a descriptor with `name`, `custom_syntax: true`, `location: Location::Unknown`,
+    /// and empty operand, result, attribute, and region collections.
+    pub fn new(name: OpName) -> Self {
+        Self {
+            name,
+            operands: SmallVec::new(),
+            result_types: Vec::new(),
+            attributes: IndexMap::new(),
+            regions: Vec::new(),
+            custom_syntax: true,
+            location: Location::Unknown,
+        }
+    }
+}
+
 /// An MLIR-compatible Operation node in the arena.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Operation {
@@ -1379,30 +1407,9 @@ impl Module {
         val_id
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_operation(
-        &mut self,
-        block: BlockId,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
-    ) -> OpId {
+    pub fn add_operation(&mut self, block: BlockId, desc: OpDesc) -> OpId {
         let pos = self.blocks[block].ops.len();
-        self.insert_operation_at(
-            block,
-            pos,
-            name,
-            operands,
-            result_types,
-            attributes,
-            regions,
-            custom_syntax,
-            location,
-        )
+        self.insert_operation_at(block, pos, desc)
     }
 
     /// Creates a new operation in the module arenas and registers its operand uses and nested
@@ -1410,17 +1417,16 @@ impl Module {
     ///
     /// Intended for batch block rewrites (such as [`BlockRewriter`]) that link many newly created
     /// operations into `block.ops` in a single linear pass.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_operation_unlinked(
-        &mut self,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
-    ) -> OpId {
+    pub fn create_operation_unlinked(&mut self, desc: OpDesc) -> OpId {
+        let OpDesc {
+            name,
+            operands,
+            result_types,
+            attributes,
+            regions,
+            custom_syntax,
+            location,
+        } = desc;
         let op_id = self.ops.insert_with_key(|id| Operation {
             id,
             name,
@@ -1455,143 +1461,35 @@ impl Module {
 
     /// Creates a new operation and inserts it at `index` (clamped to `block.ops.len()`) in
     /// `block`, updating parent-block, position, use-def, and region ownership indices.
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_operation_at(
-        &mut self,
-        block: BlockId,
-        index: usize,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
-    ) -> OpId {
-        let op_id = self.create_operation_unlinked(
-            name,
-            operands,
-            result_types,
-            attributes,
-            regions,
-            custom_syntax,
-            location,
-        );
-
-        let delta = self.block_shift_hint.get(block).copied().unwrap_or(0);
-        let blk_ops = &mut self.blocks[block].ops;
-        let clamped = index.min(blk_ops.len());
-        let is_append = clamped == blk_ops.len();
-        let mut need_reindex = false;
-        if is_append {
-            blk_ops.push(op_id);
-            self.op_block_pos
-                .insert(op_id, (clamped as isize).saturating_sub(delta));
-        } else {
-            let half = blk_ops.len() / 2;
-            blk_ops.insert(clamped, op_id);
-            if clamped < half {
-                let new_delta = delta.saturating_add(1);
-                if new_delta.unsigned_abs() > 16 {
-                    need_reindex = true;
-                } else {
-                    self.block_shift_hint.insert(block, new_delta);
-                    self.op_block_pos
-                        .insert(op_id, (clamped as isize).saturating_sub(new_delta));
-                }
-            } else {
-                self.op_block_pos
-                    .insert(op_id, (clamped as isize).saturating_sub(delta));
-                let tail_len = blk_ops.len() - 1 - clamped;
-                if tail_len <= 32 {
-                    for (offset, &tail_op) in blk_ops[clamped + 1..].iter().enumerate() {
-                        let pos = clamped + 1 + offset;
-                        self.op_block_pos
-                            .insert(tail_op, (pos as isize).saturating_sub(delta));
-                    }
-                } else {
-                    let drift = self
-                        .block_tail_drift
-                        .get(block)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_add(1);
-                    if drift > 16 {
-                        need_reindex = true;
-                    } else {
-                        self.block_tail_drift.insert(block, drift);
-                    }
-                }
-            }
-        }
-        self.op_parent_block.insert(op_id, block);
-        if need_reindex {
-            self.reindex_block_positions(block);
-        }
+    pub fn insert_operation_at(&mut self, block: BlockId, index: usize, desc: OpDesc) -> OpId {
+        let _ = &self.blocks[block];
+        let op_id = self.create_operation_unlinked(desc);
+        self.insert_existing_op_at(block, index, op_id);
         op_id
     }
 
     /// Creates a new operation and inserts it immediately before `before_op` in `block`
     /// (or appends it to `block` if `before_op` is not found).
-    #[allow(clippy::too_many_arguments)]
     pub fn insert_operation_before(
         &mut self,
         block: BlockId,
         before_op: OpId,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
+        desc: OpDesc,
     ) -> OpId {
         let pos = self
             .locate_op_in_block(block, before_op)
             .unwrap_or_else(|| self.blocks[block].ops.len());
-        self.insert_operation_at(
-            block,
-            pos,
-            name,
-            operands,
-            result_types,
-            attributes,
-            regions,
-            custom_syntax,
-            location,
-        )
+        self.insert_operation_at(block, pos, desc)
     }
 
     /// Creates a new operation and inserts it immediately after `after_op` in `block`
     /// (or appends it to `block` if `after_op` is not found).
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_operation_after(
-        &mut self,
-        block: BlockId,
-        after_op: OpId,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
-    ) -> OpId {
+    pub fn insert_operation_after(&mut self, block: BlockId, after_op: OpId, desc: OpDesc) -> OpId {
         let pos = self
             .locate_op_in_block(block, after_op)
             .map(|p| p + 1)
             .unwrap_or_else(|| self.blocks[block].ops.len());
-        self.insert_operation_at(
-            block,
-            pos,
-            name,
-            operands,
-            result_types,
-            attributes,
-            regions,
-            custom_syntax,
-            location,
-        )
+        self.insert_operation_at(block, pos, desc)
     }
 
     /// Replaces the full operand list of `op_id` while keeping incremental use-def indices in sync.
@@ -2404,13 +2302,15 @@ impl Module {
                     let child_regs = self.clone_regions_from(src_module, &op.regions, val_map);
                     let new_op_id = self.add_operation(
                         dst_blk,
-                        op.name.clone(),
-                        mapped_operands,
-                        res_specs,
-                        op.attributes.clone(),
-                        child_regs,
-                        op.custom_syntax,
-                        op.location.clone(),
+                        OpDesc {
+                            name: op.name.clone(),
+                            operands: mapped_operands,
+                            result_types: res_specs,
+                            attributes: op.attributes.clone(),
+                            regions: child_regs,
+                            custom_syntax: op.custom_syntax,
+                            location: op.location.clone(),
+                        },
                     );
                     for (&old_r, &new_r) in
                         op.results.iter().zip(self.ops[new_op_id].results.iter())
@@ -2474,13 +2374,15 @@ impl Module {
                     let child_regs = self.clone_regions_local(&op.regions, val_map);
                     let new_op_id = self.add_operation(
                         dst_blk,
-                        op.name,
-                        mapped_operands,
-                        res_specs,
-                        op.attributes,
-                        child_regs,
-                        op.custom_syntax,
-                        op.location,
+                        OpDesc {
+                            name: op.name,
+                            operands: mapped_operands,
+                            result_types: res_specs,
+                            attributes: op.attributes,
+                            regions: child_regs,
+                            custom_syntax: op.custom_syntax,
+                            location: op.location,
+                        },
                     );
                     for (&old_r, &new_r) in
                         op.results.iter().zip(self.ops[new_op_id].results.iter())
@@ -4919,56 +4821,26 @@ impl BlockRewriter {
 
     /// Creates a new unlinked operation in `module` and schedules it for insertion immediately
     /// before `anchor` when [`apply`](Self::apply) runs.
-    #[allow(clippy::too_many_arguments)]
     pub fn create_and_insert_before(
         &mut self,
         module: &mut Module,
         anchor: OpId,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
+        desc: OpDesc,
     ) -> OpId {
-        let op_id = module.create_operation_unlinked(
-            name,
-            operands,
-            result_types,
-            attributes,
-            regions,
-            custom_syntax,
-            location,
-        );
+        let op_id = module.create_operation_unlinked(desc);
         self.insert_before(anchor, op_id);
         op_id
     }
 
     /// Creates a new unlinked operation in `module` and schedules it for insertion immediately
     /// after `anchor` when [`apply`](Self::apply) runs.
-    #[allow(clippy::too_many_arguments)]
     pub fn create_and_insert_after(
         &mut self,
         module: &mut Module,
         anchor: OpId,
-        name: OpName,
-        operands: SmallVec<[ValueId; 4]>,
-        result_types: Vec<(Option<String>, Type)>,
-        attributes: IndexMap<String, Attribute>,
-        regions: Vec<RegionId>,
-        custom_syntax: bool,
-        location: Location,
+        desc: OpDesc,
     ) -> OpId {
-        let op_id = module.create_operation_unlinked(
-            name,
-            operands,
-            result_types,
-            attributes,
-            regions,
-            custom_syntax,
-            location,
-        );
+        let op_id = module.create_operation_unlinked(desc);
         self.insert_after(anchor, op_id);
         op_id
     }
@@ -5121,13 +4993,12 @@ mod tests {
         let before_id = m.insert_operation_before(
             blk_id,
             op2,
-            OpName::new("stablehlo", "abs"),
-            SmallVec::from_slice(&[arg_x]),
-            vec![(None, ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[arg_x]),
+                result_types: vec![(None, ty.clone())],
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            },
         );
         assert_eq!(m.blocks[blk_id].ops, vec![op1, before_id, op2, ret_op]);
         assert!(!m.ops[before_id].custom_syntax);
@@ -5139,13 +5010,11 @@ mod tests {
         let after_id = m.insert_operation_after(
             blk_id,
             op1,
-            OpName::new("stablehlo", "exponential"),
-            SmallVec::from_slice(&[arg_x]),
-            vec![(None, ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[arg_x]),
+                result_types: vec![(None, ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "exponential"))
+            },
         );
         assert_eq!(
             m.blocks[blk_id].ops,
@@ -5160,24 +5029,21 @@ mod tests {
         let fallback_before = m.insert_operation_before(
             blk_id,
             missing_anchor,
-            OpName::new("stablehlo", "sine"),
-            SmallVec::from_slice(&[arg_x]),
-            vec![(None, ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[arg_x]),
+                result_types: vec![(None, ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "sine"))
+            },
         );
         let fallback_after = m.insert_operation_after(
             blk_id,
             missing_anchor,
-            OpName::new("stablehlo", "cosine"),
-            SmallVec::from_slice(&[arg_x]),
-            vec![(None, ty)],
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[arg_x]),
+                result_types: vec![(None, ty)],
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("stablehlo", "cosine"))
+            },
         );
         assert_eq!(
             m.blocks[blk_id].ops,
@@ -5319,13 +5185,11 @@ mod tests {
             let op_id = m.insert_operation_before(
                 blk,
                 ret_op,
-                OpName::new("stablehlo", "tanh"),
-                smallvec::smallvec![sq_val],
-                vec![(Some(format!("fan_{i}")), f32_4.clone())],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: smallvec::smallvec![sq_val],
+                    result_types: vec![(Some(format!("fan_{i}")), f32_4.clone())],
+                    ..OpDesc::new(OpName::new("stablehlo", "tanh"))
+                },
             );
             fanout_ops.push(op_id);
         }
@@ -5336,25 +5200,21 @@ mod tests {
         let chain_a = m.insert_operation_after(
             blk,
             sq_op,
-            OpName::new("stablehlo", "negate"),
-            smallvec::smallvec![x],
-            vec![(Some("chain_a".to_string()), f32_4.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![x],
+                result_types: vec![(Some("chain_a".to_string()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "negate"))
+            },
         );
         let chain_a_val = m.ops[chain_a].results[0];
         let chain_b = m.insert_operation_after(
             blk,
             chain_a,
-            OpName::new("stablehlo", "cosine"),
-            smallvec::smallvec![y],
-            vec![(Some("chain_b".to_string()), f32_4)],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![y],
+                result_types: vec![(Some("chain_b".to_string()), f32_4)],
+                ..OpDesc::new(OpName::new("stablehlo", "cosine"))
+            },
         );
         let chain_b_val = m.ops[chain_b].results[0];
 
@@ -5395,13 +5255,11 @@ mod tests {
         );
         let fn2_op = m.add_operation(
             root_blk,
-            OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn2_attrs,
-            vec![cloned_reg],
-            true,
-            Location::Unknown,
+            OpDesc {
+                attributes: fn2_attrs,
+                regions: vec![cloned_reg],
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
         );
         assert!(m.verify_strict().is_ok());
 
@@ -5417,13 +5275,11 @@ mod tests {
         let dst_root = dst.body_block();
         dst.add_operation(
             dst_root,
-            OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            dst_attrs,
-            dst_regs,
-            true,
-            Location::Unknown,
+            OpDesc {
+                attributes: dst_attrs,
+                regions: dst_regs,
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
         );
         assert!(dst.verify_strict().is_ok());
 
@@ -6032,13 +5888,10 @@ mod tests {
         let dead_op = deleted_drift.insert_operation_before(
             blk_id,
             tanh_op,
-            OpName::new("stablehlo", "abs"),
-            smallvec::smallvec![deleted_drift.blocks[blk_id].arguments[0]],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![deleted_drift.blocks[blk_id].arguments[0]],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            },
         );
         deleted_drift.remove_op(blk_id, dead_op);
         assert!(!deleted_drift.ops.contains_key(dead_op));
@@ -6170,13 +6023,11 @@ mod tests {
 
         let outer_op = m.add_operation(
             fn_blk,
-            OpName::new("stablehlo", "tanh"),
-            smallvec::smallvec![arg_x],
-            vec![(Some("outer".into()), f32_4.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("outer".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "tanh"))
+            },
         );
         let outer_val = m.ops[outer_op].results[0];
 
@@ -6188,34 +6039,28 @@ mod tests {
         let red_reg = m.create_region(vec![red_blk]);
         let red_add = m.add_operation(
             red_blk,
-            OpName::new("stablehlo", "add"),
-            smallvec::smallvec![red_lhs, red_rhs],
-            vec![(Some("acc".into()), f32_4.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![red_lhs, red_rhs],
+                result_types: vec![(Some("acc".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "add"))
+            },
         );
         let red_acc = m.ops[red_add].results[0];
         m.add_operation(
             red_blk,
-            OpName::new("stablehlo", "return"),
-            smallvec::smallvec![red_acc],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![red_acc],
+                ..OpDesc::new(OpName::new("stablehlo", "return"))
+            },
         );
         let reduce_op = m.add_operation(
             fn_blk,
-            OpName::new("stablehlo", "reduce"),
-            smallvec::smallvec![outer_val],
-            vec![(Some("reduced".into()), f32_4.clone())],
-            IndexMap::new(),
-            vec![red_reg],
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![outer_val],
+                result_types: vec![(Some("reduced".into()), f32_4.clone())],
+                regions: vec![red_reg],
+                ..OpDesc::new(OpName::new("stablehlo", "reduce"))
+            },
         );
         let reduced_val = m.ops[reduce_op].results[0];
 
@@ -6225,83 +6070,67 @@ mod tests {
         let then_reg = m.create_region(vec![then_blk]);
         let then_op = m.add_operation(
             then_blk,
-            OpName::new("stablehlo", "negate"),
-            smallvec::smallvec![outer_val],
-            vec![(Some("then_v".into()), f32_4.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![outer_val],
+                result_types: vec![(Some("then_v".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "negate"))
+            },
         );
         let then_val = m.ops[then_op].results[0];
         m.add_operation(
             then_blk,
-            OpName::new("scf", "yield"),
-            smallvec::smallvec![then_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![then_val],
+                ..OpDesc::new(OpName::new("scf", "yield"))
+            },
         );
 
         let else_blk = m.create_block(None);
         let else_reg = m.create_region(vec![else_blk]);
         let else_op = m.add_operation(
             else_blk,
-            OpName::new("stablehlo", "abs"),
-            smallvec::smallvec![reduced_val],
-            vec![(Some("else_v".into()), f32_4.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![reduced_val],
+                result_types: vec![(Some("else_v".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            },
         );
         let else_val = m.ops[else_op].results[0];
         m.add_operation(
             else_blk,
-            OpName::new("scf", "yield"),
-            smallvec::smallvec![else_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![else_val],
+                ..OpDesc::new(OpName::new("scf", "yield"))
+            },
         );
 
         let if_op = m.add_operation(
             fn_blk,
-            OpName::new("scf", "if"),
-            smallvec::smallvec![arg_x],
-            vec![(Some("if_res".into()), f32_4.clone())],
-            IndexMap::new(),
-            vec![then_reg, else_reg],
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("if_res".into()), f32_4.clone())],
+                regions: vec![then_reg, else_reg],
+                ..OpDesc::new(OpName::new("scf", "if"))
+            },
         );
         let if_res = m.ops[if_op].results[0];
 
         // Post-region op uses both `outer_val` (still visible) and `if_res`.
         let after_op = m.add_operation(
             fn_blk,
-            OpName::new("stablehlo", "add"),
-            smallvec::smallvec![outer_val, if_res],
-            vec![(Some("final".into()), f32_4)],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![outer_val, if_res],
+                result_types: vec![(Some("final".into()), f32_4)],
+                ..OpDesc::new(OpName::new("stablehlo", "add"))
+            },
         );
         let final_val = m.ops[after_op].results[0];
         m.add_operation(
             fn_blk,
-            OpName::new("func", "return"),
-            smallvec::smallvec![final_val],
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: smallvec::smallvec![final_val],
+                ..OpDesc::new(OpName::new("func", "return"))
+            },
         );
 
         let mut fn_attrs = IndexMap::new();
@@ -6312,13 +6141,11 @@ mod tests {
         let root_blk = m.body_block();
         m.add_operation(
             root_blk,
-            OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            fn_attrs,
-            vec![fn_reg],
-            true,
-            Location::Unknown,
+            OpDesc {
+                attributes: fn_attrs,
+                regions: vec![fn_reg],
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
         );
 
         // Baseline valid module with isolated + non-isolated regions passes.
@@ -6381,13 +6208,11 @@ module @users_of_test {
             let op_id = m.insert_operation_before(
                 blk,
                 ret_op,
-                OpName::new("stablehlo", "multiply"),
-                smallvec::smallvec![sq_val, sq_val],
-                vec![(Some(format!("fan_{i}")), f32_4.clone())],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: smallvec::smallvec![sq_val, sq_val],
+                    result_types: vec![(Some(format!("fan_{i}")), f32_4.clone())],
+                    ..OpDesc::new(OpName::new("stablehlo", "multiply"))
+                },
             );
             expected_users.insert(op_id);
             fanout_ops.push(op_id);
@@ -6493,25 +6318,21 @@ module @rewriter_test {
         let pre1 = rw.create_and_insert_before(
             &mut m,
             op_a,
-            OpName::new("stablehlo", "floor"),
-            SmallVec::from_slice(&[val_x]),
-            vec![(Some("pre1".to_string()), ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[val_x]),
+                result_types: vec![(Some("pre1".to_string()), ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "floor"))
+            },
         );
         let pre1_val = m.ops[pre1].results[0];
         let pre2 = rw.create_and_insert_before(
             &mut m,
             op_a,
-            OpName::new("stablehlo", "ceil"),
-            SmallVec::from_slice(&[pre1_val]),
-            vec![(Some("pre2".to_string()), ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[pre1_val]),
+                result_types: vec![(Some("pre2".to_string()), ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "ceil"))
+            },
         );
         let pre2_val = m.ops[pre2].results[0];
         m.set_operand(op_a, 0, pre2_val);
@@ -6519,13 +6340,11 @@ module @rewriter_test {
         let post = rw.create_and_insert_after(
             &mut m,
             op_a,
-            OpName::new("stablehlo", "abs"),
-            SmallVec::from_slice(&[val_a]),
-            vec![(Some("post".to_string()), ty)],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[val_a]),
+                result_types: vec![(Some("post".to_string()), ty)],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            },
         );
         let post_val = m.ops[post].results[0];
         assert!(rw.contains_op(post));
@@ -6572,35 +6391,29 @@ module @rewriter_test {
         let mid1 = rw.create_and_insert_after(
             &mut m,
             op_a,
-            OpName::new("stablehlo", "abs"),
-            SmallVec::from_slice(&[arg_x]),
-            vec![(Some("mid1".to_string()), ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[arg_x]),
+                result_types: vec![(Some("mid1".to_string()), ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            },
         );
         let mid_pre = rw.create_and_insert_before(
             &mut m,
             mid1,
-            OpName::new("stablehlo", "negate"),
-            SmallVec::from_slice(&[arg_x]),
-            vec![(Some("mid_pre".to_string()), ty.clone())],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[arg_x]),
+                result_types: vec![(Some("mid_pre".to_string()), ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "negate"))
+            },
         );
         let mid_post = rw.create_and_insert_after(
             &mut m,
             mid1,
-            OpName::new("stablehlo", "sqrt"),
-            SmallVec::from_slice(&[arg_x]),
-            vec![(Some("mid_post".to_string()), ty)],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[arg_x]),
+                result_types: vec![(Some("mid_post".to_string()), ty)],
+                ..OpDesc::new(OpName::new("stablehlo", "sqrt"))
+            },
         );
         rw.apply(&mut m);
         assert_eq!(
@@ -6863,25 +6676,20 @@ module @bad_rev_axis {
         for _ in 0..100 {
             let id = m.add_operation(
                 blk,
-                OpName::new("stablehlo", "negate"),
-                SmallVec::from_slice(&[cur]),
-                vec![(None, ty.clone())],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur]),
+                    result_types: vec![(None, ty.clone())],
+                    ..OpDesc::new(OpName::new("stablehlo", "negate"))
+                },
             );
             cur = m.ops[id].results[0];
         }
         let ret_id = m.add_operation(
             blk,
-            OpName::new("func", "return"),
-            SmallVec::from_slice(&[cur]),
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                operands: SmallVec::from_slice(&[cur]),
+                ..OpDesc::new(OpName::new("func", "return"))
+            },
         );
 
         // 1. Repeated near-tail inserts before ret_id (tail_len == 1 <= 32):
@@ -6890,13 +6698,11 @@ module @bad_rev_axis {
             let ins = m.insert_operation_before(
                 blk,
                 ret_id,
-                OpName::new("stablehlo", "abs"),
-                SmallVec::from_slice(&[cur]),
-                vec![(None, ty.clone())],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[cur]),
+                    result_types: vec![(None, ty.clone())],
+                    ..OpDesc::new(OpName::new("stablehlo", "abs"))
+                },
             );
             cur = m.ops[ins].results[0];
             let expected_pos = m.blocks[blk].ops.len() - 1;
@@ -6914,13 +6720,11 @@ module @bad_rev_axis {
             m.insert_operation_before(
                 blk,
                 anchor_id,
-                OpName::new("stablehlo", "abs"),
-                SmallVec::from_slice(&[arg]),
-                vec![(None, ty.clone())],
-                IndexMap::new(),
-                Vec::new(),
-                true,
-                Location::Unknown,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[arg]),
+                    result_types: vec![(None, ty.clone())],
+                    ..OpDesc::new(OpName::new("stablehlo", "abs"))
+                },
             );
             let drift = m.block_tail_drift.get(blk).copied().unwrap_or(0);
             assert!(drift <= 16, "tail drift {drift} exceeded bound 16");
@@ -6931,5 +6735,84 @@ module @bad_rev_axis {
             .position(|&id| id == ret_id)
             .expect("ret_id in block");
         assert_eq!(m.locate_op_in_block(blk, ret_id), Some(actual_ret_pos));
+    }
+
+    #[test]
+    fn test_move_op_to_reindexing_bounds() {
+        let mut m = Module::new(Some("move_reindex".to_string()));
+        let blk = m.create_block(None);
+        let arg = m.add_block_argument(
+            blk,
+            Some("x".to_string()),
+            Type::Tensor(TensorType::new(vec![Dim::Static(4)], DType::F32)),
+        );
+        let ty = m.values[arg].ty.clone();
+
+        for _ in 0..100 {
+            m.add_operation(
+                blk,
+                OpDesc {
+                    operands: SmallVec::from_slice(&[arg]),
+                    result_types: vec![(None, ty.clone())],
+                    ..OpDesc::new(OpName::new("stablehlo", "negate"))
+                },
+            );
+        }
+
+        // 1. Repeated left-half moves (clamped < half) must bound shift_hint <= 16.
+        for _ in 0..40 {
+            let unlinked = m.create_operation_unlinked(OpDesc {
+                operands: SmallVec::from_slice(&[arg]),
+                result_types: vec![(None, ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            });
+            m.move_op_to(blk, unlinked, 2);
+            let delta = m.block_shift_hint.get(blk).copied().unwrap_or(0);
+            assert!(
+                delta.unsigned_abs() <= 16,
+                "shift hint {delta} exceeded bound 16"
+            );
+        }
+
+        // 2. Repeated mid-right moves (clamped >= half, tail_len > 32) must bound drift <= 16.
+        for _ in 0..40 {
+            let unlinked = m.create_operation_unlinked(OpDesc {
+                operands: SmallVec::from_slice(&[arg]),
+                result_types: vec![(None, ty.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            });
+            let mid_right = (m.blocks[blk].ops.len() * 3) / 5;
+            m.move_op_to(blk, unlinked, mid_right);
+            let drift = m.block_tail_drift.get(blk).copied().unwrap_or(0);
+            assert!(drift <= 16, "tail drift {drift} exceeded bound 16");
+        }
+
+        for (idx, &op_id) in m.blocks[blk].ops.iter().enumerate() {
+            assert_eq!(m.locate_op_in_block(blk, op_id), Some(idx));
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_insert_operation_at_panics_on_invalid_block_id() {
+        let mut m = Module::new(Some("invalid_blk_insert".to_string()));
+        let missing_blk = m.create_block(None);
+        m.blocks.remove(missing_blk);
+        m.insert_operation_at(missing_blk, 0, OpDesc::new(OpName::new("stablehlo", "abs")));
+    }
+
+    #[test]
+    fn test_move_op_to_invalid_block_id_is_noop() {
+        let mut m = Module::new(Some("invalid_blk_move".to_string()));
+        let valid_blk = m.create_block(None);
+        let kept_op = m.add_operation(valid_blk, OpDesc::new(OpName::new("stablehlo", "abs")));
+        let unlinked_op = m.create_operation_unlinked(OpDesc::new(OpName::new("stablehlo", "abs")));
+        let missing_blk = m.create_block(None);
+        m.blocks.remove(missing_blk);
+
+        m.move_op_to(missing_blk, unlinked_op, 0);
+
+        assert_eq!(m.parent_block(unlinked_op), None);
+        assert_eq!(m.blocks[valid_blk].ops, vec![kept_op]);
     }
 }

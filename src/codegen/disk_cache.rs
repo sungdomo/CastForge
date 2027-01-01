@@ -293,12 +293,6 @@ fn resolve_cache_max_bytes_from_str_with_warn(
     }
 }
 
-#[cfg(test)]
-fn resolve_cache_max_bytes_from_str(raw: Option<&str>) -> Option<u64> {
-    let dummy = AtomicBool::new(false);
-    resolve_cache_max_bytes_from_str_with_warn(raw, &dummy, |_| {})
-}
-
 /// Resolves the configured maximum persistent disk cache size in bytes from
 /// [`CACHE_MAX_BYTES_ENV`] (`CASTFORGE_CACHE_MAX_BYTES`).
 ///
@@ -389,26 +383,6 @@ fn resolve_cache_dir_detailed_from_env(
         let _ = (home, local_app_data);
         None
     }
-}
-
-#[cfg(test)]
-fn resolve_cache_dir_from_env(
-    explicit: Option<&Path>,
-    no_cache_env: Option<&str>,
-    cache_dir_env: Option<std::ffi::OsString>,
-    xdg_cache_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
-    local_app_data: Option<std::ffi::OsString>,
-) -> Option<PathBuf> {
-    resolve_cache_dir_detailed_from_env(
-        explicit,
-        no_cache_env,
-        cache_dir_env,
-        xdg_cache_home,
-        home,
-        local_app_data,
-    )
-    .map(|resolved| resolved.path)
 }
 
 /// Resolves the effective disk cache directory together with whether it was explicitly
@@ -3363,6 +3337,30 @@ impl ArtifactMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resolve_cache_max_bytes_from_str(raw: Option<&str>) -> Option<u64> {
+        let dummy = AtomicBool::new(false);
+        resolve_cache_max_bytes_from_str_with_warn(raw, &dummy, |_| {})
+    }
+
+    fn resolve_cache_dir_from_env(
+        explicit: Option<&Path>,
+        no_cache_env: Option<&str>,
+        cache_dir_env: Option<std::ffi::OsString>,
+        xdg_cache_home: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+        local_app_data: Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
+        resolve_cache_dir_detailed_from_env(
+            explicit,
+            no_cache_env,
+            cache_dir_env,
+            xdg_cache_home,
+            home,
+            local_app_data,
+        )
+        .map(|resolved| resolved.path)
+    }
 
     fn temp_cache_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

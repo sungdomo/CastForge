@@ -6,7 +6,7 @@
 use super::calibration::{CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed};
 use super::formats::*;
 use crate::ir::{
-    Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Location, Module, OpId, OpName,
+    Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Module, OpDesc, OpId, OpName,
     TensorType, Type, ValueId,
 };
 use crate::passes::{Pass, PassResult};
@@ -367,24 +367,22 @@ fn run_smoothquant(
                     );
                     let c_op = module.add_operation(
                         block_id,
-                        OpName::new("stablehlo", "constant"),
-                        SmallVec::new(),
-                        vec![(None, act_ty.clone())],
-                        c_attrs,
-                        Vec::new(),
-                        true,
-                        op_loc.clone(),
+                        OpDesc {
+                            result_types: vec![(None, act_ty.clone())],
+                            attributes: c_attrs,
+                            location: op_loc.clone(),
+                            ..OpDesc::new(OpName::new("stablehlo", "constant"))
+                        },
                     );
                     let c_val = module.ops[c_op].results[0];
                     let mul_op = module.add_operation(
                         block_id,
-                        OpName::new("stablehlo", "multiply"),
-                        smallvec::smallvec![act_id, c_val],
-                        vec![(None, act_ty)],
-                        IndexMap::new(),
-                        Vec::new(),
-                        true,
-                        op_loc.clone(),
+                        OpDesc {
+                            operands: smallvec::smallvec![act_id, c_val],
+                            result_types: vec![(None, act_ty)],
+                            location: op_loc.clone(),
+                            ..OpDesc::new(OpName::new("stablehlo", "multiply"))
+                        },
                     );
                     let scaled_act = module.ops[mul_op].results[0];
                     insert_before[dot_pos].push(c_op);
@@ -592,13 +590,11 @@ impl Pass for QuantizeWeightsPass {
                 let deq_op_id = rewriter.create_and_insert_after(
                     module,
                     op_id,
-                    OpName::new("stablehlo", "uniform_dequantize"),
-                    SmallVec::from_slice(&[const_val_id]),
-                    vec![(deq_ssa, orig_ty)],
-                    IndexMap::new(),
-                    Vec::new(),
-                    true,
-                    Location::Unknown,
+                    OpDesc {
+                        operands: SmallVec::from_slice(&[const_val_id]),
+                        result_types: vec![(deq_ssa, orig_ty)],
+                        ..OpDesc::new(OpName::new("stablehlo", "uniform_dequantize"))
+                    },
                 );
                 let deq_val_id = module.ops[deq_op_id].results[0];
 

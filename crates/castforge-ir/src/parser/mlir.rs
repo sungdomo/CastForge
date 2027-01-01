@@ -3,7 +3,7 @@
 use super::lexer::{Span, Token, TokenKind, tokenize};
 use crate::{
     Attribute, BlockId, DEFAULT_MAX_TENSOR_STORE_BYTES, DType, Dim, Location,
-    MAX_INLINE_DENSE_ELEMENTS, Module, OpName, ParsedDenseF32, RegionId, TensorBacking,
+    MAX_INLINE_DENSE_ELEMENTS, Module, OpDesc, OpName, ParsedDenseF32, RegionId, TensorBacking,
     TensorEntry, TensorStore, TensorType, Type, ValueId, parse_splat_f32_literal,
 };
 use indexmap::IndexMap;
@@ -1244,13 +1244,12 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
         module.add_operation(
             parent_block,
-            OpName::new("func", "func"),
-            SmallVec::new(),
-            Vec::new(),
-            attrs,
-            regions,
-            true,
-            fn_loc,
+            OpDesc {
+                attributes: attrs,
+                regions,
+                location: fn_loc,
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
         );
         Ok(())
     }
@@ -1401,13 +1400,11 @@ impl<'a, 's> ParserCursor<'a, 's> {
             .unwrap_or_else(|| self.default_loc(op_start_sp));
         module.add_operation(
             block,
-            op_name,
-            operands,
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            loc,
+            OpDesc {
+                operands,
+                location: loc,
+                ..OpDesc::new(op_name)
+            },
         );
         Ok(())
     }
@@ -1662,13 +1659,12 @@ impl<'a, 's> ParserCursor<'a, 's> {
         let res_name = lhs_names.into_iter().next();
         let op_id = module.add_operation(
             block,
-            OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(res_name.clone(), ty)],
-            attrs,
-            Vec::new(),
-            true,
-            loc,
+            OpDesc {
+                result_types: vec![(res_name.clone(), ty)],
+                attributes: attrs,
+                location: loc,
+                ..OpDesc::new(OpName::new("stablehlo", "constant"))
+            },
         );
         if let Some(name) = res_name {
             self.ssa_scope.define(name, module.ops[op_id].results[0]);
@@ -2143,13 +2139,15 @@ impl<'a, 's> ParserCursor<'a, 's> {
 
         let op_id = module.add_operation(
             block,
-            op_name,
-            operands,
-            named_results,
-            attrs,
-            regions,
-            options.is_custom,
-            loc,
+            OpDesc {
+                name: op_name,
+                operands,
+                result_types: named_results,
+                attributes: attrs,
+                regions,
+                custom_syntax: options.is_custom,
+                location: loc,
+            },
         );
         self.bind_results(module, op_id, lhs_names);
         Ok(())
