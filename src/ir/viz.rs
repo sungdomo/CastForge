@@ -1995,7 +1995,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     left: 14px;
     bottom: 12px;
     z-index: 4;
-    max-width: calc(100% - 224px);
+    max-width: calc(100% - 238px);
     overflow: hidden;
     text-overflow: ellipsis;
     padding: 4px 10px;
@@ -2011,6 +2011,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     user-select: none;
     box-shadow: 0 1px 4px rgba(2, 6, 23, 0.35);
   }}
+  .graph-viewport.minimap-collapsed .graph-viewport-hint {{
+    max-width: calc(100% - 134px);
+  }}
   .graph-viewport.has-overlay .graph-viewport-hint,
   .graph-viewport.has-overlay .graph-minimap {{
     display: none;
@@ -2020,7 +2023,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     right: 14px;
     bottom: 12px;
     z-index: 5;
-    width: 196px;
+    width: 198px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
     background: rgba(15, 23, 42, 0.94);
@@ -2109,7 +2112,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .graph-minimap-svg {{
     display: block;
-    width: 184px;
+    width: 100%;
     height: 112px;
     cursor: crosshair;
     touch-action: none;
@@ -2227,7 +2230,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .export-toast {{
     position: absolute;
     right: 14px;
-    bottom: 44px;
+    bottom: 176px;
     z-index: 6;
     display: inline-flex;
     align-items: center;
@@ -2242,6 +2245,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-weight: 500;
     line-height: 1.3;
     box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  }}
+  .graph-viewport.minimap-collapsed .export-toast {{
+    bottom: 52px;
+  }}
+  .graph-viewport.has-overlay .export-toast {{
+    bottom: 16px;
   }}
   .export-toast[hidden] {{
     display: none;
@@ -3617,19 +3626,30 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     .graph-viewport-hint {{
       left: 10px;
       bottom: 10px;
+      max-width: calc(100% - 204px);
+    }}
+    .graph-viewport.minimap-collapsed .graph-viewport-hint {{
       max-width: calc(100% - 120px);
+    }}
+    .export-toast {{
+      right: 10px;
+      bottom: 160px;
+      max-width: calc(100% - 20px);
+    }}
+    .graph-viewport.minimap-collapsed .export-toast {{
+      bottom: 48px;
     }}
     .graph-minimap {{
       right: 10px;
       bottom: 10px;
-      width: 172px;
+      width: 174px;
       max-width: calc(100% - 20px);
     }}
     .graph-minimap.is-collapsed {{
       width: auto;
     }}
     .graph-minimap-svg {{
-      width: 160px;
+      width: 100%;
       height: 98px;
     }}
     .pane-splitter {{
@@ -3843,7 +3863,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom out"
-                aria-keyshortcuts="- Control+-"
+                aria-keyshortcuts="- Control+- Meta+-"
                 title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)"
               >&minus;</button>
               <span
@@ -3857,7 +3877,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn"
                 aria-label="Zoom in"
-                aria-keyshortcuts="+ = Control++ Control+="
+                aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+="
                 title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)"
               >+</button>
               <button
@@ -3873,7 +3893,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 type="button"
                 class="zoom-btn zoom-btn-sep"
                 aria-label="Reset zoom and pan"
-                aria-keyshortcuts="0 Control+0 Backspace"
+                aria-keyshortcuts="0 Control+0 Meta+0 Backspace"
                 title="Reset zoom and pan to 100% (0, Ctrl/Cmd + 0, or Backspace)"
               >Reset</button>
             </div>
@@ -6689,7 +6709,7 @@ function setupViewportPanZoom() {{
 
   vp.addEventListener('keydown', e => {{
     if (isGraphOverlayActive()) return;
-    if (handleGraphZoomKey(e, true)) return;
+    if (handleGraphZoomKey(e)) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.target && typeof e.target.closest === 'function') {{
       if (e.target.closest('input, textarea, select')) return;
@@ -6759,7 +6779,7 @@ function isEventInTextInput(e) {{
   );
 }}
 
-function handleGraphZoomKey(e, stopProp) {{
+function handleGraphZoomKey(e) {{
   if (isGraphOverlayActive()) return false;
   if (e.altKey) return false;
   if (
@@ -6774,13 +6794,13 @@ function handleGraphZoomKey(e, stopProp) {{
   const hasMod = Boolean(e.ctrlKey || e.metaKey);
   if (key === '+' || key === '=') {{
     e.preventDefault();
-    if (stopProp) e.stopPropagation();
+    e.stopPropagation();
     zoomByFactor(ZOOM_BUTTON_FACTOR);
     return true;
   }}
   if (key === '-' && !e.shiftKey) {{
     e.preventDefault();
-    if (stopProp) e.stopPropagation();
+    e.stopPropagation();
     zoomByFactor(1 / ZOOM_BUTTON_FACTOR);
     return true;
   }}
@@ -6789,7 +6809,7 @@ function handleGraphZoomKey(e, stopProp) {{
     || (key === 'Backspace' && !hasMod && !e.shiftKey)
   ) {{
     e.preventDefault();
-    if (stopProp) e.stopPropagation();
+    e.stopPropagation();
     resetViewport();
     return true;
   }}
@@ -6799,7 +6819,7 @@ function handleGraphZoomKey(e, stopProp) {{
     && (key === '!' || key === '1' || e.code === 'Digit1')
   ) {{
     e.preventDefault();
-    if (stopProp) e.stopPropagation();
+    e.stopPropagation();
     fitGraphToViewport();
     return true;
   }}
@@ -6809,9 +6829,11 @@ function handleGraphZoomKey(e, stopProp) {{
 function setMinimapCollapsed(collapsed, fromUser) {{
   minimapCollapsed = Boolean(collapsed);
   if (fromUser) minimapUserToggled = true;
+  const vp = document.getElementById('graphViewport');
   const card = document.getElementById('graphMinimap');
   const body = document.getElementById('graphMinimapBody');
   const btn = document.getElementById('minimapToggleBtn');
+  if (vp) vp.classList.toggle('minimap-collapsed', minimapCollapsed);
   if (card) card.classList.toggle('is-collapsed', minimapCollapsed);
   if (body) body.hidden = minimapCollapsed;
   if (btn) {{
@@ -6866,16 +6888,14 @@ function updateMinimapViewport() {{
   const rawY = minimapState.offsetY + visWorldY * minimapState.scale;
   const rawW = visWorldW * minimapState.scale;
   const rawH = visWorldH * minimapState.scale;
-  const x1 = Math.max(1, Math.min(MINIMAP_W - 1, rawX));
-  const y1 = Math.max(1, Math.min(MINIMAP_H - 1, rawY));
+  const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));
+  const y1 = Math.max(1, Math.min(MINIMAP_H - 7, rawY));
   const x2 = Math.max(x1 + 6, Math.min(MINIMAP_W - 1, rawX + rawW));
   const y2 = Math.max(y1 + 6, Math.min(MINIMAP_H - 1, rawY + rawH));
-  const clampedX = Math.min(x1, MINIMAP_W - 7);
-  const clampedY = Math.min(y1, MINIMAP_H - 7);
-  rectEl.setAttribute('x', clampedX.toFixed(1));
-  rectEl.setAttribute('y', clampedY.toFixed(1));
-  rectEl.setAttribute('width', Math.max(6, x2 - clampedX).toFixed(1));
-  rectEl.setAttribute('height', Math.max(6, y2 - clampedY).toFixed(1));
+  rectEl.setAttribute('x', x1.toFixed(1));
+  rectEl.setAttribute('y', y1.toFixed(1));
+  rectEl.setAttribute('width', (x2 - x1).toFixed(1));
+  rectEl.setAttribute('height', (y2 - y1).toFixed(1));
 }}
 
 function renderMinimap() {{
@@ -7007,6 +7027,12 @@ function setupMinimap() {{
     svg.addEventListener('pointerup', stopDrag);
     svg.addEventListener('pointercancel', stopDrag);
     svg.addEventListener('lostpointercapture', stopDrag);
+  }}
+  const vp = document.getElementById('graphViewport');
+  if (vp) {{
+    vp.addEventListener('scroll', () => {{
+      if (!minimapCollapsed) updateMinimapViewport();
+    }}, {{ passive: true }});
   }}
   window.addEventListener('resize', () => {{
     if (!minimapCollapsed) renderMinimap();
@@ -8782,7 +8808,6 @@ window.addEventListener('keydown', e => {{
     }}
     return;
   }}
-  if (!inTextInput && handleGraphZoomKey(e, false)) return;
   if (FRAMES.length <= 1) return;
   if (
     active
@@ -10750,10 +10775,10 @@ module @minimap_zoom_test {
         }]);
 
         for needle in [
-            r#"aria-keyshortcuts="- Control+-""#,
-            r#"aria-keyshortcuts="+ = Control++ Control+=""#,
+            r#"aria-keyshortcuts="- Control+- Meta+-""#,
+            r#"aria-keyshortcuts="Plus = Control+Plus Control+= Meta+Plus Meta+=""#,
             r#"aria-keyshortcuts="Shift+1""#,
-            r#"aria-keyshortcuts="0 Control+0 Backspace""#,
+            r#"aria-keyshortcuts="0 Control+0 Meta+0 Backspace""#,
             r#"title="Zoom out (-, Ctrl/Cmd + -, or Ctrl/Cmd + scroll)""#,
             r#"title="Zoom in (+, =, Ctrl/Cmd + +, or Ctrl/Cmd + scroll)""#,
             r#"title="Fit graph to view (Shift+1)""#,
@@ -10766,20 +10791,33 @@ module @minimap_zoom_test {
             r#"id="graphMinimapSvg""#,
             r#"id="minimapNodes""#,
             r#"id="minimapViewportRect""#,
-            "function handleGraphZoomKey(e, stopProp)",
+            "function handleGraphZoomKey(e)",
             "function setMinimapCollapsed(collapsed, fromUser)",
             "function renderMinimap()",
             "function updateMinimapViewport()",
             "function updateMinimapHighlights()",
             "function setupMinimap()",
             "if (e.target.closest('#graphMinimap')) return;",
-            "if (handleGraphZoomKey(e, true)) return;",
-            "if (!inTextInput && handleGraphZoomKey(e, false)) return;",
+            "if (handleGraphZoomKey(e)) return;",
+            "const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));",
+            "const y1 = Math.max(1, Math.min(MINIMAP_H - 7, rawY));",
+            "vp.addEventListener('scroll', () => {",
+            ".graph-viewport.minimap-collapsed .export-toast {",
+            ".graph-viewport.minimap-collapsed .graph-viewport-hint {",
             "updateMinimapViewport();",
         ] {
             assert!(
                 html.contains(needle),
                 "rendered HTML missing minimap/keyboard-zoom invariant `{needle}`"
+            );
+        }
+        for forbidden in [
+            r#"aria-keyshortcuts="+ = Control++ Control+=""#,
+            "handleGraphZoomKey(e, false)",
+        ] {
+            assert!(
+                !html.contains(forbidden),
+                "rendered HTML must not contain `{forbidden}`"
             );
         }
     }
