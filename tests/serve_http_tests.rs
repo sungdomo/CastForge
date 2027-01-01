@@ -1805,6 +1805,173 @@ fn test_castforge_serve_explicit_empty_readiness_and_structured_load_errors() {
     }
 }
 
+const MULTI_OUT_MLIR: &str = r#"
+module {
+  func.func @add_mul(%a: tensor<4xf32>, %b: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+    %sum = stablehlo.add %a, %b : tensor<4xf32>
+    %prod = stablehlo.multiply %a, %b : tensor<4xf32>
+    func.return %sum, %prod : tensor<4xf32>, tensor<4xf32>
+  }
+}
+"#;
+
+fn f32_slice_to_le_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn test_session_inference_backend_reuses_pooled_workspaces_and_preserves_errors() {
+    use castforge::cli::serve::SessionInferenceBackend;
+    use castforge_serving::InferenceBackend;
+
+    let dir = fresh_temp_dir("workspace_reuse");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_mlir_artifact(&dir, MULTI_OUT_MLIR, "libadd_mul.so");
+
+    let session = Arc::new(
+        CastForgeSession::from_precompiled_lib(&so_path, None).expect("load multi-out session"),
+    );
+    let backend = SessionInferenceBackend::new(Arc::clone(&session))
+        .expect("create SessionInferenceBackend")
+        .with_workspace_pool_capacity(2);
+
+    assert_eq!(backend.workspace_pool_capacity(), 2);
+    assert_eq!(backend.pooled_workspace_count(), 0);
+    assert_eq!(backend.created_workspace_count(), 0);
+
+    for step in 0..16usize {
+        let base = step as f32;
+        let a = f32_slice_to_le_bytes(&[base + 1.0, base + 2.0, base + 3.0, base + 4.0]);
+        let b = f32_slice_to_le_bytes(&[0.5, -1.5, 2.5, 3.5]);
+        let inputs = vec![a, b];
+
+        let expected = session
+            .run_typed_bytes(&inputs)
+            .expect("run_typed_bytes reference");
+        let got = backend.infer(&inputs).expect("pooled backend infer");
+        assert_eq!(got, expected);
+        assert_eq!(backend.created_workspace_count(), 1);
+        assert_eq!(backend.pooled_workspace_count(), 1);
+    }
+
+    // Error paths must preserve exact run_typed_bytes error messages and return workspace to pool.
+    let wrong_arity = vec![f32_slice_to_le_bytes(&[1.0, 2.0, 3.0, 4.0])];
+    let expected_arity_err = session
+        .run_typed_bytes(&wrong_arity)
+        .expect_err("expected arity error from run_typed_bytes");
+    let got_arity_err = backend
+        .infer(&wrong_arity)
+        .expect_err("expected arity error from backend");
+    assert_eq!(got_arity_err, expected_arity_err);
+    assert_eq!(backend.created_workspace_count(), 1);
+    assert_eq!(backend.pooled_workspace_count(), 1);
+
+    let wrong_len = vec![vec![0u8; 4], vec![0u8; 16]];
+    let expected_len_err = session
+        .run_typed_bytes(&wrong_len)
+        .expect_err("expected len error from run_typed_bytes");
+    let got_len_err = backend
+        .infer(&wrong_len)
+        .expect_err("expected len error from backend");
+    assert_eq!(got_len_err, expected_len_err);
+    assert_eq!(backend.created_workspace_count(), 1);
+    assert_eq!(backend.pooled_workspace_count(), 1);
+
+    // Subsequent valid inference still reuses the same workspace cleanly.
+    let valid_inputs = vec![
+        f32_slice_to_le_bytes(&[2.0, 4.0, 6.0, 8.0]),
+        f32_slice_to_le_bytes(&[3.0, 5.0, 7.0, 9.0]),
+    ];
+    let expected = session
+        .run_typed_bytes(&valid_inputs)
+        .expect("reference after error");
+    let got = backend
+        .infer(&valid_inputs)
+        .expect("pooled infer after error");
+    assert_eq!(got, expected);
+    assert_eq!(backend.created_workspace_count(), 1);
+    assert_eq!(backend.pooled_workspace_count(), 1);
+}
+
+#[test]
+fn test_session_inference_backend_concurrent_infer_matches_bytes_and_bounds_pool() {
+    use castforge::cli::serve::SessionInferenceBackend;
+    use castforge_serving::InferenceBackend;
+    use std::sync::Barrier;
+
+    let dir = fresh_temp_dir("workspace_concurrent");
+    let _cleanup = DirCleanup(dir.clone());
+    let so_path = compile_add_artifact(&dir);
+
+    let session = Arc::new(
+        CastForgeSession::from_precompiled_lib(&so_path, None).expect("load add_vec session"),
+    );
+    let pool_cap = 3usize;
+    let num_threads = 8usize;
+    let backend = Arc::new(
+        SessionInferenceBackend::new(Arc::clone(&session))
+            .expect("create SessionInferenceBackend")
+            .with_workspace_pool_capacity(pool_cap),
+    );
+    let barrier = Arc::new(Barrier::new(num_threads));
+
+    let mut handles = Vec::with_capacity(num_threads);
+    for tid in 0..num_threads {
+        let backend = Arc::clone(&backend);
+        let session = Arc::clone(&session);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            for iter in 0..20usize {
+                let base = (tid * 100 + iter) as f32;
+                let inputs = vec![
+                    f32_slice_to_le_bytes(&[base + 1.0, base + 2.0, base + 3.0, base + 4.0]),
+                    f32_slice_to_le_bytes(&[0.25, 0.5, 0.75, 1.0]),
+                ];
+                let expected = session
+                    .run_typed_bytes(&inputs)
+                    .expect("run_typed_bytes concurrent reference");
+                let got = backend
+                    .infer(&inputs)
+                    .expect("concurrent pooled backend infer");
+                assert_eq!(got, expected);
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.join().expect("worker thread panicked");
+    }
+
+    assert_eq!(backend.workspace_pool_capacity(), pool_cap);
+    let retained = backend.pooled_workspace_count();
+    assert!(
+        (1..=pool_cap).contains(&retained),
+        "expected retained pool count in 1..={pool_cap}, got {retained}"
+    );
+
+    // Zero-capacity pool drops workspaces instead of retaining them.
+    let zero_cap_backend = SessionInferenceBackend::new(Arc::clone(&session))
+        .expect("create zero-cap backend")
+        .with_workspace_pool_capacity(0);
+    let inputs = vec![
+        f32_slice_to_le_bytes(&[1.0, 2.0, 3.0, 4.0]),
+        f32_slice_to_le_bytes(&[5.0, 6.0, 7.0, 8.0]),
+    ];
+    let expected = session
+        .run_typed_bytes(&inputs)
+        .expect("run_typed_bytes reference");
+    let got = zero_cap_backend
+        .infer(&inputs)
+        .expect("zero-cap backend infer");
+    assert_eq!(got, expected);
+    assert_eq!(zero_cap_backend.pooled_workspace_count(), 0);
+}
+
 #[test]
 fn test_castforge_serve_poll_cli_validation_errors() {
     let bin = env!("CARGO_BIN_EXE_castforge");
