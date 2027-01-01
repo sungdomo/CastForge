@@ -7434,14 +7434,23 @@ function renderEdgeOverlays() {{
     body.insertBefore(svg, body.firstChild);
     body.appendChild(labelSvg);
   }});
+  const match = prevFocusedEdgeKey
+    ? Array.from(document.querySelectorAll('#canvasContent g.edge-label'))
+      .find(el => (el.dataset.edgeKey || '') === prevFocusedEdgeKey)
+    : null;
+  if (showEdgeLabels && match) {{
+    try {{ match.focus({{ preventScroll: true }}); }} catch (_) {{}}
+  }}
   updateEdgeSelectionStyles();
   if (prevFocusedEdgeKey) {{
-    const match = Array.from(document.querySelectorAll('#canvasContent g.edge-label'))
-      .find(el => (el.dataset.edgeKey || '') === prevFocusedEdgeKey);
-    if (match && !match.classList.contains('is-hidden')) {{
-      try {{ match.focus({{ preventScroll: true }}); }} catch (_) {{}}
-    }} else {{
-      const fallback = ['#clearSelectionBtn', '#tabInspector']
+    const active = document.activeElement;
+    const focusRestored = Boolean(
+      match
+      && !match.classList.contains('is-hidden')
+      && (active === match || (active && match.contains(active)))
+    );
+    if (!focusRestored) {{
+      const fallback = ['#clearSelectionBtn', '#tabInspector', '#graphViewport']
         .map(resolveFallbackTarget)
         .find(isFocusableElement);
       if (fallback) fallback.focus({{ preventScroll: true }});
@@ -10584,12 +10593,30 @@ mod tests {
             "grp.addEventListener('focus', () => {",
             "grp.addEventListener('blur', () => {",
             "updateEdgeLabelVisibility();",
+            "if (showEdgeLabels && match) {",
+            "try { match.focus({ preventScroll: true }); } catch (_) {}",
+            "const focusRestored = Boolean(",
+            "if (!focusRestored) {",
         ] {
             assert!(
                 render_body.contains(needle),
                 "renderEdgeOverlays missing focus/visibility invariant `{needle}`"
             );
         }
+        let Some(restore_pos) = render_body.find("if (showEdgeLabels && match) {") else {
+            panic!("renderEdgeOverlays missing pre-visibility focus restore guard");
+        };
+        let Some(styles_pos) = render_body.rfind("updateEdgeSelectionStyles();") else {
+            panic!("renderEdgeOverlays missing trailing updateEdgeSelectionStyles call");
+        };
+        let Some(fallback_pos) = render_body.find("if (!focusRestored) {") else {
+            panic!("renderEdgeOverlays missing post-visibility focus fallback");
+        };
+        assert!(
+            restore_pos < styles_pos && styles_pos < fallback_pos,
+            "renderEdgeOverlays must restore focus to match before updateEdgeSelectionStyles \
+             and fall back only after"
+        );
 
         let Some(priority_start) = html.find("function isEdgeLabelPriority(el)") else {
             panic!("rendered HTML missing isEdgeLabelPriority");

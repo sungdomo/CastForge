@@ -5983,14 +5983,23 @@ function renderEdgeOverlays() {
     body.insertBefore(svg, body.firstChild);
     body.appendChild(labelSvg);
   });
+  const match = prevFocusedEdgeKey
+    ? Array.from(document.querySelectorAll('#canvasContent g.edge-label'))
+      .find(el => (el.dataset.edgeKey || '') === prevFocusedEdgeKey)
+    : null;
+  if (showEdgeLabels && match) {
+    try { match.focus({ preventScroll: true }); } catch (_) {}
+  }
   updateEdgeSelectionStyles();
   if (prevFocusedEdgeKey) {
-    const match = Array.from(document.querySelectorAll('#canvasContent g.edge-label'))
-      .find(el => (el.dataset.edgeKey || '') === prevFocusedEdgeKey);
-    if (match && !match.classList.contains('is-hidden')) {
-      try { match.focus({ preventScroll: true }); } catch (_) {}
-    } else {
-      const fallback = ['#clearSelectionBtn', '#tabInspector']
+    const active = document.activeElement;
+    const focusRestored = Boolean(
+      match
+      && !match.classList.contains('is-hidden')
+      && (active === match || (active && match.contains(active)))
+    );
+    if (!focusRestored) {
+      const fallback = ['#clearSelectionBtn', '#tabInspector', '#graphViewport']
         .map(resolveFallbackTarget)
         .find(isFocusableElement);
       if (fallback) fallback.focus({ preventScroll: true });
