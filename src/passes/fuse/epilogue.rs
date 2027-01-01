@@ -1,7 +1,7 @@
 //! Quantized Dequant-MatMul and Generalized MatMul Epilogue Fusion patterns.
 
 use super::activations::{match_gelu_op, match_silu_val};
-use crate::ir::{Attribute, BlockId, DType, Module, OpId, OpName, ValueDef, ValueId};
+use crate::ir::{Attribute, BlockRewriter, DType, Module, OpId, OpName, ValueDef, ValueId};
 use crate::passes::FoldConstantsPass;
 use crate::stablehlo::StableHloOp;
 use indexmap::IndexMap;
@@ -95,7 +95,7 @@ fn match_uniform_dequantize(module: &Module, val_id: ValueId) -> Option<(ValueId
 
 pub(super) fn try_fuse_epilogue_at_op(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     op_id: OpId,
     op: &crate::ir::Operation,
 ) -> (usize, usize) {
@@ -184,7 +184,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                 "fused_matmul_bias_relu_impl",
                 "bias_relu",
             );
-            remove_fused_add_and_dot(module, block_id, add_op_id, dot_op_id)
+            remove_fused_add_and_dot(module, rewriter, add_op_id, dot_op_id)
         }
         StableHloOp::Tanh {
             operand: add_val, ..
@@ -208,7 +208,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                 "fused_matmul_bias_tanh_impl",
                 "bias_tanh",
             );
-            remove_fused_add_and_dot(module, block_id, add_op_id, dot_op_id)
+            remove_fused_add_and_dot(module, rewriter, add_op_id, dot_op_id)
         }
         StableHloOp::Multiply {
             lhs: m_lhs,
@@ -240,7 +240,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                 "fused_matmul_bias_scale_impl",
                 "bias_scale",
             );
-            remove_fused_add_and_dot(module, block_id, add_op_id, dot_op_id)
+            remove_fused_add_and_dot(module, rewriter, add_op_id, dot_op_id)
         }
         StableHloOp::Add { lhs, rhs, result } => {
             // Check chained residual epilogue first: `add(fused_matmul_epilogue(ep != bias), res)`
@@ -275,7 +275,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                         let op_mut = &mut module.ops[op_id];
                         op_mut.name = OpName::new("stablehlo", "composite");
                         op_mut.attributes = new_attrs;
-                        module.remove_op(block_id, epi_id);
+                        rewriter.erase_op(module, epi_id);
                         return (0, 1);
                     }
                 }
@@ -301,7 +301,7 @@ pub(super) fn try_fuse_epilogue_at_op(
                 "fused_matmul_bias_impl",
                 "bias",
             );
-            module.remove_op(block_id, dot_op_id);
+            rewriter.erase_op(module, dot_op_id);
             (1, 1)
         }
         _ => (0, 0),
@@ -337,13 +337,13 @@ fn rewrite_epilogue_composite(
 
 fn remove_fused_add_and_dot(
     module: &mut Module,
-    block_id: BlockId,
+    rewriter: &mut BlockRewriter,
     add_op_id: OpId,
     dot_op_id: Option<OpId>,
 ) -> (usize, usize) {
-    module.remove_op(block_id, add_op_id);
+    rewriter.erase_op(module, add_op_id);
     if let Some(d_id) = dot_op_id {
-        module.remove_op(block_id, d_id);
+        rewriter.erase_op(module, d_id);
         (0, 2)
     } else {
         (0, 1)

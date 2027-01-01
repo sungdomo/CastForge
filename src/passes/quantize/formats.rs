@@ -1,8 +1,8 @@
 //! Submodule `formats` of `quantize`.
 
 use crate::ir::{
-    Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Dim, Module, OpId, OpName,
-    TensorType, Type, ValueDef, ValueId,
+    Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Dim, Module, OpDesc, OpId,
+    OpName, TensorType, Type, ValueDef, ValueId,
 };
 use crate::passes::{Pass, PassResult, insert_op_before, rewriter_insert_op_before};
 use crate::stablehlo::StableHloOp;
@@ -427,13 +427,12 @@ impl Pass for RotateHadamardPass {
                     let h_const_id = rewriter.create_and_insert_after(
                         module,
                         op_id,
-                        OpName::new("stablehlo", "constant"),
-                        SmallVec::new(),
-                        vec![(Some(h_name), Type::Tensor(h_ty))],
-                        h_attrs,
-                        Vec::new(),
-                        true,
-                        op_loc,
+                        OpDesc {
+                            result_types: vec![(Some(h_name), Type::Tensor(h_ty))],
+                            attributes: h_attrs,
+                            location: op_loc,
+                            ..OpDesc::new(OpName::new("stablehlo", "constant"))
+                        },
                     );
                     let val = module.ops[h_const_id].results[0];
                     h_cache.insert(cache_key, val);
@@ -465,13 +464,13 @@ impl Pass for RotateHadamardPass {
                     let x_rot_id = rewriter.create_and_insert_before(
                         module,
                         user_id,
-                        OpName::new("stablehlo", "dot_general"),
-                        SmallVec::from_slice(&[lhs_id, h_val]),
-                        vec![(Some("x_hadamard".to_string()), lhs_ty)],
-                        rot_attrs,
-                        Vec::new(),
-                        true,
-                        module.ops[user_id].location.clone(),
+                        OpDesc {
+                            operands: SmallVec::from_slice(&[lhs_id, h_val]),
+                            result_types: vec![(Some("x_hadamard".to_string()), lhs_ty)],
+                            attributes: rot_attrs,
+                            location: module.ops[user_id].location.clone(),
+                            ..OpDesc::new(OpName::new("stablehlo", "dot_general"))
+                        },
                     );
                     let x_rot_val = module.ops[x_rot_id].results[0];
                     module.set_operand(user_id, 0, x_rot_val);

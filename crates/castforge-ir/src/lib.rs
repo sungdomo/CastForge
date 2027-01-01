@@ -33,8 +33,8 @@ pub use diagnostic::{
     render_span_snippet, render_span_snippet_with_line_offset, should_use_color,
 };
 pub use formats::{
-    DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, GgmlType,
-    GgufExportOptions, GgufExportPreset, GgufExportReport, GgufExportTranslator,
+    DEFAULT_ONNX_AUTO_EXTERNAL_DATA_LIMIT, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, ExportTensorView,
+    GgmlType, GgufExportOptions, GgufExportPreset, GgufExportReport, GgufExportTranslator,
     GgufFallbackReason, GgufFallbackTensor, GgufImportTranslator, GgufMetadataValue,
     GgufOutputTensorDisposition, GgufValueType, HfConfigImportTranslator, HfModelConfig,
     MAX_ONNX_PROTOBUF_BYTES, OnnxBinaryExportTranslator, OnnxBinaryImportTranslator,
@@ -62,7 +62,7 @@ pub use loops::{
 };
 pub use mlir::{
     Attribute, Block, BlockId, BlockPositionIndex, BlockRewriter, DType, Dim, Location, Module,
-    OpId, OpName, Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId,
+    OpDesc, OpId, OpName, Operation, Region, RegionId, TensorType, Type, Value, ValueDef, ValueId,
     VerifyContext, VerifyError,
 };
 pub use parser::{

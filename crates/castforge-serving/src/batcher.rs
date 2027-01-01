@@ -208,6 +208,11 @@ pub(crate) struct BatchSubmitter<C> {
 }
 
 impl<C> BatchSubmitter<C> {
+    /// Returns the validated dynamic batching configuration.
+    pub(crate) fn config(&self) -> &BatchCoordinatorConfig {
+        &self.shared.config
+    }
+
     /// Returns the configured maximum combined batch size.
     pub(crate) fn max_batch_size(&self) -> usize {
         self.shared.config.max_batch_size

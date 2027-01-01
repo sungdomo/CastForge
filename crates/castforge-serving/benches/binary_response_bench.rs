@@ -106,7 +106,12 @@ impl InferenceBackend for BinaryBenchBackend {
 fn build_binary_request(model: &str, batched: bool) -> Vec<u8> {
     let shape = if batched { "[1, 1]" } else { "[1]" };
     let header_json = format!(
-        r#"{{"parameters":{{"binary_data_output":true}},"inputs":[{{"name":"x","shape":{shape},"datatype":"FP32","parameters":{{"binary_data_size":4}}}}]}}"#
+        concat!(
+            r#"{{"parameters":{{"binary_data_output":true}},"#,
+            r#""inputs":[{{"name":"x","shape":{shape},"datatype":"FP32","#,
+            r#""parameters":{{"binary_data_size":4}}}}]}}"#,
+        ),
+        shape = shape
     );
     let input_bytes = 1.0f32.to_le_bytes();
     let total_len = header_json.len() + input_bytes.len();

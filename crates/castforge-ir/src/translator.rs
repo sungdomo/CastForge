@@ -141,8 +141,6 @@ impl TranslatorChain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use indexmap::IndexMap;
-    use smallvec::SmallVec;
 
     #[test]
     fn test_ir_fixes_and_roundtrips() {
@@ -151,23 +149,17 @@ mod tests {
         let blk = m.body_block();
         let fma_id = m.add_operation(
             blk,
-            OpName::new("castforge", "fma"),
-            SmallVec::new(),
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            OpDesc {
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("castforge", "fma"))
+            },
         );
         let ar_id = m.add_operation(
             blk,
-            OpName::new("castforge", "all_reduce"),
-            SmallVec::new(),
-            Vec::new(),
-            IndexMap::new(),
-            Vec::new(),
-            false,
-            Location::Unknown,
+            OpDesc {
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("castforge", "all_reduce"))
+            },
         );
         assert!(m.ops[fma_id].is_pure());
         assert!(!m.ops[ar_id].is_pure());
@@ -178,13 +170,11 @@ mod tests {
         let sub_reg = m.create_region(vec![sub_blk]);
         let reg_op = m.add_operation(
             blk,
-            OpName::new("stablehlo", "while"),
-            SmallVec::new(),
-            Vec::new(),
-            IndexMap::new(),
-            vec![sub_reg],
-            false,
-            Location::Unknown,
+            OpDesc {
+                regions: vec![sub_reg],
+                custom_syntax: false,
+                ..OpDesc::new(OpName::new("stablehlo", "while"))
+            },
         );
         assert!(m.regions.contains_key(sub_reg));
         assert!(m.blocks.contains_key(sub_blk));
@@ -300,13 +290,10 @@ mod tests {
         let bad_blk = bad_mod.body_block();
         let dummy_op = bad_mod.add_operation(
             bad_blk,
-            OpName::new("stablehlo", "constant"),
-            SmallVec::new(),
-            vec![(Some("v".to_string()), Type::Scalar(DType::F32))],
-            IndexMap::new(),
-            Vec::new(),
-            true,
-            Location::Unknown,
+            OpDesc {
+                result_types: vec![(Some("v".to_string()), Type::Scalar(DType::F32))],
+                ..OpDesc::new(OpName::new("stablehlo", "constant"))
+            },
         );
         bad_mod.ops.remove(dummy_op);
         assert!(matches!(bad_mod.verify(), Err(VerifyError::DanglingOp)));
