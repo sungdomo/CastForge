@@ -100,18 +100,23 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           rm -rf dist
-          mkdir -p dist
-          cp "target/${TARGET}/release/castforge" dist/
-          cp "target/${TARGET}/release/libcastforge.so" dist/
-          cp "target/${TARGET}/release/libcastforge.a" dist/
-          cp include/castforge.h dist/
-          cp crates/castforge-capi/castforge.pc.in dist/
+          ./scripts/package-capi-prefix.sh \
+            --build-dir "target/${TARGET}/release" \
+            --prefix dist \
+            --require-bin
           cp -R bindings/python dist/python
           cp README.md LICENSE-MIT LICENSE-APACHE dist/
           ARCHIVE="castforge-${RELEASE_TAG}-${TARGET}.tar.gz"
           tar -czf "$ARCHIVE" -C dist .
           ARCHIVE_CONTENTS="$(tar -tzf "$ARCHIVE" | sed 's|^\./||')"
-          for entry in castforge libcastforge.so libcastforge.a castforge.h castforge.pc.in; do
+          for entry in \
+            bin/castforge \
+            include/castforge.h \
+            lib/libcastforge.so \
+            lib/libcastforge.a \
+            lib/pkgconfig/castforge.pc \
+            lib/cmake/CastForge/CastForgeConfig.cmake \
+            lib/cmake/CastForge/CastForgeConfigVersion.cmake; do
             if ! grep -Fxq "$entry" <<< "$ARCHIVE_CONTENTS"; then
               echo "Expected archive entry missing: ${entry}" >&2
               exit 1

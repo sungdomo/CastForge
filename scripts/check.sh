@@ -27,7 +27,8 @@ Modes:
                          --no-default-features.
   --fuzz-only            Run fuzz/Cargo.toml formatting and Clippy checks.
   --capi-python          Run C99 header lint, castforge-capi build, C FFI
-                         (shared/static + pkg-config), and Python SDK checks.
+                         (shared/static, relocated pkg-config + CMake), and
+                         Python SDK checks.
   --wgsl-only            Emit and validate all four WGSL shaders with naga (fails
                          if naga is missing).
 
@@ -40,7 +41,7 @@ Options:
                          verify_python_wheel.sh runs them immediately afterward).
   --skip-workflow-shell  Skip shellcheck and actionlint checks in --full mode.
   --strict               Fail instead of warning when optional tools (node,
-                         cargo-deny, pkg-config, ruff, mypy, shellcheck,
+                         cargo-deny, pkg-config, cmake, ruff, mypy, shellcheck,
                          actionlint, naga) are not installed.
 EOF
 }
@@ -405,7 +406,7 @@ run_fuzz_checks() {
 }
 
 run_capi_python() {
-  echo "==> Checking C99 header, C FFI (shared/static, pkg-config), and Python SDK"
+  echo "==> Checking C99 header, C FFI (shared/static, pkg-config, CMake), and Python SDK"
   cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
   cargo build --locked -p castforge-capi
   lib_dir="${CARGO_TARGET_DIR:-target}/debug"
@@ -418,24 +419,57 @@ run_capi_python() {
   cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
     "$abs_lib_dir/libcastforge.a" -lpthread -ldl -lm -o "$tmp_dir/c_embed_static"
   "$tmp_dir/c_embed_static"
-  crate_version=$(read_workspace_version)
-  sed -e "s|@PREFIX@|$repo_root|g" \
-    -e "s|@LIBDIR@|$abs_lib_dir|g" \
-    -e "s|@INCLUDEDIR@|$repo_root/include|g" \
-    -e "s|@VERSION@|$crate_version|g" \
-    crates/castforge-capi/castforge.pc.in > "$tmp_dir/castforge.pc"
+  staged_prefix="$tmp_dir/staged-prefix"
+  relocated_prefix="$tmp_dir/relocated-prefix"
+  ./scripts/package-capi-prefix.sh \
+    --build-dir "$abs_lib_dir" \
+    --prefix "$staged_prefix"
+  mv "$staged_prefix" "$relocated_prefix"
+  pc_dir="$relocated_prefix/lib/pkgconfig"
   if command -v pkg-config >/dev/null 2>&1; then
-    PKG_CONFIG_PATH="$tmp_dir" pkg-config --validate castforge
-    pc_flags=$(PKG_CONFIG_PATH="$tmp_dir" pkg-config --cflags --libs castforge)
+    PKG_CONFIG_PATH="$pc_dir" pkg-config --validate castforge
+    pc_flags=$(PKG_CONFIG_PATH="$pc_dir" pkg-config --cflags --libs castforge)
     # shellcheck disable=SC2086
     cc -Wall -Wextra -Werror -std=c99 examples/c_embed.c \
-      $pc_flags -Wl,-rpath,"$abs_lib_dir" -o "$tmp_dir/c_embed_pc"
+      $pc_flags -Wl,-rpath,"$relocated_prefix/lib" -o "$tmp_dir/c_embed_pc"
     "$tmp_dir/c_embed_pc"
   elif [ "$strict" -eq 1 ] || [ -n "${CI:-}" ]; then
     echo "ERROR: pkg-config is not installed; castforge.pc validation is required." >&2
     exit 1
   else
     echo "WARNING: pkg-config is not installed; skipping castforge.pc validation." >&2
+  fi
+  if command -v cmake >/dev/null 2>&1; then
+    crate_version=$(read_workspace_version)
+    major_ver="${crate_version%%.*}"
+    cmake_src="$tmp_dir/cmake-consumer"
+    cmake_build="$tmp_dir/cmake-build"
+    mkdir -p "$cmake_src"
+    cat <<'EOF' > "$cmake_src/CMakeLists.txt"
+cmake_minimum_required(VERSION 3.16)
+project(castforge_consumer C)
+find_package(CastForge ${CASTFORGE_REQ_VERSION} REQUIRED)
+
+add_executable(c_embed_shared "${CASTFORGE_EXAMPLE_SRC}")
+target_compile_options(c_embed_shared PRIVATE -std=c99 -Wall -Wextra -Werror)
+target_link_libraries(c_embed_shared PRIVATE CastForge::castforge)
+
+add_executable(c_embed_static "${CASTFORGE_EXAMPLE_SRC}")
+target_compile_options(c_embed_static PRIVATE -std=c99 -Wall -Wextra -Werror)
+target_link_libraries(c_embed_static PRIVATE CastForge::castforge_static)
+EOF
+    cmake -S "$cmake_src" -B "$cmake_build" \
+      -DCMAKE_PREFIX_PATH="$relocated_prefix" \
+      -DCASTFORGE_REQ_VERSION="${major_ver}.0" \
+      -DCASTFORGE_EXAMPLE_SRC="$repo_root/examples/c_embed.c"
+    cmake --build "$cmake_build"
+    "$cmake_build/c_embed_shared"
+    "$cmake_build/c_embed_static"
+  elif [ "$strict" -eq 1 ] || [ -n "${CI:-}" ]; then
+    echo "ERROR: cmake is not installed; CMake package validation is required." >&2
+    exit 1
+  else
+    echo "WARNING: cmake is not installed; skipping CMake package validation." >&2
   fi
   CASTFORGE_LIB_PATH="$lib_path" python3 - <<'EOF'
 import sys

@@ -132,7 +132,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Run C99 header, C FFI, and Python FFI smoke checks
+      - name: Run C99 header, C FFI, CMake/pkg-config, and Python FFI smoke checks
         run: ./scripts/check.sh --capi-python --strict --skip-python-tests
       - name: Install auditwheel and patchelf
         run: python3 -m pip install auditwheel==6.8.2 patchelf==0.19.3.0

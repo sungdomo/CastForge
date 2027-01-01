@@ -4,7 +4,7 @@
 use super::activations::*;
 use super::decompose::*;
 use super::loops::*;
-use crate::ir::{Attribute, BlockId, Module, OpId, OpName, ValueDef, ValueId};
+use crate::ir::{Attribute, BlockRewriter, Module, OpId, OpName, ValueDef, ValueId};
 use crate::passes::{Pass, PassResult, SimplifyAlgebraicPass};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
@@ -255,7 +255,11 @@ impl Pass for FuseAddMaxPass {
     }
 }
 
-pub(crate) fn try_fuse_add_max_at_op(module: &mut Module, block_id: BlockId, op_id: OpId) -> bool {
+pub(crate) fn try_fuse_add_max_at_op(
+    module: &mut Module,
+    rewriter: &mut BlockRewriter,
+    op_id: OpId,
+) -> bool {
     let Some(op) = module.ops.get(op_id) else {
         return false;
     };
@@ -309,7 +313,7 @@ pub(crate) fn try_fuse_add_max_at_op(module: &mut Module, block_id: BlockId, op_
     max_op_mut.attributes = attrs;
     let _ = max_res;
 
-    module.remove_op(block_id, add_op_id);
+    rewriter.erase_op(module, add_op_id);
     true
 }
 
