@@ -442,3 +442,71 @@ module @semantic_eligibility {
         }
     }
 }
+
+#[test]
+fn test_pass_manager_set_quantize_filter_consumption_counts() {
+    let reg = PassRegistry::with_builtin_passes();
+    let non_empty = QuantizeFilter {
+        exclude_nodes: vec!["lm_head".to_string()],
+        include_nodes: Vec::new(),
+        op_types: Vec::new(),
+    };
+    let empty = QuantizeFilter::default();
+
+    // Empty filter returns 0 even on a quantization pass and does not mutate pass-local options.
+    let mut pm_empty =
+        PassManager::from_pipeline_str(&reg, "quantize-weights(exclude_nodes=decoder_0_w)")
+            .expect("parse quantize-weights");
+    assert_eq!(pm_empty.set_quantize_filter(&empty), 0);
+    let mut m = parse_mlir(TWO_MATMUL_MLIR).expect("parse");
+    pm_empty.set_quiet(true);
+    pm_empty.run(&mut m).expect("run empty filter");
+    for op in m.ops.values() {
+        if op.is_op("stablehlo", "constant") {
+            let val = &m.values[op.results[0]];
+            let ssa = val.ssa_name.as_deref().unwrap_or("");
+            let dtype = &val.ty.as_tensor().expect("tensor").dtype;
+            if ssa == "decoder_0_w" {
+                assert_eq!(*dtype, DType::F32);
+            }
+        }
+    }
+
+    // Non-quantizing pipelines consume 0.
+    for spec in ["canonicalize", "O2", "dce,cse"] {
+        let mut pm = PassManager::from_pipeline_str(&reg, spec).expect("parse non-quant pipeline");
+        assert_eq!(
+            pm.set_quantize_filter(&non_empty),
+            0,
+            "pipeline `{spec}` must consume 0 quantize filters"
+        );
+    }
+
+    // All 10 quantization passes consume 1 when filter is non-empty.
+    for spec in [
+        "quantize",
+        "quantize-weights",
+        "quantize-groupwise",
+        "quantize-fp8",
+        "quantize-fp4",
+        "calibrate-quantize",
+        "smooth-quantize",
+        "rotate-hadamard",
+        "lower-mixed-precision",
+        "insert-qat-ste",
+        "quantize(scheme=fp8,exclude_nodes=decoder_0_w)",
+    ] {
+        let mut pm = PassManager::from_pipeline_str(&reg, spec).expect("parse quant pass");
+        assert_eq!(
+            pm.set_quantize_filter(&non_empty),
+            1,
+            "pass `{spec}` must consume 1 quantize filter"
+        );
+    }
+
+    // Multi-pass pipeline counts only scheduled quantization passes.
+    let mut pm_multi =
+        PassManager::from_pipeline_str(&reg, "canonicalize,rotate-hadamard,quantize-weights")
+            .expect("parse multi pipeline");
+    assert_eq!(pm_multi.set_quantize_filter(&non_empty), 2);
+}

@@ -382,14 +382,12 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             pm.set_quiet(crate::cli::output::is_quiet());
             apply_cli_calibration_data(&mut pm, &calibration_data)?;
-            let quantize_filter = crate::passes::QuantizeFilter::from_cli_args(
+            apply_cli_quantize_filter(
+                &mut pm,
                 &quantize_exclude_nodes,
                 &quantize_include_nodes,
                 &quantize_op_types,
-            );
-            if !quantize_filter.is_empty() {
-                pm.set_quantize_filter(&quantize_filter);
-            }
+            )?;
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
@@ -3067,7 +3065,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
         Commands::Serve(args) => {
             #[cfg(feature = "serving")]
             {
-                let resolved = resolve_serve_config(&args, sub_matches, project_cfg)?;
+                let env_api_key_set = std::env::var(crate::cli::serve::API_KEY_ENV_VAR)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                let resolved =
+                    resolve_serve_config(&args, sub_matches, loaded_project, env_api_key_set)?;
                 let model_control_mode = match resolved.model_control_mode {
                     crate::cli::args::ModelControlModeArg::None => {
                         castforge_serving::ModelControlMode::None
@@ -3079,14 +3081,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
-                let log_format = match resolved.log_format {
+                let log_format = resolved.log_format.map(|fmt| match fmt {
                     crate::cli::args::LogFormatArg::Text => {
                         castforge_serving::AccessLogFormat::Text
                     }
                     crate::cli::args::LogFormatArg::Json => {
                         castforge_serving::AccessLogFormat::Json
                     }
-                };
+                });
                 let model_version_policy = match resolved.model_version_policy {
                     crate::cli::args::ModelVersionPolicyArg::Latest { num_versions } => {
                         castforge_serving::ModelVersionPolicy::Latest { num_versions }
@@ -3148,7 +3150,7 @@ struct ResolvedServeConfig {
     model_repository: Option<PathBuf>,
     metadata: Option<PathBuf>,
     model_control_mode: crate::cli::args::ModelControlModeArg,
-    repository_poll_secs: u64,
+    repository_poll_secs: Option<u64>,
     model_version_policy: crate::cli::args::ModelVersionPolicyArg,
     exit_on_error: bool,
     host: String,
@@ -3166,7 +3168,7 @@ struct ResolvedServeConfig {
     max_batch_delay_us: Option<u64>,
     preferred_batch_sizes: Vec<usize>,
     access_log: bool,
-    log_format: crate::cli::args::LogFormatArg,
+    log_format: Option<crate::cli::args::LogFormatArg>,
     access_log_health: bool,
 }
 
@@ -3174,7 +3176,8 @@ struct ResolvedServeConfig {
 fn resolve_serve_config(
     args: &crate::cli::args::ServeArgs,
     sub_matches: Option<&ArgMatches>,
-    project_cfg: Option<&ProjectConfig>,
+    loaded_project: Option<&crate::cli::config::LoadedProjectConfig>,
+    env_api_key_set: bool,
 ) -> Result<ResolvedServeConfig> {
     use crate::cli::args::{
         LogFormatArg, ModelControlModeArg, parse_cors_allow_origin_arg,
@@ -3182,7 +3185,23 @@ fn resolve_serve_config(
     };
     use clap::ValueEnum;
 
-    let serve_cfg = project_cfg.map(|p| &p.serve);
+    if let Some(loaded) = loaded_project
+        && loaded.source != ConfigSource::Explicit
+        && !loaded.config.serve.is_empty()
+    {
+        anyhow::bail!(
+            "Refusing to load `[serve]` settings from auto-discovered project config `{}`: \
+             `[serve]` is disallowed in auto-discovered configs for security \
+             (pass `--config {}` explicitly to trust it, or pass `--no-config` to ignore it)",
+            loaded.path.display(),
+            loaded.path.display(),
+        );
+    }
+
+    let project_cfg = loaded_project.map(|loaded| &loaded.config);
+    let serve_cfg = loaded_project
+        .filter(|loaded| loaded.source == ConfigSource::Explicit)
+        .map(|loaded| &loaded.config.serve);
 
     let cli_model_explicit = is_explicit_cli_arg(sub_matches, "model") || args.model.is_some();
     let cli_repo_explicit =
@@ -3210,7 +3229,7 @@ fn resolve_serve_config(
     };
     let metadata = if cli_metadata_explicit {
         args.metadata.clone()
-    } else if cli_repo_explicit {
+    } else if cli_repo_explicit || cli_model_explicit {
         None
     } else {
         serve_cfg.and_then(|s| s.metadata.clone())
@@ -3220,32 +3239,36 @@ fn resolve_serve_config(
     // repository lifecycle fields.
     let ignore_cfg_repo_fields = cli_model_explicit;
 
-    let model_control_mode = if is_explicit_cli_arg(sub_matches, "model_control_mode") {
-        args.model_control_mode
+    let cli_model_control_mode_explicit = is_explicit_cli_arg(sub_matches, "model_control_mode");
+    let (model_control_mode, model_control_mode_set) = if cli_model_control_mode_explicit {
+        (args.model_control_mode, true)
     } else if !ignore_cfg_repo_fields
         && let Some(raw) = serve_cfg.and_then(|s| s.model_control_mode.as_deref())
     {
-        ModelControlModeArg::from_str(raw, false).map_err(|_| {
+        let parsed = ModelControlModeArg::from_str(raw, false).map_err(|_| {
             anyhow::anyhow!(
                 "Invalid `[serve].model_control_mode` value `{raw}`: expected `none`, \
                  `explicit`, or `poll`"
             )
-        })?
+        })?;
+        (parsed, true)
     } else {
-        args.model_control_mode
+        (args.model_control_mode, false)
     };
 
-    let (repository_poll_secs, repository_poll_secs_set) =
-        if is_explicit_cli_arg(sub_matches, "repository_poll_secs") {
-            (args.repository_poll_secs, true)
-        } else if !ignore_cfg_repo_fields
-            && let Some(val) = serve_cfg.and_then(|s| s.repository_poll_secs)
-        {
-            (val, true)
-        } else {
-            (args.repository_poll_secs, false)
-        };
-    if repository_poll_secs == 0 {
+    let cli_poll_secs_explicit = is_explicit_cli_arg(sub_matches, "repository_poll_secs")
+        || args.repository_poll_secs.is_some();
+    let suppress_cfg_poll_secs = ignore_cfg_repo_fields
+        || (cli_model_control_mode_explicit
+            && args.model_control_mode != ModelControlModeArg::Poll);
+    let repository_poll_secs = if cli_poll_secs_explicit {
+        args.repository_poll_secs
+    } else if suppress_cfg_poll_secs {
+        None
+    } else {
+        serve_cfg.and_then(|s| s.repository_poll_secs)
+    };
+    if repository_poll_secs == Some(0) {
         anyhow::bail!("--repository-poll-secs must be >= 1");
     }
 
@@ -3340,12 +3363,17 @@ fn resolve_serve_config(
         None
     };
 
-    let api_key_file =
-        if is_explicit_cli_arg(sub_matches, "api_key_file") || args.api_key_file.is_some() {
-            args.api_key_file.clone()
-        } else {
-            serve_cfg.and_then(|s| s.api_key_file.clone())
-        };
+    let cli_api_key_file_explicit =
+        is_explicit_cli_arg(sub_matches, "api_key_file") || args.api_key_file.is_some();
+    let cli_api_keys_explicit =
+        is_explicit_cli_arg(sub_matches, "api_keys") || !args.api_keys.is_empty();
+    let api_key_file = if cli_api_key_file_explicit {
+        args.api_key_file.clone()
+    } else if cli_api_keys_explicit || env_api_key_set {
+        None
+    } else {
+        serve_cfg.and_then(|s| s.api_key_file.clone())
+    };
 
     let cli_metrics_explicit = is_explicit_cli_arg(sub_matches, "metrics");
     let metrics = if cli_metrics_explicit {
@@ -3407,33 +3435,42 @@ fn resolve_serve_config(
             .unwrap_or_default()
     };
 
-    let access_log = if is_explicit_cli_arg(sub_matches, "access_log") {
+    let cli_access_log_explicit = is_explicit_cli_arg(sub_matches, "access_log");
+    let access_log = if cli_access_log_explicit {
         args.access_log
     } else {
         serve_cfg
             .and_then(|s| s.access_log)
             .unwrap_or(args.access_log)
     };
+    let cli_access_log_disabled = cli_access_log_explicit && !args.access_log;
 
-    let log_format = if is_explicit_cli_arg(sub_matches, "log_format") {
+    let cli_log_format_explicit =
+        is_explicit_cli_arg(sub_matches, "log_format") || args.log_format.is_some();
+    let log_format = if cli_log_format_explicit {
         args.log_format
+    } else if cli_access_log_disabled {
+        None
     } else if let Some(raw) = serve_cfg.and_then(|s| s.log_format.as_deref()) {
-        LogFormatArg::from_str(raw, false).map_err(|_| {
+        Some(LogFormatArg::from_str(raw, false).map_err(|_| {
             anyhow::anyhow!("Invalid `[serve].log_format` value `{raw}`: expected `text` or `json`")
-        })?
+        })?)
     } else {
-        args.log_format
+        None
     };
 
     let access_log_health = if is_explicit_cli_arg(sub_matches, "access_log_health") {
         args.access_log_health
+    } else if cli_access_log_disabled {
+        false
     } else {
         serve_cfg
             .and_then(|s| s.access_log_health)
             .unwrap_or(args.access_log_health)
     };
 
-    // Post-merge validation across model source, repository, metrics, and batching fields.
+    // Post-merge validation across model source, repository, access log, metrics, and batching
+    // fields.
     match (&model, &model_repository) {
         (Some(_), Some(_)) => {
             anyhow::bail!("--model and --model-repository cannot be used together");
@@ -3444,7 +3481,7 @@ fn resolve_serve_config(
         (None, Some(_)) if metadata.is_some() => {
             anyhow::bail!("--metadata cannot be used with --model-repository");
         }
-        (Some(_), None) if model_control_mode != ModelControlModeArg::None => {
+        (Some(_), None) if model_control_mode_set => {
             let mode_str = match model_control_mode {
                 ModelControlModeArg::None => "none",
                 ModelControlModeArg::Explicit => "explicit",
@@ -3458,10 +3495,27 @@ fn resolve_serve_config(
         (Some(_), None) if model_version_policy_set => {
             anyhow::bail!("--model-version-policy requires --model-repository");
         }
-        (Some(_), None) if repository_poll_secs_set => {
-            anyhow::bail!("--repository-poll-secs requires --model-repository");
+        (Some(_), None) if repository_poll_secs.is_some() => {
+            anyhow::bail!(
+                "--repository-poll-secs requires --model-repository and --model-control-mode poll"
+            );
+        }
+        (None, Some(_))
+            if model_control_mode != ModelControlModeArg::Poll
+                && repository_poll_secs.is_some() =>
+        {
+            anyhow::bail!("--repository-poll-secs requires --model-control-mode poll");
         }
         _ => {}
+    }
+
+    if !access_log {
+        if log_format.is_some() {
+            anyhow::bail!("--log-format cannot be used with --access-log=false");
+        }
+        if access_log_health {
+            anyhow::bail!("--access-log-health cannot be used with --access-log=false");
+        }
     }
 
     if !metrics && (metrics_port.is_some() || metrics_address.is_some()) {
@@ -3713,6 +3767,21 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(
         out,
+        "      --quantize-exclude-nodes <PATTERN>  Glob pattern(s) to exclude from quantization \
+         (repeatable)"
+    );
+    let _ = writeln!(
+        out,
+        "      --quantize-include-nodes <PATTERN>  Glob pattern(s) to include in quantization \
+         (repeatable)"
+    );
+    let _ = writeln!(
+        out,
+        "      --quantize-op-types <OP_TYPE>  Operator type glob pattern(s) to quantize \
+         (repeatable)"
+    );
+    let _ = writeln!(
+        out,
         "      --generic              Emit canonical MLIR Generic Form"
     );
     let _ = writeln!(
@@ -3778,6 +3847,56 @@ fn apply_cli_calibration_data(pm: &mut PassManager, calibration_data: &[PathBuf]
         );
     }
     crate::passes::expand_calibration_paths(calibration_data)?;
+    Ok(())
+}
+
+fn validate_cli_quantize_filter_values(flag: &str, values: &[String]) -> Result<()> {
+    for raw in values {
+        if crate::passes::parse_filter_list_option(raw).is_empty() {
+            anyhow::bail!(
+                "Empty or whitespace-only pattern `{raw}` for `{flag}` \
+                 (provide at least one non-empty glob pattern)"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_cli_quantize_filter(
+    pm: &mut PassManager,
+    exclude_nodes: &[String],
+    include_nodes: &[String],
+    op_types: &[String],
+) -> Result<()> {
+    validate_cli_quantize_filter_values("--quantize-exclude-nodes", exclude_nodes)?;
+    validate_cli_quantize_filter_values("--quantize-include-nodes", include_nodes)?;
+    validate_cli_quantize_filter_values("--quantize-op-types", op_types)?;
+    let filter =
+        crate::passes::QuantizeFilter::from_cli_args(exclude_nodes, include_nodes, op_types);
+    if filter.is_empty() {
+        return Ok(());
+    }
+    if pm.set_quantize_filter(&filter) == 0 {
+        let scheduled = pm.canonical_pipeline_spec();
+        let mut supplied = Vec::new();
+        if !exclude_nodes.is_empty() {
+            supplied.push("`--quantize-exclude-nodes`");
+        }
+        if !include_nodes.is_empty() {
+            supplied.push("`--quantize-include-nodes`");
+        }
+        if !op_types.is_empty() {
+            supplied.push("`--quantize-op-types`");
+        }
+        let flags = supplied.join(", ");
+        anyhow::bail!(
+            "Quantization filter flag(s) {flags} supplied, but no scheduled pass in \
+             `{scheduled}` consumes quantization filters. Schedule a quantization pass \
+             such as `quantize`, `quantize-weights`, `quantize-groupwise`, `quantize-fp8`, \
+             `quantize-fp4`, `calibrate-quantize`, `smooth-quantize`, `rotate-hadamard`, \
+             `lower-mixed-precision`, or `insert-qat-ste`."
+        );
+    }
     Ok(())
 }
 
@@ -3891,6 +4010,9 @@ fn run_direct_pass(
     let mut raw_inputs: Option<String> = None;
     let mut input_files: Vec<PathBuf> = Vec::new();
     let mut calibration_data: Vec<PathBuf> = Vec::new();
+    let mut quantize_exclude_nodes: Vec<String> = Vec::new();
+    let mut quantize_include_nodes: Vec<String> = Vec::new();
+    let mut quantize_op_types: Vec<String> = Vec::new();
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -3967,6 +4089,48 @@ fn run_direct_pass(
                     anyhow::bail!("Missing file or directory path after `--calibration-data=`");
                 }
                 calibration_data.push(PathBuf::from(val));
+            }
+            "--quantize-exclude-nodes" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing pattern after `--quantize-exclude-nodes`")
+                })?;
+                quantize_exclude_nodes.push(val.clone());
+            }
+            arg if arg.starts_with("--quantize-exclude-nodes=") => {
+                let val = arg.strip_prefix("--quantize-exclude-nodes=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing pattern after `--quantize-exclude-nodes=`");
+                }
+                quantize_exclude_nodes.push(val.to_string());
+            }
+            "--quantize-include-nodes" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing pattern after `--quantize-include-nodes`")
+                })?;
+                quantize_include_nodes.push(val.clone());
+            }
+            arg if arg.starts_with("--quantize-include-nodes=") => {
+                let val = arg.strip_prefix("--quantize-include-nodes=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing pattern after `--quantize-include-nodes=`");
+                }
+                quantize_include_nodes.push(val.to_string());
+            }
+            "--quantize-op-types" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing op type pattern after `--quantize-op-types`")
+                })?;
+                quantize_op_types.push(val.clone());
+            }
+            arg if arg.starts_with("--quantize-op-types=") => {
+                let val = arg.strip_prefix("--quantize-op-types=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing op type pattern after `--quantize-op-types=`");
+                }
+                quantize_op_types.push(val.to_string());
             }
             "--tolerance" => {
                 idx += 1;
@@ -4239,6 +4403,12 @@ fn run_direct_pass(
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     pm.set_quiet(quiet);
     apply_cli_calibration_data(&mut pm, &calibration_data)?;
+    apply_cli_quantize_filter(
+        &mut pm,
+        &quantize_exclude_nodes,
+        &quantize_include_nodes,
+        &quantize_op_types,
+    )?;
     if bisect {
         let numeric_baseline = baseline_eval
             .as_ref()
@@ -6935,12 +7105,16 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
                 report.imatrix_fallback_tensors,
                 preview.join(", ")
             ));
-        } else {
+        } else if total_k > 0 {
             sections.push(format!(
                 "imatrix matched {}/{total_k} K-quant tensor(s) ({} loaded)",
                 report.imatrix_matched_tensors, report.imatrix_entries
             ));
         }
+    }
+
+    if sections.is_empty() {
+        return None;
     }
 
     Some(format!(
@@ -6951,9 +7125,33 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
     ))
 }
 
-fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
+fn format_gguf_export_warnings(report: &GgufExportReport) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for pattern in &report.unmatched_tensor_type_overrides {
+        warnings.push(format!(
+            "[castforge:warn] export-gguf: `--gguf-tensor-type` pattern `{pattern}` \
+             matched zero tensors in model"
+        ));
+    }
+    if report.imatrix_entries > 0
+        && report.imatrix_matched_tensors + report.imatrix_fallback_tensors == 0
+    {
+        warnings.push(format!(
+            "[castforge:warn] export-gguf: importance matrix loaded ({} entries) \
+             but zero K-quant (`Q4_K`, `Q5_K`, `Q6_K`) tensors were encoded; \
+             importance weighting had no effect",
+            report.imatrix_entries
+        ));
+    }
+    warnings
+}
+
+pub(crate) fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
     if let Some(msg) = format_gguf_export_summary(report) {
         status_eprintln!("{msg}");
+    }
+    for warn in format_gguf_export_warnings(report) {
+        status_eprintln!("{warn}");
     }
 }
 
@@ -8569,6 +8767,32 @@ mod tests {
             im_msg
                 .contains("blk.0.attn_v.weight (imatrix length 128 does not divide inner dim 300)")
         );
+        assert!(super::format_gguf_export_warnings(&imatrix_report).is_empty());
+
+        let zero_k_and_unmatched = GgufExportReport {
+            total_tensors: 2,
+            quantized_tensors: 0,
+            imatrix_entries: 4,
+            imatrix_matched_tensors: 0,
+            imatrix_fallback_tensors: 0,
+            unmatched_tensor_type_overrides: vec![".*ffn_gat_inp.*".to_string()],
+            ..GgufExportReport::default()
+        };
+        assert_eq!(format_gguf_export_summary(&zero_k_and_unmatched), None);
+        let warnings = super::format_gguf_export_warnings(&zero_k_and_unmatched);
+        assert_eq!(warnings.len(), 2, "expected 2 warnings: {warnings:?}");
+        assert!(
+            warnings[0].starts_with("[castforge:warn]") && warnings[0].contains(".*ffn_gat_inp.*"),
+            "unexpected unmatched override warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].starts_with("[castforge:warn]")
+                && warnings[1].contains("4 entries")
+                && warnings[1].contains("zero K-quant"),
+            "unexpected zero-K-quant warning: {}",
+            warnings[1]
+        );
     }
 
     #[test]
@@ -8884,7 +9108,8 @@ mod tests {
 
     fn parse_and_resolve_serve(
         argv: &[&str],
-        project_cfg: Option<&super::ProjectConfig>,
+        loaded_project: Option<&crate::cli::config::LoadedProjectConfig>,
+        env_api_key_set: bool,
     ) -> anyhow::Result<super::ResolvedServeConfig> {
         use clap::FromArgMatches;
         let matches = Cli::command().try_get_matches_from(argv)?;
@@ -8892,9 +9117,29 @@ mod tests {
         let sub_matches = matches.subcommand().map(|(_, sub)| sub);
         match cli.command {
             crate::cli::args::Commands::Serve(args) => {
-                super::resolve_serve_config(&args, sub_matches, project_cfg)
+                super::resolve_serve_config(&args, sub_matches, loaded_project, env_api_key_set)
             }
             _ => panic!("expected Commands::Serve"),
+        }
+    }
+
+    fn explicit_project(
+        config: crate::cli::config::ProjectConfig,
+    ) -> crate::cli::config::LoadedProjectConfig {
+        crate::cli::config::LoadedProjectConfig {
+            path: PathBuf::from("/srv/castforge.toml"),
+            source: crate::cli::config::ConfigSource::Explicit,
+            config,
+        }
+    }
+
+    fn discovered_project(
+        config: crate::cli::config::ProjectConfig,
+    ) -> crate::cli::config::LoadedProjectConfig {
+        crate::cli::config::LoadedProjectConfig {
+            path: PathBuf::from("/untrusted/castforge.toml"),
+            source: crate::cli::config::ConfigSource::Discovered,
+            config,
         }
     }
 
@@ -8904,7 +9149,7 @@ mod tests {
         use crate::cli::config::{ProjectConfig, ServeProjectConfig};
 
         // 1. Single-model config with zero CLI flags + top-level `threads` fallback.
-        let single_cfg = ProjectConfig {
+        let single_cfg = explicit_project(ProjectConfig {
             threads: Some(3),
             serve: ServeProjectConfig {
                 model: Some(PathBuf::from("/srv/model.so")),
@@ -8922,16 +9167,16 @@ mod tests {
                 max_batch_size: Some(16),
                 max_batch_delay_us: Some(2000),
                 preferred_batch_sizes: Some(vec![4, 8]),
-                access_log: Some(false),
+                access_log: Some(true),
                 log_format: Some("json".to_string()),
                 access_log_health: Some(true),
                 ..ServeProjectConfig::default()
             },
             ..ProjectConfig::default()
-        };
+        });
 
-        let from_toml = parse_and_resolve_serve(&["castforge", "serve"], Some(&single_cfg))
-            .expect("zero-flag serve from single-model TOML");
+        let from_toml = parse_and_resolve_serve(&["castforge", "serve"], Some(&single_cfg), false)
+            .expect("zero-flag serve from explicit single-model TOML");
         assert_eq!(from_toml.model, Some(PathBuf::from("/srv/model.so")));
         assert_eq!(from_toml.model_repository, None);
         assert_eq!(
@@ -8955,15 +9200,89 @@ mod tests {
         assert_eq!(from_toml.max_batch_size, Some(16));
         assert_eq!(from_toml.max_batch_delay_us, Some(2000));
         assert_eq!(from_toml.preferred_batch_sizes, vec![4, 8]);
-        assert!(!from_toml.access_log);
-        assert_eq!(from_toml.log_format, LogFormatArg::Json);
+        assert!(from_toml.access_log);
+        assert_eq!(from_toml.log_format, Some(LogFormatArg::Json));
         assert!(from_toml.access_log_health);
+
+        // 1b. Explicit CLI `--model` clears stale config `[serve].metadata` unless `--metadata` is
+        // also explicitly passed on CLI.
+        let override_model = parse_and_resolve_serve(
+            &["castforge", "serve", "--model", "./debug.so"],
+            Some(&single_cfg),
+            false,
+        )
+        .expect("CLI --model should clear stale config metadata");
+        assert_eq!(override_model.model, Some(PathBuf::from("./debug.so")));
+        assert_eq!(override_model.metadata, None);
+
+        let override_model_with_meta = parse_and_resolve_serve(
+            &[
+                "castforge",
+                "serve",
+                "--model",
+                "./debug.so",
+                "--metadata",
+                "./debug.castforge.json",
+            ],
+            Some(&single_cfg),
+            false,
+        )
+        .expect("CLI --model + --metadata should keep explicit CLI metadata");
+        assert_eq!(
+            override_model_with_meta.metadata,
+            Some(PathBuf::from("./debug.castforge.json"))
+        );
+
+        // 1c. Auth precedence: `--api-key` or non-empty `CASTFORGE_API_KEY` suppresses config
+        // `[serve].api_key_file` unless `--api-key-file` is explicitly passed on CLI.
+        let cli_api_key = parse_and_resolve_serve(
+            &["castforge", "serve", "--api-key", "sk-cli"],
+            Some(&single_cfg),
+            false,
+        )
+        .expect("CLI --api-key suppresses config api_key_file");
+        assert_eq!(cli_api_key.api_key_file, None);
+
+        let env_api_key = parse_and_resolve_serve(&["castforge", "serve"], Some(&single_cfg), true)
+            .expect("CASTFORGE_API_KEY suppresses config api_key_file");
+        assert_eq!(env_api_key.api_key_file, None);
+
+        let cli_both_auth = parse_and_resolve_serve(
+            &[
+                "castforge",
+                "serve",
+                "--api-key",
+                "sk-cli",
+                "--api-key-file",
+                "/tmp/explicit.txt",
+            ],
+            Some(&single_cfg),
+            true,
+        )
+        .expect("explicit CLI --api-key-file is preserved alongside --api-key / env");
+        assert_eq!(
+            cli_both_auth.api_key_file,
+            Some(PathBuf::from("/tmp/explicit.txt"))
+        );
+
+        // 1d. Explicit CLI `--access-log=false` suppresses config `log_format` and
+        // `access_log_health`.
+        let disable_access_log = parse_and_resolve_serve(
+            &["castforge", "serve", "--access-log=false"],
+            Some(&single_cfg),
+            false,
+        )
+        .expect("CLI --access-log=false suppresses config log_format and access_log_health");
+        assert!(!disable_access_log.access_log);
+        assert_eq!(disable_access_log.log_format, None);
+        assert!(!disable_access_log.access_log_health);
 
         // 2. `[serve].workers` beats top-level `threads`; explicit `--workers` beats both.
         let mut with_workers = single_cfg.clone();
-        with_workers.serve.workers = Some(6);
-        let cfg_workers = parse_and_resolve_serve(&["castforge", "serve"], Some(&with_workers))
-            .expect("serve.workers beats threads");
+        with_workers.config.serve.workers = Some(6);
+        let cfg_workers =
+            parse_and_resolve_serve(&["castforge", "serve"], Some(&with_workers), false)
+                .expect("serve.workers beats threads");
         assert_eq!(cfg_workers.workers, Some(6));
 
         let cli_override = parse_and_resolve_serve(
@@ -8999,6 +9318,7 @@ mod tests {
                 "--access-log-health=false",
             ],
             Some(&with_workers),
+            false,
         )
         .expect("explicit CLI flags override every [serve] field");
         assert_eq!(cli_override.host, "127.0.0.1");
@@ -9019,7 +9339,7 @@ mod tests {
         assert_eq!(cli_override.max_batch_delay_us, Some(500));
         assert_eq!(cli_override.preferred_batch_sizes, vec![2]);
         assert!(cli_override.access_log);
-        assert_eq!(cli_override.log_format, LogFormatArg::Text);
+        assert_eq!(cli_override.log_format, Some(LogFormatArg::Text));
         assert!(!cli_override.access_log_health);
 
         // 3. Explicit CLI `--model-repository` supersedes config `serve.model` + `serve.metadata`.
@@ -9034,6 +9354,7 @@ mod tests {
                 "--exit-on-error",
             ],
             Some(&single_cfg),
+            false,
         )
         .expect("CLI --model-repository supersedes config model + metadata");
         assert_eq!(switch_to_repo.model, None);
@@ -9050,7 +9371,7 @@ mod tests {
         assert_eq!(switch_to_repo.max_batch_size, None);
 
         // 4. Multi-model repo config + explicit CLI `--model` supersedes repo & repo-only fields.
-        let repo_cfg = ProjectConfig {
+        let repo_cfg = explicit_project(ProjectConfig {
             serve: ServeProjectConfig {
                 model_repository: Some(PathBuf::from("/srv/repo")),
                 model_control_mode: Some("poll".to_string()),
@@ -9061,25 +9382,40 @@ mod tests {
                 ..ServeProjectConfig::default()
             },
             ..ProjectConfig::default()
-        };
-        let repo_from_toml = parse_and_resolve_serve(&["castforge", "serve"], Some(&repo_cfg))
-            .expect("zero-flag serve from repo TOML");
+        });
+        let repo_from_toml =
+            parse_and_resolve_serve(&["castforge", "serve"], Some(&repo_cfg), false)
+                .expect("zero-flag serve from repo TOML");
         assert_eq!(
             repo_from_toml.model_repository,
             Some(PathBuf::from("/srv/repo"))
         );
         assert_eq!(repo_from_toml.model_control_mode, ModelControlModeArg::Poll);
-        assert_eq!(repo_from_toml.repository_poll_secs, 5);
+        assert_eq!(repo_from_toml.repository_poll_secs, Some(5));
         assert_eq!(
             repo_from_toml.model_version_policy,
             ModelVersionPolicyArg::Specific(vec![1, 3])
         );
         assert!(repo_from_toml.exit_on_error);
 
+        // Explicit CLI `--model-control-mode explicit` suppresses config `repository_poll_secs`.
+        let override_control_mode = parse_and_resolve_serve(
+            &["castforge", "serve", "--model-control-mode", "explicit"],
+            Some(&repo_cfg),
+            false,
+        )
+        .expect("CLI --model-control-mode explicit suppresses config repository_poll_secs");
+        assert_eq!(
+            override_control_mode.model_control_mode,
+            ModelControlModeArg::Explicit
+        );
+        assert_eq!(override_control_mode.repository_poll_secs, None);
+
         // Explicit CLI `--exit-on-error=false` overrides `exit_on_error = true` in TOML.
         let disable_exit = parse_and_resolve_serve(
             &["castforge", "serve", "--exit-on-error=false"],
             Some(&repo_cfg),
+            false,
         )
         .expect("CLI --exit-on-error=false overrides TOML");
         assert!(!disable_exit.exit_on_error);
@@ -9095,6 +9431,7 @@ mod tests {
                 "9090",
             ],
             Some(&repo_cfg),
+            false,
         )
         .expect("CLI --model supersedes config model_repository");
         assert_eq!(switch_to_model.model, Some(PathBuf::from("./debug.so")));
@@ -9103,16 +9440,52 @@ mod tests {
             switch_to_model.model_control_mode,
             ModelControlModeArg::None
         );
+        assert_eq!(switch_to_model.repository_poll_secs, None);
         assert!(!switch_to_model.exit_on_error);
         assert_eq!(switch_to_model.port, 9090);
+
+        // 5. Auto-discovered config without `[serve]` still allows `castforge serve --model ...`.
+        let discovered_non_serve = discovered_project(ProjectConfig {
+            passes: Some("O2".to_string()),
+            threads: Some(2),
+            ..ProjectConfig::default()
+        });
+        let ok_discovered = parse_and_resolve_serve(
+            &["castforge", "serve", "--model", "./m.so"],
+            Some(&discovered_non_serve),
+            false,
+        )
+        .expect("auto-discovered config without [serve] should succeed");
+        assert_eq!(ok_discovered.model, Some(PathBuf::from("./m.so")));
+        assert_eq!(ok_discovered.workers, Some(2));
     }
 
     #[test]
     fn test_resolve_serve_config_post_merge_validation_errors() {
         use crate::cli::config::{ProjectConfig, ServeProjectConfig};
 
+        // Auto-discovered config containing `[serve]` must be rejected with actionable error.
+        let discovered_serve = discovered_project(ProjectConfig {
+            serve: ServeProjectConfig {
+                host: Some("0.0.0.0".to_string()),
+                ..ServeProjectConfig::default()
+            },
+            ..ProjectConfig::default()
+        });
+        let err = parse_and_resolve_serve(
+            &["castforge", "serve", "--model", "m.so"],
+            Some(&discovered_serve),
+            false,
+        )
+        .expect_err("auto-discovered [serve] must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[serve]") && msg.contains("--config") && msg.contains("--no-config"),
+            "expected actionable --config/--no-config error, got: {msg}"
+        );
+
         // Neither model nor model_repository
-        let err = parse_and_resolve_serve(&["castforge", "serve"], None)
+        let err = parse_and_resolve_serve(&["castforge", "serve"], None, false)
             .expect_err("neither model nor repo must fail");
         assert!(
             err.to_string()
@@ -9120,19 +9493,99 @@ mod tests {
         );
 
         // Both model and model_repository in [serve]
-        let both_cfg = ProjectConfig {
+        let both_cfg = explicit_project(ProjectConfig {
             serve: ServeProjectConfig {
                 model: Some(PathBuf::from("m.so")),
                 model_repository: Some(PathBuf::from("repo")),
                 ..ServeProjectConfig::default()
             },
             ..ProjectConfig::default()
-        };
-        let err = parse_and_resolve_serve(&["castforge", "serve"], Some(&both_cfg))
+        });
+        let err = parse_and_resolve_serve(&["castforge", "serve"], Some(&both_cfg), false)
             .expect_err("both model and model_repository in [serve] must fail");
         assert!(
             err.to_string()
                 .contains("--model and --model-repository cannot be used together")
+        );
+
+        // Explicit CLI `--model-control-mode none` in single-model mode (model from config)
+        let single_model_cfg = explicit_project(ProjectConfig {
+            serve: ServeProjectConfig {
+                model: Some(PathBuf::from("m.so")),
+                ..ServeProjectConfig::default()
+            },
+            ..ProjectConfig::default()
+        });
+        let err = parse_and_resolve_serve(
+            &["castforge", "serve", "--model-control-mode", "none"],
+            Some(&single_model_cfg),
+            false,
+        )
+        .expect_err("explicit --model-control-mode none in single-model mode must fail");
+        assert!(
+            err.to_string()
+                .contains("--model-control-mode none requires --model-repository"),
+            "unexpected error: {err}"
+        );
+
+        // Explicit CLI `--model-control-mode explicit --repository-poll-secs 5` -> error
+        let err = parse_and_resolve_serve(
+            &[
+                "castforge",
+                "serve",
+                "--model-repository",
+                "repo",
+                "--model-control-mode",
+                "explicit",
+                "--repository-poll-secs",
+                "5",
+            ],
+            None,
+            false,
+        )
+        .expect_err("repository_poll_secs outside poll mode must fail");
+        assert!(
+            err.to_string()
+                .contains("--repository-poll-secs requires --model-control-mode poll")
+        );
+
+        // Explicit CLI `--access-log=false --log-format json` -> error
+        let err = parse_and_resolve_serve(
+            &[
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--access-log=false",
+                "--log-format",
+                "json",
+            ],
+            None,
+            false,
+        )
+        .expect_err("access-log=false with log-format must fail");
+        assert!(
+            err.to_string()
+                .contains("--log-format cannot be used with --access-log=false")
+        );
+
+        // Explicit CLI `--access-log=false --access-log-health` -> error
+        let err = parse_and_resolve_serve(
+            &[
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--access-log=false",
+                "--access-log-health",
+            ],
+            None,
+            false,
+        )
+        .expect_err("access-log=false with access-log-health must fail");
+        assert!(
+            err.to_string()
+                .contains("--access-log-health cannot be used with --access-log=false")
         );
 
         // metrics_address without metrics_port
@@ -9146,6 +9599,7 @@ mod tests {
                 "127.0.0.1",
             ],
             None,
+            false,
         )
         .expect_err("metrics_address without metrics_port must fail");
         assert!(
@@ -9154,17 +9608,18 @@ mod tests {
         );
 
         // metrics_port in TOML + --metrics-address on CLI -> valid!
-        let metrics_port_cfg = ProjectConfig {
+        let metrics_port_cfg = explicit_project(ProjectConfig {
             serve: ServeProjectConfig {
                 model: Some(PathBuf::from("m.so")),
                 metrics_port: Some(9091),
                 ..ServeProjectConfig::default()
             },
             ..ProjectConfig::default()
-        };
+        });
         let merged_metrics = parse_and_resolve_serve(
             &["castforge", "serve", "--metrics-address", "127.0.0.1"],
             Some(&metrics_port_cfg),
+            false,
         )
         .expect("metrics_port from TOML + --metrics-address on CLI should succeed");
         assert_eq!(merged_metrics.metrics_port, Some(9091));
@@ -9181,6 +9636,7 @@ mod tests {
                 "1000",
             ],
             None,
+            false,
         )
         .expect_err("max_batch_delay_us without max_batch_size must fail");
         assert!(
@@ -9199,6 +9655,7 @@ mod tests {
                 "4",
             ],
             None,
+            false,
         )
         .expect_err("preferred_batch_size without max_batch_size must fail");
         assert!(
@@ -9206,7 +9663,7 @@ mod tests {
                 .contains("--preferred-batch-size requires --max-batch-size")
         );
 
-        // Invalid TOML enum / policy / CORS / numeric bounds
+        // Invalid TOML enum / policy / CORS / numeric bounds / cross-field rules
         let bad_cases: Vec<(ServeProjectConfig, &str)> = vec![
             (
                 ServeProjectConfig {
@@ -9219,10 +9676,45 @@ mod tests {
             (
                 ServeProjectConfig {
                     model: Some(PathBuf::from("m.so")),
+                    model_control_mode: Some("none".to_string()),
+                    ..ServeProjectConfig::default()
+                },
+                "--model-control-mode none requires --model-repository",
+            ),
+            (
+                ServeProjectConfig {
+                    model_repository: Some(PathBuf::from("repo")),
+                    model_control_mode: Some("explicit".to_string()),
+                    repository_poll_secs: Some(5),
+                    ..ServeProjectConfig::default()
+                },
+                "--repository-poll-secs requires --model-control-mode poll",
+            ),
+            (
+                ServeProjectConfig {
+                    model: Some(PathBuf::from("m.so")),
                     log_format: Some("yaml".to_string()),
                     ..ServeProjectConfig::default()
                 },
                 "log_format",
+            ),
+            (
+                ServeProjectConfig {
+                    model: Some(PathBuf::from("m.so")),
+                    access_log: Some(false),
+                    log_format: Some("json".to_string()),
+                    ..ServeProjectConfig::default()
+                },
+                "--log-format cannot be used with --access-log=false",
+            ),
+            (
+                ServeProjectConfig {
+                    model: Some(PathBuf::from("m.so")),
+                    access_log: Some(false),
+                    access_log_health: Some(true),
+                    ..ServeProjectConfig::default()
+                },
+                "--access-log-health cannot be used with --access-log=false",
             ),
             (
                 ServeProjectConfig {
@@ -9259,6 +9751,7 @@ mod tests {
             (
                 ServeProjectConfig {
                     model_repository: Some(PathBuf::from("repo")),
+                    model_control_mode: Some("poll".to_string()),
                     repository_poll_secs: Some(0),
                     ..ServeProjectConfig::default()
                 },
@@ -9308,11 +9801,11 @@ mod tests {
         ];
 
         for (serve, expected_substr) in bad_cases {
-            let cfg = ProjectConfig {
+            let cfg = explicit_project(ProjectConfig {
                 serve,
                 ..ProjectConfig::default()
-            };
-            let err = parse_and_resolve_serve(&["castforge", "serve"], Some(&cfg))
+            });
+            let err = parse_and_resolve_serve(&["castforge", "serve"], Some(&cfg), false)
                 .expect_err("expected invalid [serve] config to fail");
             assert!(
                 err.to_string().contains(expected_substr),

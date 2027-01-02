@@ -339,6 +339,13 @@ pub struct ServeProjectConfig {
     pub access_log_health: Option<bool>,
 }
 
+impl ServeProjectConfig {
+    /// Returns `true` when no `[serve]` fields are configured.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Provenance of a loaded [`ProjectConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSource {

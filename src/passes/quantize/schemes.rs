@@ -127,8 +127,12 @@ impl Pass for QuantizePass {
         true
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -284,8 +288,12 @@ impl Pass for SmoothQuantizePass {
         true
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -652,8 +660,12 @@ impl Pass for QuantizeWeightsPass {
         "Post-training symmetric weight quantization (bits=8|4) with uniform_dequantize"
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -819,8 +831,12 @@ impl Pass for QuantizeGroupwisePass {
         "Group-wise AWQ/GPTQ weight quantization (bits=4|8, group_size=32, awq_salient=true)"
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -1019,8 +1035,12 @@ impl Pass for QuantizeFp8Pass {
         "Applies FP8 (E4M3/E5M2) and MXFP8 block-scaled quantization to weights and GEMMs"
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {

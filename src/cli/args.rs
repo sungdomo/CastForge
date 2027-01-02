@@ -58,7 +58,8 @@ const DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_SERVE_MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
 
 /// Default model repository polling interval in seconds for `castforge serve`.
-const DEFAULT_SERVE_REPOSITORY_POLL_SECS: u64 = 15;
+#[cfg_attr(not(feature = "serving"), allow(dead_code))]
+pub(crate) const DEFAULT_SERVE_REPOSITORY_POLL_SECS: u64 = 15;
 
 #[cfg(feature = "serving")]
 const _: () = {
@@ -1860,23 +1861,24 @@ pub struct ServeArgs {
     #[arg(long = "metadata", conflicts_with = "model_repository")]
     pub metadata: Option<PathBuf>,
 
-    /// Model repository lifecycle control mode (`none`, `explicit`, or `poll`)
+    /// Model repository lifecycle control mode (`none`, `explicit`, or `poll`; only valid with
+    /// `--model-repository`)
     #[arg(
         long = "model-control-mode",
         value_enum,
-        default_value_t = ModelControlModeArg::None
+        default_value_t = ModelControlModeArg::None,
+        conflicts_with = "model"
     )]
     pub model_control_mode: ModelControlModeArg,
 
     /// Model repository polling interval in seconds when `--model-control-mode poll` is active
-    /// (must be >= 1; only valid with `--model-repository`)
+    /// (defaults to 15; must be >= 1; only valid with `--model-repository`)
     #[arg(
         long = "repository-poll-secs",
-        default_value_t = DEFAULT_SERVE_REPOSITORY_POLL_SECS,
         value_parser = parse_positive_u64_arg,
         conflicts_with = "model"
     )]
-    pub repository_poll_secs: u64,
+    pub repository_poll_secs: Option<u64>,
 
     /// Model version loading policy for `--model-repository`: `latest`, `latest:<N>` (`N >= 1`),
     /// `all`, or `specific:<v1,v2,...>` (defaults to `latest:1`)
@@ -1967,8 +1969,13 @@ pub struct ServeArgs {
     #[arg(long = "metrics-address")]
     pub metrics_address: Option<String>,
 
-    /// Maximum combined batch size for opt-in dynamic request batching (disabled when omitted)
-    #[arg(long = "max-batch-size", value_parser = parse_positive_usize_arg)]
+    /// Maximum combined batch size for opt-in dynamic request batching (disabled when omitted;
+    /// only valid with `--model`)
+    #[arg(
+        long = "max-batch-size",
+        value_parser = parse_positive_usize_arg,
+        conflicts_with = "model_repository"
+    )]
     pub max_batch_size: Option<usize>,
 
     /// Maximum delay window in microseconds before dispatching a partial dynamic batch
@@ -1993,13 +2000,9 @@ pub struct ServeArgs {
     )]
     pub access_log: bool,
 
-    /// Format for HTTP access logs (`text` or `json`)
-    #[arg(
-        long = "log-format",
-        value_enum,
-        default_value_t = LogFormatArg::Text
-    )]
-    pub log_format: LogFormatArg,
+    /// Format for HTTP access logs (`text` or `json`; defaults to `text`)
+    #[arg(long = "log-format", value_enum)]
+    pub log_format: Option<LogFormatArg>,
 
     /// Include `/v2/health/*`, `/health`, and `/metrics` probe requests in access logs
     #[arg(
@@ -2373,7 +2376,8 @@ mod tests {
                 .is_err()
         );
 
-        // Poll control mode defaults to 15s and accepts custom positive --repository-poll-secs
+        // Poll control mode leaves --repository-poll-secs unset (resolved to default 15s) and
+        // accepts custom positive --repository-poll-secs
         let poll_default = Cli::try_parse_from([
             "castforge",
             "serve",
@@ -2386,7 +2390,7 @@ mod tests {
         match poll_default.command {
             Commands::Serve(args) => {
                 assert_eq!(args.model_control_mode, ModelControlModeArg::Poll);
-                assert_eq!(args.repository_poll_secs, 15);
+                assert_eq!(args.repository_poll_secs, None);
             }
             _ => panic!("expected Commands::Serve"),
         }
@@ -2405,10 +2409,40 @@ mod tests {
         match poll_custom.command {
             Commands::Serve(args) => {
                 assert_eq!(args.model_control_mode, ModelControlModeArg::Poll);
-                assert_eq!(args.repository_poll_secs, 3);
+                assert_eq!(args.repository_poll_secs, Some(3));
             }
             _ => panic!("expected Commands::Serve"),
         }
+
+        // --model-control-mode with --model -> error
+        for mode in ["none", "explicit", "poll"] {
+            assert!(
+                Cli::try_parse_from([
+                    "castforge",
+                    "serve",
+                    "--model",
+                    "m.so",
+                    "--model-control-mode",
+                    mode,
+                ])
+                .is_err(),
+                "--model-control-mode {mode} with --model must fail"
+            );
+        }
+
+        // --max-batch-size with --model-repository -> error
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model-repository",
+                "/srv/models",
+                "--max-batch-size",
+                "4",
+            ])
+            .is_err(),
+            "--max-batch-size with --model-repository must fail"
+        );
 
         // --repository-poll-secs 0 -> error
         assert!(
@@ -2727,7 +2761,7 @@ mod tests {
         match default_cli.command {
             Commands::Serve(args) => {
                 assert!(args.access_log);
-                assert_eq!(args.log_format, LogFormatArg::Text);
+                assert_eq!(args.log_format, None);
                 assert!(!args.access_log_health);
             }
             _ => panic!("expected Commands::Serve"),
@@ -2738,7 +2772,6 @@ mod tests {
             "serve",
             "--model",
             "m.so",
-            "--access-log=false",
             "--log-format",
             "json",
             "--access-log-health",
@@ -2746,9 +2779,27 @@ mod tests {
         .expect("serve access log overrides");
         match overridden.command {
             Commands::Serve(args) => {
-                assert!(!args.access_log);
-                assert_eq!(args.log_format, LogFormatArg::Json);
+                assert!(args.access_log);
+                assert_eq!(args.log_format, Some(LogFormatArg::Json));
                 assert!(args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let disabled = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--access-log=false",
+            "--access-log-health=false",
+        ])
+        .expect("serve with disabled access log and explicit health=false");
+        match disabled.command {
+            Commands::Serve(args) => {
+                assert!(!args.access_log);
+                assert_eq!(args.log_format, None);
+                assert!(!args.access_log_health);
             }
             _ => panic!("expected Commands::Serve"),
         }

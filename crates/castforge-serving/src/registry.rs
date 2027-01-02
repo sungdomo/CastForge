@@ -443,6 +443,10 @@ fn format_failed_versions_summary(failed_versions: &BTreeMap<String, String>) ->
         .join("; ")
 }
 
+fn format_ready_reload_failure_reason(error: &str) -> String {
+    format!("reload failed (preserving active version): {error}")
+}
+
 /// Thread-safe registry mapping `(model_name, version)` pairs to compiled [`InferenceBackend`]
 /// instances, with striped per-model serialization for dynamic load/unload operations.
 pub struct ModelRegistry {
@@ -728,41 +732,51 @@ impl ModelRegistry {
     ///
     /// When `ready_only` is `true`, only entries in state `"READY"` are returned.
     pub fn repository_index(&self, ready_only: bool) -> ServingResult<Vec<RepositoryIndexEntry>> {
-        let mut entries = Vec::new();
-        let mut loaded_pairs: HashSet<(String, String)> = HashSet::new();
-        let mut loaded_models: HashSet<String> = HashSet::new();
-
-        {
+        let loaded_versions: Vec<(String, String)> = {
             let guard = self
                 .models
                 .read()
                 .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?;
+            let mut pairs = Vec::new();
             for (name, versions) in guard.iter() {
                 for version in versions.keys() {
-                    loaded_pairs.insert((name.clone(), version.clone()));
-                    loaded_models.insert(name.clone());
-                    entries.push(RepositoryIndexEntry {
-                        name: name.clone(),
-                        version: Some(version.clone()),
-                        state: MODEL_STATE_READY.to_string(),
-                        reason: None,
-                    });
+                    pairs.push((name.clone(), version.clone()));
                 }
             }
+            pairs
+        };
+        let reasons = self
+            .model_reasons
+            .read()
+            .map_err(|_| ServingError::invalid_state("model reasons lock poisoned"))?
+            .clone();
+        let ver_reasons = self
+            .version_reasons
+            .read()
+            .map_err(|_| ServingError::invalid_state("version reasons lock poisoned"))?
+            .clone();
+
+        let mut entries = Vec::with_capacity(loaded_versions.len());
+        let mut loaded_pairs: HashSet<(String, String)> = HashSet::new();
+        let mut loaded_models: HashSet<String> = HashSet::new();
+
+        for (name, version) in loaded_versions {
+            let key = (name.clone(), version.clone());
+            let reason = ver_reasons
+                .get(&key)
+                .or_else(|| reasons.get(&name))
+                .map(|err| format_ready_reload_failure_reason(err));
+            loaded_pairs.insert(key);
+            loaded_models.insert(name.clone());
+            entries.push(RepositoryIndexEntry {
+                name,
+                version: Some(version),
+                state: MODEL_STATE_READY.to_string(),
+                reason,
+            });
         }
 
         if !ready_only {
-            let reasons = self
-                .model_reasons
-                .read()
-                .map_err(|_| ServingError::invalid_state("model reasons lock poisoned"))?
-                .clone();
-            let ver_reasons = self
-                .version_reasons
-                .read()
-                .map_err(|_| ServingError::invalid_state("version reasons lock poisoned"))?
-                .clone();
-
             let mut seen_unavailable_models: HashSet<String> = HashSet::new();
             let mut seen_unavailable_pairs: HashSet<(String, String)> = HashSet::new();
             if let Some(ref loader) = self.loader {
@@ -1673,7 +1687,13 @@ mod tests {
             .find(|e| e.name == "alpha")
             .expect("alpha in index");
         assert_eq!(alpha_entry.state, MODEL_STATE_READY);
-        assert_eq!(alpha_entry.reason, None);
+        let alpha_reason = alpha_entry
+            .reason
+            .as_deref()
+            .expect("alpha READY entry must surface reload failure reason");
+        assert!(alpha_reason.contains("reload failed"));
+        assert!(alpha_reason.contains("preserving active version"));
+        assert!(alpha_reason.contains("integrity_mismatch"));
         let broken_entry = idx
             .iter()
             .find(|e| e.name == "broken")
@@ -1690,6 +1710,9 @@ mod tests {
         );
         let r4 = registry.reconcile_repository().expect("recovery reconcile");
         assert_eq!(r4.loaded, vec!["alpha"]);
+        let idx_recovered = registry.repository_index(true).expect("recovered index");
+        assert_eq!(idx_recovered.len(), 2);
+        assert!(idx_recovered.iter().all(|e| e.reason.is_none()));
         let (ver, backend_v2) = registry.resolve("alpha", None).expect("resolve v2");
         assert_eq!(ver, "2");
         assert_eq!(
@@ -2492,7 +2515,12 @@ mod tests {
         assert_eq!(idx.len(), 2);
         assert_eq!(idx[0].version.as_deref(), Some("1"));
         assert_eq!(idx[0].state, MODEL_STATE_READY);
-        assert_eq!(idx[0].reason, None);
+        let v1_reason = idx[0]
+            .reason
+            .as_deref()
+            .expect("preserved READY v1 must surface model-level reload failure");
+        assert!(v1_reason.contains("reload failed"));
+        assert!(v1_reason.contains("corrupt_v2_fallback"));
         assert_eq!(idx[1].version.as_deref(), Some("2"));
         assert_eq!(idx[1].state, MODEL_STATE_UNAVAILABLE);
         assert_eq!(idx[1].reason.as_deref(), Some("corrupt_v2_fallback"));
@@ -2572,13 +2600,40 @@ mod tests {
         );
         assert!(registry.resolve("alpha", Some("3")).is_none());
 
-        // Repeated unchanged broken tick skips reload.
+        // Both repository_index(false) and repository_index(true) must surface the reload failure
+        // on preserved READY v2 while leaving healthy v1 with reason: None.
+        for ready_only in [false, true] {
+            let idx = registry.repository_index(ready_only).expect("index");
+            assert_eq!(idx.len(), 2);
+            assert_eq!(idx[0].version.as_deref(), Some("1"));
+            assert_eq!(idx[0].state, MODEL_STATE_READY);
+            assert_eq!(idx[0].reason, None);
+            assert_eq!(idx[1].version.as_deref(), Some("2"));
+            assert_eq!(idx[1].state, MODEL_STATE_READY);
+            let v2_reason = idx[1]
+                .reason
+                .as_deref()
+                .expect("preserved READY v2 must include reload failure reason");
+            assert!(v2_reason.contains("reload failed"));
+            assert!(v2_reason.contains("preserving active version"));
+            assert!(v2_reason.contains("corrupt_so on v2"));
+        }
+
+        // Repeated unchanged broken tick skips reload while continuing to surface v2's reason.
         let r3 = registry.reconcile_repository().expect("r3");
         assert_eq!(r3.unchanged, vec!["alpha"]);
         assert!(r3.failed.is_empty());
         assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+        let idx_cached = registry.repository_index(true).expect("cached index");
+        assert!(
+            idx_cached[1]
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("corrupt_so on v2"))
+        );
 
-        // Rolling v2 back to its prior healthy fingerprint matches `loaded_fp` without reloading.
+        // Rolling v2 back to its prior healthy fingerprint matches `loaded_fp` without reloading
+        // and clears the reload failure reason.
         let fp_v1_new_v2_orig = ModelFingerprint {
             versions: vec![
                 PartialMockLoader::version_fp("1", "libalpha.so", Some(150)),
@@ -2595,6 +2650,13 @@ mod tests {
         assert_eq!(r4.unchanged, vec!["alpha"]);
         assert!(r4.failed.is_empty());
         assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+        for ready_only in [false, true] {
+            let idx_rolled_back = registry
+                .repository_index(ready_only)
+                .expect("rollback index");
+            assert_eq!(idx_rolled_back.len(), 2);
+            assert!(idx_rolled_back.iter().all(|e| e.reason.is_none()));
+        }
 
         // Genuinely removing v2 from disk unloads v2 and falls back to v1.
         let fp_v1_only = ModelFingerprint {
@@ -2669,5 +2731,180 @@ mod tests {
             1.5f32.to_le_bytes()
         );
         assert!(registry.resolve("alpha", Some("3")).is_none());
+
+        // Both repository_index(false) and repository_index(true) surface v2's failure reason
+        // while keeping unaffected v1 at reason: None.
+        for ready_only in [false, true] {
+            let idx = registry.repository_index(ready_only).expect("index");
+            assert_eq!(idx.len(), 2);
+            assert_eq!(idx[0].version.as_deref(), Some("1"));
+            assert_eq!(idx[0].state, MODEL_STATE_READY);
+            assert_eq!(idx[0].reason, None);
+            assert_eq!(idx[1].version.as_deref(), Some("2"));
+            assert_eq!(idx[1].state, MODEL_STATE_READY);
+            let v2_reason = idx[1]
+                .reason
+                .as_deref()
+                .expect("preserved READY v2 must surface reload failure reason");
+            assert!(v2_reason.contains("reload failed"));
+            assert!(v2_reason.contains("preserving active version"));
+            assert!(v2_reason.contains("invalid_sidecar on v2"));
+        }
+
+        // Subsequent healthy explicit reload clears the reason on v2.
+        let fp_fixed = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(150)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(260)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_fixed,
+            vec![("1".to_string(), 1.5), ("2".to_string(), 2.5)],
+            vec![],
+        );
+        registry.load_model("alpha").expect("healthy reload");
+        for ready_only in [false, true] {
+            let idx = registry.repository_index(ready_only).expect("fixed index");
+            assert_eq!(idx.len(), 2);
+            assert!(idx.iter().all(|e| e.reason.is_none()));
+        }
+    }
+
+    #[test]
+    fn test_zero_valid_and_model_level_reload_failures_surface_reason_on_ready_entries() {
+        // 1. Poll mode: zero-valid reload failure on an active version surfaces reason in both
+        //    repository_index(false) and repository_index(true), then clears on healthy reload.
+        let poll_loader = Arc::new(PartialMockLoader::new());
+        let fp_v1 = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libalpha.so", Some(100))],
+        };
+        poll_loader.set_partial("alpha", fp_v1, vec![("1".to_string(), 1.0)], vec![]);
+
+        let poll_registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&poll_loader) as Arc<dyn ModelLoader>,
+        );
+        poll_registry.reconcile_repository().expect("initial poll");
+
+        let fp_v1_broken = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libalpha.so", Some(200))],
+        };
+        poll_loader.set_partial(
+            "alpha",
+            fp_v1_broken,
+            vec![],
+            vec![("1", "corrupt_so on poll v1")],
+        );
+        let r_fail = poll_registry.reconcile_repository().expect("failed poll");
+        assert_eq!(r_fail.failed.len(), 1);
+
+        for ready_only in [false, true] {
+            let idx = poll_registry
+                .repository_index(ready_only)
+                .expect("poll zero-valid index");
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx[0].state, MODEL_STATE_READY);
+            let reason = idx[0]
+                .reason
+                .as_deref()
+                .expect("preserved READY v1 must include zero-valid failure reason");
+            assert!(reason.contains("reload failed"));
+            assert!(reason.contains("preserving active version"));
+            assert!(reason.contains("corrupt_so on poll v1"));
+        }
+
+        let fp_v1_fixed = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libalpha.so", Some(300))],
+        };
+        poll_loader.set_partial("alpha", fp_v1_fixed, vec![("1".to_string(), 3.0)], vec![]);
+        let r_ok = poll_registry.reconcile_repository().expect("recovery poll");
+        assert_eq!(r_ok.loaded, vec!["alpha"]);
+        for ready_only in [false, true] {
+            let idx = poll_registry
+                .repository_index(ready_only)
+                .expect("recovered poll index");
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx[0].state, MODEL_STATE_READY);
+            assert_eq!(idx[0].reason, None);
+        }
+
+        // 2. Explicit mode: zero-valid reload failure and model-level load error both attach
+        //    reason to preserved READY entries and clear on subsequent healthy load.
+        let exp_loader = Arc::new(PartialMockLoader::new());
+        let fp_exp_init = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libbeta.so", Some(100))],
+        };
+        exp_loader.set_partial("beta", fp_exp_init, vec![("1".to_string(), 1.0)], vec![]);
+
+        let exp_registry = ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&exp_loader) as Arc<dyn ModelLoader>,
+        );
+        exp_registry.load_model("beta").expect("initial load beta");
+
+        let fp_exp_zero = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libbeta.so", Some(200))],
+        };
+        exp_loader.set_partial(
+            "beta",
+            fp_exp_zero,
+            vec![],
+            vec![("1", "corrupt_so on explicit v1")],
+        );
+        let err_zero = exp_registry
+            .load_model("beta")
+            .expect_err("zero-valid explicit reload must fail");
+        assert!(err_zero.message().contains("corrupt_so on explicit v1"));
+        for ready_only in [false, true] {
+            let idx = exp_registry
+                .repository_index(ready_only)
+                .expect("explicit zero-valid index");
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx[0].state, MODEL_STATE_READY);
+            let reason = idx[0]
+                .reason
+                .as_deref()
+                .expect("preserved READY v1 must include zero-valid failure reason");
+            assert!(reason.contains("reload failed"));
+            assert!(reason.contains("corrupt_so on explicit v1"));
+        }
+
+        // Model-level error (no valid versions discovered) attaches model_reasons to READY v1.
+        let fp_exp_empty = ModelFingerprint { versions: vec![] };
+        exp_loader.set_partial("beta", fp_exp_empty, vec![], vec![]);
+        let err_model = exp_registry
+            .load_model("beta")
+            .expect_err("empty explicit reload must fail");
+        assert!(err_model.message().contains("no valid model versions"));
+        for ready_only in [false, true] {
+            let idx = exp_registry
+                .repository_index(ready_only)
+                .expect("explicit model-level index");
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx[0].state, MODEL_STATE_READY);
+            let reason = idx[0]
+                .reason
+                .as_deref()
+                .expect("preserved READY v1 must include model-level failure reason");
+            assert!(reason.contains("reload failed"));
+            assert!(reason.contains("no valid model versions"));
+        }
+
+        // Subsequent healthy explicit reload clears reason to None.
+        let fp_exp_fixed = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libbeta.so", Some(300))],
+        };
+        exp_loader.set_partial("beta", fp_exp_fixed, vec![("1".to_string(), 2.0)], vec![]);
+        exp_registry.load_model("beta").expect("healthy reload");
+        for ready_only in [false, true] {
+            let idx = exp_registry
+                .repository_index(ready_only)
+                .expect("recovered explicit index");
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx[0].state, MODEL_STATE_READY);
+            assert_eq!(idx[0].reason, None);
+        }
     }
 }

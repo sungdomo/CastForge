@@ -995,7 +995,12 @@ pub trait Pass: Send + Sync {
 
     /// Supplies CLI-level quantization filter defaults to quantization passes when no
     /// pass-local filter option was configured.
-    fn set_quantize_filter(&mut self, _filter: &crate::passes::QuantizeFilter) {}
+    ///
+    /// Returns `true` if this pass consumes quantization filters (either storing defaults
+    /// from `filter` or preserving already-configured pass-local filters), and `false` otherwise.
+    fn set_quantize_filter(&mut self, _filter: &crate::passes::QuantizeFilter) -> bool {
+        false
+    }
 
     /// Configures quiet mode so passes suppress non-fatal diagnostic warnings to stderr.
     fn set_quiet(&mut self, _quiet: bool) {}
@@ -1294,14 +1299,19 @@ impl PassManager {
         consumed
     }
 
-    /// Propagates CLI-provided quantization filter defaults to all scheduled quantization passes.
-    pub fn set_quantize_filter(&mut self, filter: &crate::passes::QuantizeFilter) {
+    /// Propagates CLI-provided quantization filter defaults to all scheduled quantization passes
+    /// and returns the number of scheduled passes that consumed them.
+    pub fn set_quantize_filter(&mut self, filter: &crate::passes::QuantizeFilter) -> usize {
         if filter.is_empty() {
-            return;
+            return 0;
         }
+        let mut consumed = 0usize;
         for pass in &mut self.passes {
-            pass.set_quantize_filter(filter);
+            if pass.set_quantize_filter(filter) {
+                consumed += 1;
+            }
         }
+        consumed
     }
 
     /// Propagates quiet mode to all scheduled passes to suppress non-fatal warnings.

@@ -1993,7 +1993,7 @@ fn test_castforge_serve_poll_cli_validation_errors() {
     assert!(!single_poll.status.success());
     let stderr = String::from_utf8_lossy(&single_poll.stderr);
     assert!(
-        stderr.contains("--model-control-mode poll requires --model-repository"),
+        stderr.contains("--model-control-mode") && stderr.contains("--model"),
         "unexpected stderr: {stderr}"
     );
 
@@ -2009,6 +2009,24 @@ fn test_castforge_serve_poll_cli_validation_errors() {
         .expect("run castforge serve --model --repository-poll-secs 5");
     assert!(!single_poll_secs.status.success());
 
+    let inactive_poll_secs = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--repository-poll-secs",
+            "5",
+        ])
+        .output()
+        .expect("run castforge serve --model-repository --repository-poll-secs 5");
+    assert!(!inactive_poll_secs.status.success());
+    let inactive_poll_stderr = String::from_utf8_lossy(&inactive_poll_secs.stderr);
+    assert!(
+        inactive_poll_stderr.contains("--repository-poll-secs")
+            && inactive_poll_stderr.contains("--model-control-mode poll"),
+        "unexpected stderr: {inactive_poll_stderr}"
+    );
+
     let zero_poll_secs = Command::new(bin)
         .args([
             "serve",
@@ -2022,6 +2040,139 @@ fn test_castforge_serve_poll_cli_validation_errors() {
         .output()
         .expect("run castforge serve --repository-poll-secs 0");
     assert!(!zero_poll_secs.status.success());
+
+    let inactive_log_format = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--access-log=false",
+            "--log-format",
+            "json",
+        ])
+        .output()
+        .expect("run castforge serve --access-log=false --log-format json");
+    assert!(!inactive_log_format.status.success());
+    let log_fmt_stderr = String::from_utf8_lossy(&inactive_log_format.stderr);
+    assert!(
+        log_fmt_stderr.contains("--log-format") && log_fmt_stderr.contains("--access-log=false"),
+        "unexpected stderr: {log_fmt_stderr}"
+    );
+
+    let inactive_log_health = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--access-log=false",
+            "--access-log-health",
+        ])
+        .output()
+        .expect("run castforge serve --access-log=false --access-log-health");
+    assert!(!inactive_log_health.status.success());
+    let log_health_stderr = String::from_utf8_lossy(&inactive_log_health.stderr);
+    assert!(
+        log_health_stderr.contains("--access-log-health")
+            && log_health_stderr.contains("--access-log=false"),
+        "unexpected stderr: {log_health_stderr}"
+    );
+
+    // Empty --host and --metrics-address must fail before emitting any security warnings.
+    let empty_host = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--host",
+            "",
+            "--api-key",
+            "secret-key",
+        ])
+        .output()
+        .expect("run castforge serve --host ''");
+    assert!(!empty_host.status.success());
+    let empty_host_stderr = String::from_utf8_lossy(&empty_host.stderr);
+    assert!(
+        empty_host_stderr.contains("--host"),
+        "unexpected stderr: {empty_host_stderr}"
+    );
+    assert!(
+        !empty_host_stderr.contains("Warning:") && !empty_host_stderr.contains("Notice:"),
+        "expected no warnings before validation failure, got: {empty_host_stderr}"
+    );
+
+    let empty_metrics_addr = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--metrics-port",
+            "8002",
+            "--metrics-address",
+            "",
+        ])
+        .output()
+        .expect("run castforge serve --metrics-address ''");
+    assert!(!empty_metrics_addr.status.success());
+    let empty_metrics_stderr = String::from_utf8_lossy(&empty_metrics_addr.stderr);
+    assert!(
+        empty_metrics_stderr.contains("--metrics-address"),
+        "unexpected stderr: {empty_metrics_stderr}"
+    );
+    assert!(
+        !empty_metrics_stderr.contains("Warning:") && !empty_metrics_stderr.contains("Notice:"),
+        "expected no warnings before validation failure, got: {empty_metrics_stderr}"
+    );
+
+    // CLI validation errors must report CLI flags instead of internal struct field names.
+    let disabled_metrics_port = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--metrics=false",
+            "--metrics-port",
+            "8002",
+        ])
+        .output()
+        .expect("run castforge serve --metrics=false --metrics-port 8002");
+    assert!(!disabled_metrics_port.status.success());
+    let disabled_metrics_stderr = String::from_utf8_lossy(&disabled_metrics_port.stderr);
+    assert!(
+        disabled_metrics_stderr.contains("--metrics-port")
+            && disabled_metrics_stderr.contains("--metrics=false"),
+        "unexpected stderr: {disabled_metrics_stderr}"
+    );
+    assert!(
+        !disabled_metrics_stderr.contains("metrics_port")
+            && !disabled_metrics_stderr.contains("metrics_enabled"),
+        "unexpected internal field name in stderr: {disabled_metrics_stderr}"
+    );
+
+    let bad_preferred_batch = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--max-batch-size",
+            "4",
+            "--preferred-batch-size",
+            "8",
+        ])
+        .output()
+        .expect("run castforge serve --max-batch-size 4 --preferred-batch-size 8");
+    assert!(!bad_preferred_batch.status.success());
+    let bad_pref_stderr = String::from_utf8_lossy(&bad_preferred_batch.stderr);
+    assert!(
+        bad_pref_stderr.contains("--preferred-batch-size")
+            && bad_pref_stderr.contains("--max-batch-size"),
+        "unexpected stderr: {bad_pref_stderr}"
+    );
+    assert!(
+        !bad_pref_stderr.contains("preferred_batch_size")
+            && !bad_pref_stderr.contains("max_batch_size"),
+        "unexpected internal field name in stderr: {bad_pref_stderr}"
+    );
 }
 
 #[test]
@@ -2616,9 +2767,9 @@ fn test_castforge_serve_zero_flag_from_castforge_toml_and_cli_overrides() {
     fs::create_dir_all(key_file.parent().expect("parent")).expect("create secrets dir");
     fs::write(&key_file, "toml-secret-key\n").expect("write api key file");
 
-    // 1. Zero-flag multi-model repository startup from nested cwd with relative paths.
+    let cfg_path = root.join("castforge.toml");
     fs::write(
-        root.join("castforge.toml"),
+        &cfg_path,
         r#"
 threads = 2
 
@@ -2636,13 +2787,65 @@ log_format = "json"
     .expect("write repo castforge.toml");
 
     let bin = env!("CARGO_BIN_EXE_castforge");
-    let mut child = Command::new(bin)
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg path");
+
+    // 0. Auto-discovered castforge.toml with `[serve]` is refused for security with an actionable
+    // error pointing to `--config` and `--no-config`.
+    let discovered_out = Command::new(bin)
         .current_dir(&nested)
         .args(["serve"])
+        .output()
+        .expect("run castforge serve with auto-discovered [serve]");
+    assert!(
+        !discovered_out.status.success(),
+        "auto-discovered [serve] must be rejected"
+    );
+    let discovered_err = String::from_utf8_lossy(&discovered_out.stderr);
+    assert!(
+        discovered_err.contains("[serve]")
+            && discovered_err.contains("--config")
+            && discovered_err.contains("--no-config"),
+        "expected actionable --config/--no-config error, got:\n{discovered_err}"
+    );
+
+    // 0b. `--no-config` ignores the auto-discovered `[serve]` config cleanly.
+    let mut no_cfg_child = Command::new(bin)
+        .current_dir(&nested)
+        .args([
+            "--no-config",
+            "serve",
+            "--model",
+            single_so.to_str().expect("utf8 single_so"),
+            "--port",
+            "0",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn zero-flag castforge serve (repo)");
+        .expect("spawn castforge --no-config serve");
+    let stdout = no_cfg_child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let no_cfg_guard = ChildGuard(Some(no_cfg_child));
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    drop(no_cfg_guard);
+
+    // 1. Explicit `--config` multi-model repository startup from nested cwd with relative paths.
+    let mut child = Command::new(bin)
+        .current_dir(&nested)
+        .args(["--config", cfg_str, "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn explicit-config castforge serve (repo)");
     let stdout = child.stdout.take().expect("capture stdout");
     let mut reader = BufReader::new(stdout);
     let mut startup_line = String::new();
@@ -2668,10 +2871,47 @@ log_format = "json"
     assert_eq!(st, 200);
     drop(guard);
 
+    // 1b. Auth precedence: CASTFORGE_API_KEY does not union `[serve].api_key_file`.
+    let mut env_auth_child = Command::new(bin)
+        .current_dir(&nested)
+        .env("CASTFORGE_API_KEY", "env-only-key")
+        .args(["--config", cfg_str, "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn explicit-config castforge serve with CASTFORGE_API_KEY");
+    let stdout = env_auth_child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let env_auth_guard = ChildGuard(Some(env_auth_child));
+
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/models/arith/ready HTTP/1.1\r\nHost: localhost\r\n\
+          Authorization: Bearer env-only-key\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/models/arith/ready HTTP/1.1\r\nHost: localhost\r\n\
+          Authorization: Bearer toml-secret-key\r\n\r\n",
+    );
+    assert_eq!(
+        st, 401,
+        "CASTFORGE_API_KEY must not union [serve].api_key_file"
+    );
+    drop(env_auth_guard);
+
     // 2. Explicit CLI `--model` overrides config `model_repository` and ignores repo-only fields.
     let mut override_child = Command::new(bin)
         .current_dir(&nested)
         .args([
+            "--config",
+            cfg_str,
             "serve",
             "--model",
             single_so.to_str().expect("utf8 single_so"),
@@ -2698,9 +2938,9 @@ log_format = "json"
     assert_eq!(st, 200);
     drop(override_guard);
 
-    // 3. Zero-flag single-model startup from nested cwd with relative `model` path.
+    // 3. Explicit `--config` single-model startup from nested cwd with relative `model` path.
     fs::write(
-        root.join("castforge.toml"),
+        &cfg_path,
         r#"
 [serve]
 model = "single/libsingle.so"
@@ -2713,11 +2953,11 @@ workers = 2
 
     let mut single_child = Command::new(bin)
         .current_dir(&nested)
-        .args(["serve"])
+        .args(["--config", cfg_str, "serve"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn zero-flag castforge serve (single model)");
+        .expect("spawn explicit-config castforge serve (single model)");
     let stdout = single_child.stdout.take().expect("capture stdout");
     let mut reader = BufReader::new(stdout);
     let mut startup_line = String::new();
@@ -2737,7 +2977,13 @@ workers = 2
     // 4. Invalid merged config (metrics_address without metrics_port) returns a clear error.
     let bad_out = Command::new(bin)
         .current_dir(&nested)
-        .args(["serve", "--metrics-address", "127.0.0.1"])
+        .args([
+            "--config",
+            cfg_str,
+            "serve",
+            "--metrics-address",
+            "127.0.0.1",
+        ])
         .output()
         .expect("run castforge serve with invalid merged config");
     assert!(!bad_out.status.success());

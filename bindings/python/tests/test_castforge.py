@@ -3924,6 +3924,350 @@ module @i64_id_mod {
         self.assertEqual(unknown_err.code, 99)
         self.assertEqual(unknown_err.code_name, "CASTFORGE_ERR_UNKNOWN")
 
+    def test_iobinding_bind_cpu_input_validates_dtype_rank_shape_and_byte_len(self) -> None:
+        with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess:
+            with sess.io_binding() as io:
+                # 1. Wrong dtype (int32 instead of float32) rejected at bind time.
+                bad_dtype = array.array("i", [1, 2, 3, 4])
+                for bind_fn in (io.bind_cpu_input, io.bind_input):
+                    with self.assertRaises(CastForgeInvalidArgumentError) as ctx_dt:
+                        bind_fn("a", bad_dtype)
+                    self.assertIsInstance(ctx_dt.exception, ValueError)
+                    self.assertIn("dtype mismatch", str(ctx_dt.exception))
+
+                # 2. Wrong rank (2D instead of 1D) rejected at bind time.
+                bad_rank = (
+                    memoryview(array.array("f", [1.0, 2.0, 3.0, 4.0]))
+                    .cast("B")
+                    .cast("f", shape=(2, 2))
+                )
+                try:
+                    with self.assertRaises(CastForgeInvalidArgumentError) as ctx_rk:
+                        io.bind_cpu_input("a", bad_rank)
+                    self.assertIsInstance(ctx_rk.exception, ValueError)
+                    self.assertIn("rank mismatch", str(ctx_rk.exception))
+                finally:
+                    bad_rank.release()
+
+                # 3. Wrong static shape (len 2 instead of 4) rejected at bind time.
+                bad_shape = array.array("f", [1.0, 2.0])
+                with self.assertRaises(CastForgeInvalidArgumentError) as ctx_sh:
+                    io.bind_cpu_input("a", bad_shape)
+                self.assertIsInstance(ctx_sh.exception, ValueError)
+                self.assertIn("shape mismatch", str(ctx_sh.exception))
+
+                # 4. Wrong static byte length for raw bytearray rejected at bind time.
+                with self.assertRaises(CastForgeInvalidArgumentError) as ctx_bl:
+                    io.bind_cpu_input("a", bytearray(8))
+                self.assertIsInstance(ctx_bl.exception, ValueError)
+                self.assertIn("byte length mismatch", str(ctx_bl.exception))
+
+                # 5. DLPack input mismatch rejected at bind time and deleter runs (no leaks).
+                dl_bad_dtype = _MockDLPackTensor(
+                    array.array("i", [1, 2, 3, 4]).tobytes(),
+                    (4,),
+                    (_DL_DTYPE_INT, 32, 1),
+                )
+                with self.assertRaises(CastForgeInvalidArgumentError) as ctx_dl_dt:
+                    io.bind_cpu_input("a", dl_bad_dtype)
+                self.assertIsInstance(ctx_dl_dt.exception, ValueError)
+                self.assertIn("dtype mismatch", str(ctx_dl_dt.exception))
+                self.assertEqual(dl_bad_dtype.deleter_calls, 1)
+
+                dl_bad_shape = _MockDLPackTensor(
+                    array.array("f", [1.0, 2.0, 3.0, 4.0]).tobytes(),
+                    (2, 2),
+                    (_DL_DTYPE_FLOAT, 32, 1),
+                )
+                with self.assertRaises(CastForgeInvalidArgumentError) as ctx_dl_sh:
+                    io.bind_input("a", dl_bad_shape)
+                self.assertIsInstance(ctx_dl_sh.exception, ValueError)
+                self.assertIn("rank mismatch", str(ctx_dl_sh.exception))
+                self.assertEqual(dl_bad_shape.deleter_calls, 1)
+
+        # 6. Dynamic-shape input allows matching dtype & rank, rejects mismatched dtype/rank.
+        dyn_mlir = (
+            "module @dyn_in {\n"
+            "  func.func @id_dyn(%x: tensor<?xf32>) -> tensor<?xf32> {\n"
+            "    func.return %x : tensor<?xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.cf.create_session(dyn_mlir, execution_mode="interpreter") as dyn_sess:
+            in_name = dyn_sess.get_inputs()[0].name
+            out_name = dyn_sess.get_outputs()[0].name
+            with dyn_sess.io_binding() as io:
+                with self.assertRaises(CastForgeInvalidArgumentError) as ctx_dyn_dt:
+                    io.bind_cpu_input(in_name, array.array("i", [1, 2, 3, 4]))
+                self.assertIsInstance(ctx_dyn_dt.exception, ValueError)
+                self.assertIn("dtype mismatch", str(ctx_dyn_dt.exception))
+
+                bad_2d = (
+                    memoryview(array.array("f", [1.0, 2.0, 3.0, 4.0]))
+                    .cast("B")
+                    .cast("f", shape=(2, 2))
+                )
+                try:
+                    with self.assertRaises(CastForgeInvalidArgumentError) as ctx_dyn_rk:
+                        io.bind_cpu_input(in_name, bad_2d)
+                    self.assertIsInstance(ctx_dyn_rk.exception, ValueError)
+                    self.assertIn("rank mismatch", str(ctx_dyn_rk.exception))
+                finally:
+                    bad_2d.release()
+
+                ok_in = array.array("f", [1.0, 2.0, 3.0, 4.0])
+                ok_out = array.array("f", [0.0, 0.0, 0.0, 0.0])
+                io.bind_cpu_input(in_name, ok_in)
+                io.bind_output(out_name, ok_out)
+                dyn_sess.run_with_iobinding(io)
+                self.assertEqual(list(ok_out), [1.0, 2.0, 3.0, 4.0])
+
+    def test_raw_bytes_dynamic_shape_input_rejected_in_python(self) -> None:
+        dyn_f32_mlir = (
+            "module @dyn_bytes {\n"
+            "  func.func @id_dyn(%x: tensor<?xf32>) -> tensor<?xf32> {\n"
+            "    func.return %x : tensor<?xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.cf.create_session(dyn_f32_mlir, execution_mode="interpreter") as sess:
+            in_name = sess.get_inputs()[0].name
+            for payload in (bytes(16), bytearray(16)):
+                with self.assertRaises(CastForgeInvalidArgumentError) as ctx_run:
+                    sess.run([payload])
+                self.assertIsInstance(ctx_run.exception, ValueError)
+                self.assertIn("dynamic shape", str(ctx_run.exception))
+                self.assertIn("static input shape", str(ctx_run.exception))
+
+            with sess.io_binding() as io:
+                with self.assertRaises(CastForgeInvalidArgumentError) as ctx_bind:
+                    io.bind_cpu_input(in_name, bytearray(16))
+                self.assertIsInstance(ctx_bind.exception, ValueError)
+                self.assertIn("dynamic shape", str(ctx_bind.exception))
+
+        # Dynamic 1D U8 raw bytes/bytearray remain supported because shape is inferred from len.
+        dyn_u8_mlir = (
+            "module @dyn_u8 {\n"
+            "  func.func @id_u8(%x: tensor<?xui8>) -> tensor<?xui8> {\n"
+            "    func.return %x : tensor<?xui8>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.cf.create_session(dyn_u8_mlir, execution_mode="interpreter") as u8_sess:
+            outs = u8_sess.run([bytes([7, 8, 9])])
+            self.assertEqual(list(memoryview(outs[0]).cast("B")), [7, 8, 9])
+            raw_in = bytearray([4, 5, 6])
+            raw_out = memoryview(bytearray(3))
+            try:
+                with u8_sess.io_binding() as io:
+                    io.bind_cpu_input(u8_sess.get_inputs()[0].name, raw_in)
+                    io.bind_output(u8_sess.get_outputs()[0].name, raw_out)
+                    u8_sess.run_with_iobinding(io)
+                self.assertEqual(list(raw_out), [4, 5, 6])
+            finally:
+                raw_out.release()
+
+    def test_python_validation_dual_inheritance_and_typed_config_errors(self) -> None:
+        with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as sess:
+            in_spec = sess.get_inputs()[0]
+            out_spec = sess.get_outputs()[0]
+
+            # 1. _prepare_input_tensor raises dual-inheritance TypeError / ValueError.
+            with self.assertRaises(CastForgeInvalidArgumentError) as ctx_in_type:
+                InferenceSession._prepare_input_tensor(
+                    object(), in_spec, None, [], strict_zero_copy=True
+                )
+            self.assertIsInstance(ctx_in_type.exception, TypeError)
+            self.assertIsInstance(ctx_in_type.exception, CastForgeError)
+            self.assertEqual(ctx_in_type.exception.code, CastForgeStatus.ERR_INVALID_ARGUMENT)
+
+            with self.assertRaises(CastForgeInvalidArgumentError) as ctx_in_val:
+                InferenceSession._prepare_input_tensor(
+                    bytes(16), in_spec, None, [], strict_zero_copy=True
+                )
+            self.assertIsInstance(ctx_in_val.exception, ValueError)
+            self.assertEqual(ctx_in_val.exception.code, CastForgeStatus.ERR_INVALID_ARGUMENT)
+
+            # 2. run() raises dual-inheritance ValueError on unsupported output_format.
+            with self.assertRaises(CastForgeInvalidArgumentError) as ctx_fmt:
+                sess.run(
+                    [array.array("f", [1.0, 2.0, 3.0, 4.0])] * 2,
+                    output_format="unsupported_fmt",
+                )
+            self.assertIsInstance(ctx_fmt.exception, ValueError)
+            self.assertEqual(ctx_fmt.exception.code, CastForgeStatus.ERR_INVALID_ARGUMENT)
+
+            # 3. _validate_output_binding & _validate_tensor_binding raise dual-inheritance errors.
+            with self.assertRaises(CastForgeInvalidArgumentError) as ctx_neg:
+                InferenceSession._validate_output_binding(out_spec, out_spec.dtype_code, (-1,), 16)
+            self.assertIsInstance(ctx_neg.exception, ValueError)
+            self.assertIn("negative dimension", str(ctx_neg.exception))
+
+            # 4. _prepare_output_tensor raises dual-inheritance TypeError / ValueError.
+            with self.assertRaises(CastForgeInvalidArgumentError) as ctx_out_type:
+                InferenceSession._prepare_output_tensor(object(), out_spec, None, [])
+            self.assertIsInstance(ctx_out_type.exception, TypeError)
+            self.assertEqual(ctx_out_type.exception.code, CastForgeStatus.ERR_INVALID_ARGUMENT)
+
+            with self.assertRaises(CastForgeInvalidArgumentError) as ctx_out_val:
+                InferenceSession._prepare_output_tensor(bytes(16), out_spec, None, [])
+            self.assertIsInstance(ctx_out_val.exception, ValueError)
+            self.assertEqual(ctx_out_val.exception.code, CastForgeStatus.ERR_INVALID_ARGUMENT)
+
+        # 5. Typed session config and from_lib errors (no bare CastForgeError).
+        with self.assertRaises(CastForgeInvalidArgumentError):
+            InferenceSession._resolve_pipeline(None, "bad")  # type: ignore[arg-type]
+        with self.assertRaises(CastForgeInvalidArgumentError):
+            InferenceSession._build_session_config(sess_options="bad")  # type: ignore[arg-type]
+        with self.assertRaises(CastForgeInvalidArgumentError):
+            InferenceSession.from_lib(
+                "/tmp/nonexistent.so",
+                sess_options="bad",  # type: ignore[arg-type]
+                client=self.cf,
+            )
+        with self.assertRaises(CastForgeUnsupportedError):
+            InferenceSession.from_lib(
+                "/tmp/nonexistent.so",
+                providers=["interpreter"],
+                client=self.cf,
+            )
+
+    def test_profile_max_spans_validation_and_forwarding(self) -> None:
+        # 1. SessionOptions serialization and validation.
+        opts = SessionOptions(enable_profiling=True, profile_max_spans=64)
+        self.assertEqual(opts.to_dict()["profile_max_spans"], 64)
+
+        for bad in (True, False, 0, -1, 1.5, "64"):
+            with self.assertRaises(CastForgeInvalidArgumentError):
+                SessionOptions(profile_max_spans=bad).to_dict()  # type: ignore[arg-type]
+            with self.assertRaises(CastForgeInvalidArgumentError):
+                self.cf.create_session(
+                    ADD_MLIR,
+                    enable_profiling=True,
+                    profile_max_spans=bad,  # type: ignore[arg-type]
+                )
+            with self.assertRaises(CastForgeInvalidArgumentError):
+                InferenceSession.from_lib(
+                    "/tmp/nonexistent.so",
+                    profile_max_spans=bad,  # type: ignore[arg-type]
+                    client=self.cf,
+                )
+
+        # 2. Config precedence: explicit profile_max_spans overrides SessionOptions.
+        cfg_from_opts = InferenceSession._build_session_config(sess_options=opts)
+        self.assertEqual(cfg_from_opts["profile_max_spans"], 64)
+        cfg_override = InferenceSession._build_session_config(
+            sess_options=opts,
+            profile_max_spans=128,
+        )
+        self.assertEqual(cfg_override["profile_max_spans"], 128)
+
+        # 3. Forwarding in from_lib (both via SessionOptions and explicit override).
+        captured_cfg: list[dict[str, Any]] = []
+
+        class _MockLibSpans:
+            def castforge_free_string(self, _ptr: ctypes.c_void_p) -> None:
+                pass
+
+            def castforge_session_destroy(self, _handle: ctypes.c_void_p) -> None:
+                pass
+
+            def castforge_session_create_from_lib_with_config(
+                self,
+                _art: bytes,
+                _meta: bytes | None,
+                cfg: bytes,
+                out_sess: Any,
+                _out_err: Any,
+            ) -> int:
+                captured_cfg.append(json.loads(cfg.decode("utf-8")))
+                out_sess._obj.value = 54321
+                return 0
+
+            def castforge_session_metadata(
+                self,
+                _handle: ctypes.c_void_p,
+                out_meta: Any,
+                _out_err: Any,
+            ) -> int:
+                payload = json.dumps(
+                    {
+                        "function": "main",
+                        "execution_mode": "compiled",
+                        "providers": ["compiled"],
+                        "provider_options": {"compiled": {}},
+                        "inputs": [],
+                        "outputs": [],
+                    }
+                ).encode("utf-8")
+                self._meta_buf = ctypes.create_string_buffer(payload)
+                out_meta._obj.value = ctypes.addressof(self._meta_buf)
+                return 0
+
+        mock_client = CastForge.__new__(CastForge)
+        mock_client._lib = _MockLibSpans()  # type: ignore[assignment]
+        mock_client._lib_path = "mock-libcastforge.so"
+
+        with InferenceSession.from_lib(
+            "/tmp/fake.so",
+            sess_options=opts,
+            client=mock_client,
+        ):
+            pass
+        with InferenceSession.from_lib(
+            "/tmp/fake.so",
+            sess_options=opts,
+            profile_max_spans=256,
+            client=mock_client,
+        ):
+            pass
+        self.assertEqual(
+            captured_cfg,
+            [
+                {"enable_profiling": True, "profile_max_spans": 64},
+                {"enable_profiling": True, "profile_max_spans": 256},
+            ],
+        )
+
+        # 4. End-to-end live session with profile_max_spans across __init__, from_file, from_bytes.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            mlir_file = Path(tmp_dir) / "add.mlir"
+            mlir_file.write_text(ADD_MLIR, encoding="utf-8")
+            prefix = Path(tmp_dir) / "bounded_prof"
+            a = array.array("f", [1.0, 2.0, 3.0, 4.0])
+            b = array.array("f", [5.0, 6.0, 7.0, 8.0])
+
+            for sess in (
+                self.cf.create_session(
+                    ADD_MLIR,
+                    enable_profiling=True,
+                    profile_file_prefix=prefix,
+                    profile_max_spans=10,
+                ),
+                InferenceSession.from_file(
+                    mlir_file,
+                    enable_profiling=True,
+                    profile_file_prefix=prefix,
+                    profile_max_spans=10,
+                    client=self.cf,
+                ),
+                InferenceSession.from_bytes(
+                    ADD_MLIR.encode("utf-8"),
+                    format="mlir",
+                    enable_profiling=True,
+                    profile_file_prefix=prefix,
+                    profile_max_spans=10,
+                    client=self.cf,
+                ),
+            ):
+                with sess:
+                    outs = sess.run([a, b])
+                    self.assertEqual(
+                        list(memoryview(outs[0]).cast("B").cast("f")), [6.0, 8.0, 10.0, 12.0]
+                    )
+                    trace_path = Path(sess.end_profiling())
+                    self.assertTrue(trace_path.exists())
+
 
 def _current_test_host_triple() -> str:
     import platform
