@@ -10607,6 +10607,237 @@ module @ptq_dyn {
 }
 
 #[test]
+fn test_cli_calibration_consumption_direct_pass_and_multifunc_metadata() {
+    let dir = unique_tmp_path("ptq_cal_enforce", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let single_fn_mlir = r#"
+module @single_fn {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<[[1.0, -0.5, 0.25, 0.5],
+                                   [-0.5, 1.0, 0.5, -0.25],
+                                   [0.25, 0.5, 1.0, -0.5],
+                                   [0.5, -0.25, 0.25, 1.0]]> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+}
+"#;
+    let single_path = dir.join("single.mlir");
+    fs::write(&single_path, single_fn_mlir).expect("write single.mlir");
+
+    let multi_fn_mlir = r#"
+module @multi_fn {
+  func.func @main(%x: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %y = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %y : tensor<2x4xf32>
+  }
+  func.func @helper(%h: tensor<2x4xf32>) -> tensor<2x4xf32> {
+    %hw = stablehlo.constant dense<8.0> : tensor<4x4xf32>
+    %hy = stablehlo.dot_general %h, %hw, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    func.return %hy : tensor<2x4xf32>
+  }
+}
+"#;
+    let multi_path = dir.join("multi.mlir");
+    fs::write(&multi_path, multi_fn_mlir).expect("write multi.mlir");
+
+    let batch1 = dir.join("batch1.npy");
+    fs::write(
+        &batch1,
+        make_npy_f32(
+            &[2, 4],
+            &[4.0, -4.0, 2.0, -2.0, 1.0, -1.0, 0.5, -0.5],
+            false,
+        ),
+    )
+    .expect("write batch1.npy");
+    let batch2 = dir.join("batch2.npy");
+    fs::write(
+        &batch2,
+        make_npy_f32(
+            &[2, 4],
+            &[8.0, -8.0, 2.0, -2.0, 1.0, -1.0, 0.5, -0.5],
+            false,
+        ),
+    )
+    .expect("write batch2.npy");
+
+    let single_s = single_path.to_str().expect("utf8");
+    let multi_s = multi_path.to_str().expect("utf8");
+    let b1_s = batch1.to_str().expect("utf8");
+    let b2_s = batch2.to_str().expect("utf8");
+
+    // 1. Unused --calibration-data on non-calibrating opt pipelines/schemes fails fast.
+    for pipeline in ["O2", "quantize(scheme=int8)"] {
+        let (ok, _out, err) =
+            run_cli_capture(&["opt", single_s, "-p", pipeline, "--calibration-data", b1_s]);
+        assert!(
+            !ok,
+            "expected failure for unused --calibration-data on {pipeline}"
+        );
+        assert!(
+            err.contains("calibrate-quantize")
+                && err.contains("smooth-quantize")
+                && err.contains("w8a8")
+                && err.contains("smoothquant"),
+            "expected actionable calibrating passes/schemes in error for {pipeline}, got: {err}"
+        );
+    }
+
+    // 2. Pass-local calibration_data with non-calibrating quantize scheme fails during parsing.
+    let (ok_fp8, _out_fp8, err_fp8) = run_cli_capture(&[
+        "opt",
+        single_s,
+        "-p",
+        &format!("quantize(scheme=fp8,calibration_data={b1_s})"),
+    ]);
+    assert!(
+        !ok_fp8,
+        "expected failure for quantize(scheme=fp8,calibration_data=...)"
+    );
+    assert!(
+        err_fp8.contains("calibration_data") && err_fp8.contains("fp8"),
+        "unexpected error: {err_fp8}"
+    );
+
+    // 3. Direct pass --help documents --calibration-data <PATH>.
+    let (ok_help, out_help, err_help) = run_cli_capture(&["calibrate-quantize", "--help"]);
+    assert!(ok_help, "calibrate-quantize --help failed: {err_help}");
+    assert!(
+        out_help.contains("--calibration-data <PATH>"),
+        "expected --calibration-data <PATH> in help output:\n{out_help}"
+    );
+
+    // 4. Direct pass invocations accept repeatable --calibration-data and stamp metadata.
+    let (ok_dc, out_dc, err_dc) = run_cli_capture(&[
+        "calibrate-quantize",
+        single_s,
+        "--calibration-data",
+        b1_s,
+        &format!("--calibration-data={b2_s}"),
+    ]);
+    assert!(ok_dc, "direct calibrate-quantize failed: {err_dc}");
+    assert!(
+        out_dc.contains("calibration_observer = \"minmax\""),
+        "{out_dc}"
+    );
+    assert!(out_dc.contains("calibration_samples = 2"), "{out_dc}");
+
+    let (ok_ds, out_ds, err_ds) =
+        run_cli_capture(&["smooth-quantize", single_s, "--calibration-data", b1_s]);
+    assert!(ok_ds, "direct smooth-quantize failed: {err_ds}");
+    assert!(
+        out_ds.contains("castforge.calibration_observer = \"minmax\""),
+        "{out_ds}"
+    );
+    assert!(
+        out_ds.contains("castforge.calibration_samples = 1"),
+        "{out_ds}"
+    );
+
+    let (ok_dq, out_dq, err_dq) = run_cli_capture(&[
+        "quantize",
+        "scheme=w8a8",
+        single_s,
+        "--calibration-data",
+        b1_s,
+    ]);
+    assert!(ok_dq, "direct quantize scheme=w8a8 failed: {err_dq}");
+    assert!(
+        out_dq.contains("calibration_observer = \"minmax\""),
+        "{out_dq}"
+    );
+
+    let (ok_dce, _out_dce, err_dce) =
+        run_cli_capture(&["dce", single_s, "--calibration-data", b1_s]);
+    assert!(!ok_dce, "expected direct dce --calibration-data to fail");
+    assert!(
+        err_dce.contains("calibrate-quantize") && err_dce.contains("smooth-quantize"),
+        "unexpected error for direct dce: {err_dce}"
+    );
+
+    // 5. Multi-function module: @main gets observed metadata, @helper gets unobserved_fallback
+    //    with 0 samples, heuristic scale (8.0 / 127.0, not 1.0 / 127.0), and one stderr warning.
+    let (ok_mc, out_mc, err_mc) =
+        run_cli_capture(&["calibrate-quantize", multi_s, "--calibration-data", b1_s]);
+    assert!(ok_mc, "multi-fn calibrate-quantize failed: {err_mc}");
+    let (main_section, helper_section) = out_mc
+        .split_once("func.func @helper")
+        .expect("output must contain @helper");
+    assert!(
+        main_section.contains("calibration_observer = \"minmax\"")
+            && main_section.contains("calibration_samples = 1"),
+        "expected observed metadata on @main:\n{main_section}"
+    );
+    assert!(
+        !main_section.contains("unobserved_fallback"),
+        "unexpected unobserved_fallback on @main:\n{main_section}"
+    );
+    assert!(
+        helper_section.contains("calibration_observer = \"unobserved_fallback\"")
+            && helper_section.contains("calibration_samples = 0"),
+        "expected unobserved_fallback + 0 samples on @helper:\n{helper_section}"
+    );
+    let helper_rhs_scale =
+        extract_float_attr(helper_section, "rhs_scale").expect("helper rhs_scale");
+    let expected_helper_rhs_scale = 8.0_f64 / 127.0_f64;
+    assert!(
+        (helper_rhs_scale - expected_helper_rhs_scale).abs() < 1e-4,
+        "expected heuristic rhs_scale ~{expected_helper_rhs_scale} on @helper, \
+         got {helper_rhs_scale}"
+    );
+    assert!(
+        err_mc.contains("[castforge:warn]") && err_mc.contains("@helper"),
+        "expected stderr warning naming @helper, got: {err_mc}"
+    );
+    assert_eq!(
+        err_mc.matches("[castforge:warn]").count(),
+        1,
+        "expected exactly one warning on stderr, got: {err_mc}"
+    );
+
+    // Multi-function SmoothQuant also scopes observed metadata and warns once.
+    let (ok_ms, out_ms, err_ms) =
+        run_cli_capture(&["smooth-quantize", multi_s, "--calibration-data", b1_s]);
+    assert!(ok_ms, "multi-fn smooth-quantize failed: {err_ms}");
+    let (sq_main, sq_helper) = out_ms
+        .split_once("func.func @helper")
+        .expect("smooth-quantize output must contain @helper");
+    assert!(
+        sq_main.contains("castforge.calibration_observer = \"minmax\"")
+            && sq_main.contains("castforge.calibration_samples = 1"),
+        "expected observed metadata on @main in smooth-quantize:\n{sq_main}"
+    );
+    assert!(
+        sq_helper.contains("castforge.calibration_observer = \"unobserved_fallback\"")
+            && sq_helper.contains("castforge.calibration_samples = 0"),
+        "expected unobserved_fallback + 0 samples on @helper in smooth-quantize:\n{sq_helper}"
+    );
+    assert!(
+        err_ms.contains("[castforge:warn]") && err_ms.contains("@helper"),
+        "expected smooth-quantize warning naming @helper, got: {err_ms}"
+    );
+
+    // --quiet suppresses the unobserved fallback warning for both passes.
+    for pass_cmd in ["calibrate-quantize", "smooth-quantize"] {
+        let (ok_q, _out_q, err_q) =
+            run_cli_capture(&[pass_cmd, multi_s, "-q", "--calibration-data", b1_s]);
+        assert!(ok_q, "quiet multi-fn {pass_cmd} failed: {err_q}");
+        assert!(
+            !err_q.contains("[castforge:warn]"),
+            "expected `-q` to suppress unobserved fallback warning for {pass_cmd}, got: {err_q}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_cli_global_color_quiet_and_verbose_flags() {
     let run_with_env = |args: &[&str], stdin_data: Option<&str>, envs: &[(&str, &str)]| -> Output {
         let mut cmd = Command::new(bin_path());
