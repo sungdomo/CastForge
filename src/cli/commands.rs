@@ -53,14 +53,14 @@ use crate::ir::viz::{
 use crate::ir::{
     BytecodeWriteOptions, ColorChoice, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
     DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, ExportTensorView, GgmlType, GgufExportOptions,
-    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
-    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
-    SafetensorsShardOptions, TensorStore, TensorType, detect_export_format, detect_import_format,
-    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file,
-    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
-    load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
+    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, GgufTensorTypeOverride,
+    LoadedTypedTensor, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason,
+    OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport,
+    SafetensorsSaveReport, SafetensorsShardOptions, TensorStore, TensorType, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_report,
+    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    is_mlir_bytecode, load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
     parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
     verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
@@ -201,6 +201,9 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 inputs: raw_inputs,
                 input_files,
                 calibration_data,
+                quantize_exclude_nodes,
+                quantize_include_nodes,
+                quantize_op_types,
                 verify_diagnostics,
                 split_input:
                     SplitInputArgs {
@@ -379,6 +382,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             pm.set_quiet(crate::cli::output::is_quiet());
             apply_cli_calibration_data(&mut pm, &calibration_data)?;
+            let quantize_filter = crate::passes::QuantizeFilter::from_cli_args(
+                &quantize_exclude_nodes,
+                &quantize_include_nodes,
+                &quantize_op_types,
+            );
+            if !quantize_filter.is_empty() {
+                pm.set_quantize_filter(&quantize_filter);
+            }
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
@@ -1072,7 +1083,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let rendered = if fmt == VizFormat::Html {
                 let trace_steps = if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run_with_trace(&mut module)?
                 } else {
                     let mut pm = PassManager::new();
@@ -1114,7 +1125,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             } else {
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run(&mut module)?;
                 }
                 render_module(&module, fmt)
@@ -1304,7 +1315,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 if strict_rewrites {
                     validate_strict_rewrites(&registry, &pm, Some(&spec))?;
                 }
@@ -1778,7 +1789,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let passes_spec = passes.clone();
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let fn_id = resolve_target_func(&module, func.as_deref())?;
@@ -1988,7 +1999,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let before = analyze_module_cost_with_roofline(&module, &roofline);
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
                 let after = analyze_module_cost_with_roofline(&module, &roofline);
                 if json {
@@ -2127,7 +2138,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
@@ -2224,7 +2235,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 let mut cloned = mod_a.clone();
                 let spec = passes.as_deref().unwrap_or("canonicalize");
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
                 pm.run(&mut cloned)?;
                 cloned
             };
@@ -2382,7 +2393,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             };
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2427,6 +2438,9 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 gguf_pure,
                 gguf_leave_output_tensor,
                 gguf_output_tensor_type,
+                imatrix,
+                gguf_token_embedding_type,
+                gguf_tensor_type,
                 max_shard_size,
             } = *args;
             let passes = resolve_config_passes(
@@ -2464,11 +2478,15 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let has_gguf_opts = gguf_type.is_some()
                 || gguf_pure
                 || gguf_leave_output_tensor
-                || gguf_output_tensor_type.is_some();
+                || gguf_output_tensor_type.is_some()
+                || imatrix.is_some()
+                || gguf_token_embedding_type.is_some()
+                || !gguf_tensor_type.is_empty();
             if normalized_fmt != "gguf" && has_gguf_opts {
                 anyhow::bail!(
                     "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
-                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
+                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`, `--imatrix`, \
+                     `--gguf-token-embedding-type`, `--gguf-tensor-type`) are only \
                      supported when exporting to `gguf` format \
                      (resolved format: `{normalized_fmt}`)"
                 );
@@ -2495,12 +2513,23 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     .as_deref()
                     .map(GgmlType::parse_export_target)
                     .transpose()?;
+                let parsed_token_embd_ty = gguf_token_embedding_type
+                    .as_deref()
+                    .map(GgmlType::parse_export_target)
+                    .transpose()?;
+                let parsed_tensor_overrides = gguf_tensor_type
+                    .iter()
+                    .map(|spec| GgufTensorTypeOverride::parse(spec))
+                    .collect::<Result<Vec<_>>>()?;
                 let opts = GgufExportOptions {
                     target_type: None,
                     preset: parsed_preset,
                     pure: gguf_pure,
                     leave_output_tensor: gguf_leave_output_tensor,
                     output_tensor_type: parsed_output_ty,
+                    token_embedding_type: parsed_token_embd_ty,
+                    tensor_type_overrides: parsed_tensor_overrides,
+                    imatrix,
                 };
                 opts.validate()?;
                 Some(opts)
@@ -2511,7 +2540,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2714,7 +2743,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             }
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut base)?;
             }
             let mut seen_syms = std::collections::HashSet::new();
@@ -2990,7 +3019,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let cfg = ReduceConfig {
                 max_steps,
                 verify_shapes,
-                log_progress: true,
+                log_progress: !crate::cli::output::is_quiet(),
             };
             let (reduced, _report) =
                 ddmin_reduce_module_with_diagnostics(&module, &cfg, |cand, is_baseline| {
@@ -6265,13 +6294,18 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
             };
             write_text_output(None, &text)
         }
-        CacheCommand::Prune { max_age, max_bytes } => {
+        CacheCommand::Prune {
+            max_age,
+            max_bytes,
+            verify,
+        } => {
             let Some(dir) = resolved else {
                 return Err(cache_unavailable_error());
             };
             let parsed_age = max_age.as_deref().map(parse_duration_arg).transpose()?;
             let parsed_bytes = max_bytes.as_deref().map(parse_byte_size_arg).transpose()?;
-            let cleaned = DiskArtifactCache::new(&dir).prune(parsed_age, parsed_bytes)?;
+            let cleaned =
+                DiskArtifactCache::new(&dir).prune_with_verify(parsed_age, parsed_bytes, verify)?;
             let text = if args.json {
                 format!("{}\n", serde_json::to_string_pretty(&cleaned)?)
             } else {
@@ -6439,7 +6473,7 @@ fn warn_omitted_resources(
 const MAX_REPORTED_GGUF_FALLBACKS: usize = 10;
 
 fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
-    if !report.has_fallbacks_or_skipped() {
+    if !report.has_fallbacks_or_skipped() && report.imatrix_entries == 0 {
         return None;
     }
 
@@ -6478,6 +6512,36 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
             "left unquantized: [{}]",
             left_unquantized.join(", ")
         ));
+    }
+
+    if report.imatrix_entries > 0 {
+        let total_k = report.imatrix_matched_tensors + report.imatrix_fallback_tensors;
+        if report.imatrix_fallback_tensors > 0 {
+            let count = report.imatrix_fallbacks.len();
+            let preview: Vec<String> = report
+                .imatrix_fallbacks
+                .iter()
+                .take(MAX_REPORTED_GGUF_FALLBACKS)
+                .map(|fb| format!("{} ({})", fb.name, fb.reason))
+                .collect();
+            let suffix = if count > MAX_REPORTED_GGUF_FALLBACKS {
+                format!(", +{} more", count - MAX_REPORTED_GGUF_FALLBACKS)
+            } else {
+                String::new()
+            };
+            sections.push(format!(
+                "imatrix matched {}/{total_k} K-quant tensor(s), {} unweighted fallback(s): \
+                 [{}{suffix}]",
+                report.imatrix_matched_tensors,
+                report.imatrix_fallback_tensors,
+                preview.join(", ")
+            ));
+        } else {
+            sections.push(format!(
+                "imatrix matched {}/{total_k} K-quant tensor(s) ({} loaded)",
+                report.imatrix_matched_tensors, report.imatrix_entries
+            ));
+        }
     }
 
     Some(format!(
@@ -6659,7 +6723,7 @@ fn run_module_pass_pipeline(
     baseline: NumericBaseline<'_>,
 ) -> Result<()> {
     let registry = PassRegistry::with_builtin_passes();
-    let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
     if cfg.bisect {
         run_pipeline_with_bisect_func(
             &registry,
@@ -7973,13 +8037,43 @@ mod tests {
                 assert!(args.json);
                 assert_eq!(args.cache_dir, Some(PathBuf::from("/tmp/cache")));
                 match args.command {
-                    CacheCommand::Prune { max_age, max_bytes } => {
+                    CacheCommand::Prune {
+                        max_age,
+                        max_bytes,
+                        verify,
+                    } => {
                         assert_eq!(max_age.as_deref(), Some("24h"));
                         assert_eq!(max_bytes.as_deref(), Some("128M"));
+                        assert!(!verify);
                     }
                     _ => panic!("expected CacheCommand::Prune"),
                 }
             }
+            _ => panic!("expected Commands::Cache"),
+        }
+
+        let parsed_prune_verify = Cli::try_parse_from([
+            "castforge",
+            "cache",
+            "prune",
+            "--verify",
+            "--cache-dir",
+            "/tmp/cache",
+        ])
+        .expect("cache prune --verify");
+        match parsed_prune_verify.command {
+            Commands::Cache(args) => match args.command {
+                CacheCommand::Prune {
+                    max_age,
+                    max_bytes,
+                    verify,
+                } => {
+                    assert!(max_age.is_none());
+                    assert!(max_bytes.is_none());
+                    assert!(verify);
+                }
+                _ => panic!("expected CacheCommand::Prune"),
+            },
             _ => panic!("expected Commands::Cache"),
         }
     }
@@ -8000,6 +8094,7 @@ mod tests {
                 name: "output.weight".to_string(),
                 actual_type: GgmlType::Q6_K,
             }],
+            ..GgufExportReport::default()
         };
         assert_eq!(format_gguf_export_summary(&clean), None);
 
@@ -8030,6 +8125,7 @@ mod tests {
                 name: "output.weight".to_string(),
                 actual_type: GgmlType::F32,
             }],
+            ..GgufExportReport::default()
         };
         let msg = format_gguf_export_summary(&capped).expect("expected fallback summary");
         assert!(msg.contains("quantized 6/20 GGUF tensor(s)"));
@@ -8044,6 +8140,36 @@ mod tests {
         assert!(!msg.contains("blk.10.norm.weight"));
         assert!(msg.contains("+3 more"));
         assert!(msg.contains("left unquantized: [output.weight (F32)]"));
+
+        let imatrix_report = GgufExportReport {
+            total_tensors: 4,
+            quantized_tensors: 3,
+            imatrix_entries: 2,
+            imatrix_matched_tensors: 1,
+            imatrix_fallback_tensors: 2,
+            imatrix_fallbacks: vec![
+                crate::ir::GgufImatrixFallback {
+                    name: "blk.0.attn_k.weight".to_string(),
+                    reason: crate::ir::GgufImatrixFallbackReason::MissingEntry,
+                },
+                crate::ir::GgufImatrixFallback {
+                    name: "blk.0.attn_v.weight".to_string(),
+                    reason: crate::ir::GgufImatrixFallbackReason::DimensionMismatch {
+                        entry_len: 128,
+                        inner_dim: 300,
+                    },
+                },
+            ],
+            ..GgufExportReport::default()
+        };
+        let im_msg = format_gguf_export_summary(&imatrix_report).expect("imatrix summary");
+        assert!(im_msg.contains("imatrix matched 1/3 K-quant tensor(s)"));
+        assert!(im_msg.contains("2 unweighted fallback(s)"));
+        assert!(im_msg.contains("blk.0.attn_k.weight (missing imatrix entry)"));
+        assert!(
+            im_msg
+                .contains("blk.0.attn_v.weight (imatrix length 128 does not divide inner dim 300)")
+        );
     }
 
     #[test]

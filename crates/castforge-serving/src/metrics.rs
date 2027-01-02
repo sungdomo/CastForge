@@ -351,6 +351,55 @@ impl ServingMetrics {
         }
     }
 
+    /// Builds a KServe v2 [`ModelStatisticsResponse`] for `model` across all provided loaded
+    /// `versions`, preserving their order and synthesizing zeroed snapshots when no traffic entry
+    /// exists.
+    pub fn kserve_model_versions_stats(
+        &self,
+        model: &str,
+        versions: &[String],
+    ) -> ModelStatisticsResponse {
+        let guard = self.models.read().ok();
+        let model_stats = versions
+            .iter()
+            .map(|ver| {
+                guard
+                    .as_ref()
+                    .and_then(|map| map.get(&(model.to_string(), ver.clone())))
+                    .map_or_else(
+                        || ModelMetrics::default().snapshot(model, ver),
+                        |entry| entry.snapshot(model, ver),
+                    )
+            })
+            .collect();
+        ModelStatisticsResponse { model_stats }
+    }
+
+    /// Builds a KServe v2 [`ModelStatisticsResponse`] across all provided loaded
+    /// `(model, versions)` pairs (such as from [`crate::ModelRegistry::loaded_summary`]),
+    /// preserving their deterministic order, synthesizing zeroed snapshots for idle versions, and
+    /// omitting unloaded models.
+    pub fn kserve_loaded_models_stats(
+        &self,
+        loaded_models: &[(String, Vec<String>)],
+    ) -> ModelStatisticsResponse {
+        let guard = self.models.read().ok();
+        let mut model_stats = Vec::new();
+        for (model, versions) in loaded_models {
+            for ver in versions {
+                let snapshot = guard
+                    .as_ref()
+                    .and_then(|map| map.get(&(model.clone(), ver.clone())))
+                    .map_or_else(
+                        || ModelMetrics::default().snapshot(model, ver),
+                        |entry| entry.snapshot(model, ver),
+                    );
+                model_stats.push(snapshot);
+            }
+        }
+        ModelStatisticsResponse { model_stats }
+    }
+
     /// Builds a KServe v2 [`ModelStatisticsResponse`] across all recorded `(model, version)`
     /// entries for `GET /v2/models/stats`.
     pub fn kserve_all_models_stats(&self) -> ModelStatisticsResponse {
@@ -620,5 +669,56 @@ mod tests {
             "castforge_inference_compute_duration_seconds_count{\
              model=\"add_vec\",version=\"1\"} 2\n"
         ));
+    }
+
+    #[test]
+    fn test_kserve_model_versions_and_loaded_models_stats_synthesize_zeroes() {
+        let queued = Arc::new(AtomicUsize::new(0));
+        let metrics = ServingMetrics::new(queued);
+
+        metrics.record_inference_success(
+            "canary",
+            "1",
+            Duration::from_micros(10),
+            Duration::from_micros(20),
+            Duration::from_micros(30),
+            Duration::from_micros(40),
+            Duration::from_micros(100),
+        );
+        metrics.record_inference_success(
+            "unloaded_model",
+            "1",
+            Duration::from_micros(5),
+            Duration::from_micros(5),
+            Duration::from_micros(5),
+            Duration::from_micros(5),
+            Duration::from_micros(20),
+        );
+
+        let versions = vec!["1".to_string(), "2".to_string(), "10".to_string()];
+        let per_model = metrics.kserve_model_versions_stats("canary", &versions);
+        assert_eq!(per_model.model_stats.len(), 3);
+        assert_eq!(per_model.model_stats[0].version, "1");
+        assert_eq!(per_model.model_stats[0].inference_count, 1);
+        assert_eq!(per_model.model_stats[1].version, "2");
+        assert_eq!(per_model.model_stats[1].inference_count, 0);
+        assert_eq!(per_model.model_stats[2].version, "10");
+        assert_eq!(per_model.model_stats[2].inference_count, 0);
+
+        let loaded = vec![
+            ("alpha".to_string(), vec!["1".to_string()]),
+            ("canary".to_string(), vec!["1".to_string(), "2".to_string()]),
+        ];
+        let all_loaded = metrics.kserve_loaded_models_stats(&loaded);
+        assert_eq!(all_loaded.model_stats.len(), 3);
+        assert_eq!(all_loaded.model_stats[0].name, "alpha");
+        assert_eq!(all_loaded.model_stats[0].version, "1");
+        assert_eq!(all_loaded.model_stats[0].inference_count, 0);
+        assert_eq!(all_loaded.model_stats[1].name, "canary");
+        assert_eq!(all_loaded.model_stats[1].version, "1");
+        assert_eq!(all_loaded.model_stats[1].inference_count, 1);
+        assert_eq!(all_loaded.model_stats[2].name, "canary");
+        assert_eq!(all_loaded.model_stats[2].version, "2");
+        assert_eq!(all_loaded.model_stats[2].inference_count, 0);
     }
 }

@@ -3,7 +3,7 @@
 
 use super::lower::lower_to_loop_ir;
 use crate::codegen::TargetConfig;
-use crate::ir::{LoopModule, LoopStmt, Payload, Translator};
+use crate::ir::{GemmTileOrder, LoopModule, LoopStmt, Payload, Translator};
 use anyhow::Result;
 
 /// Progressive Lowering + Imperative Loop Optimization Translator
@@ -188,41 +188,12 @@ fn optimize_loop_stmt(
     let mut count = 0usize;
     match stmt {
         LoopStmt::For {
-            var,
             parallel: p,
             vectorized: v,
             unroll: u,
             body,
             ..
         } => {
-            if interchange
-                && var == "i"
-                && body.len() == 1
-                && let LoopStmt::For {
-                    var: v_mid,
-                    lower: l_mid,
-                    upper: u_mid,
-                    step: s_mid,
-                    body: mid_body,
-                    ..
-                } = &mut body[0]
-                && v_mid == "j"
-                && mid_body.len() == 1
-                && let LoopStmt::For {
-                    var: v_in,
-                    lower: l_in,
-                    upper: u_in,
-                    step: s_in,
-                    ..
-                } = &mut mid_body[0]
-                && v_in == "p"
-            {
-                std::mem::swap(v_mid, v_in);
-                std::mem::swap(l_mid, l_in);
-                std::mem::swap(u_mid, u_in);
-                std::mem::swap(s_mid, s_in);
-                count += 1;
-            }
             let has_nested_for = body.iter().any(|s| matches!(s, LoopStmt::For { .. }));
             if is_outer && parallel && !*p {
                 *p = true;
@@ -247,6 +218,24 @@ fn optimize_loop_stmt(
                     interchange,
                     false,
                 );
+            }
+        }
+        LoopStmt::TiledGemm(g) => {
+            if interchange && !g.packed_rhs && g.loop_order == GemmTileOrder::Mnk {
+                g.loop_order = GemmTileOrder::Mkn;
+                count += 1;
+            }
+            if is_outer && parallel && !g.parallel {
+                g.parallel = true;
+                count += 1;
+            }
+            if vectorize && !g.vectorized {
+                g.vectorized = true;
+                count += 1;
+            }
+            if unroll_factor > 1 && g.unroll != unroll_factor {
+                g.unroll = unroll_factor;
+                count += 1;
             }
         }
         LoopStmt::If {

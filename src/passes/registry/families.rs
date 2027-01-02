@@ -145,6 +145,7 @@ impl PassRegistry {
                          (expected a number in (0, 100])"
                     );
                 }
+                let filter = QuantizeFilter::from_option_parser(&mut p);
                 p.finish()?;
                 Ok(Box::new(QuantizePass {
                     scheme,
@@ -162,6 +163,7 @@ impl PassRegistry {
                     calibration_data,
                     observer,
                     percentile,
+                    filter,
                     quiet: false,
                 }))
             },

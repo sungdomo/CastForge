@@ -98,7 +98,7 @@ const CORS_EXPOSE_HEADERS: &str =
 const SOCKET_READ_BUF_BYTES: usize = 16 * 1024;
 const TIMEOUT_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 const COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
-const MIN_COMPRESSION_BYTES: usize = 256;
+const MIN_COMPRESSION_BYTES: usize = 1024;
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 
@@ -2960,10 +2960,11 @@ fn dispatch_request(
                     "expected GET for /v2/models/stats",
                 ));
             }
+            let loaded = registry.loaded_summary();
             return DispatchOutcome::response(HttpResponse::json(
                 200,
                 "OK",
-                &metrics.kserve_all_models_stats(),
+                &metrics.kserve_loaded_models_stats(&loaded),
             ));
         }
         if let Some(route) = parse_model_route(rest) {
@@ -3030,21 +3031,37 @@ fn dispatch_request(
                         Ok(name) => name,
                         Err(resp) => return DispatchOutcome::response(resp),
                     };
-                    let (resolved_version, _) =
-                        match resolve_model_and_version(registry, &model_name, version) {
-                            Ok(resolved) => resolved,
-                            Err(resp) => return DispatchOutcome::response(resp),
-                        };
-                    let resp = HttpResponse::json(
-                        200,
-                        "OK",
-                        &metrics.kserve_model_stats(&model_name, Some(&resolved_version)),
-                    );
+                    let (stats, log_version) = match version {
+                        Some(ver) => {
+                            let (resolved_version, _) =
+                                match resolve_model_and_version(registry, &model_name, Some(ver)) {
+                                    Ok(resolved) => resolved,
+                                    Err(resp) => return DispatchOutcome::response(resp),
+                                };
+                            let stats =
+                                metrics.kserve_model_stats(&model_name, Some(&resolved_version));
+                            let log_version =
+                                (!resolved_version.is_empty()).then_some(resolved_version);
+                            (stats, log_version)
+                        }
+                        None => {
+                            let Some(versions) = registry.loaded_versions(&model_name) else {
+                                return DispatchOutcome::response(
+                                    missing_model_or_version_response(registry, &model_name, None),
+                                );
+                            };
+                            (
+                                metrics.kserve_model_versions_stats(&model_name, &versions),
+                                None,
+                            )
+                        }
+                    };
+                    let resp = HttpResponse::json(200, "OK", &stats);
                     DispatchOutcome::response_with_meta(
                         resp,
                         AccessLogMeta {
                             model: Some(model_name),
-                            version: (!resolved_version.is_empty()).then_some(resolved_version),
+                            version: log_version,
                             ..AccessLogMeta::default()
                         },
                     )
@@ -4559,26 +4576,37 @@ fn read_bounded_decompressed<R: Read>(
     Ok(out)
 }
 
-fn compress_response_body(
-    body: &[u8],
+fn is_compression_eligible(
+    resp: &HttpResponse,
     binary_segments: &[OutputBuffer],
-    encoding: ResponseEncoding,
-) -> std::io::Result<Vec<u8>> {
+    uncompressed_len: usize,
+) -> bool {
+    if resp.status == 204 || uncompressed_len < MIN_COMPRESSION_BYTES || !binary_segments.is_empty()
+    {
+        return false;
+    }
+    let media_type = resp
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or(resp.content_type)
+        .trim();
+    !media_type.eq_ignore_ascii_case("application/octet-stream")
+}
+
+fn compress_response_body(body: &[u8], encoding: ResponseEncoding) -> std::io::Result<Vec<u8>> {
+    let initial_capacity = (body.len() / 2).clamp(256, MAX_INITIAL_BODY_ALLOC);
     match encoding {
         ResponseEncoding::Gzip => {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut encoder =
+                GzEncoder::new(Vec::with_capacity(initial_capacity), Compression::fast());
             encoder.write_all(body)?;
-            for seg in binary_segments {
-                encoder.write_all(seg.as_slice())?;
-            }
             encoder.finish()
         }
         ResponseEncoding::Deflate => {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            let mut encoder =
+                ZlibEncoder::new(Vec::with_capacity(initial_capacity), Compression::fast());
             encoder.write_all(body)?;
-            for seg in binary_segments {
-                encoder.write_all(seg.as_slice())?;
-            }
             encoder.finish()
         }
     }
@@ -4913,11 +4941,11 @@ fn write_response_to<W: Write>(
             std::io::Error::new(ErrorKind::InvalidInput, "response Content-Length overflow")
         })?
     };
-    let compression_eligible = resp.status != 204 && uncompressed_len >= MIN_COMPRESSION_BYTES;
+    let compression_eligible = is_compression_eligible(resp, binary_segments, uncompressed_len);
     let (compressed_body, content_encoding_header): (Option<Vec<u8>>, &str) =
         if compression_eligible {
             match response_encoding {
-                Some(enc) => match compress_response_body(&resp.body, binary_segments, enc) {
+                Some(enc) => match compress_response_body(&resp.body, enc) {
                     Ok(compressed) if compressed.len() < uncompressed_len => (
                         Some(compressed),
                         match enc {
@@ -8636,7 +8664,35 @@ mod tests {
             max_batch_size: Some(4),
             ..HttpServerConfig::default()
         };
-        assert!(HttpServer::bind(bad_bind_cfg, rank0).is_err());
+        assert!(HttpServer::bind(bad_bind_cfg.clone(), rank0).is_err());
+
+        for rank1_shape in [vec![1], vec![-1]] {
+            let rank1 = Arc::new(RankZeroBackend {
+                meta: ModelMetadataResponse {
+                    name: "rank1_batched".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape.clone(),
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape,
+                    }],
+                },
+            });
+            let err = HttpServer::bind(bad_bind_cfg.clone(), rank1)
+                .err()
+                .expect("HttpServer::bind must reject rank-1 batched tensors");
+            assert!(
+                err.message().contains("rank >= 2"),
+                "expected rank >= 2 error from HttpServer::bind, got: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]
@@ -9256,9 +9312,16 @@ mod tests {
                 format!("GET /v2/models/{encoded}/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
             let (st, stats_resp) = send_raw_http(addr, stats_req.as_bytes());
             assert_eq!(st, 200, "stats failed for `{encoded}`");
-            assert_eq!(stats_resp["model_stats"][0]["name"], decoded);
-            assert_eq!(stats_resp["model_stats"][0]["version"], "2");
-            assert_eq!(stats_resp["model_stats"][0]["inference_count"], json!(1));
+            let model_stats = stats_resp["model_stats"]
+                .as_array()
+                .expect("model_stats array");
+            assert_eq!(model_stats.len(), 2);
+            assert_eq!(model_stats[0]["name"], decoded);
+            assert_eq!(model_stats[0]["version"], "1");
+            assert_eq!(model_stats[0]["inference_count"], json!(1));
+            assert_eq!(model_stats[1]["name"], decoded);
+            assert_eq!(model_stats[1]["version"], "2");
+            assert_eq!(model_stats[1]["inference_count"], json!(1));
 
             let stats_v1_req = format!(
                 "GET /v2/models/{encoded}/versions/1/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -11255,9 +11318,9 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        let req_id_str = format!("comp-json-1-{}", "a".repeat(200));
+        let large_id = format!("comp-json-1-{}", "x".repeat(MIN_COMPRESSION_BYTES));
         let payload = serde_json::to_vec(&json!({
-            "id": req_id_str,
+            "id": large_id,
             "inputs": [
                 {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
                 {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
@@ -11285,7 +11348,7 @@ mod tests {
         );
         let decoded: Value =
             serde_json::from_slice(&gunzip_bytes(&resp_body)).expect("decoded gzip json");
-        assert_eq!(decoded["id"], req_id_str);
+        assert_eq!(decoded["id"], large_id);
         assert_eq!(
             decoded["outputs"][0]["data"],
             json!([11.0, 22.0, 33.0, 44.0])
@@ -11312,7 +11375,8 @@ mod tests {
             json!([11.0, 22.0, 33.0, 44.0])
         );
 
-        // 3. Deflate request + q=0 opt-out (uncompressed response still emits Vary on >= 256B).
+        // 3. Deflate request + q=0 opt-out (uncompressed response still emits Vary on eligible
+        // responses per RFC 9110 §12.5.5).
         let def_body = deflate_compress(&payload);
         let mut req_def = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
@@ -11333,7 +11397,8 @@ mod tests {
             json!([11.0, 22.0, 33.0, 44.0])
         );
 
-        // 4. Identity request encoding works identically to uncompressed and emits Vary on >= 256B.
+        // 4. Identity request encoding works identically to uncompressed and emits Vary on
+        // eligible responses.
         let mut req_id = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\nContent-Encoding: identity\r\n\
@@ -11375,7 +11440,7 @@ mod tests {
         // request header and response exceed MIN_COMPRESSION_BYTES while the compressed request
         // body is strictly smaller than `Inference-Header-Content-Length`.
         let pad = " ".repeat(256);
-        let bin_id = format!("bin-comp-{}", "b".repeat(200));
+        let bin_id = format!("bin-comp-{}", "b".repeat(MIN_COMPRESSION_BYTES));
         let json_header = format!(
             "{{\"id\":\"{bin_id}\",\"inputs\":[\
              {{\"name\":\"a\",\"shape\":[4],\"datatype\":\"FP32\",\
@@ -11414,27 +11479,22 @@ mod tests {
 
             let (st, head, resp_wire) = send_raw_http_bytes(addr, &req);
             assert_eq!(st, 200, "binary {req_enc} failed: {head}");
-            assert_eq!(header_value(&head, "Content-Encoding"), Some(resp_enc));
-            assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
+            assert!(header_value(&head, "Content-Encoding").is_none());
+            assert!(header_value(&head, "Vary").is_none());
             let resp_hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
                 .expect("Inference-Header-Content-Length header")
                 .parse()
                 .expect("numeric header length");
 
-            let decompressed = if resp_enc == "gzip" {
-                gunzip_bytes(&resp_wire)
-            } else {
-                inflate_bytes(&resp_wire)
-            };
-            assert_eq!(decompressed.len(), resp_hdr_len + 16);
+            assert_eq!(resp_wire.len(), resp_hdr_len + 16);
             let resp_meta: Value =
-                serde_json::from_slice(&decompressed[..resp_hdr_len]).expect("response json hdr");
+                serde_json::from_slice(&resp_wire[..resp_hdr_len]).expect("response json hdr");
             assert_eq!(resp_meta["id"], bin_id);
             assert_eq!(
                 resp_meta["outputs"][0]["parameters"]["binary_data_size"],
                 16
             );
-            let out_floats: Vec<f32> = decompressed[resp_hdr_len..]
+            let out_floats: Vec<f32> = resp_wire[resp_hdr_len..]
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -11462,57 +11522,60 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        // 1. Compressed and uncompressed >= 256B responses with specific CORS origin merge
-        // Vary: Origin, Accept-Encoding.
-        let cors_payload = serde_json::to_vec(&json!({
-            "id": format!("cors-vary-{}", "c".repeat(200)),
+        // 1. Eligible (>= 1024 B) compressed and uncompressed responses with specific CORS origin
+        // merge Vary: Origin, Accept-Encoding.
+        let cors_id = format!("cors-vary-{}", "v".repeat(MIN_COMPRESSION_BYTES));
+        let infer_body = serde_json::to_vec(&json!({
+            "id": cors_id,
             "inputs": [
                 {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
                 {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
             ]
         }))
-        .expect("serialize cors payload");
-        let mut req_gz = format!(
+        .expect("serialize cors infer body");
+        let mut cors_req = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\nAccept-Encoding: gzip\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
-            cors_payload.len()
+            infer_body.len()
         )
         .into_bytes();
-        req_gz.extend_from_slice(&cors_payload);
-        let (st, head, body) = send_raw_http_bytes(addr, &req_gz);
+        cors_req.extend_from_slice(&infer_body);
+        let (st, head, body) = send_raw_http_bytes(addr, &cors_req);
         assert_eq!(st, 200);
         assert_eq!(header_value(&head, "Content-Encoding"), Some("gzip"));
         assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
         let decoded: Value = serde_json::from_slice(&gunzip_bytes(&body)).expect("decoded infer");
-        assert_eq!(decoded["model_name"], "add_vec");
+        assert_eq!(decoded["id"], cors_id);
 
-        let mut req_plain = format!(
+        let mut cors_plain_req = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
-            cors_payload.len()
+            infer_body.len()
         )
         .into_bytes();
-        req_plain.extend_from_slice(&cors_payload);
-        let (st, head, body) = send_raw_http_bytes(addr, &req_plain);
+        cors_plain_req.extend_from_slice(&infer_body);
+        let (st, head, body) = send_raw_http_bytes(addr, &cors_plain_req);
         assert_eq!(st, 200);
         assert!(header_value(&head, "Content-Encoding").is_none());
         assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
         let decoded: Value = serde_json::from_slice(&body).expect("plain infer");
-        assert_eq!(decoded["model_name"], "add_vec");
+        assert_eq!(decoded["id"], cors_id);
 
-        // Sub-threshold health response skips compression and omits Accept-Encoding from Vary.
+        // 1b. Small (< 1024 B) response with specific CORS origin skips compression and emits
+        // Vary: Origin without Accept-Encoding.
         let (st, head, body) = send_raw_http_bytes(
             addr,
-            b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\
+            b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
               Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
         );
         assert_eq!(st, 200);
+        assert!(body.len() < MIN_COMPRESSION_BYTES);
         assert!(header_value(&head, "Content-Encoding").is_none());
         assert_eq!(header_value(&head, "Vary"), Some("Origin"));
-        let ready_json: Value = serde_json::from_slice(&body).expect("ready json");
-        assert_eq!(ready_json["ready"], true);
+        let meta: Value = serde_json::from_slice(&body).expect("plain metadata");
+        assert_eq!(meta["name"], "add_vec");
 
         // 2. Preflight 204 skips compression, keeps Vary: Origin, and allows Content-Encoding.
         let (st, head, body) = send_raw_http_bytes(
@@ -11666,8 +11729,8 @@ mod tests {
             .expect("serialize batch payload")
         };
 
-        let gz_id = format!("batch-gz-{}", "g".repeat(200));
-        let def_id = format!("batch-def-{}", "d".repeat(200));
+        let gz_id = format!("batch-gz-{}", "a".repeat(MIN_COMPRESSION_BYTES));
+        let def_id = format!("batch-def-{}", "b".repeat(MIN_COMPRESSION_BYTES));
         let gz_payload = gzip_compress(&mk_payload(&gz_id, 3.0));
         let def_payload = deflate_compress(&mk_payload(&def_id, 5.0));
 
@@ -11710,9 +11773,9 @@ mod tests {
         assert_eq!(v2["id"], def_id);
         assert_eq!(v2["outputs"][0]["data"], json!([10.0, 12.0]));
 
-        // Also verify dynamic batching honors identity preference with Vary on >= 256B bodies
+        // Also verify dynamic batching honors identity preference with Vary on >= 1024B bodies
         // and skips compression/Vary on sub-threshold bodies.
-        let id_pref_id = format!("batch-id-{}", "i".repeat(200));
+        let id_pref_id = format!("batch-id-{}", "i".repeat(MIN_COMPRESSION_BYTES));
         let id_pref_payload = mk_payload(&id_pref_id, 7.0);
         let small_payload = mk_payload("batch-sm", 2.0);
         let h3 = thread::spawn(move || {
@@ -12248,8 +12311,8 @@ mod tests {
                 head_str.starts_with("HTTP/1.1 200 OK\r\n"),
                 "unexpected status for {enc}: {head_str}"
             );
-            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc));
-            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
 
             let wire_body = &raw[hdr_end + 4..];
             let cl: usize = header_value(head_str, "Content-Length")
@@ -12263,71 +12326,244 @@ mod tests {
                 .parse()
                 .expect("ihcl usize");
 
-            let mut decoded = Vec::new();
-            if enc == "gzip" {
-                GzDecoder::new(wire_body)
-                    .read_to_end(&mut decoded)
-                    .expect("gunzip");
-            } else {
-                ZlibDecoder::new(wire_body)
-                    .read_to_end(&mut decoded)
-                    .expect("inflate");
-            }
-
-            assert_eq!(decoded.len(), ihcl + expected_binary.len());
+            assert_eq!(wire_body.len(), ihcl + expected_binary.len());
             let header_json: Value =
-                serde_json::from_slice(&decoded[..ihcl]).expect("parse decoded json header");
+                serde_json::from_slice(&wire_body[..ihcl]).expect("parse raw json header");
             assert_eq!(header_json["model_name"], "add_vec");
             assert_eq!(header_json["outputs"][0]["name"], "out");
             assert_eq!(
                 header_json["outputs"][0]["parameters"]["binary_data_size"],
                 16
             );
-            assert_eq!(&decoded[ihcl..], expected_binary.as_slice());
+            assert_eq!(&wire_body[ihcl..], expected_binary.as_slice());
         }
 
-        // Also verify multi-segment SharedSlice binary responses stream into both encoders.
-        let mut shared_bytes = vec![0xAAu8];
-        shared_bytes.extend(std::iter::repeat_n(1u8, 128));
-        shared_bytes.extend(std::iter::repeat_n(2u8, 128));
-        shared_bytes.push(0xBBu8);
-        let shared = Arc::new(shared_bytes);
+        // Verify multi-segment SharedSlice binary responses (>= 1024 B) skip compression and
+        // write directly through the zero-copy vectored path even with Accept-Encoding set.
+        let mut shared_buf = vec![0xAAu8; 1];
+        let seg0_bytes: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let seg1_bytes: Vec<u8> = (0..1024u32).map(|i| ((i + 7) % 251) as u8).collect();
+        shared_buf.extend_from_slice(&seg0_bytes);
+        shared_buf.extend_from_slice(&seg1_bytes);
+        shared_buf.push(0xBBu8);
+        let shared = Arc::new(shared_buf);
         let segs = vec![
-            OutputBuffer::from_shared_range(Arc::clone(&shared), 1, 129).expect("seg 0"),
-            OutputBuffer::from_shared_range(Arc::clone(&shared), 129, 257).expect("seg 1"),
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 1, 1025).expect("seg 0"),
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 1025, 2049).expect("seg 1"),
         ];
         let header_payload = json!({"model_name": "shared_cmp", "outputs": []});
         let resp = HttpResponse::binary_inference(200, "OK", &header_payload, segs);
-        for (enc, enc_name) in [
-            (ResponseEncoding::Gzip, "gzip"),
-            (ResponseEncoding::Deflate, "deflate"),
-        ] {
-            let mut wire = Vec::new();
-            let ctx = RequestContext::generate();
-            write_response_to(&mut wire, &resp, None, None, Some(enc), &ctx).expect("write");
-            let hdr_end = find_header_end(&wire).expect("header end");
-            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
-            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
-            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+        assert!(resp.content_length().expect("content_length") >= MIN_COMPRESSION_BYTES);
+
+        struct VectoredSliceSpy {
+            out: Vec<u8>,
+            max_slices_seen: usize,
+        }
+        impl Write for VectoredSliceSpy {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.max_slices_seen = self.max_slices_seen.max(bufs.len());
+                let mut written = 0;
+                for b in bufs {
+                    self.out.extend_from_slice(b);
+                    written += b.len();
+                }
+                Ok(written)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ctx = RequestContext::generate();
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut spy = VectoredSliceSpy {
+                out: Vec::new(),
+                max_slices_seen: 0,
+            };
+            write_response_to(&mut spy, &resp, None, None, Some(enc), &ctx).expect("write");
+            // Vectored path passes [head, resp.body, seg0, seg1] (4 slices) instead of
+            // flattening into a single compressed heap buffer (2 slices).
+            assert_eq!(spy.max_slices_seen, 4);
+            let hdr_end = find_header_end(&spy.out).expect("header end");
+            let head_str = std::str::from_utf8(&spy.out[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
             let ihcl: usize = header_value(head_str, "Inference-Header-Content-Length")
                 .expect("ihcl")
                 .parse()
                 .expect("ihcl usize");
-            let mut decoded = Vec::new();
-            match enc {
-                ResponseEncoding::Gzip => {
-                    GzDecoder::new(&wire[hdr_end + 4..])
-                        .read_to_end(&mut decoded)
-                        .expect("gunzip");
-                }
-                ResponseEncoding::Deflate => {
-                    ZlibDecoder::new(&wire[hdr_end + 4..])
-                        .read_to_end(&mut decoded)
-                        .expect("inflate");
-                }
+            let cl: usize = header_value(head_str, "Content-Length")
+                .expect("cl")
+                .parse()
+                .expect("cl usize");
+            let wire_body = &spy.out[hdr_end + 4..];
+            assert_eq!(cl, resp.body.len() + 2048);
+            assert_eq!(wire_body.len(), cl);
+            assert_eq!(&wire_body[..ihcl], resp.body.as_slice());
+            assert_eq!(&wire_body[ihcl..ihcl + 1024], seg0_bytes.as_slice());
+            assert_eq!(&wire_body[ihcl + 1024..], seg1_bytes.as_slice());
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_http_compression_threshold_content_type_and_health_gating() {
+        let ctx = RequestContext::generate();
+        // 1. Threshold boundary: 1023 bytes skips compression, 1024 bytes compresses
+        // for both application/json and text/plain across gzip and deflate.
+        for content_type in [
+            "application/json",
+            "text/plain; version=0.0.4; charset=utf-8",
+        ] {
+            let small_body = "a".repeat(MIN_COMPRESSION_BYTES - 1);
+            let small_resp = HttpResponse::text(200, "OK", content_type, small_body.clone());
+            for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+                let mut wire = Vec::new();
+                write_response_to(&mut wire, &small_resp, None, None, Some(enc), &ctx)
+                    .expect("write");
+                let hdr_end = find_header_end(&wire).expect("header end");
+                let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+                assert!(header_value(head_str, "Content-Encoding").is_none());
+                assert!(header_value(head_str, "Vary").is_none());
+                assert_eq!(
+                    header_value(head_str, "Content-Length"),
+                    Some((MIN_COMPRESSION_BYTES - 1).to_string().as_str())
+                );
+                assert_eq!(&wire[hdr_end + 4..], small_body.as_bytes());
             }
-            assert_eq!(&decoded[..ihcl], resp.body.as_slice());
-            assert_eq!(&decoded[ihcl..], &shared[1..257]);
+            let large_body = "b".repeat(MIN_COMPRESSION_BYTES);
+            let large_resp = HttpResponse::text(200, "OK", content_type, large_body.clone());
+            for (enc, enc_name) in [
+                (ResponseEncoding::Gzip, "gzip"),
+                (ResponseEncoding::Deflate, "deflate"),
+            ] {
+                let mut wire = Vec::new();
+                write_response_to(&mut wire, &large_resp, None, None, Some(enc), &ctx)
+                    .expect("write");
+                let hdr_end = find_header_end(&wire).expect("header end");
+                let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+                assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
+                assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+                let wire_body = &wire[hdr_end + 4..];
+                assert_eq!(
+                    header_value(head_str, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+                    Some(wire_body.len())
+                );
+                let decoded = match enc {
+                    ResponseEncoding::Gzip => gunzip_bytes(wire_body),
+                    ResponseEncoding::Deflate => inflate_bytes(wire_body),
+                };
+                assert_eq!(decoded, large_body.as_bytes());
+            }
+
+            // Eligible uncompressed response still emits Vary: Accept-Encoding (RFC 9110 §12.5.5).
+            let mut wire = Vec::new();
+            write_response_to(
+                &mut wire,
+                &large_resp,
+                None,
+                Some("https://app.example.com"),
+                None,
+                &ctx,
+            )
+            .expect("write uncompressed eligible");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert_eq!(
+                header_value(head_str, "Vary"),
+                Some("Origin, Accept-Encoding")
+            );
+            assert_eq!(&wire[hdr_end + 4..], large_body.as_bytes());
+        }
+
+        // 2. Incompressible >= 1024-byte text/plain payload skips compressed output (inflation
+        // guard) while still emitting Vary: Accept-Encoding.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut random_bytes = Vec::with_capacity(MIN_COMPRESSION_BYTES);
+        for _ in 0..MIN_COMPRESSION_BYTES {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            random_bytes.push((state >> 56) as u8);
+        }
+        let incompressible = HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "text/plain",
+            allow: None,
+            retry_after_secs: None,
+            www_authenticate: None,
+            is_preflight: false,
+            body: random_bytes.clone(),
+            binary_payload: None,
+        };
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut wire = Vec::new();
+            write_response_to(&mut wire, &incompressible, None, None, Some(enc), &ctx)
+                .expect("write incompressible");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(
+                header_value(head_str, "Content-Encoding").is_none(),
+                "incompressible body should not be inflated for {enc:?}"
+            );
+            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+            assert_eq!(&wire[hdr_end + 4..], random_bytes.as_slice());
+        }
+
+        // 3. application/octet-stream skips compression even when >= 1024 bytes and
+        // binary_segments is empty.
+        let octet_body = "c".repeat(MIN_COMPRESSION_BYTES * 2);
+        let octet_resp =
+            HttpResponse::text(200, "OK", "application/octet-stream", octet_body.clone());
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut wire = Vec::new();
+            write_response_to(&mut wire, &octet_resp, None, None, Some(enc), &ctx).expect("write");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
+            assert_eq!(&wire[hdr_end + 4..], octet_body.as_bytes());
+        }
+
+        // 4. Health and readiness probes with Accept-Encoding: gzip skip compression.
+        let server = HttpServer::bind(
+            HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            Arc::new(AddBackend::new()),
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        for path in ["/v2/health/live", "/v2/health/ready"] {
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\n\
+                 Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+            );
+            let (st, head, body) = send_raw_http_bytes(addr, req.as_bytes());
+            assert_eq!(st, 200, "health {path} failed: {head}");
+            assert!(header_value(&head, "Content-Encoding").is_none());
+            assert!(header_value(&head, "Vary").is_none());
+            assert_eq!(
+                header_value(&head, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+                Some(body.len())
+            );
+            let parsed: Value = serde_json::from_slice(&body).expect("uncompressed health json");
+            assert!(parsed.is_object());
         }
 
         shutdown.store(true, Ordering::Release);
@@ -12827,7 +13063,7 @@ mod tests {
     #[test]
     fn test_compression_threshold_boundary_and_inflation_guard() {
         let ctx = RequestContext::generate();
-        // 1. Sub-threshold (255 bytes) skips compression and omits Vary: Accept-Encoding.
+        // 1. Sub-threshold (1023 bytes) skips compression and omits Vary: Accept-Encoding.
         let below = HttpResponse::text(
             200,
             "OK",
@@ -12850,7 +13086,7 @@ mod tests {
         assert!(header_value(head, "Vary").is_none());
         assert_eq!(&wire[hdr_end + 4..], below.body.as_slice());
 
-        // 2. Exact threshold (256 bytes) compresses and emits Vary: Accept-Encoding.
+        // 2. Exact threshold (1024 bytes) compresses and emits Vary: Accept-Encoding.
         let at_threshold =
             HttpResponse::text(200, "OK", "text/plain", "a".repeat(MIN_COMPRESSION_BYTES));
         let mut wire = Vec::new();
@@ -12885,8 +13121,8 @@ mod tests {
         assert!(header_value(head, "Content-Encoding").is_none());
         assert_eq!(header_value(head, "Vary"), Some("Origin, Accept-Encoding"));
 
-        // 4. Incompressible >= 256-byte body skips compressed output (no payload inflation)
-        // while still emitting Vary: Accept-Encoding.
+        // 4. Incompressible >= 1024-byte text/plain body skips compressed output (no payload
+        // inflation) while still emitting Vary: Accept-Encoding.
         let mut state = 0x1234_5678_9ABC_DEF0u64;
         let mut random_bytes = Vec::with_capacity(MIN_COMPRESSION_BYTES);
         for _ in 0..MIN_COMPRESSION_BYTES {
@@ -12898,7 +13134,7 @@ mod tests {
         let incompressible = HttpResponse {
             status: 200,
             reason: "OK",
-            content_type: "application/octet-stream",
+            content_type: "text/plain",
             allow: None,
             retry_after_secs: None,
             www_authenticate: None,
@@ -13260,6 +13496,134 @@ mod tests {
 
         // Release Slowloris peer and verify clean shutdown.
         drop(slowloris);
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_unversioned_and_all_models_stats_include_older_and_zero_traffic_versions() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        loader.add(
+            "canary",
+            vec![
+                ("1".to_string(), 2.0),
+                ("2".to_string(), 4.0),
+                ("10".to_string(), 10.0),
+            ],
+        );
+        loader.add("idle_model", vec![("1".to_string(), 1.0)]);
+
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
+        ));
+        registry.load_model("canary").expect("load canary");
+        registry.load_model("idle_model").expect("load idle_model");
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, registry).expect("bind_registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Right after startup (zero traffic), /v2/models/stats lists every loaded (model, ver).
+        let (st, startup_all) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let startup_entries = startup_all["model_stats"]
+            .as_array()
+            .expect("model_stats array");
+        assert_eq!(startup_entries.len(), 4);
+        assert_eq!(startup_entries[0]["name"], "canary");
+        assert_eq!(startup_entries[0]["version"], "1");
+        assert_eq!(startup_entries[0]["inference_count"], 0);
+        assert_eq!(startup_entries[1]["name"], "canary");
+        assert_eq!(startup_entries[1]["version"], "2");
+        assert_eq!(startup_entries[1]["inference_count"], 0);
+        assert_eq!(startup_entries[2]["name"], "canary");
+        assert_eq!(startup_entries[2]["version"], "10");
+        assert_eq!(startup_entries[2]["inference_count"], 0);
+        assert_eq!(startup_entries[3]["name"], "idle_model");
+        assert_eq!(startup_entries[3]["version"], "1");
+        assert_eq!(startup_entries[3]["inference_count"], 0);
+
+        // 2. Send traffic only to older version 1 of `canary` and to `idle_model`.
+        let infer_body =
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+        let req_v1 = format!(
+            "POST /v2/models/canary/versions/1/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, _) = send_raw_http(addr, req_v1.as_bytes());
+        assert_eq!(st, 200);
+
+        let req_idle = format!(
+            "POST /v2/models/idle_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, _) = send_raw_http(addr, req_idle.as_bytes());
+        assert_eq!(st, 200);
+
+        // 3. Unversioned GET /v2/models/canary/stats returns all 3 loaded versions in numeric
+        //    order, including traffic on older v1 and zero-traffic v2 and v10.
+        let (st, canary_stats) = send_raw_http(
+            addr,
+            b"GET /v2/models/canary/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let canary_entries = canary_stats["model_stats"]
+            .as_array()
+            .expect("canary model_stats array");
+        assert_eq!(canary_entries.len(), 3);
+        assert_eq!(canary_entries[0]["version"], "1");
+        assert_eq!(canary_entries[0]["inference_count"], 1);
+        assert_eq!(canary_entries[1]["version"], "2");
+        assert_eq!(canary_entries[1]["inference_count"], 0);
+        assert_eq!(canary_entries[2]["version"], "10");
+        assert_eq!(canary_entries[2]["inference_count"], 0);
+
+        // 4. Versioned GET /v2/models/canary/versions/2/stats still returns only version 2.
+        let (st, v2_only) = send_raw_http(
+            addr,
+            b"GET /v2/models/canary/versions/2/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let v2_entries = v2_only["model_stats"]
+            .as_array()
+            .expect("v2 model_stats array");
+        assert_eq!(v2_entries.len(), 1);
+        assert_eq!(v2_entries[0]["version"], "2");
+        assert_eq!(v2_entries[0]["inference_count"], 0);
+
+        // 5. Unloading `idle_model` removes it from GET /v2/models/stats despite prior traffic.
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/idle_model/unload HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+
+        let (st, after_unload) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let after_entries = after_unload["model_stats"]
+            .as_array()
+            .expect("after unload model_stats array");
+        assert_eq!(after_entries.len(), 3);
+        assert!(after_entries.iter().all(|e| e["name"] == "canary"));
+
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
     }
