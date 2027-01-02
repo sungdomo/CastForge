@@ -15,6 +15,18 @@ pub extern "C" fn castforge_version() -> *const c_char {
     castforge::ffi::castforge_version()
 }
 
+/// Returns the thread-local `CastForgeStatus` code from the latest FFI call on this thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn castforge_last_error_code() -> i32 {
+    castforge::ffi::castforge_last_error_code()
+}
+
+/// Returns a static NUL-terminated ASCII name for any `CastForgeStatus` code.
+#[unsafe(no_mangle)]
+pub extern "C" fn castforge_status_name(status_code: i32) -> *const c_char {
+    castforge::ffi::castforge_status_name(status_code)
+}
+
 /// Frees a NUL-terminated string returned by CastForge FFI functions.
 ///
 /// # Safety
@@ -567,4 +579,20 @@ pub unsafe extern "C" fn castforge_list_devices(
     out_error: *mut *mut c_char,
 ) -> i32 {
     unsafe { castforge::ffi::castforge_list_devices(out_devices_json, out_error) }
+}
+
+/// Enumerates available execution providers on this host and writes a JSON array of provider names
+/// (e.g. `["compiled","interpreter"]`) to `*out_providers_json`.
+///
+/// # Safety
+///
+/// - `out_providers_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_available_providers(
+    out_providers_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe { castforge::ffi::castforge_available_providers(out_providers_json, out_error) }
 }

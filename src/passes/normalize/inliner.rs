@@ -510,7 +510,8 @@ impl Pass for ExtractSubgraphPass {
             module.replace_all_uses(p_vid, new_arg);
         }
 
-        let mut removed = 0usize;
+        let mut dead_ops: Vec<OpId> = Vec::new();
+        let mut dead_set: HashSet<OpId> = HashSet::new();
         let mut modified = 0usize;
         for &op_id in &ops {
             if module.ops[op_id].is_op("func", "return") {
@@ -521,8 +522,15 @@ impl Pass for ExtractSubgraphPass {
                 continue;
             }
             if !keep_ops.contains(&op_id) {
-                module.remove_op(block_id, op_id);
-                removed += 1;
+                dead_ops.push(op_id);
+                dead_set.insert(op_id);
+            }
+        }
+        let removed = dead_ops.len();
+        if !dead_ops.is_empty() {
+            module.retain_block_ops(block_id, |id| !dead_set.contains(&id));
+            for op_id in dead_ops {
+                module.remove_op_unlinked(op_id);
             }
         }
 
@@ -630,11 +638,12 @@ impl Pass for ReduceIrPass {
 
         let keep_set: HashSet<OpId> = retained.iter().copied().collect();
         let mut to_promote: Vec<ValueId> = Vec::new();
+        let mut to_promote_seen: HashSet<ValueId> = HashSet::new();
         for &op_id in &retained {
             for &opnd in &module.ops[op_id].operands {
                 if let ValueDef::OpResult { op: prod_op, .. } = module.values[opnd].def
                     && !keep_set.contains(&prod_op)
-                    && !to_promote.contains(&opnd)
+                    && to_promote_seen.insert(opnd)
                 {
                     to_promote.push(opnd);
                 }
@@ -648,15 +657,23 @@ impl Pass for ReduceIrPass {
             module.replace_all_uses(vid, new_arg);
         }
 
-        let mut removed = 0usize;
+        let mut dead_ops: Vec<OpId> = Vec::new();
+        let mut dead_set: HashSet<OpId> = HashSet::new();
         for &op_id in &ops {
             if module.ops[op_id].is_op("func", "return") {
                 module.set_operands(op_id, smallvec![ret_val]);
                 continue;
             }
             if !keep_set.contains(&op_id) {
-                module.remove_op(block_id, op_id);
-                removed += 1;
+                dead_ops.push(op_id);
+                dead_set.insert(op_id);
+            }
+        }
+        let removed = dead_ops.len();
+        if !dead_ops.is_empty() {
+            module.retain_block_ops(block_id, |id| !dead_set.contains(&id));
+            for op_id in dead_ops {
+                module.remove_op_unlinked(op_id);
             }
         }
 

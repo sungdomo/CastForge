@@ -1144,7 +1144,12 @@ pub struct ExportArgs {
     #[arg(
         long = "gguf-pure",
         requires = "gguf_type",
-        conflicts_with_all = ["gguf_leave_output_tensor", "gguf_output_tensor_type"]
+        conflicts_with_all = [
+            "gguf_leave_output_tensor",
+            "gguf_output_tensor_type",
+            "gguf_token_embedding_type",
+            "gguf_tensor_type",
+        ]
     )]
     pub gguf_pure: bool,
 
@@ -1159,6 +1164,16 @@ pub struct ExportArgs {
     /// Explicit GGML type override for the output/head tensor when exporting to GGUF
     #[arg(long = "gguf-output-tensor-type")]
     pub gguf_output_tensor_type: Option<String>,
+
+    /// Explicit GGML type override for token embedding tensors (`token_embd.weight` /
+    /// `embed_tokens.weight`) when exporting to GGUF
+    #[arg(long = "gguf-token-embedding-type", value_name = "TYPE")]
+    pub gguf_token_embedding_type: Option<String>,
+
+    /// Repeatable regex-based per-tensor GGML type override (`<regex=type>`) evaluated in
+    /// declaration order (first match wins; takes precedence over all other GGUF overrides)
+    #[arg(long = "gguf-tensor-type", value_name = "REGEX=TYPE")]
+    pub gguf_tensor_type: Vec<String>,
 
     /// Maximum tensor payload size per SafeTensors shard (e.g. `5GB`, `2GiB`, `500MB`, or byte
     /// count; defaults to `5GB` when `-o` ends with `.safetensors.index.json`)
@@ -1354,6 +1369,10 @@ pub enum CacheCommand {
         /// (e.g. `512M`, `2G`, `1048576`)
         #[arg(long = "max-bytes", value_name = "BYTES")]
         max_bytes: Option<String>,
+
+        /// Verify full SHA-256 integrity digests for surviving cached artifacts
+        #[arg(long = "verify")]
+        verify: bool,
     },
 }
 
@@ -1699,6 +1718,16 @@ pub enum ModelControlModeArg {
     Poll,
 }
 
+/// Access log output format for `castforge serve`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormatArg {
+    /// Human-readable single-line `key=value` access logs.
+    #[default]
+    Text,
+    /// Structured single-line JSON access logs.
+    Json,
+}
+
 /// Model version loading policy for `castforge serve --model-repository`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelVersionPolicyArg {
@@ -1925,6 +1954,34 @@ pub struct ServeArgs {
         requires = "max_batch_size"
     )]
     pub preferred_batch_sizes: Vec<usize>,
+
+    /// Emit per-request HTTP access logs to stderr (`--access-log=false` to disable)
+    #[arg(
+        long = "access-log",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log: bool,
+
+    /// Format for HTTP access logs (`text` or `json`)
+    #[arg(
+        long = "log-format",
+        value_enum,
+        default_value_t = LogFormatArg::Text
+    )]
+    pub log_format: LogFormatArg,
+
+    /// Include `/v2/health/*`, `/health`, and `/metrics` probe requests in access logs
+    #[arg(
+        long = "access-log-health",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log_health: bool,
 }
 
 #[cfg(test)]
@@ -2579,6 +2636,53 @@ mod tests {
             Commands::Serve(args) => assert!(!args.metrics),
             _ => panic!("expected Commands::Serve"),
         }
+    }
+
+    #[test]
+    fn test_serve_access_log_flags_defaults_overrides_and_validation() {
+        let default_cli =
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so"]).expect("default serve");
+        match default_cli.command {
+            Commands::Serve(args) => {
+                assert!(args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Text);
+                assert!(!args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let overridden = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--access-log=false",
+            "--log-format",
+            "json",
+            "--access-log-health",
+        ])
+        .expect("serve access log overrides");
+        match overridden.command {
+            Commands::Serve(args) => {
+                assert!(!args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Json);
+                assert!(args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--log-format",
+                "xml",
+            ])
+            .is_err(),
+            "invalid --log-format value must be rejected"
+        );
     }
 
     #[test]

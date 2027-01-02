@@ -53,14 +53,14 @@ use crate::ir::viz::{
 use crate::ir::{
     BytecodeWriteOptions, ColorChoice, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
     DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, ExportTensorView, GgmlType, GgufExportOptions,
-    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
-    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
-    SafetensorsShardOptions, TensorStore, TensorType, detect_export_format, detect_import_format,
-    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file,
-    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
-    load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
+    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, GgufTensorTypeOverride,
+    LoadedTypedTensor, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason,
+    OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport,
+    SafetensorsSaveReport, SafetensorsShardOptions, TensorStore, TensorType, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_report,
+    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    is_mlir_bytecode, load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
     parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
     verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
@@ -1083,7 +1083,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let rendered = if fmt == VizFormat::Html {
                 let trace_steps = if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run_with_trace(&mut module)?
                 } else {
                     let mut pm = PassManager::new();
@@ -1125,7 +1125,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             } else {
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run(&mut module)?;
                 }
                 render_module(&module, fmt)
@@ -1315,7 +1315,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 if strict_rewrites {
                     validate_strict_rewrites(&registry, &pm, Some(&spec))?;
                 }
@@ -1471,10 +1471,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         && let Some(out_path) = output.as_ref()
                     {
                         let sidecar_path = crate::codegen::sidecar_path_for_lib(out_path);
-                        let meta = crate::ffi::build_artifact_metadata(
+                        let meta = crate::ffi::build_artifact_metadata_with_config(
                             &module,
                             None,
                             compile_plan.target_triple.as_deref(),
+                            &cfg,
                         )
                         .map_err(|err| {
                             anyhow::anyhow!(
@@ -1788,7 +1789,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let passes_spec = passes.clone();
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let fn_id = resolve_target_func(&module, func.as_deref())?;
@@ -1998,7 +1999,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let before = analyze_module_cost_with_roofline(&module, &roofline);
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
                 let after = analyze_module_cost_with_roofline(&module, &roofline);
                 if json {
@@ -2137,7 +2138,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
@@ -2234,7 +2235,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 let mut cloned = mod_a.clone();
                 let spec = passes.as_deref().unwrap_or("canonicalize");
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
                 pm.run(&mut cloned)?;
                 cloned
             };
@@ -2392,7 +2393,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             };
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2437,6 +2438,8 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 gguf_pure,
                 gguf_leave_output_tensor,
                 gguf_output_tensor_type,
+                gguf_token_embedding_type,
+                gguf_tensor_type,
                 max_shard_size,
             } = *args;
             let passes = resolve_config_passes(
@@ -2474,11 +2477,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let has_gguf_opts = gguf_type.is_some()
                 || gguf_pure
                 || gguf_leave_output_tensor
-                || gguf_output_tensor_type.is_some();
+                || gguf_output_tensor_type.is_some()
+                || gguf_token_embedding_type.is_some()
+                || !gguf_tensor_type.is_empty();
             if normalized_fmt != "gguf" && has_gguf_opts {
                 anyhow::bail!(
                     "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
-                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
+                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`, \
+                     `--gguf-token-embedding-type`, `--gguf-tensor-type`) are only \
                      supported when exporting to `gguf` format \
                      (resolved format: `{normalized_fmt}`)"
                 );
@@ -2505,12 +2511,22 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     .as_deref()
                     .map(GgmlType::parse_export_target)
                     .transpose()?;
+                let parsed_token_embd_ty = gguf_token_embedding_type
+                    .as_deref()
+                    .map(GgmlType::parse_export_target)
+                    .transpose()?;
+                let parsed_tensor_overrides = gguf_tensor_type
+                    .iter()
+                    .map(|spec| GgufTensorTypeOverride::parse(spec))
+                    .collect::<Result<Vec<_>>>()?;
                 let opts = GgufExportOptions {
                     target_type: None,
                     preset: parsed_preset,
                     pure: gguf_pure,
                     leave_output_tensor: gguf_leave_output_tensor,
                     output_tensor_type: parsed_output_ty,
+                    token_embedding_type: parsed_token_embd_ty,
+                    tensor_type_overrides: parsed_tensor_overrides,
                 };
                 opts.validate()?;
                 Some(opts)
@@ -2521,7 +2537,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2724,7 +2740,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             }
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut base)?;
             }
             let mut seen_syms = std::collections::HashSet::new();
@@ -3000,7 +3016,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let cfg = ReduceConfig {
                 max_steps,
                 verify_shapes,
-                log_progress: true,
+                log_progress: !crate::cli::output::is_quiet(),
             };
             let (reduced, _report) =
                 ddmin_reduce_module_with_diagnostics(&module, &cfg, |cand, is_baseline| {
@@ -3057,6 +3073,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
+                let log_format = match args.log_format {
+                    crate::cli::args::LogFormatArg::Text => {
+                        castforge_serving::AccessLogFormat::Text
+                    }
+                    crate::cli::args::LogFormatArg::Json => {
+                        castforge_serving::AccessLogFormat::Json
+                    }
+                };
                 let model_version_policy = match args.model_version_policy {
                     crate::cli::args::ModelVersionPolicyArg::Latest { num_versions } => {
                         castforge_serving::ModelVersionPolicy::Latest { num_versions }
@@ -3089,6 +3113,9 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     max_batch_size: args.max_batch_size,
                     max_batch_delay_us: args.max_batch_delay_us,
                     preferred_batch_sizes: &args.preferred_batch_sizes,
+                    access_log: args.access_log,
+                    log_format,
+                    access_log_health: args.access_log_health,
                 })?;
             }
             #[cfg(not(feature = "serving"))]
@@ -6262,13 +6289,18 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
             };
             write_text_output(None, &text)
         }
-        CacheCommand::Prune { max_age, max_bytes } => {
+        CacheCommand::Prune {
+            max_age,
+            max_bytes,
+            verify,
+        } => {
             let Some(dir) = resolved else {
                 return Err(cache_unavailable_error());
             };
             let parsed_age = max_age.as_deref().map(parse_duration_arg).transpose()?;
             let parsed_bytes = max_bytes.as_deref().map(parse_byte_size_arg).transpose()?;
-            let cleaned = DiskArtifactCache::new(&dir).prune(parsed_age, parsed_bytes)?;
+            let cleaned =
+                DiskArtifactCache::new(&dir).prune_with_verify(parsed_age, parsed_bytes, verify)?;
             let text = if args.json {
                 format!("{}\n", serde_json::to_string_pretty(&cleaned)?)
             } else {
@@ -6656,7 +6688,7 @@ fn run_module_pass_pipeline(
     baseline: NumericBaseline<'_>,
 ) -> Result<()> {
     let registry = PassRegistry::with_builtin_passes();
-    let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
     if cfg.bisect {
         run_pipeline_with_bisect_func(
             &registry,
@@ -7970,13 +8002,43 @@ mod tests {
                 assert!(args.json);
                 assert_eq!(args.cache_dir, Some(PathBuf::from("/tmp/cache")));
                 match args.command {
-                    CacheCommand::Prune { max_age, max_bytes } => {
+                    CacheCommand::Prune {
+                        max_age,
+                        max_bytes,
+                        verify,
+                    } => {
                         assert_eq!(max_age.as_deref(), Some("24h"));
                         assert_eq!(max_bytes.as_deref(), Some("128M"));
+                        assert!(!verify);
                     }
                     _ => panic!("expected CacheCommand::Prune"),
                 }
             }
+            _ => panic!("expected Commands::Cache"),
+        }
+
+        let parsed_prune_verify = Cli::try_parse_from([
+            "castforge",
+            "cache",
+            "prune",
+            "--verify",
+            "--cache-dir",
+            "/tmp/cache",
+        ])
+        .expect("cache prune --verify");
+        match parsed_prune_verify.command {
+            Commands::Cache(args) => match args.command {
+                CacheCommand::Prune {
+                    max_age,
+                    max_bytes,
+                    verify,
+                } => {
+                    assert!(max_age.is_none());
+                    assert!(max_bytes.is_none());
+                    assert!(verify);
+                }
+                _ => panic!("expected CacheCommand::Prune"),
+            },
             _ => panic!("expected Commands::Cache"),
         }
     }
