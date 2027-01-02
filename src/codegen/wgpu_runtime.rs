@@ -761,7 +761,6 @@ mod imp {
         buffer: wgpu::Buffer,
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     struct EncodeCommandStats {
         clear_buffer_calls: usize,
@@ -784,7 +783,7 @@ mod imp {
         empty_bind_groups: Vec<wgpu::BindGroup>,
         bind_group: wgpu::BindGroup,
         input_buffers: Vec<(usize, WgslStorageType, usize, wgpu::Buffer)>,
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         const_buffers: Vec<wgpu::Buffer>,
         workspace_buffers: Vec<(bool, wgpu::Buffer)>,
         output_buffers: Vec<OutputBufferEntry>,

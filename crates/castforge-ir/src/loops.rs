@@ -1471,7 +1471,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[expect(deprecated)]
     fn index_expr_deprecated_shims_match_operators() {
         let a = IndexExpr::var("row");
         let b = IndexExpr::u(8);

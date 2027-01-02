@@ -58,7 +58,7 @@ const DEFAULT_SERVE_KEEP_ALIVE_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_SERVE_MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
 
 /// Default model repository polling interval in seconds for `castforge serve`.
-#[cfg_attr(not(feature = "serving"), allow(dead_code))]
+#[cfg_attr(not(feature = "serving"), expect(dead_code))]
 pub(crate) const DEFAULT_SERVE_REPOSITORY_POLL_SECS: u64 = 15;
 
 #[cfg(feature = "serving")]
