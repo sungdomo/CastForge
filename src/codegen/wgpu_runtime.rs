@@ -543,6 +543,12 @@ mod imp {
     static CPU_ADAPTER_LOCK: Mutex<()> = Mutex::new(());
     #[cfg(test)]
     static ADAPTER_ENUMERATION_COUNT: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(test)]
+    static PROFILED_SUBMIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(test)]
+    static PROFILED_POLL_COUNT: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(test)]
+    static PROFILED_VALIDATION_SCOPE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
     const EMPTY_STORAGE_BYTES: [u8; 4] = [0u8; 4];
 
@@ -552,6 +558,7 @@ mod imp {
         resolve_buffer: wgpu::Buffer,
         ts_staging_buffer: wgpu::Buffer,
         total_resolve_bytes: u64,
+        validated: bool,
     }
 
     struct WgpuMutableState {
@@ -1111,23 +1118,7 @@ mod imp {
                 |mapped, elem_count, storage_type| {
                     let out_idx = idx;
                     idx += 1;
-                    let slice = if elem_count == 0 {
-                        &[][..]
-                    } else {
-                        let needed = elem_count
-                            .checked_mul(storage_type.byte_size())
-                            .ok_or_else(|| {
-                                anyhow!("Output element count {elem_count} overflows byte size")
-                            })?;
-                        if mapped.len() < needed {
-                            bail!(
-                                "wgpu readback buffer too small: expected at least {needed} \
-                                 bytes, got {}",
-                                mapped.len()
-                            );
-                        }
-                        &mapped[..needed]
-                    };
+                    let slice = slice_raw_output_bytes(mapped, elem_count, storage_type)?;
                     on_output(out_idx, slice, storage_type)
                 },
             )?;
@@ -1428,21 +1419,11 @@ mod imp {
             let _cpu_guard = self.lock_cpu_adapter();
             self.upload_inputs_locked(inputs, &mut state.upload_scratch)?;
 
-            let (stage_ns, timing_source) =
-                self.dispatch_profiled_locked(&mut state, use_gpu_timestamps)?;
-
-            let mut copy_encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("castforge_wgsl_readback_encoder"),
-                    });
-            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                copy_encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
-            }
-            self.queue.submit(std::iter::once(copy_encoder.finish()));
-
-            let outputs = self.map_and_decode_staging_all(&state.staging_buffers)?;
-            Ok((outputs, stage_ns, timing_source))
+            self.execute_profiled_with_locked(
+                &mut state,
+                use_gpu_timestamps,
+                decode_storage_bytes_to_f32,
+            )
         }
 
         /// Uploads pre-encoded little-endian storage byte slices matching each input binding's
@@ -1457,20 +1438,13 @@ mod imp {
             let _cpu_guard = self.lock_cpu_adapter();
             self.upload_raw_bytes_locked(inputs)?;
 
-            let (stage_ns, timing_source) =
-                self.dispatch_profiled_locked(&mut state, self.supports_timestamp_query)?;
-
-            let mut copy_encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("castforge_wgsl_raw_profiled_readback"),
-                    });
-            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
-            }
-            self.queue.submit(std::iter::once(copy_encoder.finish()));
-
-            let outputs = self.map_and_read_staging_raw_all(&state.staging_buffers)?;
+            let (outputs, stage_ns, timing_source) = self.execute_profiled_with_locked(
+                &mut state,
+                self.supports_timestamp_query,
+                |mapped, elem_count, storage_type| {
+                    Ok(slice_raw_output_bytes(mapped, elem_count, storage_type)?.to_vec())
+                },
+            )?;
             let calls = vec![1u64; stage_ns.len()];
             let records = build_stage_profile_records(
                 &self.plan,
@@ -1497,42 +1471,14 @@ mod imp {
             let _cpu_guard = self.lock_cpu_adapter();
             self.upload_raw_bytes_locked(inputs)?;
 
-            let (stage_ns, timing_source) =
-                self.dispatch_profiled_locked(&mut state, self.supports_timestamp_query)?;
-
-            let mut copy_encoder =
-                self.device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("castforge_wgsl_raw_into_profiled_readback"),
-                    });
-            for (entry, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                copy_encoder.copy_buffer_to_buffer(&entry.buffer, 0, staging, 0, entry.byte_size);
-            }
-            self.queue.submit(std::iter::once(copy_encoder.finish()));
-
             let mut idx = 0usize;
-            self.with_mapped_staging_all(
-                &state.staging_buffers,
+            let (_, stage_ns, timing_source) = self.execute_profiled_with_locked(
+                &mut state,
+                self.supports_timestamp_query,
                 |mapped, elem_count, storage_type| {
                     let out_idx = idx;
                     idx += 1;
-                    let slice = if elem_count == 0 {
-                        &[][..]
-                    } else {
-                        let needed = elem_count
-                            .checked_mul(storage_type.byte_size())
-                            .ok_or_else(|| {
-                                anyhow!("Output element count {elem_count} overflows byte size")
-                            })?;
-                        if mapped.len() < needed {
-                            bail!(
-                                "wgpu readback buffer too small: expected at least {needed} \
-                                 bytes, got {}",
-                                mapped.len()
-                            );
-                        }
-                        &mapped[..needed]
-                    };
+                    let slice = slice_raw_output_bytes(mapped, elem_count, storage_type)?;
                     on_output(out_idx, slice, storage_type)
                 },
             )?;
@@ -1552,6 +1498,43 @@ mod imp {
             let mut state = self.lock_state();
             let _cpu_guard = self.lock_cpu_adapter();
             self.dispatch_profiled_locked(&mut state, self.supports_timestamp_query)
+        }
+
+        fn execute_profiled_with_locked<T, F>(
+            &self,
+            state: &mut WgpuMutableState,
+            use_gpu_timestamps: bool,
+            decode: F,
+        ) -> Result<(Vec<T>, Vec<f64>, &'static str)>
+        where
+            F: FnMut(&[u8], usize, WgslStorageType) -> Result<T>,
+        {
+            let period_ns = f64::from(self.queue.get_timestamp_period());
+            if use_gpu_timestamps
+                && self.supports_timestamp_query
+                && period_ns.is_finite()
+                && period_ns > 0.0
+            {
+                let (outputs, stage_ns) =
+                    self.dispatch_with_gpu_timestamps_with_locked(state, period_ns, true, decode)?;
+                Ok((outputs, stage_ns, TIMING_SOURCE_GPU_TIMESTAMP))
+            } else {
+                let stage_ns = self.execute_with_host_stage_timings_locked()?;
+                let mut copy_encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("castforge_wgsl_readback_encoder"),
+                        });
+                for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
+                    copy_encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
+                }
+                #[cfg(test)]
+                PROFILED_SUBMIT_COUNT.fetch_add(1, Ordering::SeqCst);
+                self.queue.submit(std::iter::once(copy_encoder.finish()));
+
+                let outputs = self.with_mapped_staging_all(&state.staging_buffers, decode)?;
+                Ok((outputs, stage_ns, TIMING_SOURCE_HOST_SYNC_FALLBACK))
+            }
         }
 
         fn dispatch_profiled_locked(
@@ -1576,7 +1559,7 @@ mod imp {
         fn ensure_timestamp_resources<'a>(
             &self,
             slot: &'a mut Option<TimestampResources>,
-        ) -> Result<&'a TimestampResources> {
+        ) -> Result<&'a mut TimestampResources> {
             if slot.is_none() {
                 let max_stages =
                     ((wgpu::QUERY_SET_MAX_QUERIES / 2) as usize).min(WGPU_MAX_STAGES_PER_QUERY_SET);
@@ -1616,9 +1599,10 @@ mod imp {
                     resolve_buffer,
                     ts_staging_buffer,
                     total_resolve_bytes,
+                    validated: false,
                 });
             }
-            slot.as_ref()
+            slot.as_mut()
                 .ok_or_else(|| anyhow!("Failed to initialize wgpu timestamp resources"))
         }
 
@@ -1627,119 +1611,201 @@ mod imp {
             state: &mut WgpuMutableState,
             period_ns: f64,
         ) -> Result<Vec<f64>> {
+            let (_, stage_ns) = self.dispatch_with_gpu_timestamps_with_locked(
+                state,
+                period_ns,
+                false,
+                |_, _, _| Ok(()),
+            )?;
+            Ok(stage_ns)
+        }
+
+        fn dispatch_with_gpu_timestamps_with_locked<T, F>(
+            &self,
+            state: &mut WgpuMutableState,
+            period_ns: f64,
+            copy_outputs: bool,
+            mut decode: F,
+        ) -> Result<(Vec<T>, Vec<f64>)>
+        where
+            F: FnMut(&[u8], usize, WgslStorageType) -> Result<T>,
+        {
+            let staging_buffers: &[wgpu::Buffer] = if copy_outputs {
+                &state.staging_buffers
+            } else {
+                &[]
+            };
             let ts = self.ensure_timestamp_resources(&mut state.timestamp_resources)?;
 
-            let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("castforge_wgsl_profiled_encoder"),
-                });
+            let validation_scope = (!ts.validated).then(|| {
+                #[cfg(test)]
+                PROFILED_VALIDATION_SCOPE_COUNT.fetch_add(1, Ordering::SeqCst);
+                self.device.push_error_scope(wgpu::ErrorFilter::Validation)
+            });
 
-            let _ = self.clear_required_buffers(&mut encoder);
+            let cmd_result = (|| -> Result<wgpu::CommandBuffer> {
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("castforge_wgsl_profiled_encoder"),
+                        });
 
-            let mut stage_cursor = 0usize;
-            for (&(chunk_stages, dest_offset), &(query_count, ref query_set)) in
-                ts.chunks.iter().zip(ts.query_sets.iter())
-            {
-                for local_idx in 0..chunk_stages {
-                    let stage = &self.plan.stages[stage_cursor + local_idx];
-                    let pipeline = &self.pipelines[stage_cursor + local_idx];
-                    let begin_idx = u32::try_from(local_idx * 2)
-                        .map_err(|_| anyhow!("Timestamp begin index overflow"))?;
-                    let end_idx = begin_idx + 1;
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some(&stage.entry_point),
-                        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                            query_set,
-                            beginning_of_pass_write_index: Some(begin_idx),
-                            end_of_pass_write_index: Some(end_idx),
-                        }),
-                    });
-                    pass.set_pipeline(pipeline);
-                    for (g_idx, empty_bg) in self.empty_bind_groups.iter().enumerate() {
-                        let g = u32::try_from(g_idx).map_err(|_| anyhow!("Bind group overflow"))?;
-                        pass.set_bind_group(g, empty_bg, &[]);
+                let _ = self.clear_required_buffers(&mut encoder);
+
+                let mut stage_cursor = 0usize;
+                for (&(chunk_stages, dest_offset), &(query_count, ref query_set)) in
+                    ts.chunks.iter().zip(ts.query_sets.iter())
+                {
+                    for local_idx in 0..chunk_stages {
+                        let stage = &self.plan.stages[stage_cursor + local_idx];
+                        let pipeline = &self.pipelines[stage_cursor + local_idx];
+                        let begin_idx = u32::try_from(local_idx * 2)
+                            .map_err(|_| anyhow!("Timestamp begin index overflow"))?;
+                        let end_idx = begin_idx + 1;
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some(&stage.entry_point),
+                            timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                                query_set,
+                                beginning_of_pass_write_index: Some(begin_idx),
+                                end_of_pass_write_index: Some(end_idx),
+                            }),
+                        });
+                        pass.set_pipeline(pipeline);
+                        for (g_idx, empty_bg) in self.empty_bind_groups.iter().enumerate() {
+                            let g =
+                                u32::try_from(g_idx).map_err(|_| anyhow!("Bind group overflow"))?;
+                            pass.set_bind_group(g, empty_bg, &[]);
+                        }
+                        pass.set_bind_group(self.plan.group, &self.bind_group, &[]);
+                        pass.dispatch_workgroups(stage.workgroups_x, 1, 1);
                     }
-                    pass.set_bind_group(self.plan.group, &self.bind_group, &[]);
-                    pass.dispatch_workgroups(stage.workgroups_x, 1, 1);
+
+                    encoder.resolve_query_set(
+                        query_set,
+                        0..query_count,
+                        &ts.resolve_buffer,
+                        dest_offset,
+                    );
+                    stage_cursor += chunk_stages;
                 }
 
-                encoder.resolve_query_set(
-                    query_set,
-                    0..query_count,
+                encoder.copy_buffer_to_buffer(
                     &ts.resolve_buffer,
-                    dest_offset,
+                    0,
+                    &ts.ts_staging_buffer,
+                    0,
+                    ts.total_resolve_bytes,
                 );
-                stage_cursor += chunk_stages;
-            }
+                for (out, staging) in self.output_buffers.iter().zip(staging_buffers.iter()) {
+                    encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
+                }
+                Ok(encoder.finish())
+            })();
 
-            encoder.copy_buffer_to_buffer(
-                &ts.resolve_buffer,
-                0,
-                &ts.ts_staging_buffer,
-                0,
-                ts.total_resolve_bytes,
-            );
-            let cmd = encoder.finish();
-            if let Some(err) = pollster::block_on(scope.pop()) {
-                bail!("wgpu timestamp query resolve validation failed: {err}");
+            let validation_err = validation_scope.map(|scope| pollster::block_on(scope.pop()));
+            let cmd = cmd_result?;
+            if let Some(maybe_err) = validation_err {
+                if let Some(err) = maybe_err {
+                    bail!("wgpu timestamp query resolve validation failed: {err}");
+                }
+                ts.validated = true;
             }
+            #[cfg(test)]
+            PROFILED_SUBMIT_COUNT.fetch_add(1, Ordering::SeqCst);
             self.queue.submit(std::iter::once(cmd));
 
             let _ts_unmap_guard = StagingUnmapGuard {
                 buffer: &ts.ts_staging_buffer,
             };
+            let _out_unmap_guards: Vec<StagingUnmapGuard<'_>> = staging_buffers
+                .iter()
+                .map(|buffer| StagingUnmapGuard { buffer })
+                .collect();
+
             let ts_slice = ts.ts_staging_buffer.slice(..);
             let (ts_tx, ts_rx) = mpsc::channel();
             ts_slice.map_async(wgpu::MapMode::Read, move |res| {
                 let _ = ts_tx.send(res);
             });
+
+            let mut out_channels = Vec::with_capacity(staging_buffers.len());
+            for staging in staging_buffers {
+                let (tx, rx) = mpsc::channel();
+                staging
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        let _ = tx.send(res);
+                    });
+                out_channels.push(rx);
+            }
+
+            #[cfg(test)]
+            PROFILED_POLL_COUNT.fetch_add(1, Ordering::SeqCst);
             self.device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(|e| anyhow!("wgpu device poll failed: {e}"))?;
+
             ts_rx
                 .recv()
                 .context("wgpu timestamp readback channel closed unexpectedly")?
                 .map_err(|e| anyhow!("wgpu timestamp staging buffer map_async failed: {e}"))?;
 
             let mut stage_ns = Vec::with_capacity(self.plan.stages.len());
-            let mapped_ts = ts_slice
-                .get_mapped_range()
-                .map_err(|e| anyhow!("wgpu timestamp get_mapped_range failed: {e}"))?;
-            for &(chunk_stages, dest_offset) in &ts.chunks {
-                let start_byte = usize::try_from(dest_offset)
-                    .map_err(|_| anyhow!("Timestamp offset overflow"))?;
-                let byte_len = chunk_stages
-                    .checked_mul(16)
-                    .ok_or_else(|| anyhow!("Timestamp chunk byte length overflow"))?;
-                let end_byte = start_byte
-                    .checked_add(byte_len)
-                    .ok_or_else(|| anyhow!("Timestamp slice end overflow"))?;
-                let chunk_bytes = mapped_ts.get(start_byte..end_byte).ok_or_else(|| {
-                    anyhow!(
-                        "Timestamp staging buffer too small: need {end_byte}, got {}",
-                        mapped_ts.len()
-                    )
-                })?;
-                for pair in chunk_bytes.as_chunks::<16>().0 {
-                    let begin = u64::from_le_bytes([
-                        pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
-                    ]);
-                    let end = u64::from_le_bytes([
-                        pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14],
-                        pair[15],
-                    ]);
-                    let delta_ns = (end.saturating_sub(begin) as f64) * period_ns;
-                    let clamped = if delta_ns.is_finite() && delta_ns >= 0.0 {
-                        delta_ns
-                    } else {
-                        0.0
-                    };
-                    stage_ns.push(clamped);
+            {
+                let mapped_ts = ts_slice
+                    .get_mapped_range()
+                    .map_err(|e| anyhow!("wgpu timestamp get_mapped_range failed: {e}"))?;
+                for &(chunk_stages, dest_offset) in &ts.chunks {
+                    let start_byte = usize::try_from(dest_offset)
+                        .map_err(|_| anyhow!("Timestamp offset overflow"))?;
+                    let byte_len = chunk_stages
+                        .checked_mul(16)
+                        .ok_or_else(|| anyhow!("Timestamp chunk byte length overflow"))?;
+                    let end_byte = start_byte
+                        .checked_add(byte_len)
+                        .ok_or_else(|| anyhow!("Timestamp slice end overflow"))?;
+                    let chunk_bytes = mapped_ts.get(start_byte..end_byte).ok_or_else(|| {
+                        anyhow!(
+                            "Timestamp staging buffer too small: need {end_byte}, got {}",
+                            mapped_ts.len()
+                        )
+                    })?;
+                    for pair in chunk_bytes.as_chunks::<16>().0 {
+                        let begin = u64::from_le_bytes([
+                            pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
+                        ]);
+                        let end = u64::from_le_bytes([
+                            pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14],
+                            pair[15],
+                        ]);
+                        let delta_ns = (end.saturating_sub(begin) as f64) * period_ns;
+                        let clamped = if delta_ns.is_finite() && delta_ns >= 0.0 {
+                            delta_ns
+                        } else {
+                            0.0
+                        };
+                        stage_ns.push(clamped);
+                    }
                 }
             }
-            Ok(stage_ns)
+
+            let mut outputs = Vec::with_capacity(staging_buffers.len());
+            for ((out, staging), rx) in self
+                .output_buffers
+                .iter()
+                .zip(staging_buffers.iter())
+                .zip(out_channels)
+            {
+                rx.recv()
+                    .context("wgpu readback channel closed unexpectedly")?
+                    .map_err(|e| anyhow!("wgpu staging buffer map_async failed: {e}"))?;
+                let mapped = staging
+                    .slice(..)
+                    .get_mapped_range()
+                    .map_err(|e| anyhow!("wgpu staging buffer get_mapped_range failed: {e}"))?;
+                outputs.push(decode(&mapped, out.elem_count, out.storage_type)?);
+            }
+            Ok((outputs, stage_ns))
         }
 
         fn with_mapped_staging_all<T, F>(
@@ -1764,6 +1830,8 @@ mod imp {
                     });
                 channels.push(rx);
             }
+            #[cfg(test)]
+            PROFILED_POLL_COUNT.fetch_add(1, Ordering::SeqCst);
             self.device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(|e| anyhow!("wgpu device poll failed: {e}"))?;
@@ -1799,22 +1867,7 @@ mod imp {
             staging_buffers: &[wgpu::Buffer],
         ) -> Result<Vec<Vec<u8>>> {
             self.with_mapped_staging_all(staging_buffers, |mapped, elem_count, storage_type| {
-                if elem_count == 0 {
-                    return Ok(Vec::new());
-                }
-                let needed = elem_count
-                    .checked_mul(storage_type.byte_size())
-                    .ok_or_else(|| {
-                        anyhow!("Output element count {elem_count} overflows byte size")
-                    })?;
-                if mapped.len() < needed {
-                    bail!(
-                        "wgpu readback buffer too small: expected at least {needed} bytes, \
-                             got {}",
-                        mapped.len()
-                    );
-                }
-                Ok(mapped[..needed].to_vec())
+                Ok(slice_raw_output_bytes(mapped, elem_count, storage_type)?.to_vec())
             })
         }
 
@@ -1867,6 +1920,26 @@ mod imp {
 
             Ok(stage_ns)
         }
+    }
+
+    fn slice_raw_output_bytes(
+        mapped: &[u8],
+        elem_count: usize,
+        storage_type: WgslStorageType,
+    ) -> Result<&[u8]> {
+        if elem_count == 0 {
+            return Ok(&[]);
+        }
+        let needed = elem_count
+            .checked_mul(storage_type.byte_size())
+            .ok_or_else(|| anyhow!("Output element count {elem_count} overflows byte size"))?;
+        if mapped.len() < needed {
+            bail!(
+                "wgpu readback buffer too small: expected at least {needed} bytes, got {}",
+                mapped.len()
+            );
+        }
+        Ok(&mapped[..needed])
     }
 
     fn storage_type_label(storage_type: WgslStorageType) -> &'static str {
@@ -2555,6 +2628,219 @@ module @multi_stage_runtime_test {
                 count_after_miss1 + 1,
                 "errors must never be cached"
             );
+        }
+
+        const MULTI_OUTPUT_PROFILED_TEST_MLIR: &str = r#"
+module @multi_output_profiled_test {
+  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>, %c: tensor<8xf32>)
+      -> (tensor<4xf32>, tensor<8xf32>) {
+    %sum = stablehlo.add %a, %b : tensor<4xf32>
+    %sq = stablehlo.multiply %c, %c : tensor<8xf32>
+    func.return %sum, %sq : tensor<4xf32>, tensor<8xf32>
+  }
+}
+"#;
+
+        #[test]
+        fn profiled_paths_use_single_submit_single_poll_once_validation_and_match_outputs() {
+            let _enum_guard = TEST_ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let module =
+                crate::ir::parse_mlir(MULTI_OUTPUT_PROFILED_TEST_MLIR).expect("parse MLIR");
+            let executor = WgpuExecutor::compile(&module, &TargetConfig::default(), None)
+                .expect("compile multi-output WGSL");
+
+            let a = vec![1.0_f32, 2.5, -3.0, 4.25];
+            let b = vec![10.0_f32, -0.5, 6.0, 0.75];
+            let c = vec![1.0_f32, 2.0, 3.0, 4.0, -5.0, 6.0, -7.0, 8.0];
+            let inputs = vec![a.clone(), b.clone(), c.clone()];
+
+            let a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let c_bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let raw_inputs: [&[u8]; 3] = [&a_bytes, &b_bytes, &c_bytes];
+
+            let expected_outputs = executor.execute_all(&inputs).expect("baseline execute_all");
+            let expected_raw = executor
+                .execute_raw_bytes_all(&raw_inputs)
+                .expect("baseline execute_raw_bytes_all");
+            let expected_stages = executor.plan.stages.len();
+
+            // 1. First profiled call: validates timestamp encoding once and uses 1 submit + 1 poll.
+            let s0 = PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst);
+            let p0 = PROFILED_POLL_COUNT.load(Ordering::SeqCst);
+            let v0 = PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst);
+            let (prof_outputs, prof_records) = executor
+                .execute_profiled_all(&inputs)
+                .expect("first execute_profiled_all");
+            assert_eq!(prof_outputs, expected_outputs);
+            assert_eq!(prof_records.len(), expected_stages);
+            for rec in &prof_records {
+                assert_eq!(rec.calls, 1);
+                assert!(rec.total_ns.is_finite() && rec.total_ns >= 0.0);
+            }
+
+            let uses_gpu_ts = executor.supports_timestamp_query()
+                && f64::from(executor.queue.get_timestamp_period()) > 0.0;
+            if uses_gpu_ts {
+                assert_eq!(
+                    PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst) - s0,
+                    1,
+                    "GPU-timestamped execute_profiled_all must use 1 queue.submit"
+                );
+                assert_eq!(
+                    PROFILED_POLL_COUNT.load(Ordering::SeqCst) - p0,
+                    1,
+                    "GPU-timestamped execute_profiled_all must use 1 device.poll"
+                );
+                assert_eq!(
+                    PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst) - v0,
+                    1,
+                    "first GPU-timestamped dispatch must run validation error scope once"
+                );
+                assert!(
+                    executor
+                        .lock_state()
+                        .timestamp_resources
+                        .as_ref()
+                        .expect("timestamp resources initialized")
+                        .validated,
+                    "timestamp resources must be marked validated after first dispatch"
+                );
+                assert!(
+                    prof_records
+                        .iter()
+                        .all(|r| r.timing_source.as_deref() == Some(TIMING_SOURCE_GPU_TIMESTAMP))
+                );
+            }
+
+            // 2. Second execute_profiled_all: 1 submit, 1 poll, 0 validation scopes.
+            let s1 = PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst);
+            let p1 = PROFILED_POLL_COUNT.load(Ordering::SeqCst);
+            let v1 = PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst);
+            let (prof_outputs_2, prof_records_2) = executor
+                .execute_profiled_all(&inputs)
+                .expect("second execute_profiled_all");
+            assert_eq!(prof_outputs_2, expected_outputs);
+            assert_eq!(prof_records_2.len(), expected_stages);
+            if uses_gpu_ts {
+                assert_eq!(PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst) - s1, 1);
+                assert_eq!(PROFILED_POLL_COUNT.load(Ordering::SeqCst) - p1, 1);
+                assert_eq!(
+                    PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst) - v1,
+                    0,
+                    "subsequent GPU-timestamped dispatches must skip validation error scope"
+                );
+            }
+
+            // 3. execute_raw_bytes_profiled_all: 1 submit, 1 poll, 0 validation scopes.
+            let s2 = PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst);
+            let p2 = PROFILED_POLL_COUNT.load(Ordering::SeqCst);
+            let v2 = PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst);
+            let (raw_prof_outputs, raw_prof_records) = executor
+                .execute_raw_bytes_profiled_all(&raw_inputs)
+                .expect("execute_raw_bytes_profiled_all");
+            assert_eq!(raw_prof_outputs, expected_raw);
+            assert_eq!(raw_prof_records.len(), expected_stages);
+            if uses_gpu_ts {
+                assert_eq!(PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst) - s2, 1);
+                assert_eq!(PROFILED_POLL_COUNT.load(Ordering::SeqCst) - p2, 1);
+                assert_eq!(
+                    PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst) - v2,
+                    0
+                );
+            }
+
+            // 4. execute_raw_bytes_profiled_with: 1 submit, 1 poll, 0 validation scopes.
+            let s3 = PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst);
+            let p3 = PROFILED_POLL_COUNT.load(Ordering::SeqCst);
+            let v3 = PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst);
+            let mut visited = Vec::new();
+            let with_records = executor
+                .execute_raw_bytes_profiled_with(&raw_inputs, |out_idx, slice, storage_type| {
+                    assert_eq!(storage_type, WgslStorageType::F32);
+                    visited.push((out_idx, slice.to_vec()));
+                    Ok(())
+                })
+                .expect("execute_raw_bytes_profiled_with");
+            assert_eq!(visited.len(), 2);
+            assert_eq!(visited[0], (0, expected_raw[0].clone()));
+            assert_eq!(visited[1], (1, expected_raw[1].clone()));
+            assert_eq!(with_records.len(), expected_stages);
+            if uses_gpu_ts {
+                assert_eq!(PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst) - s3, 1);
+                assert_eq!(PROFILED_POLL_COUNT.load(Ordering::SeqCst) - p3, 1);
+                assert_eq!(
+                    PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst) - v3,
+                    0
+                );
+            }
+
+            // 5. dispatch_and_sync_profiled (no output staging copy/map): 1 submit, 1 poll, 0 val.
+            let s4 = PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst);
+            let p4 = PROFILED_POLL_COUNT.load(Ordering::SeqCst);
+            let v4 = PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst);
+            let (stage_ns, timing_source) = executor
+                .dispatch_and_sync_profiled()
+                .expect("dispatch_and_sync_profiled");
+            assert_eq!(stage_ns.len(), expected_stages);
+            assert!(stage_ns.iter().all(|ns| ns.is_finite() && *ns >= 0.0));
+            if uses_gpu_ts {
+                assert_eq!(timing_source, TIMING_SOURCE_GPU_TIMESTAMP);
+                assert_eq!(PROFILED_SUBMIT_COUNT.load(Ordering::SeqCst) - s4, 1);
+                assert_eq!(PROFILED_POLL_COUNT.load(Ordering::SeqCst) - p4, 1);
+                assert_eq!(
+                    PROFILED_VALIDATION_SCOPE_COUNT.load(Ordering::SeqCst) - v4,
+                    0
+                );
+            }
+
+            // 6. execute_profiled_host_fallback_all: matches outputs and reports host fallback.
+            let (fb_outputs, fb_records) = executor
+                .execute_profiled_host_fallback_all(&inputs)
+                .expect("execute_profiled_host_fallback_all");
+            assert_eq!(fb_outputs, expected_outputs);
+            assert_eq!(fb_records.len(), expected_stages);
+            assert!(
+                fb_records
+                    .iter()
+                    .all(|r| r.timing_source.as_deref() == Some(TIMING_SOURCE_HOST_SYNC_FALLBACK))
+            );
+        }
+
+        #[test]
+        fn profiled_raw_with_error_unmaps_timestamp_and_output_staging_buffers() {
+            let _enum_guard = TEST_ENUM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let module =
+                crate::ir::parse_mlir(MULTI_OUTPUT_PROFILED_TEST_MLIR).expect("parse MLIR");
+            let executor = WgpuExecutor::compile(&module, &TargetConfig::default(), None)
+                .expect("compile multi-output WGSL");
+
+            let a = vec![2.0_f32, 3.0, 4.0, 5.0];
+            let b = vec![1.0_f32, 1.0, 1.0, 1.0];
+            let c = vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+            let inputs = vec![a.clone(), b.clone(), c.clone()];
+            let a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let c_bytes: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let raw_inputs: [&[u8]; 3] = [&a_bytes, &b_bytes, &c_bytes];
+
+            let expected = executor.execute_all(&inputs).expect("baseline execute_all");
+
+            // Fail inside callback on output 0 while ts_staging_buffer and output 1 are still
+            // mapped; StagingUnmapGuard must unmap every buffer cleanly.
+            let err = executor
+                .execute_raw_bytes_profiled_with(&raw_inputs, |out_idx, _slice, _ty| {
+                    bail!("intentional callback failure on output {out_idx}")
+                })
+                .expect_err("callback error must propagate");
+            assert!(err.to_string().contains("intentional callback failure"));
+
+            // Subsequent profiled execution on the same executor must succeed cleanly.
+            let (recovered_outputs, records) = executor
+                .execute_profiled_all(&inputs)
+                .expect("subsequent execute_profiled_all after callback error");
+            assert_eq!(recovered_outputs, expected);
+            assert_eq!(records.len(), executor.plan.stages.len());
         }
     }
 }
