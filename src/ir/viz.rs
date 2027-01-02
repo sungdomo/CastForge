@@ -2371,11 +2371,23 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     border-color: var(--accent-hover);
     color: var(--accent-on-solid);
   }}
+  .graph-viewport-shell {{
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
+  }}
   .graph-viewport {{
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
     position: relative;
-    overflow: hidden;
+    overflow: clip;
     cursor: grab;
     touch-action: none;
   }}
@@ -2385,7 +2397,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .graph-viewport.has-overlay {{
     cursor: default;
-    overflow: hidden;
+    overflow: clip;
   }}
   .graph-viewport-hint {{
     position: absolute;
@@ -2408,9 +2420,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     user-select: none;
     box-shadow: var(--shadow-card);
   }}
+  .graph-viewport-shell.minimap-collapsed .graph-viewport-hint,
   .graph-viewport.minimap-collapsed .graph-viewport-hint {{
     max-width: calc(100% - 134px);
   }}
+  .graph-viewport-shell.has-overlay .graph-viewport-hint,
+  .graph-viewport-shell.has-overlay .graph-minimap,
   .graph-viewport.has-overlay .graph-viewport-hint,
   .graph-viewport.has-overlay .graph-minimap {{
     display: none;
@@ -2545,6 +2560,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     stroke-width: 1.5;
     pointer-events: none;
   }}
+  .graph-viewport-shell.has-search-banner .graph-stage,
   .graph-viewport.has-search-banner .graph-stage {{
     padding-top: 64px;
   }}
@@ -2643,9 +2659,11 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     line-height: 1.3;
     box-shadow: var(--shadow-float);
   }}
+  .graph-viewport-shell.minimap-collapsed .export-toast,
   .graph-viewport.minimap-collapsed .export-toast {{
     bottom: 52px;
   }}
+  .graph-viewport-shell.has-overlay .export-toast,
   .graph-viewport.has-overlay .export-toast {{
     bottom: 16px;
   }}
@@ -4024,8 +4042,21 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       overflow: auto;
       padding: 0;
     }}
+    .graph-viewport-shell {{
+      flex: 0 0 auto;
+      height: clamp(320px, 60vh, 620px);
+      height: clamp(320px, 60dvh, 620px);
+      max-width: 100%;
+      margin: 8px 10px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border-interactive);
+      overflow: clip;
+    }}
     .graph-viewport {{
-      min-height: 240px;
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 0;
+      max-height: 100%;
       max-width: 100%;
       overflow: auto;
       touch-action: pan-x pan-y;
@@ -4035,6 +4066,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       bottom: 10px;
       max-width: calc(100% - 204px);
     }}
+    .graph-viewport-shell.minimap-collapsed .graph-viewport-hint,
     .graph-viewport.minimap-collapsed .graph-viewport-hint {{
       max-width: calc(100% - 120px);
     }}
@@ -4043,6 +4075,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       bottom: 160px;
       max-width: calc(100% - 20px);
     }}
+    .graph-viewport-shell.minimap-collapsed .export-toast,
     .graph-viewport.minimap-collapsed .export-toast {{
       bottom: 48px;
     }}
@@ -4101,6 +4134,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       flex: 1;
       min-height: 0;
       max-height: none;
+    }}
+  }}
+  @media (max-width: 640px) {{
+    .graph-viewport-shell {{
+      height: clamp(280px, 44vh, 420px);
+      height: clamp(280px, 44dvh, 420px);
     }}
   }}
   @media (max-height: 500px) {{
@@ -4399,13 +4438,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         </div>
         <div id="legendHost"></div>
       </div>
-      <div
-        class="graph-viewport"
-        id="graphViewport"
-        tabindex="0"
-        role="region"
-        aria-label="IR graph viewport"
-      >
+      <div class="graph-viewport-shell" id="graphViewportShell">
         <div
           class="search-zero-match-banner"
           id="searchZeroMatchBanner"
@@ -4424,10 +4457,18 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
             >Clear search</button>
           </span>
         </div>
-        <div class="graph-stage" id="graphStage">
-          <div id="canvasContent"></div>
+        <div
+          class="graph-viewport"
+          id="graphViewport"
+          tabindex="0"
+          role="region"
+          aria-label="IR graph viewport"
+        >
+          <div class="graph-stage" id="graphStage">
+            <div id="canvasContent"></div>
+          </div>
+          <div class="graph-overlay" id="graphOverlay" hidden></div>
         </div>
-        <div class="graph-overlay" id="graphOverlay" hidden></div>
         <div
           class="export-toast"
           id="exportToast"
@@ -4822,8 +4863,12 @@ const compactViewportQuery = window.matchMedia
   ? window.matchMedia('(max-width: 1024px)')
   : null;
 
+function isCompactViewport() {{
+  return Boolean(compactViewportQuery && compactViewportQuery.matches);
+}}
+
 function syncCompactTabpanelSemantics() {{
-  const isCompact = Boolean(compactViewportQuery && compactViewportQuery.matches);
+  const isCompact = isCompactViewport();
   const panels = [
     ['canvasPane', 'tabGraph'],
     ['mlirPanel', 'tabMlir'],
@@ -4845,6 +4890,14 @@ function syncCompactTabpanelSemantics() {{
     hint.textContent = isCompact
       ? 'Ctrl/Cmd + scroll to zoom'
       : 'Scroll to pan \u00b7 Ctrl/Cmd + scroll to zoom \u00b7 Drag any card';
+  }}
+  if (!isCompact) {{
+    const vp = document.getElementById('graphViewport');
+    if (vp && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {{
+      vp.scrollLeft = 0;
+      vp.scrollTop = 0;
+      updateMinimapViewport();
+    }}
   }}
   if (!minimapUserToggled) {{
     setMinimapCollapsed(isCompact, false);
@@ -4970,6 +5023,7 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
   const banner = document.getElementById('searchZeroMatchBanner');
   const textEl = document.getElementById('searchZeroMatchText');
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   const show = Boolean(hasQuery && matchCount === 0 && !searchFilterOnly && renderedCount > 0);
   if (zeroMatchBannerTimer) {{
     clearTimeout(zeroMatchBannerTimer);
@@ -4977,6 +5031,7 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
   }}
   if (banner) banner.hidden = !show;
   if (vp) vp.classList.toggle('has-search-banner', show);
+  if (shell) shell.classList.toggle('has-search-banner', show);
   if (show && textEl) {{
     const noun = renderedCount === 1 ? 'node is' : 'nodes are';
     const suffix = ` \u2014 all ${{renderedCount}} ${{noun}} dimmed.`;
@@ -6932,6 +6987,7 @@ function showGraphOverlay(content) {{
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   if (overlay) {{
     overlay.innerHTML = '';
     if (content) overlay.appendChild(content);
@@ -6939,18 +6995,21 @@ function showGraphOverlay(content) {{
   }}
   if (stage) stage.hidden = true;
   if (vp) vp.classList.add('has-overlay');
+  if (shell) shell.classList.add('has-overlay');
 }}
 
 function clearGraphOverlay() {{
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   if (overlay) {{
     overlay.innerHTML = '';
     overlay.hidden = true;
   }}
   if (stage) stage.hidden = false;
   if (vp) vp.classList.remove('has-overlay');
+  if (shell) shell.classList.remove('has-overlay');
 }}
 
 function ensureGraphVisibleInViewport() {{
@@ -7187,43 +7246,63 @@ function rectsIntersect(a, b) {{
 
 function ensureRectInViewportSafeArea(vp, targetRect) {{
   if (!vp || !targetRect) return;
+  let rect = targetRect;
+  let hadDesktopScroll = false;
+  if (!isCompactViewport() && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {{
+    const prevLeft = vp.scrollLeft;
+    const prevTop = vp.scrollTop;
+    vp.scrollLeft = 0;
+    vp.scrollTop = 0;
+    hadDesktopScroll = true;
+    rect = {{
+      left: targetRect.left + prevLeft,
+      right: targetRect.right + prevLeft,
+      top: targetRect.top + prevTop,
+      bottom: targetRect.bottom + prevTop,
+      width: targetRect.width,
+      height: targetRect.height
+    }};
+  }}
   const vpRect = vp.getBoundingClientRect();
   if (vpRect.width <= 0 || vpRect.height <= 0) return;
-  if (targetRect.width <= 0 || targetRect.height <= 0) return;
+  if (rect.width <= 0 || rect.height <= 0) return;
   const margin = 24;
   const safeLeft = vpRect.left + margin;
   const safeRight = vpRect.right - margin;
   const safeTop = vpRect.top + margin;
   const safeBottom = vpRect.bottom - margin;
-  const outX = targetRect.left < safeLeft || targetRect.right > safeRight;
-  const outY = targetRect.top < safeTop || targetRect.bottom > safeBottom;
+  const outX = rect.left < safeLeft || rect.right > safeRight;
+  const outY = rect.top < safeTop || rect.bottom > safeBottom;
   const minimapObs = getVisibleMinimapObstacle(12);
-  const hitsMinimap = Boolean(minimapObs && rectsIntersect(targetRect, minimapObs));
-  if (!outX && !outY && !hitsMinimap) return;
+  const hitsMinimap = Boolean(minimapObs && rectsIntersect(rect, minimapObs));
+  if (!outX && !outY && !hitsMinimap) {{
+    if (hadDesktopScroll) updateMinimapViewport();
+    return;
+  }}
 
   let dx = 0;
   let dy = 0;
-  const targetCx = targetRect.left + targetRect.width / 2;
-  const targetCy = targetRect.top + targetRect.height / 2;
+  const targetCx = rect.left + rect.width / 2;
+  const targetCy = rect.top + rect.height / 2;
   const vpCx = vpRect.left + vpRect.width / 2;
   const vpCy = vpRect.top + vpRect.height / 2;
   if (outX) {{
-    dx = targetRect.width > (safeRight - safeLeft)
-      ? safeLeft - targetRect.left
+    dx = rect.width > (safeRight - safeLeft)
+      ? safeLeft - rect.left
       : vpCx - targetCx;
   }}
   if (outY) {{
-    dy = targetRect.height > (safeBottom - safeTop)
-      ? safeTop - targetRect.top
+    dy = rect.height > (safeBottom - safeTop)
+      ? safeTop - rect.top
       : vpCy - targetCy;
   }}
 
   if (minimapObs) {{
     const nextRect = {{
-      left: targetRect.left + dx,
-      right: targetRect.right + dx,
-      top: targetRect.top + dy,
-      bottom: targetRect.bottom + dy
+      left: rect.left + dx,
+      right: rect.right + dx,
+      top: rect.top + dy,
+      bottom: rect.bottom + dy
     }};
     if (rectsIntersect(nextRect, minimapObs)) {{
       const shiftUp = minimapObs.top - nextRect.bottom;
@@ -7241,12 +7320,15 @@ function ensureRectInViewportSafeArea(vp, targetRect) {{
       }} else if (fitsLeft) {{
         dx += shiftLeft;
       }} else {{
-        dx = safeLeft - targetRect.left;
-        dy = safeTop - targetRect.top;
+        dx = safeLeft - rect.left;
+        dy = safeTop - rect.top;
       }}
     }}
   }}
-  if (dx === 0 && dy === 0) return;
+  if (dx === 0 && dy === 0) {{
+    if (hadDesktopScroll) updateMinimapViewport();
+    return;
+  }}
   panX += dx;
   panY += dy;
   applyViewportTransform();
@@ -7453,6 +7535,10 @@ function setupViewportPanZoom() {{
       ? e.target.closest('.node-card, .arg-chip, .edge-label')
       : null;
     if (target && vp.contains(target)) {{
+      if (!isCompactViewport()) {{
+        vp.scrollLeft = 0;
+        vp.scrollTop = 0;
+      }}
       try {{
         if (!target.matches(':focus-visible')) return;
       }} catch (_) {{}}
@@ -7544,10 +7630,12 @@ function setMinimapCollapsed(collapsed, fromUser) {{
   minimapCollapsed = Boolean(collapsed);
   if (fromUser) minimapUserToggled = true;
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   const card = document.getElementById('graphMinimap');
   const body = document.getElementById('graphMinimapBody');
   const btn = document.getElementById('minimapToggleBtn');
   if (vp) vp.classList.toggle('minimap-collapsed', minimapCollapsed);
+  if (shell) shell.classList.toggle('minimap-collapsed', minimapCollapsed);
   if (card) card.classList.toggle('is-collapsed', minimapCollapsed);
   if (body) body.hidden = minimapCollapsed;
   if (btn) {{
@@ -7789,6 +7877,10 @@ function setupMinimap() {{
   const vp = document.getElementById('graphViewport');
   if (vp) {{
     vp.addEventListener('scroll', () => {{
+      if (!isCompactViewport() && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {{
+        vp.scrollLeft = 0;
+        vp.scrollTop = 0;
+      }}
       if (!minimapCollapsed) updateMinimapViewport();
     }}, {{ passive: true }});
   }}
@@ -9698,6 +9790,7 @@ window.addEventListener('keydown', e => {{
       || active.id === 'graphViewport'
       || active.closest('#mlirCode')
       || active.closest('#graphViewport')
+      || active.closest('#graphViewportShell')
       || inTextInput
       || active.closest('[role="tablist"]')
     )
@@ -11822,6 +11915,140 @@ module @minimap_zoom_test {
                 "rendered HTML must not contain `{forbidden}`"
             );
         }
+    }
+
+    #[test]
+    fn timeline_html_decouples_hud_overlays_into_viewport_shell() {
+        let html = render_timeline_html(&[]);
+
+        let shell_css = html
+            .split(".graph-viewport-shell {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".graph-viewport-shell CSS rule must exist");
+        assert!(
+            shell_css.contains("position: relative;") && shell_css.contains("overflow: clip;"),
+            ".graph-viewport-shell must be a non-scrolling relative clip container"
+        );
+
+        let desktop_vp_css = html
+            .split(".graph-viewport {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("desktop .graph-viewport CSS rule must exist");
+        assert!(
+            desktop_vp_css.contains("overflow: clip;")
+                && !desktop_vp_css.contains("overflow: hidden;"),
+            "desktop .graph-viewport must use overflow: clip instead of overflow: hidden"
+        );
+
+        let shell_html = html
+            .split(r#"<div class="graph-viewport-shell" id="graphViewportShell">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</section>").next())
+            .expect("#graphViewportShell markup must exist");
+        let vp_open = shell_html
+            .find(r#"id="graphViewport""#)
+            .expect("#graphViewport must live inside #graphViewportShell");
+        let vp_overlay = shell_html
+            .find(r#"id="graphOverlay""#)
+            .expect("#graphOverlay must live inside #graphViewport");
+        let vp_close = shell_html[vp_overlay..]
+            .find("</div>")
+            .and_then(|o| {
+                shell_html[vp_overlay + o + 6..]
+                    .find("</div>")
+                    .map(|c| vp_overlay + o + 6 + c)
+            })
+            .expect("#graphViewport closing tag must exist");
+        let vp_inner = &shell_html[vp_open..vp_close];
+        for overlay_id in [
+            r#"id="searchZeroMatchBanner""#,
+            r#"id="exportToast""#,
+            r#"id="graphViewportHint""#,
+            r#"id="graphMinimap""#,
+        ] {
+            assert!(
+                shell_html.contains(overlay_id),
+                "#graphViewportShell must contain `{overlay_id}`"
+            );
+            assert!(
+                !vp_inner.contains(overlay_id),
+                "`{overlay_id}` must be a sibling outside #graphViewport"
+            );
+        }
+
+        let safe_area_fn = html
+            .split("function ensureRectInViewportSafeArea(vp, targetRect) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function ensureCardInViewport(").next())
+            .expect("ensureRectInViewportSafeArea must exist");
+        assert!(
+            safe_area_fn.contains("vp.scrollLeft = 0;")
+                && safe_area_fn.contains("vp.scrollTop = 0;"),
+            "ensureRectInViewportSafeArea must reset desktop native scroll offsets"
+        );
+
+        for needle in [
+            ".graph-viewport-shell.minimap-collapsed .graph-viewport-hint,",
+            ".graph-viewport-shell.has-overlay .graph-viewport-hint,",
+            ".graph-viewport-shell.has-overlay .graph-minimap,",
+            ".graph-viewport-shell.has-search-banner .graph-stage,",
+            ".graph-viewport-shell.minimap-collapsed .export-toast,",
+            ".graph-viewport-shell.has-overlay .export-toast,",
+            "if (shell) shell.classList.toggle('has-search-banner', show);",
+            "if (shell) shell.classList.add('has-overlay');",
+            "if (shell) shell.classList.remove('has-overlay');",
+            "if (shell) shell.classList.toggle('minimap-collapsed', minimapCollapsed);",
+            "if (!isCompactViewport() && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {",
+            "|| active.closest('#graphViewportShell')",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing viewport shell invariant `{needle}`"
+            );
+        }
+
+        let compact_1024_block = html
+            .split("@media (max-width: 1024px) {")
+            .nth(1)
+            .and_then(|rest| rest.split("@media (max-height: 500px) {").next())
+            .expect("@media (max-width: 1024px) block must exist");
+        let compact_shell_css = compact_1024_block
+            .split(".graph-viewport-shell {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("compact .graph-viewport-shell rule must exist");
+        assert!(
+            compact_shell_css.contains("height: clamp(320px, 60vh, 620px);")
+                && compact_shell_css.contains("height: clamp(320px, 60dvh, 620px);")
+                && compact_shell_css.contains("border: 1px solid var(--border-interactive);")
+                && compact_shell_css.contains("overflow: clip;")
+                && !compact_shell_css.contains("rgba(7, 11, 20"),
+            "compact .graph-viewport-shell must use theme-safe clamp() height and overflow: clip"
+        );
+        let compact_vp_css = compact_1024_block
+            .split(".graph-viewport {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("compact .graph-viewport rule must exist");
+        assert!(
+            compact_vp_css.contains("height: 100%;")
+                && compact_vp_css.contains("overflow: auto;")
+                && compact_vp_css.contains("touch-action: pan-x pan-y;"),
+            "compact .graph-viewport must fill .graph-viewport-shell with bounded scrolling"
+        );
+        let phone_shell_css = compact_1024_block
+            .split("@media (max-width: 640px) {")
+            .nth(1)
+            .and_then(|rest| rest.split(".graph-viewport-shell {").nth(1))
+            .and_then(|rest| rest.split('}').next())
+            .expect("phone @media (max-width: 640px) .graph-viewport-shell rule must exist");
+        assert!(
+            phone_shell_css.contains("height: clamp(280px, 44vh, 420px);")
+                && phone_shell_css.contains("height: clamp(280px, 44dvh, 420px);"),
+            "phone .graph-viewport-shell must use compact clamp() height"
+        );
     }
 
     #[test]
