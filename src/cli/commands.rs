@@ -6263,13 +6263,18 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
             };
             write_text_output(None, &text)
         }
-        CacheCommand::Prune { max_age, max_bytes } => {
+        CacheCommand::Prune {
+            max_age,
+            max_bytes,
+            verify,
+        } => {
             let Some(dir) = resolved else {
                 return Err(cache_unavailable_error());
             };
             let parsed_age = max_age.as_deref().map(parse_duration_arg).transpose()?;
             let parsed_bytes = max_bytes.as_deref().map(parse_byte_size_arg).transpose()?;
-            let cleaned = DiskArtifactCache::new(&dir).prune(parsed_age, parsed_bytes)?;
+            let cleaned =
+                DiskArtifactCache::new(&dir).prune_with_verify(parsed_age, parsed_bytes, verify)?;
             let text = if args.json {
                 format!("{}\n", serde_json::to_string_pretty(&cleaned)?)
             } else {
@@ -7971,13 +7976,43 @@ mod tests {
                 assert!(args.json);
                 assert_eq!(args.cache_dir, Some(PathBuf::from("/tmp/cache")));
                 match args.command {
-                    CacheCommand::Prune { max_age, max_bytes } => {
+                    CacheCommand::Prune {
+                        max_age,
+                        max_bytes,
+                        verify,
+                    } => {
                         assert_eq!(max_age.as_deref(), Some("24h"));
                         assert_eq!(max_bytes.as_deref(), Some("128M"));
+                        assert!(!verify);
                     }
                     _ => panic!("expected CacheCommand::Prune"),
                 }
             }
+            _ => panic!("expected Commands::Cache"),
+        }
+
+        let parsed_prune_verify = Cli::try_parse_from([
+            "castforge",
+            "cache",
+            "prune",
+            "--verify",
+            "--cache-dir",
+            "/tmp/cache",
+        ])
+        .expect("cache prune --verify");
+        match parsed_prune_verify.command {
+            Commands::Cache(args) => match args.command {
+                CacheCommand::Prune {
+                    max_age,
+                    max_bytes,
+                    verify,
+                } => {
+                    assert!(max_age.is_none());
+                    assert!(max_bytes.is_none());
+                    assert!(verify);
+                }
+                _ => panic!("expected CacheCommand::Prune"),
+            },
             _ => panic!("expected Commands::Cache"),
         }
     }

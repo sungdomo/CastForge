@@ -1339,6 +1339,10 @@ pub enum CacheCommand {
         /// (e.g. `512M`, `2G`, `1048576`)
         #[arg(long = "max-bytes", value_name = "BYTES")]
         max_bytes: Option<String>,
+
+        /// Verify full SHA-256 integrity digests for surviving cached artifacts
+        #[arg(long = "verify")]
+        verify: bool,
     },
 }
 
