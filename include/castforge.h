@@ -11,9 +11,26 @@
 
 #define CASTFORGE_ABI_VERSION 1U
 
-#define CASTFORGE_OK 0
-#define CASTFORGE_ERR 1
-#define CASTFORGE_ERR_PANIC 2
+/**
+ * Status codes returned by CastForge FFI functions (and by `castforge_last_error_code`).
+ *
+ * `CASTFORGE_OK` (0), `CASTFORGE_ERR` (1), and `CASTFORGE_ERR_PANIC` (2) preserve ABI v1 values;
+ * typed error codes start at 3. Callers checking `rc != CASTFORGE_OK` continue to work unchanged.
+ */
+typedef enum CastForgeStatus {
+    CASTFORGE_OK = 0,
+    CASTFORGE_ERR = 1,
+    CASTFORGE_ERR_PANIC = 2,
+    CASTFORGE_ERR_INVALID_ARGUMENT = 3,
+    CASTFORGE_ERR_NOT_FOUND = 4,
+    CASTFORGE_ERR_INVALID_MODEL = 5,
+    CASTFORGE_ERR_UNSUPPORTED = 6,
+    CASTFORGE_ERR_IO = 7,
+    CASTFORGE_ERR_COMPILE = 8,
+    CASTFORGE_ERR_RUNTIME = 9,
+    CASTFORGE_ERR_DEVICE = 10,
+    CASTFORGE_ERR_INVALID_STATE = 11
+} CastForgeStatus;
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,6 +45,18 @@ uint32_t castforge_abi_version(void);
  * Returns the static NUL-terminated CastForge library version string (e.g., "1.0.0").
  */
 const char *castforge_version(void);
+
+/**
+ * Returns the thread-local `CastForgeStatus` code from the latest FFI call on the current thread
+ * (`CASTFORGE_OK` if the latest call succeeded or no FFI call has failed on this thread).
+ */
+int32_t castforge_last_error_code(void);
+
+/**
+ * Returns a static NUL-terminated ASCII name for `status_code` (e.g., `"CASTFORGE_OK"`,
+ * `"CASTFORGE_ERR_NOT_FOUND"`, or `"CASTFORGE_ERR_UNKNOWN"` for unrecognized codes).
+ */
+const char *castforge_status_name(int32_t status_code);
 
 /**
  * Frees a heap-allocated NUL-terminated string returned by CastForge FFI functions

@@ -2,16 +2,17 @@
 //! (`CastForgeTensor`, `CastForgeDType`).
 
 use super::{
-    WeightLoadMode, build_pass_manager, finalize_loaded_module, init_out_ptr,
-    load_module_from_bytes, load_module_from_file, parse_mlir, read_optional_c_str,
-    read_required_c_str, resolve_target_config, resolve_target_func, run_ffi_checked,
-    write_c_string,
+    CastForgeStatus, FfiError, WeightLoadMode, build_pass_manager, classify_anyhow_error,
+    classify_anyhow_with_message, finalize_loaded_module, init_out_ptr, load_module_from_bytes,
+    load_module_from_file, parse_mlir, read_optional_c_str, read_required_c_str,
+    resolve_target_config, resolve_target_func, run_ffi_checked, write_c_string,
 };
 use crate::codegen::{
     ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, OpProfileMeta,
     OpProfiler, TargetConfig, TraceSpan, WgslBindingKind, WgslStorageType, create_secure_temp_dir,
-    current_host_triple, evaluate_function, evaluate_function_profiled, read_regular_file_bounded,
-    sanitize_ident, sidecar_path_for_lib, trace_spans_from_records, write_chrome_trace,
+    current_host_triple, current_trace_tid, evaluate_function, evaluate_function_profiled,
+    read_regular_file_bounded, sanitize_ident, sidecar_path_for_lib, trace_spans_from_records,
+    write_chrome_trace_with_metadata,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type, f16_bits_to_f32, f32_to_f16_bits};
 use crate::passes::{Pass, SpecializeShapesPass};
@@ -31,6 +32,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_SHAPE_CACHE_SIZE: usize = 16;
 const MAX_SHAPE_CACHE_SIZE: usize = 256;
 const DEFAULT_PROFILE_FILE_PREFIX: &str = "castforge_profile";
+const DEFAULT_PROFILE_MAX_SPANS: usize = 100_000;
 static PROFILE_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 const F32_MAX_EXACT_INT_I64: i64 = 1 << 24;
 const F32_MIN_EXACT_INT_I64: i64 = -(1 << 24);
@@ -382,9 +384,31 @@ struct ParsedSessionConfig {
     allow_lossy_narrowing: bool,
     enable_profiling: bool,
     profile_file_prefix: String,
+    profile_max_spans: usize,
 }
 
-fn validate_profile_file_prefix(raw: &str) -> Result<String, String> {
+fn validate_profile_parent_dir(prefix: &str) -> Result<(), String> {
+    let prefix_path = Path::new(prefix);
+    if let Some(parent) = prefix_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if !parent.exists() {
+            return Err(format!(
+                "Profile output directory `{}` does not exist",
+                parent.display()
+            ));
+        }
+        if !parent.is_dir() {
+            return Err(format!(
+                "Profile output parent path `{}` is not a directory",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_profile_file_prefix(raw: &str, check_parent_dir: bool) -> Result<String, String> {
     if raw.contains('\0') {
         return Err(
             "Invalid `profile_file_prefix` in config_json: must not contain NUL bytes".to_string(),
@@ -400,6 +424,9 @@ fn validate_profile_file_prefix(raw: &str) -> Result<String, String> {
             "Invalid `profile_file_prefix` in config_json: must include a file name prefix"
                 .to_string(),
         );
+    }
+    if check_parent_dir {
+        validate_profile_parent_dir(trimmed)?;
     }
     Ok(trimmed.to_string())
 }
@@ -419,23 +446,7 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 }
 
 fn build_profile_output_path(prefix: &str) -> Result<PathBuf, String> {
-    let prefix_path = Path::new(prefix);
-    if let Some(parent) = prefix_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if !parent.exists() {
-            return Err(format!(
-                "Profile output directory `{}` does not exist",
-                parent.display()
-            ));
-        }
-        if !parent.is_dir() {
-            return Err(format!(
-                "Profile output parent path `{}` is not a directory",
-                parent.display()
-            ));
-        }
-    }
+    validate_profile_parent_dir(prefix)?;
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -457,6 +468,8 @@ fn build_profile_output_path(prefix: &str) -> Result<PathBuf, String> {
 struct SessionProfilerInner {
     origin: Instant,
     profile_file_prefix: String,
+    max_spans: usize,
+    dropped_spans: u64,
     ended: bool,
     spans: Vec<TraceSpan>,
 }
@@ -467,12 +480,14 @@ struct SessionProfilerState {
 }
 
 impl SessionProfilerState {
-    fn new(profile_file_prefix: String) -> Self {
+    fn new(profile_file_prefix: String, max_spans: usize) -> Self {
         Self {
             active: AtomicBool::new(true),
             inner: Mutex::new(SessionProfilerInner {
                 origin: Instant::now(),
                 profile_file_prefix,
+                max_spans: max_spans.max(1),
+                dropped_spans: 0,
                 ended: false,
                 spans: Vec::new(),
             }),
@@ -483,13 +498,31 @@ impl SessionProfilerState {
         self.active.load(Ordering::Acquire)
     }
 
+    fn dropped_spans(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.dropped_spans
+    }
+
     fn record_spans_at(&self, run_start: Instant, mut spans: Vec<TraceSpan>) {
         if spans.is_empty() || !self.is_active() {
             return;
         }
+        let pid = std::process::id();
+        let tid = current_trace_tid();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.ended {
             return;
+        }
+        let remaining = guard.max_spans.saturating_sub(guard.spans.len());
+        if remaining == 0 {
+            guard.dropped_spans = guard.dropped_spans.saturating_add(spans.len() as u64);
+            return;
+        }
+        let keep = spans.len().min(remaining);
+        let dropped = spans.len() - keep;
+        if dropped > 0 {
+            guard.dropped_spans = guard.dropped_spans.saturating_add(dropped as u64);
+            spans.truncate(keep);
         }
         let base_us = run_start
             .saturating_duration_since(guard.origin)
@@ -497,6 +530,12 @@ impl SessionProfilerState {
             * 1e6;
         for span in &mut spans {
             span.ts_us += base_us;
+            if span.pid.is_none() {
+                span.pid = Some(pid);
+            }
+            if span.tid.is_none() {
+                span.tid = Some(tid);
+            }
         }
         guard.spans.extend(spans);
     }
@@ -527,29 +566,70 @@ impl SessionProfilerState {
         } else {
             (String::new(), String::new(), String::new())
         };
+        let parent_dur_us = if dur_us.is_finite() {
+            dur_us.max(0.0)
+        } else {
+            0.0
+        };
+        let pid = Some(std::process::id());
+        let tid = Some(current_trace_tid());
         let mut all_spans = Vec::with_capacity(1 + op_spans.len());
         all_spans.push(TraceSpan {
             name: function_name.to_string(),
             cat: "compiled".to_string(),
             ts_us: 0.0,
-            dur_us: dur_us.max(0.0),
+            dur_us: parent_dur_us,
             result_name,
             shape,
             dtype,
             calls: 1,
             timing_source: None,
+            pid,
+            tid,
         });
-        all_spans.extend(op_spans);
+        for mut child in op_spans {
+            let child_ts = if child.ts_us.is_finite() {
+                child.ts_us.clamp(0.0, parent_dur_us)
+            } else {
+                0.0
+            };
+            let remaining = (parent_dur_us - child_ts).max(0.0);
+            let child_dur = if child.dur_us.is_finite() {
+                child.dur_us.clamp(0.0, remaining)
+            } else {
+                0.0
+            };
+            child.ts_us = child_ts;
+            child.dur_us = child_dur;
+            if child.pid.is_none() {
+                child.pid = pid;
+            }
+            if child.tid.is_none() {
+                child.tid = tid;
+            }
+            all_spans.push(child);
+        }
         self.record_spans_at(run_start, all_spans);
     }
 
-    fn end_and_write(&self, target: &str) -> Result<String, String> {
+    fn end_and_write(&self, target: &str) -> Result<String, FfiError> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.ended {
-            return Err("Profiling has already ended for this session".to_string());
+            return Err(FfiError::invalid_state(
+                "Profiling has already ended for this session",
+            ));
         }
-        let out_path = build_profile_output_path(&guard.profile_file_prefix)?;
-        write_chrome_trace(&out_path, &guard.spans, target).map_err(|e| format!("{e:#}"))?;
+        let out_path = build_profile_output_path(&guard.profile_file_prefix)
+            .map_err(FfiError::invalid_argument)?;
+        let other_data = (guard.dropped_spans > 0).then(|| {
+            serde_json::json!({
+                "truncated": true,
+                "dropped_spans": guard.dropped_spans,
+                "max_spans": guard.max_spans,
+            })
+        });
+        write_chrome_trace_with_metadata(&out_path, &guard.spans, target, other_data.as_ref())
+            .map_err(|e| classify_anyhow_with_message(&e, CastForgeStatus::Io, format!("{e:#}")))?;
         guard.ended = true;
         guard.spans.clear();
         self.active.store(false, Ordering::Release);
@@ -827,6 +907,8 @@ impl CompiledOpProfiler {
         }
         let mut spans = Vec::with_capacity(count as usize);
         let mut cursor_us = 0.0_f64;
+        let pid = Some(std::process::id());
+        let tid = Some(current_trace_tid());
         for idx in 0..count {
             let mut calls = 0u64;
             let mut min_ns = 0.0_f64;
@@ -854,6 +936,8 @@ impl CompiledOpProfiler {
                     dtype: meta.dtype.clone(),
                     calls,
                     timing_source: None,
+                    pid,
+                    tid,
                 });
             } else {
                 spans.push(TraceSpan {
@@ -866,6 +950,8 @@ impl CompiledOpProfiler {
                     dtype: String::new(),
                     calls,
                     timing_source: None,
+                    pid,
+                    tid,
                 });
             }
             cursor_us += dur_us;
@@ -1361,6 +1447,7 @@ impl CastForgeSession {
             intra_op_num_threads,
             false,
             DEFAULT_PROFILE_FILE_PREFIX.to_string(),
+            DEFAULT_PROFILE_MAX_SPANS,
         )
     }
 
@@ -1370,9 +1457,38 @@ impl CastForgeSession {
         intra_op_num_threads: Option<usize>,
         enable_profiling: bool,
         profile_file_prefix: String,
+        profile_max_spans: usize,
     ) -> Result<Self, String> {
+        Self::from_precompiled_lib_with_profiling_ffi(
+            lib_path,
+            metadata_path,
+            intra_op_num_threads,
+            enable_profiling,
+            profile_file_prefix,
+            profile_max_spans,
+        )
+        .map_err(|e| e.message)
+    }
+
+    fn from_precompiled_lib_with_profiling_ffi(
+        lib_path: &Path,
+        metadata_path: Option<&Path>,
+        intra_op_num_threads: Option<usize>,
+        enable_profiling: bool,
+        profile_file_prefix: String,
+        profile_max_spans: usize,
+    ) -> Result<Self, FfiError> {
+        let profile_file_prefix = if enable_profiling {
+            validate_profile_file_prefix(&profile_file_prefix, true)
+                .map_err(FfiError::invalid_argument)?
+        } else {
+            profile_file_prefix
+        };
         let requested_threads = match intra_op_num_threads {
-            Some(n) => Some(crate::codegen::validate_thread_count(n).map_err(|e| e.to_string())?),
+            Some(n) => Some(
+                crate::codegen::validate_thread_count(n)
+                    .map_err(|e| FfiError::invalid_argument(e.to_string()))?,
+            ),
             None => None,
         };
         let sidecar = metadata_path
@@ -1381,7 +1497,7 @@ impl CastForgeSession {
         const MAX_ARTIFACT_SIDECAR_BYTES: u64 = 1024 * 1024;
         let meta_bytes = read_regular_file_bounded(&sidecar, Some(MAX_ARTIFACT_SIDECAR_BYTES))
             .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                let msg = if e.kind() == std::io::ErrorKind::NotFound {
                     format!(
                         "Failed to read artifact metadata sidecar `{}`: {e}. \
                          Note: `castforge codegen -t lib` omits sidecar generation when \
@@ -1394,57 +1510,62 @@ impl CastForgeSession {
                         "Failed to read artifact metadata sidecar `{}`: {e}",
                         sidecar.display()
                     )
-                }
+                };
+                FfiError::from_io_with_context(&e, msg)
             })?;
         let meta_raw = std::str::from_utf8(&meta_bytes).map_err(|e| {
-            format!(
+            FfiError::invalid_model(format!(
                 "Invalid UTF-8 in artifact metadata sidecar `{}`: {e}",
                 sidecar.display()
-            )
+            ))
         })?;
         let meta: ArtifactMetadata = serde_json::from_str(meta_raw).map_err(|e| {
-            format!(
+            FfiError::invalid_model(format!(
                 "Invalid artifact metadata sidecar `{}`: {e}",
                 sidecar.display()
-            )
+            ))
         })?;
-        meta.validate_for_runtime()?;
+        meta.validate_for_runtime()
+            .map_err(FfiError::invalid_model)?;
         if meta.session_abi_version == 2
             && let Some(n) = requested_threads
             && (meta.openmp_enabled || requested_threads != meta.intra_op_num_threads)
         {
-            return Err(format!(
+            return Err(FfiError::unsupported(format!(
                 "Cannot override runtime `intra_op_num_threads = {n}` for session ABI v2 \
                  artifact `{}`: runtime thread overrides require session ABI v3; rebuild the \
                  artifact with `castforge codegen -t lib`",
                 lib_path.display()
-            ));
+            )));
         }
         if !meta.openmp_enabled
             && let Some(n) = requested_threads
             && n >= 2
         {
-            return Err(format!(
+            return Err(FfiError::invalid_argument(format!(
                 "Cannot set runtime `intra_op_num_threads = {n}` for precompiled artifact `{}`: \
                  artifact was compiled without OpenMP (`openmp_enabled: false`); rebuild with \
                  OpenMP enabled or use `intra_op_num_threads = 1` / `None`",
                 lib_path.display()
-            ));
+            )));
         }
         let lib_bytes = read_regular_file_bounded(lib_path, None).map_err(|e| {
-            format!(
-                "Failed to read precompiled shared library `{}` for integrity check: {e}",
-                lib_path.display()
+            FfiError::from_io_with_context(
+                &e,
+                format!(
+                    "Failed to read precompiled shared library `{}` for integrity check: {e}",
+                    lib_path.display()
+                ),
             )
         })?;
         let actual_sha = crate::codegen::sha256_hex(&lib_bytes);
         if !actual_sha.eq_ignore_ascii_case(&meta.lib_sha256) {
-            return Err(format!(
+            return Err(FfiError::invalid_model(format!(
                 "Artifact integrity mismatch for `{}`: sidecar lib_sha256 is `{}`, actual is \
                  `{actual_sha}`",
                 lib_path.display(),
                 meta.lib_sha256
-            ));
+            )));
         }
 
         let entry_sym = session_entry_symbol(&meta.symbol);
@@ -1454,8 +1575,9 @@ impl CastForgeSession {
             meta.openmp_enabled,
             meta.session_abi_version,
             meta.arena_f32_len,
-            Vec::new(),
-        )?;
+            meta.op_profile_meta,
+        )
+        .map_err(FfiError::runtime)?;
         let inputs = meta
             .inputs
             .into_iter()
@@ -1471,7 +1593,8 @@ impl CastForgeSession {
         } else {
             Some(1)
         };
-        let profiling = enable_profiling.then(|| SessionProfilerState::new(profile_file_prefix));
+        let profiling = enable_profiling
+            .then(|| SessionProfilerState::new(profile_file_prefix, profile_max_spans));
 
         Ok(Self {
             interpreter_state: None,
@@ -1495,13 +1618,27 @@ impl CastForgeSession {
             .is_some_and(SessionProfilerState::is_active)
     }
 
+    fn end_profiling_ffi(&self) -> Result<String, FfiError> {
+        let Some(ref prof) = self.profiling else {
+            return Err(FfiError::invalid_state(
+                "Profiling is not enabled for this session",
+            ));
+        };
+        prof.end_and_write(self.execution_mode.as_str())
+    }
+
     /// Ends session profiling, writes collected Chrome Trace spans to a timestamped JSON file,
     /// disables further profiling on this session, and returns the written file path.
     pub fn end_profiling(&self) -> Result<String, String> {
-        let Some(ref prof) = self.profiling else {
-            return Err("Profiling is not enabled for this session".to_string());
-        };
-        prof.end_and_write(self.execution_mode.as_str())
+        self.end_profiling_ffi().map_err(|e| e.message)
+    }
+
+    /// Returns the number of profiling spans dropped after reaching `profile_max_spans` (or `0`
+    /// when profiling is disabled or no spans were dropped).
+    pub fn profile_dropped_spans(&self) -> u64 {
+        self.profiling
+            .as_ref()
+            .map_or(0, SessionProfilerState::dropped_spans)
     }
 
     fn effective_runtime_num_threads_i32(&self) -> i32 {
@@ -1814,13 +1951,30 @@ impl CastForgeSession {
         // `workspace.activation_arena` point to aligned, non-overlapping buffers whose lengths
         // match the compiled kernel signature validated against `self.inputs`, `self.outputs`,
         // and `lib.arena_f32_len`.
-        unsafe {
-            lib.invoke(
-                &ptr_guard.workspace.input_ptrs,
-                &ptr_guard.workspace.output_ptrs,
-                self.effective_runtime_num_threads_i32(),
-                Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
-            );
+        let num_threads = self.effective_runtime_num_threads_i32();
+        if let Some(ref prof) = self.profiling
+            && prof.is_active()
+        {
+            lib.invoke_profiled_with(prof, &self.function_name, &self.outputs, || {
+                unsafe {
+                    lib.invoke(
+                        &ptr_guard.workspace.input_ptrs,
+                        &ptr_guard.workspace.output_ptrs,
+                        num_threads,
+                        Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
+                    );
+                }
+                Ok(())
+            })?;
+        } else {
+            unsafe {
+                lib.invoke(
+                    &ptr_guard.workspace.input_ptrs,
+                    &ptr_guard.workspace.output_ptrs,
+                    num_threads,
+                    Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
+                );
+            }
         }
         drop(ptr_guard);
 
@@ -2000,42 +2154,39 @@ impl CastForgeSession {
         Ok(entry)
     }
 
-    fn eval_interpreter_f32<'a, I>(&self, inputs: I) -> Result<Vec<Vec<f32>>, String>
+    fn eval_interpreter_f32<'a, I>(&self, inputs: I) -> Result<Vec<Vec<f32>>, FfiError>
     where
         I: IntoIterator<Item = (&'a [u8], CastForgeDType)>,
         I::IntoIter: ExactSizeIterator,
     {
-        let (module, fn_id) = self
-            .interpreter_state
-            .as_ref()
-            .ok_or_else(|| "Interpreter IR module is not loaded for this session".to_string())?;
+        let (module, fn_id) = self.interpreter_state.as_ref().ok_or_else(|| {
+            FfiError::invalid_state("Interpreter IR module is not loaded for this session")
+        })?;
         let iter = inputs.into_iter();
         let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(iter.len());
         for (idx, ((bytes, dtype), spec)) in iter.zip(self.inputs.iter()).enumerate() {
-            f32_inputs.push(bytes_to_f32_vec(
-                bytes,
-                dtype,
-                self.allow_lossy_narrowing,
-                idx,
-                &spec.name,
-            )?);
+            f32_inputs.push(
+                bytes_to_f32_vec(bytes, dtype, self.allow_lossy_narrowing, idx, &spec.name)
+                    .map_err(classify_tensor_conv_err)?,
+            );
         }
         let f32_outputs = if let Some(prof) = self.profiling.as_ref().filter(|p| p.is_active()) {
             let run_start = Instant::now();
             let mut op_profiler = OpProfiler::new();
             let outs = evaluate_function_profiled(module, *fn_id, &f32_inputs, &mut op_profiler)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?;
             prof.record_spans_at(run_start, op_profiler.trace_spans());
             outs
         } else {
-            evaluate_function(module, *fn_id, &f32_inputs).map_err(|e| e.to_string())?
+            evaluate_function(module, *fn_id, &f32_inputs)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?
         };
         if f32_outputs.len() != self.outputs.len() {
-            return Err(format!(
+            return Err(FfiError::runtime(format!(
                 "Interpreter returned {} output(s), expected {}",
                 f32_outputs.len(),
                 self.outputs.len()
-            ));
+            )));
         }
         Ok(f32_outputs)
     }
@@ -2044,18 +2195,19 @@ impl CastForgeSession {
         &'a self,
         input_shapes: &[&[i64]],
         sym_bindings: &HashMap<&str, i64>,
-    ) -> Result<ResolvedCompiledTarget<'a>, String> {
+    ) -> Result<ResolvedCompiledTarget<'a>, FfiError> {
         if let Some(lib) = self.compiled_lib.as_ref() {
             return Ok(ResolvedCompiledTarget::Static(lib, &self.outputs));
         }
-        let jit = self
-            .shape_jit
-            .as_ref()
-            .ok_or_else(|| "Compiled native library is not loaded for this session".to_string())?;
+        let jit = self.shape_jit.as_ref().ok_or_else(|| {
+            FfiError::invalid_state("Compiled native library is not loaded for this session")
+        })?;
         let shape_key: ShapeKey = input_shapes.iter().map(|s| s.to_vec()).collect();
-        let entry =
-            self.get_or_compile_native_entry(jit, &shape_key, input_shapes, sym_bindings)?;
-        verify_specialized_outputs(&self.outputs, &entry.outputs, sym_bindings)?;
+        let entry = self
+            .get_or_compile_native_entry(jit, &shape_key, input_shapes, sym_bindings)
+            .map_err(FfiError::compile)?;
+        verify_specialized_outputs(&self.outputs, &entry.outputs, sym_bindings)
+            .map_err(FfiError::compile)?;
         Ok(ResolvedCompiledTarget::Jit(entry))
     }
 
@@ -2064,14 +2216,15 @@ impl CastForgeSession {
         lib: &CompiledNativeLib,
         outputs: &[SessionTensorSpec],
         f: F,
-    ) -> Result<T, String>
+    ) -> Result<T, FfiError>
     where
         F: FnOnce() -> Result<T, String>,
     {
         if let Some(prof) = self.profiling.as_ref().filter(|p| p.is_active()) {
             lib.invoke_profiled_with(prof, &self.function_name, outputs, f)
+                .map_err(FfiError::runtime)
         } else {
-            f()
+            f().map_err(FfiError::runtime)
         }
     }
 
@@ -2079,17 +2232,20 @@ impl CastForgeSession {
         &'a self,
         input_shapes: &[&[i64]],
         sym_bindings: &HashMap<&str, i64>,
-    ) -> Result<ResolvedWgpuTarget<'a>, String> {
+    ) -> Result<ResolvedWgpuTarget<'a>, FfiError> {
         if let Some(executor) = self.wgpu_executor.as_ref() {
             return Ok(ResolvedWgpuTarget::Static(executor, &self.outputs));
         }
         let jit = self
             .shape_jit
             .as_ref()
-            .ok_or_else(|| "Wgpu compute executor is not initialized".to_string())?;
+            .ok_or_else(|| FfiError::invalid_state("Wgpu compute executor is not initialized"))?;
         let shape_key: ShapeKey = input_shapes.iter().map(|s| s.to_vec()).collect();
-        let entry = self.get_or_compile_wgpu_entry(jit, &shape_key, input_shapes, sym_bindings)?;
-        verify_specialized_outputs(&self.outputs, &entry.outputs, sym_bindings)?;
+        let entry = self
+            .get_or_compile_wgpu_entry(jit, &shape_key, input_shapes, sym_bindings)
+            .map_err(FfiError::device)?;
+        verify_specialized_outputs(&self.outputs, &entry.outputs, sym_bindings)
+            .map_err(FfiError::device)?;
         Ok(ResolvedWgpuTarget::Jit(entry))
     }
 
@@ -2189,15 +2345,28 @@ pub fn build_artifact_metadata(
     fn_opt: Option<&str>,
     target_triple: Option<&str>,
 ) -> Result<ArtifactMetadata, String> {
-    let (fn_id, function_name) = resolve_target_func(module, fn_opt)?;
+    build_artifact_metadata_with_config(module, fn_opt, target_triple, &TargetConfig::default())
+}
+
+/// Builds companion [`ArtifactMetadata`] using `target_cfg`, persisting per-operator profiling
+/// metadata (`op_profile_meta`) whenever `target_cfg.profile_ops` is enabled.
+pub fn build_artifact_metadata_with_config(
+    module: &Module,
+    fn_opt: Option<&str>,
+    target_triple: Option<&str>,
+    target_cfg: &TargetConfig,
+) -> Result<ArtifactMetadata, String> {
+    let (fn_id, function_name) = resolve_target_func(module, fn_opt).map_err(|e| e.message)?;
     let (inputs, outputs) = extract_function_specs(module, fn_id)?;
     validate_compiled_specs(&inputs, &outputs)?;
-    let arena_f32_len = crate::codegen::targets::required_function_arena_f32_len(
-        module,
-        fn_id,
-        &TargetConfig::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let arena_f32_len =
+        crate::codegen::targets::required_function_arena_f32_len(module, fn_id, target_cfg)
+            .map_err(|e| e.to_string())?;
+    let op_profile_meta = if target_cfg.profile_ops {
+        crate::codegen::profiler::collect_module_profiled_ops(module)
+    } else {
+        Vec::new()
+    };
     let host_triple = target_triple
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2218,6 +2387,7 @@ pub fn build_artifact_metadata(
         openmp_enabled: false,
         intra_op_num_threads: None,
         arena_f32_len,
+        op_profile_meta,
     })
 }
 
@@ -2598,7 +2768,7 @@ fn compile_and_load_native_lib(
     cache_dir: Option<&Path>,
     no_cache: bool,
 ) -> Result<(CompiledNativeLib, bool), String> {
-    let (fn_id, _) = resolve_target_func(module, Some(function_name))?;
+    let (fn_id, _) = resolve_target_func(module, Some(function_name)).map_err(|e| e.message)?;
     let arena_f32_len =
         crate::codegen::targets::required_function_arena_f32_len(module, fn_id, target_cfg)
             .map_err(|e| e.to_string())?;
@@ -3249,13 +3419,16 @@ pub unsafe extern "C" fn castforge_list_devices(
     )
 }
 
-unsafe fn list_devices_inner(out_devices_json: *mut *mut c_char) -> Result<(), String> {
+unsafe fn list_devices_inner(out_devices_json: *mut *mut c_char) -> Result<(), FfiError> {
     if out_devices_json.is_null() {
-        return Err("Null pointer passed to castforge_list_devices".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_list_devices",
+        ));
     }
-    let devices = crate::codegen::list_wgpu_devices().map_err(|e| e.to_string())?;
+    let devices = crate::codegen::list_wgpu_devices()
+        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
     let payload = serde_json::json!({ "devices": devices });
-    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&payload).map_err(|e| FfiError::runtime(e.to_string()))?;
     unsafe { write_c_string(out_devices_json, &json) };
     Ok(())
 }
@@ -3295,7 +3468,7 @@ unsafe fn build_session_from_module(
     fn_opt: Option<&str>,
     parsed_cfg: ParsedSessionConfig,
     out_session: *mut *mut CastForgeSession,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     let ParsedSessionConfig {
         mode: execution_mode,
         target_cfg,
@@ -3307,33 +3480,36 @@ unsafe fn build_session_from_module(
         allow_lossy_narrowing,
         enable_profiling,
         profile_file_prefix,
+        profile_max_spans,
     } = parsed_cfg;
 
     if !free_dim_overrides.is_empty() {
-        apply_shape_overrides(&mut module, &free_dim_overrides)?;
+        apply_shape_overrides(&mut module, &free_dim_overrides)
+            .map_err(FfiError::invalid_argument)?;
     }
 
     let (fn_id, function_name) = resolve_target_func(&module, fn_opt)?;
-    let (inputs, outputs) = extract_function_specs(&module, fn_id)?;
+    let (inputs, outputs) =
+        extract_function_specs(&module, fn_id).map_err(FfiError::invalid_model)?;
 
     for (idx, spec) in inputs.iter().enumerate() {
-        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        let dtype = CastForgeDType::from_raw(spec.dtype_code).map_err(FfiError::invalid_model)?;
         if !dtype.is_supported_in_session() {
-            return Err(format!(
+            return Err(FfiError::unsupported(format!(
                 "Unsupported dtype `{}` for session input {idx} (`{}`): \
                  FP8, I4/U4, and quantized tensors are not supported by CastForgeSession",
                 spec.dtype, spec.name
-            ));
+            )));
         }
     }
     for (idx, spec) in outputs.iter().enumerate() {
-        let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
+        let dtype = CastForgeDType::from_raw(spec.dtype_code).map_err(FfiError::invalid_model)?;
         if !dtype.is_supported_in_session() {
-            return Err(format!(
+            return Err(FfiError::unsupported(format!(
                 "Unsupported dtype `{}` for session output {idx} (`{}`): \
                  FP8, I4/U4, and quantized tensors are not supported by CastForgeSession",
                 spec.dtype, spec.name
-            ));
+            )));
         }
     }
 
@@ -3344,7 +3520,7 @@ unsafe fn build_session_from_module(
     let (compiled_lib, openmp_enabled, intra_op_num_threads) =
         if execution_mode == ExecutionMode::Compiled {
             if is_dynamic {
-                validate_compiled_specs_dtypes(&inputs, &outputs)?;
+                validate_compiled_specs_dtypes(&inputs, &outputs).map_err(FfiError::unsupported)?;
                 let omp = target_cfg.uses_openmp_parallel();
                 let threads = if omp {
                     target_cfg.intra_op_num_threads
@@ -3365,17 +3541,18 @@ unsafe fn build_session_from_module(
                 }
                 (None, omp, threads)
             } else {
-                validate_compiled_specs(&inputs, &outputs)?;
+                validate_compiled_specs(&inputs, &outputs).map_err(FfiError::unsupported)?;
                 let mod_ref = module
                     .as_ref()
-                    .ok_or_else(|| "IR module was unexpectedly moved".to_string())?;
+                    .ok_or_else(|| FfiError::invalid_state("IR module was unexpectedly moved"))?;
                 let (loaded, effective_openmp) = compile_and_load_native_lib(
                     mod_ref,
                     &function_name,
                     &target_cfg,
                     cache_dir.as_deref(),
                     no_cache,
-                )?;
+                )
+                .map_err(FfiError::compile)?;
                 let effective_threads = if effective_openmp {
                     target_cfg.intra_op_num_threads
                 } else {
@@ -3384,7 +3561,8 @@ unsafe fn build_session_from_module(
                 (Some(loaded), effective_openmp, effective_threads)
             }
         } else if execution_mode == ExecutionMode::Interpreter {
-            validate_interpreter_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)?;
+            validate_interpreter_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)
+                .map_err(FfiError::unsupported)?;
             (None, false, Some(1))
         } else {
             (None, false, None)
@@ -3392,10 +3570,12 @@ unsafe fn build_session_from_module(
 
     let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
         if is_dynamic {
-            validate_wgpu_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)?;
+            validate_wgpu_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)
+                .map_err(FfiError::unsupported)?;
             #[cfg(not(feature = "gpu-wgpu"))]
             {
-                let _ = crate::codegen::list_wgpu_devices().map_err(|e| e.to_string())?;
+                let _ = crate::codegen::list_wgpu_devices()
+                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
             }
             if let Some(owned_module) = module.take() {
                 shape_jit = Some(ShapeJitState::new(
@@ -3411,23 +3591,25 @@ unsafe fn build_session_from_module(
             }
             None
         } else {
-            validate_wgpu_specs(&inputs, &outputs, allow_lossy_narrowing)?;
+            validate_wgpu_specs(&inputs, &outputs, allow_lossy_narrowing)
+                .map_err(FfiError::unsupported)?;
             let mod_ref = module
                 .as_ref()
-                .ok_or_else(|| "IR module was unexpectedly moved".to_string())?;
+                .ok_or_else(|| FfiError::invalid_state("IR module was unexpectedly moved"))?;
             let exec = crate::codegen::WgpuExecutor::compile_with_device(
                 mod_ref,
                 &target_cfg,
                 Some(&function_name),
                 &wgpu_device,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
             validate_wgpu_storage_compatibility(
                 &inputs,
                 &outputs,
                 exec.plan(),
                 allow_lossy_narrowing,
-            )?;
+            )
+            .map_err(FfiError::unsupported)?;
             Some(exec)
         }
     } else {
@@ -3441,7 +3623,8 @@ unsafe fn build_session_from_module(
         None
     };
 
-    let profiling = enable_profiling.then(|| SessionProfilerState::new(profile_file_prefix));
+    let profiling =
+        enable_profiling.then(|| SessionProfilerState::new(profile_file_prefix, profile_max_spans));
 
     let session = Box::new(CastForgeSession {
         interpreter_state,
@@ -3485,9 +3668,9 @@ unsafe fn create_session_with_loader<F>(
     opts: &RawSessionOptions,
     out_session: *mut *mut CastForgeSession,
     load_module: F,
-) -> Result<(), String>
+) -> Result<(), FfiError>
 where
-    F: FnOnce(Option<&str>) -> Result<Module, String>,
+    F: FnOnce(Option<&str>) -> Result<Module, FfiError>,
 {
     let fmt_opt = unsafe { read_optional_c_str(opts.format, "format") }?
         .map(str::trim)
@@ -3505,15 +3688,17 @@ where
         .unwrap_or("")
         .trim();
 
-    let parsed_cfg = parse_session_config(cfg_str)?;
+    let parsed_cfg = parse_session_config(cfg_str).map_err(FfiError::invalid_argument)?;
     let module = load_module(fmt_opt)?;
     let mut module = finalize_loaded_module(module, weights, "", WeightLoadMode::EagerSingleFile)?;
     if !parsed_cfg.free_dim_overrides.is_empty() {
-        apply_shape_overrides(&mut module, &parsed_cfg.free_dim_overrides)?;
+        apply_shape_overrides(&mut module, &parsed_cfg.free_dim_overrides)
+            .map_err(FfiError::invalid_argument)?;
     }
     if !spec.is_empty() {
         let mut pm = build_pass_manager(spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
+        pm.run(&mut module)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Compile))?;
     }
     unsafe { build_session_from_module(module, fn_opt, parsed_cfg, out_session) }
 }
@@ -3525,9 +3710,11 @@ unsafe fn session_create_inner(
     weights_path: *const c_char,
     config_json: *const c_char,
     out_session: *mut *mut CastForgeSession,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_mlir.is_null() || out_session.is_null() {
-        return Err("Null pointer passed to castforge_session_create".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_session_create",
+        ));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let opts = RawSessionOptions {
@@ -3539,7 +3726,7 @@ unsafe fn session_create_inner(
     };
     unsafe {
         create_session_with_loader(&opts, out_session, |_fmt| {
-            parse_mlir(src).map_err(|e| e.to_string())
+            parse_mlir(src).map_err(FfiError::from)
         })
     }
 }
@@ -3552,13 +3739,15 @@ unsafe fn session_create_from_file_inner(
     weights_path: *const c_char,
     config_json: *const c_char,
     out_session: *mut *mut CastForgeSession,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_path.is_null() || out_session.is_null() {
-        return Err("Null pointer passed to castforge_session_create_from_file".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_session_create_from_file",
+        ));
     }
     let path_str = unsafe { read_required_c_str(input_path, "input_path") }?.trim();
     if path_str.is_empty() {
-        return Err("input_path must not be empty".to_string());
+        return Err(FfiError::invalid_argument("input_path must not be empty"));
     }
     let opts = RawSessionOptions {
         format,
@@ -3584,17 +3773,21 @@ unsafe fn session_create_from_bytes_inner(
     weights_path: *const c_char,
     config_json: *const c_char,
     out_session: *mut *mut CastForgeSession,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if data.is_null() || out_session.is_null() {
-        return Err("Null pointer passed to castforge_session_create_from_bytes".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_session_create_from_bytes",
+        ));
     }
     if data_len == 0 {
-        return Err("Empty byte buffer passed to castforge_session_create_from_bytes".to_string());
+        return Err(FfiError::invalid_argument(
+            "Empty byte buffer passed to castforge_session_create_from_bytes",
+        ));
     }
     if data_len > isize::MAX as usize {
-        return Err(
-            "Invalid byte buffer length passed to castforge_session_create_from_bytes".to_string(),
-        );
+        return Err(FfiError::invalid_argument(
+            "Invalid byte buffer length passed to castforge_session_create_from_bytes",
+        ));
     }
     let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
     let opts = RawSessionOptions {
@@ -3617,24 +3810,42 @@ struct PrecompiledSessionConfigJson {
     intra_op_num_threads: Option<usize>,
     enable_profiling: Option<bool>,
     profile_file_prefix: Option<String>,
+    profile_max_spans: Option<usize>,
 }
 
 fn parse_precompiled_session_config(
     config_json: Option<&str>,
-) -> Result<(Option<usize>, bool, String), String> {
+) -> Result<(Option<usize>, bool, String, usize), FfiError> {
     let Some(raw) = config_json.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((None, false, DEFAULT_PROFILE_FILE_PREFIX.to_string()));
+        return Ok((
+            None,
+            false,
+            DEFAULT_PROFILE_FILE_PREFIX.to_string(),
+            DEFAULT_PROFILE_MAX_SPANS,
+        ));
     };
     let parsed = serde_json::from_str::<PrecompiledSessionConfigJson>(raw)
-        .map_err(|e| format!("Invalid config_json: {e}"))?;
+        .map_err(|e| FfiError::invalid_argument(format!("Invalid config_json: {e}")))?;
+    let enable_profiling = parsed.enable_profiling.unwrap_or(false);
     let prefix = match parsed.profile_file_prefix {
-        Some(raw_prefix) => validate_profile_file_prefix(&raw_prefix)?,
+        Some(raw_prefix) => validate_profile_file_prefix(&raw_prefix, enable_profiling)
+            .map_err(FfiError::invalid_argument)?,
         None => DEFAULT_PROFILE_FILE_PREFIX.to_string(),
+    };
+    let profile_max_spans = match parsed.profile_max_spans {
+        None => DEFAULT_PROFILE_MAX_SPANS,
+        Some(0) => {
+            return Err(FfiError::invalid_argument(
+                "Invalid `profile_max_spans` in config_json: expected integer >= 1, got 0",
+            ));
+        }
+        Some(n) => n,
     };
     Ok((
         parsed.intra_op_num_threads,
-        parsed.enable_profiling.unwrap_or(false),
+        enable_profiling,
         prefix,
+        profile_max_spans,
     ))
 }
 
@@ -3644,27 +3855,32 @@ unsafe fn session_create_from_lib_inner(
     metadata_path: *const c_char,
     config_json: *const c_char,
     out_session: *mut *mut CastForgeSession,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if lib_path.is_null() || out_session.is_null() {
-        return Err(format!("Null pointer passed to {api_name}"));
+        return Err(FfiError::invalid_argument(format!(
+            "Null pointer passed to {api_name}"
+        )));
     }
     let lib_str = unsafe { read_required_c_str(lib_path, "lib_path") }?.trim();
     if lib_str.is_empty() {
-        return Err(format!("Empty `lib_path` passed to {api_name}"));
+        return Err(FfiError::invalid_argument(format!(
+            "Empty `lib_path` passed to {api_name}"
+        )));
     }
     let meta_opt = unsafe { read_optional_c_str(metadata_path, "metadata_path") }?
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(Path::new);
     let cfg_str = unsafe { read_optional_c_str(config_json, "config_json") }?;
-    let (intra_op_num_threads, enable_profiling, profile_file_prefix) =
+    let (intra_op_num_threads, enable_profiling, profile_file_prefix, profile_max_spans) =
         parse_precompiled_session_config(cfg_str)?;
-    let session = CastForgeSession::from_precompiled_lib_with_profiling(
+    let session = CastForgeSession::from_precompiled_lib_with_profiling_ffi(
         Path::new(lib_str),
         meta_opt,
         intra_op_num_threads,
         enable_profiling,
         profile_file_prefix,
+        profile_max_spans,
     )?;
     unsafe {
         *out_session = Box::into_raw(Box::new(session));
@@ -3675,12 +3891,14 @@ unsafe fn session_create_from_lib_inner(
 unsafe fn session_end_profiling_inner(
     session: *const CastForgeSession,
     out_profile_path: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if session.is_null() || out_profile_path.is_null() {
-        return Err("Null pointer passed to castforge_session_end_profiling".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_session_end_profiling",
+        ));
     }
     let sess = unsafe { &*session };
-    let path = sess.end_profiling()?;
+    let path = sess.end_profiling_ffi()?;
     unsafe { write_c_string(out_profile_path, &path) };
     Ok(())
 }
@@ -3688,9 +3906,11 @@ unsafe fn session_end_profiling_inner(
 unsafe fn session_metadata_inner(
     session: *const CastForgeSession,
     out_metadata_json: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if session.is_null() || out_metadata_json.is_null() {
-        return Err("Null pointer passed to castforge_session_metadata".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_session_metadata",
+        ));
     }
     let sess = unsafe { &*session };
     let meta = SessionMetadata {
@@ -3709,9 +3929,18 @@ unsafe fn session_metadata_inner(
             .as_ref()
             .map(|e| e.adapter_name().to_string()),
     };
-    let json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&meta).map_err(|e| FfiError::runtime(e.to_string()))?;
     unsafe { write_c_string(out_metadata_json, &json) };
     Ok(())
+}
+
+fn classify_tensor_conv_err(msg: String) -> FfiError {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unsupported") || lower.contains("lossy") {
+        FfiError::unsupported(msg)
+    } else {
+        FfiError::invalid_argument(msg)
+    }
 }
 
 unsafe fn session_run_inner(
@@ -3720,21 +3949,25 @@ unsafe fn session_run_inner(
     num_inputs: usize,
     out_outputs: *mut *mut CastForgeTensor,
     out_num_outputs: *mut usize,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if session.is_null() || out_outputs.is_null() || out_num_outputs.is_null() {
-        return Err("Null pointer passed to castforge_session_run".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_session_run",
+        ));
     }
     if num_inputs > 0 && inputs.is_null() {
-        return Err("Null inputs pointer with non-zero num_inputs".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null inputs pointer with non-zero num_inputs",
+        ));
     }
     let sess = unsafe { &*session };
     if num_inputs != sess.inputs.len() {
-        return Err(format!(
+        return Err(FfiError::invalid_argument(format!(
             "Expected {} input tensor(s) for `@{}` but got {}",
             sess.inputs.len(),
             sess.function_name,
             num_inputs
-        ));
+        )));
     }
 
     let input_slice: &[CastForgeTensor] = if num_inputs == 0 {
@@ -3745,12 +3978,15 @@ unsafe fn session_run_inner(
 
     let mut validated_inputs: Vec<(&[u8], &[i64], CastForgeDType)> = Vec::with_capacity(num_inputs);
     for (idx, (tensor, spec)) in input_slice.iter().zip(sess.inputs.iter()).enumerate() {
-        let (bytes, actual_shape, dtype) = unsafe { validate_input_tensor(idx, tensor, spec)? };
+        let (bytes, actual_shape, dtype) = unsafe {
+            validate_input_tensor(idx, tensor, spec).map_err(FfiError::invalid_argument)?
+        };
         validated_inputs.push((bytes, actual_shape, dtype));
     }
 
     let sym_bindings =
-        bind_symbolic_input_dims(validated_inputs.iter().map(|(_, s, _)| *s), &sess.inputs)?;
+        bind_symbolic_input_dims(validated_inputs.iter().map(|(_, s, _)| *s), &sess.inputs)
+            .map_err(FfiError::invalid_argument)?;
 
     let owned_outputs: Vec<CastForgeTensor> = match sess.execution_mode {
         ExecutionMode::Interpreter => {
@@ -3761,10 +3997,13 @@ unsafe fn session_run_inner(
             )?;
             let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
             for (idx, (vals, spec)) in f32_outputs.iter().zip(sess.outputs.iter()).enumerate() {
-                let dtype = CastForgeDType::from_raw(spec.dtype_code)?;
-                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
+                let dtype =
+                    CastForgeDType::from_raw(spec.dtype_code).map_err(FfiError::invalid_model)?;
+                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)
+                    .map_err(FfiError::runtime)?;
                 let raw_bytes =
-                    f32_slice_to_bytes(vals, dtype, sess.allow_lossy_narrowing, idx, &spec.name)?;
+                    f32_slice_to_bytes(vals, dtype, sess.allow_lossy_narrowing, idx, &spec.name)
+                        .map_err(classify_tensor_conv_err)?;
                 staged_outputs.push((raw_bytes, resolved_shape, dtype));
             }
             staged_outputs
@@ -3801,7 +4040,8 @@ unsafe fn session_run_inner(
                 &validated_inputs,
                 sess.allow_lossy_narrowing,
                 sess.profiling.as_ref(),
-            )?
+            )
+            .map_err(FfiError::device)?
         }
     };
 
@@ -4429,32 +4669,38 @@ unsafe fn session_run_into_inner(
     outputs: *mut CastForgeTensor,
     num_outputs: usize,
     out_error: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if session.is_null() {
-        return Err("Null pointer passed to castforge_session_run_into".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_session_run_into",
+        ));
     }
     if num_inputs > 0 && inputs.is_null() {
-        return Err("Null inputs pointer with non-zero num_inputs".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null inputs pointer with non-zero num_inputs",
+        ));
     }
     if num_outputs > 0 && outputs.is_null() {
-        return Err("Null outputs pointer with non-zero num_outputs".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null outputs pointer with non-zero num_outputs",
+        ));
     }
     let sess = unsafe { &*session };
     if num_inputs != sess.inputs.len() {
-        return Err(format!(
+        return Err(FfiError::invalid_argument(format!(
             "Expected {} input tensor(s) for `@{}` but got {}",
             sess.inputs.len(),
             sess.function_name,
             num_inputs
-        ));
+        )));
     }
     if num_outputs != sess.outputs.len() {
-        return Err(format!(
+        return Err(FfiError::invalid_argument(format!(
             "Expected {} output tensor(s) for `@{}` but got {}",
             sess.outputs.len(),
             sess.function_name,
             num_outputs
-        ));
+        )));
     }
 
     let input_slice: &[CastForgeTensor] = if num_inputs == 0 {
@@ -4483,7 +4729,9 @@ unsafe fn session_run_into_inner(
             dtype: CastForgeDType::F32,
         }; FAST_STACK_TENSOR_CAP];
         for (idx, (tensor, spec)) in input_slice.iter().zip(sess.inputs.iter()).enumerate() {
-            raw_inputs[idx] = unsafe { validate_input_tensor_raw(idx, tensor, spec)? };
+            raw_inputs[idx] = unsafe {
+                validate_input_tensor_raw(idx, tensor, spec).map_err(FfiError::invalid_argument)?
+            };
         }
         let mut raw_outputs = [RawOutputTensor {
             data: std::ptr::null_mut(),
@@ -4492,45 +4740,57 @@ unsafe fn session_run_into_inner(
             dtype: CastForgeDType::F32,
         }; FAST_STACK_TENSOR_CAP];
         for (idx, (tensor, spec)) in output_slice.iter().zip(sess.outputs.iter()).enumerate() {
-            raw_outputs[idx] =
-                unsafe { validate_output_tensor_raw(idx, tensor, spec, &empty_sym)? };
+            raw_outputs[idx] = unsafe {
+                validate_output_tensor_raw(idx, tensor, spec, &empty_sym)
+                    .map_err(FfiError::invalid_argument)?
+            };
         }
-        check_disjoint_outputs(&raw_outputs[..num_outputs], &sess.outputs)?;
+        check_disjoint_outputs(&raw_outputs[..num_outputs], &sess.outputs)
+            .map_err(FfiError::invalid_argument)?;
         check_out_error_disjoint_from_outputs(
             out_error,
             outputs,
             num_outputs,
             &raw_outputs[..num_outputs],
             &sess.outputs,
-        )?;
+        )
+        .map_err(FfiError::invalid_argument)?;
         return invoke_compiled_into_with_lib(
             lib,
             &sess.outputs,
             &raw_inputs[..num_inputs],
             &mut raw_outputs[..num_outputs],
             sess.effective_runtime_num_threads_i32(),
-        );
+        )
+        .map_err(FfiError::runtime);
     }
 
     let mut raw_inputs: Vec<RawInputTensor<'_>> = Vec::with_capacity(num_inputs);
     for (idx, (tensor, spec)) in input_slice.iter().zip(sess.inputs.iter()).enumerate() {
-        raw_inputs.push(unsafe { validate_input_tensor_raw(idx, tensor, spec)? });
+        raw_inputs.push(unsafe {
+            validate_input_tensor_raw(idx, tensor, spec).map_err(FfiError::invalid_argument)?
+        });
     }
 
-    let sym_bindings = bind_symbolic_input_dims(raw_inputs.iter().map(|i| i.shape), &sess.inputs)?;
+    let sym_bindings = bind_symbolic_input_dims(raw_inputs.iter().map(|i| i.shape), &sess.inputs)
+        .map_err(FfiError::invalid_argument)?;
 
     let mut raw_outputs: Vec<RawOutputTensor<'_>> = Vec::with_capacity(num_outputs);
     for (idx, (tensor, spec)) in output_slice.iter().zip(sess.outputs.iter()).enumerate() {
-        raw_outputs.push(unsafe { validate_output_tensor_raw(idx, tensor, spec, &sym_bindings)? });
+        raw_outputs.push(unsafe {
+            validate_output_tensor_raw(idx, tensor, spec, &sym_bindings)
+                .map_err(FfiError::invalid_argument)?
+        });
     }
-    check_disjoint_outputs(&raw_outputs, &sess.outputs)?;
+    check_disjoint_outputs(&raw_outputs, &sess.outputs).map_err(FfiError::invalid_argument)?;
     check_out_error_disjoint_from_outputs(
         out_error,
         outputs,
         num_outputs,
         &raw_outputs,
         &sess.outputs,
-    )?;
+    )
+    .map_err(FfiError::invalid_argument)?;
 
     match sess.execution_mode {
         ExecutionMode::Interpreter => {
@@ -4547,25 +4807,29 @@ unsafe fn session_run_into_inner(
                 .zip(raw_outputs.iter())
                 .enumerate()
             {
-                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)?;
+                let resolved_shape = resolve_output_shape(spec, vals.len(), &sym_bindings)
+                    .map_err(FfiError::runtime)?;
                 if raw_out.shape != resolved_shape.as_slice() {
-                    return Err(format!(
+                    return Err(FfiError::invalid_argument(format!(
                         "Output {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
                         spec.name, resolved_shape, raw_out.shape
-                    ));
+                    )));
                 }
                 let expected_bytes = vals
                     .len()
                     .checked_mul(raw_out.dtype.byte_size())
                     .ok_or_else(|| {
-                        format!("Output {idx} (`{}`) byte length overflow", spec.name)
+                        FfiError::invalid_argument(format!(
+                            "Output {idx} (`{}`) byte length overflow",
+                            spec.name
+                        ))
                     })?;
                 if raw_out.byte_len != expected_bytes {
-                    return Err(format!(
+                    return Err(FfiError::invalid_argument(format!(
                         "Output {idx} (`{}`) byte length mismatch: expected {expected_bytes} \
                          bytes, got {}",
                         spec.name, raw_out.byte_len
-                    ));
+                    )));
                 }
                 validate_f32_slice_for_dtype(
                     vals,
@@ -4573,7 +4837,8 @@ unsafe fn session_run_into_inner(
                     sess.allow_lossy_narrowing,
                     idx,
                     &spec.name,
-                )?;
+                )
+                .map_err(classify_tensor_conv_err)?;
             }
             for (idx, ((vals, spec), raw_out)) in f32_outputs
                 .iter()
@@ -4592,7 +4857,8 @@ unsafe fn session_run_into_inner(
                     sess.allow_lossy_narrowing,
                     idx,
                     &spec.name,
-                )?;
+                )
+                .map_err(classify_tensor_conv_err)?;
             }
             Ok(())
         }
@@ -4621,6 +4887,7 @@ unsafe fn session_run_into_inner(
                 sess.allow_lossy_narrowing,
                 sess.profiling.as_ref(),
             )
+            .map_err(FfiError::device)
         }
     }
 }
@@ -4638,6 +4905,7 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
             allow_lossy_narrowing: false,
             enable_profiling: false,
             profile_file_prefix: DEFAULT_PROFILE_FILE_PREFIX.to_string(),
+            profile_max_spans: DEFAULT_PROFILE_MAX_SPANS,
         });
     }
     let mut val: serde_json::Value =
@@ -4792,7 +5060,7 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
 
     let profile_file_prefix = match obj.remove("profile_file_prefix") {
         None | Some(serde_json::Value::Null) => DEFAULT_PROFILE_FILE_PREFIX.to_string(),
-        Some(serde_json::Value::String(s)) => validate_profile_file_prefix(&s)?,
+        Some(serde_json::Value::String(s)) => validate_profile_file_prefix(&s, enable_profiling)?,
         Some(_) => {
             return Err(
                 "Invalid `profile_file_prefix` in config_json: expected string".to_string(),
@@ -4800,12 +5068,34 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
         }
     };
 
-    let target_cfg = if obj.is_empty() {
+    let profile_max_spans = match obj.remove("profile_max_spans") {
+        None | Some(serde_json::Value::Null) => DEFAULT_PROFILE_MAX_SPANS,
+        Some(v) => {
+            let Some(n) = v.as_u64().and_then(|u| usize::try_from(u).ok()) else {
+                return Err(
+                    "Invalid `profile_max_spans` in config_json: expected integer >= 1".to_string(),
+                );
+            };
+            if n == 0 {
+                return Err(
+                    "Invalid `profile_max_spans` in config_json: expected integer >= 1, got 0"
+                        .to_string(),
+                );
+            }
+            n
+        }
+    };
+
+    let explicit_profile_ops = obj.get("profile_ops").is_some_and(|v| !v.is_null());
+    let mut target_cfg = if obj.is_empty() {
         TargetConfig::default()
     } else {
         let rem = serde_json::to_string(&val).map_err(|e| e.to_string())?;
-        resolve_target_config(&rem)?
+        resolve_target_config(&rem).map_err(|e| e.message)?
     };
+    if enable_profiling && !explicit_profile_ops {
+        target_cfg.profile_ops = true;
+    }
     Ok(ParsedSessionConfig {
         mode,
         target_cfg,
@@ -4820,6 +5110,7 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
         allow_lossy_narrowing,
         enable_profiling,
         profile_file_prefix,
+        profile_max_spans,
     })
 }
 
@@ -6866,7 +7157,11 @@ mod tests {
                     &raw mut err,
                 )
             };
-            assert_eq!(rc, 1, "expected CASTFORGE_ERR for {expected_dtype}");
+            assert_eq!(
+                rc,
+                CastForgeStatus::Unsupported.as_i32(),
+                "expected CASTFORGE_ERR_UNSUPPORTED for {expected_dtype}"
+            );
             assert!(sess.is_null());
             let msg = take_c_string(err);
             assert!(
@@ -7105,7 +7400,11 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_eq!(rc_run, 1, "ambiguous multi-dynamic output must fail");
+        assert_eq!(
+            rc_run,
+            CastForgeStatus::Runtime.as_i32(),
+            "ambiguous multi-dynamic output must fail"
+        );
         assert!(out_ptr.is_null());
         assert_eq!(out_len, 0);
         let msg = take_c_string(err);
@@ -7203,7 +7502,11 @@ mod tests {
                 &raw mut run_err,
             )
         };
-        assert_eq!(rc_run, 1, "expected symbolic dim mismatch error");
+        assert_eq!(
+            rc_run,
+            CastForgeStatus::InvalidArgument.as_i32(),
+            "expected symbolic dim mismatch error"
+        );
         assert!(out_ptr.is_null());
         assert_eq!(out_len, 0);
         let msg = take_c_string(run_err);
@@ -8113,7 +8416,7 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_eq!(rc_null_file, 1);
+        assert_eq!(rc_null_file, CastForgeStatus::InvalidArgument.as_i32());
         assert!(sess.is_null());
         assert!(take_c_string(err).contains("Null pointer"));
 
@@ -8130,7 +8433,7 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_eq!(rc_missing, 1);
+        assert_eq!(rc_missing, CastForgeStatus::NotFound.as_i32());
         assert!(sess.is_null());
         assert!(!take_c_string(err).is_empty());
 
@@ -8147,7 +8450,7 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_eq!(rc_null_bytes, 1);
+        assert_eq!(rc_null_bytes, CastForgeStatus::InvalidArgument.as_i32());
         assert!(take_c_string(err).contains("Null pointer"));
 
         let dummy = [1_u8, 2, 3, 4];
@@ -8164,7 +8467,7 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_eq!(rc_zero, 1);
+        assert_eq!(rc_zero, CastForgeStatus::InvalidArgument.as_i32());
         assert!(take_c_string(err).contains("Empty byte buffer"));
 
         let garbage = b"\x00\xff\xfe\xfdnot a valid model";
@@ -8181,7 +8484,7 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_eq!(rc_garbage, 1);
+        assert_eq!(rc_garbage, CastForgeStatus::InvalidModel.as_i32());
         assert!(take_c_string(err).contains("Unable to auto-detect model format"));
     }
 
@@ -8650,7 +8953,7 @@ mod tests {
                     &raw mut err,
                 )
             };
-            assert_eq!(rc, 1);
+            assert_eq!(rc, CastForgeStatus::InvalidArgument.as_i32());
             assert!(sess.is_null());
             let msg = take_c_string(err);
             assert!(
@@ -8678,7 +8981,7 @@ mod tests {
                     &raw mut err,
                 )
             };
-            assert_eq!(rc, 1);
+            assert_eq!(rc, CastForgeStatus::InvalidArgument.as_i32());
             assert!(sess.is_null());
             let msg = take_c_string(err);
             assert!(
@@ -8704,7 +9007,7 @@ mod tests {
                     &raw mut err,
                 )
             };
-            assert_eq!(rc, 1);
+            assert_eq!(rc, CastForgeStatus::InvalidArgument.as_i32());
             assert!(sess.is_null());
             let msg = take_c_string(err);
             assert!(
@@ -9524,6 +9827,7 @@ mod tests {
             openmp_enabled: false,
             intra_op_num_threads: Some(1),
             arena_f32_len: 0,
+            op_profile_meta: Vec::new(),
         };
         let sidecar = sidecar_path_for_lib(&lib_path);
         std::fs::write(
@@ -9620,6 +9924,7 @@ mod tests {
             allow_lossy_narrowing: false,
             enable_profiling: false,
             profile_file_prefix: DEFAULT_PROFILE_FILE_PREFIX.to_string(),
+            profile_max_spans: DEFAULT_PROFILE_MAX_SPANS,
         };
 
         // Cold session populates the cache and stages into a private 0o700 temp dir.
@@ -9701,7 +10006,7 @@ mod tests {
                 Err(e) => e,
             };
         assert!(
-            sym_err.contains("non-regular or symlinked"),
+            sym_err.message.contains("non-regular or symlinked"),
             "expected symlink rejection, got: {sym_err}"
         );
 
@@ -10782,14 +11087,47 @@ mod tests {
     fn test_session_profiling_config_validation() {
         let def = parse_session_config("").expect("empty config");
         assert!(!def.enable_profiling);
+        assert!(!def.target_cfg.profile_ops);
         assert_eq!(def.profile_file_prefix, DEFAULT_PROFILE_FILE_PREFIX);
+        assert_eq!(def.profile_max_spans, DEFAULT_PROFILE_MAX_SPANS);
 
         let ok = parse_session_config(
             r#"{"enable_profiling": true, "profile_file_prefix": "my_run_trace"}"#,
         )
         .expect("valid profiling config");
         assert!(ok.enable_profiling);
+        assert!(
+            ok.target_cfg.profile_ops,
+            "enable_profiling=true should default profile_ops to true"
+        );
         assert_eq!(ok.profile_file_prefix, "my_run_trace");
+
+        let opt_out = parse_session_config(
+            r#"{"enable_profiling": true, "profile_ops": false, "profile_max_spans": 64}"#,
+        )
+        .expect("explicit profile_ops=false config");
+        assert!(opt_out.enable_profiling);
+        assert!(!opt_out.target_cfg.profile_ops);
+        assert_eq!(opt_out.profile_max_spans, 64);
+
+        // Missing parent dir is allowed when profiling is disabled.
+        let disabled_missing = parse_session_config(
+            r#"{"enable_profiling": false, "profile_file_prefix": "/nonexistent_cf_dir_999/p"}"#,
+        )
+        .expect("disabled profiling should not check parent dir");
+        assert!(!disabled_missing.enable_profiling);
+        assert!(!disabled_missing.target_cfg.profile_ops);
+
+        let bad_max = parse_session_config(r#"{"profile_max_spans": 0}"#)
+            .expect_err("zero profile_max_spans must fail");
+        assert!(bad_max.contains("profile_max_spans"), "got: {bad_max}");
+
+        let bad_max_type = parse_session_config(r#"{"profile_max_spans": "100"}"#)
+            .expect_err("non-int profile_max_spans must fail");
+        assert!(
+            bad_max_type.contains("profile_max_spans"),
+            "got: {bad_max_type}"
+        );
 
         let bad_flag = parse_session_config(r#"{"enable_profiling": "yes"}"#)
             .expect_err("non-bool enable_profiling must fail");
@@ -11009,7 +11347,7 @@ mod tests {
         assert!(msg.contains("not enabled"), "got: {msg}");
         unsafe { castforge_session_destroy(sess) };
 
-        // Missing parent directory fails cleanly on end_profiling.
+        // Missing parent directory fails immediately during session creation.
         let bad_cfg = CString::new(
             r#"{"enable_profiling": true, "profile_file_prefix": "/nonexistent_cf_dir_999/prof"}"#,
         )
@@ -11026,13 +11364,71 @@ mod tests {
                 &raw mut err,
             )
         };
-        assert_eq!(rc2, 0, "create2 failed: {:?}", take_err(err));
-        let rc_end2 =
-            unsafe { castforge_session_end_profiling(sess2, &raw mut path_ptr, &raw mut err) };
-        assert_ne!(rc_end2, 0);
+        assert_ne!(rc2, 0, "expected session_create to reject missing dir");
+        assert!(sess2.is_null());
         let msg2 = take_err(err).expect("bad dir error");
         assert!(msg2.contains("does not exist"), "got: {msg2}");
-        unsafe { castforge_session_destroy(sess2) };
+
+        // Parent path pointing to a regular file fails immediately during session creation.
+        let dir = create_secure_temp_dir("cf_prof_bad_parent").expect("temp dir");
+        let file_path = dir.join("not_a_dir");
+        std::fs::write(&file_path, b"x").expect("write file");
+        let bad_file_cfg = CString::new(
+            serde_json::json!({
+                "enable_profiling": true,
+                "profile_file_prefix": file_path.join("prof").to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("bad file cfg");
+        let mut sess_file: *mut CastForgeSession = std::ptr::null_mut();
+        let rc_file = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                bad_file_cfg.as_ptr(),
+                &raw mut sess_file,
+                &raw mut err,
+            )
+        };
+        assert_ne!(rc_file, 0, "expected session_create to reject file parent");
+        let msg_file = take_err(err).expect("file parent error");
+        assert!(msg_file.contains("is not a directory"), "got: {msg_file}");
+
+        // Deleting a valid parent directory after creation still fails cleanly on end_profiling.
+        let vanishing_dir = dir.join("vanishing");
+        std::fs::create_dir(&vanishing_dir).expect("create vanishing dir");
+        let vanish_cfg = CString::new(
+            serde_json::json!({
+                "enable_profiling": true,
+                "profile_file_prefix": vanishing_dir.join("prof").to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("vanish cfg");
+        let mut sess3: *mut CastForgeSession = std::ptr::null_mut();
+        let rc3 = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                vanish_cfg.as_ptr(),
+                &raw mut sess3,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc3, 0, "create3 failed: {:?}", take_err(err));
+        std::fs::remove_dir(&vanishing_dir).expect("remove vanishing dir");
+        let rc_end3 =
+            unsafe { castforge_session_end_profiling(sess3, &raw mut path_ptr, &raw mut err) };
+        assert_ne!(rc_end3, 0);
+        let msg3 = take_err(err).expect("vanished dir error");
+        assert!(msg3.contains("does not exist"), "got: {msg3}");
+        unsafe { castforge_session_destroy(sess3) };
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11049,23 +11445,26 @@ mod tests {
         )
         .expect("mlir cstr");
 
-        for profile_ops in [false, true] {
-            let prefix = dir.join(if profile_ops {
-                "compiled_ops"
-            } else {
-                "compiled_fallback"
+        for profile_ops_opt in [None, Some(false), Some(true)] {
+            let prefix = dir.join(match profile_ops_opt {
+                None => "compiled_default",
+                Some(true) => "compiled_ops",
+                Some(false) => "compiled_fallback",
             });
-            let cfg = CString::new(
-                serde_json::json!({
-                    "execution_mode": "compiled",
-                    "no_cache": true,
-                    "enable_profiling": true,
-                    "profile_file_prefix": prefix.to_string_lossy(),
-                    "profile_ops": profile_ops,
-                })
-                .to_string(),
-            )
-            .expect("cfg cstr");
+            let mut cfg_map = serde_json::Map::new();
+            cfg_map.insert("execution_mode".to_string(), serde_json::json!("compiled"));
+            cfg_map.insert("no_cache".to_string(), serde_json::json!(true));
+            cfg_map.insert("enable_profiling".to_string(), serde_json::json!(true));
+            cfg_map.insert(
+                "profile_file_prefix".to_string(),
+                serde_json::json!(prefix.to_string_lossy()),
+            );
+            if let Some(flag) = profile_ops_opt {
+                cfg_map.insert("profile_ops".to_string(), serde_json::json!(flag));
+            }
+            let cfg =
+                CString::new(serde_json::Value::Object(cfg_map).to_string()).expect("cfg cstr");
+            let expect_ops = profile_ops_opt.unwrap_or(true);
 
             let mut sess: *mut CastForgeSession = std::ptr::null_mut();
             let mut err: *mut c_char = std::ptr::null_mut();
@@ -11141,11 +11540,31 @@ mod tests {
                 names.contains(&"add_mul"),
                 "missing whole-run span: {names:?}"
             );
-            if profile_ops {
+            if expect_ops {
                 assert!(
                     names.contains(&"stablehlo.add") && names.contains(&"stablehlo.multiply"),
-                    "expected per-op spans with profile_ops=true, got: {names:?}"
+                    "expected per-op spans when profile_ops is enabled, got: {names:?}"
                 );
+                let parent = events
+                    .iter()
+                    .find(|e| e["name"].as_str() == Some("add_mul"))
+                    .expect("parent span");
+                let p_ts = parent["ts"].as_f64().expect("parent ts");
+                let p_dur = parent["dur"].as_f64().expect("parent dur");
+                for child in events
+                    .iter()
+                    .filter(|e| e["name"].as_str() != Some("add_mul"))
+                {
+                    let c_ts = child["ts"].as_f64().expect("child ts");
+                    let c_dur = child["dur"].as_f64().expect("child dur");
+                    assert!(c_ts >= p_ts, "child ts {c_ts} precedes parent ts {p_ts}");
+                    assert!(
+                        c_ts + c_dur <= p_ts + p_dur + 1e-9,
+                        "child end {} exceeds parent end {}",
+                        c_ts + c_dur,
+                        p_ts + p_dur
+                    );
+                }
             } else {
                 assert_eq!(events.len(), 1, "expected 1 whole-run fallback span");
             }
@@ -11246,8 +11665,367 @@ mod tests {
                 .expect("parse trace json");
         let events = parsed["traceEvents"].as_array().expect("traceEvents");
         assert_eq!(events.len(), num_threads * iters_per_thread);
+        let expected_pid = u64::from(std::process::id());
+        let mut seen_tids = std::collections::HashSet::new();
+        for ev in events {
+            assert_eq!(ev["pid"].as_u64(), Some(expected_pid));
+            if let Some(tid) = ev["tid"].as_u64() {
+                seen_tids.insert(tid);
+            }
+        }
+        assert_eq!(
+            seen_tids.len(),
+            num_threads,
+            "expected {num_threads} distinct tid tracks, got {seen_tids:?}"
+        );
 
         unsafe { castforge_session_destroy(sess_raw) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_profiling_workspace_records_spans() {
+        let dir = create_secure_temp_dir("cf_prof_workspace").expect("temp dir");
+        let prefix = dir.join("workspace_prof");
+        let mlir = CString::new(
+            "module {\n\
+               func.func @add_mul(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                 %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                 %p = stablehlo.multiply %s, %b : tensor<4xf32>\n\
+                 func.return %p : tensor<4xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("mlir cstr");
+        let cfg = CString::new(
+            serde_json::json!({
+                "execution_mode": "compiled",
+                "no_cache": true,
+                "enable_profiling": true,
+                "profile_file_prefix": prefix.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("cfg cstr");
+
+        let mut sess_raw: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_create(
+                mlir.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                cfg.as_ptr(),
+                &raw mut sess_raw,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0, "create failed: {:?}", take_err(err));
+        let sess = unsafe { &*sess_raw };
+        let mut ws = sess.create_compiled_workspace().expect("create workspace");
+        let a_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = [2.0f32, 3.0, 4.0, 5.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        sess.run_typed_with_workspace(&[a_bytes.as_slice(), b_bytes.as_slice()], &mut ws)
+            .expect("profiled workspace run");
+        let out_bytes = ws.output_bytes(0).expect("output 0");
+        let out_vals: Vec<f32> = out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(out_vals, vec![6.0, 15.0, 28.0, 45.0]);
+
+        let trace_path = sess.end_profiling().expect("end_profiling");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace_path).expect("read trace"))
+                .expect("parse trace");
+        let events = parsed["traceEvents"].as_array().expect("traceEvents");
+        let names: Vec<&str> = events.iter().filter_map(|e| e["name"].as_str()).collect();
+        assert!(names.contains(&"add_mul"), "missing fn span: {names:?}");
+        assert!(
+            names.contains(&"stablehlo.add") && names.contains(&"stablehlo.multiply"),
+            "missing op spans from workspace run: {names:?}"
+        );
+
+        // Unprofiled workspace fast path after end_profiling still succeeds.
+        sess.run_typed_with_workspace(&[a_bytes.as_slice(), b_bytes.as_slice()], &mut ws)
+            .expect("post-profiling workspace run");
+
+        unsafe { castforge_session_destroy(sess_raw) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_profiling_precompiled_sidecar_op_meta_and_legacy_fallback() {
+        let dir = create_secure_temp_dir("cf_prof_precompiled_meta").expect("temp dir");
+        let mlir_src = "module {\n\
+           func.func @add_mul(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+             %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+             %p = stablehlo.multiply %s, %b : tensor<4xf32>\n\
+             func.return %p : tensor<4xf32>\n\
+           }\n\
+         }\n";
+        let module = parse_mlir(mlir_src).expect("parse mlir");
+        let target_cfg = TargetConfig::default().with_profile_ops(true);
+        let so_bytes =
+            crate::codegen::compile_shared_lib(&module, &target_cfg).expect("compile so");
+        let lib_path = dir.join("add_mul.so");
+        std::fs::write(&lib_path, &so_bytes).expect("write so");
+
+        let mut meta =
+            build_artifact_metadata_with_config(&module, Some("add_mul"), None, &target_cfg)
+                .expect("build metadata with profile_ops");
+        assert_eq!(meta.op_profile_meta.len(), 2);
+        meta.lib_sha256 = crate::codegen::sha256_hex(&so_bytes);
+        let sidecar_path = sidecar_path_for_lib(&lib_path);
+        std::fs::write(
+            &sidecar_path,
+            serde_json::to_string_pretty(&meta).expect("serialize sidecar"),
+        )
+        .expect("write sidecar");
+
+        let lib_cstr = CString::new(lib_path.to_string_lossy().as_bytes()).expect("lib cstr");
+
+        // Missing parent dir fails immediately on precompiled session creation.
+        let bad_cfg = CString::new(
+            r#"{"enable_profiling": true, "profile_file_prefix": "/nonexistent_cf_dir_999/pre"}"#,
+        )
+        .expect("bad cfg");
+        let mut bad_sess: *mut CastForgeSession = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc_bad = unsafe {
+            castforge_session_create_from_lib_with_config(
+                lib_cstr.as_ptr(),
+                std::ptr::null(),
+                bad_cfg.as_ptr(),
+                &raw mut bad_sess,
+                &raw mut err,
+            )
+        };
+        assert_ne!(rc_bad, 0);
+        let bad_msg = take_err(err).expect("bad dir error");
+        assert!(bad_msg.contains("does not exist"), "got: {bad_msg}");
+
+        // 1. Sidecar with op_profile_meta records named ops with result, shape, and dtype.
+        let prefix1 = dir.join("precompiled_named");
+        let cfg1 = CString::new(
+            serde_json::json!({
+                "enable_profiling": true,
+                "profile_file_prefix": prefix1.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("cfg1");
+        let mut sess1_raw: *mut CastForgeSession = std::ptr::null_mut();
+        let rc1 = unsafe {
+            castforge_session_create_from_lib_with_config(
+                lib_cstr.as_ptr(),
+                std::ptr::null(),
+                cfg1.as_ptr(),
+                &raw mut sess1_raw,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc1, 0, "create_from_lib failed: {:?}", take_err(err));
+        let sess1 = unsafe { &*sess1_raw };
+        let mut ws1 = sess1.create_compiled_workspace().expect("ws1");
+        let a_bytes: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = [2.0f32, 2.0, 2.0, 2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        sess1
+            .run_typed_with_workspace(&[a_bytes.as_slice(), b_bytes.as_slice()], &mut ws1)
+            .expect("precompiled workspace run");
+        let trace1 = sess1.end_profiling().expect("end_profiling 1");
+        let doc1: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace1).expect("read trace1"))
+                .expect("parse trace1");
+        let events1 = doc1["traceEvents"].as_array().expect("events1");
+        let add_ev = events1
+            .iter()
+            .find(|e| e["name"].as_str() == Some("stablehlo.add"))
+            .expect("named stablehlo.add event");
+        assert_eq!(add_ev["args"]["result"].as_str(), Some("%s"));
+        assert_eq!(add_ev["args"]["shape"].as_str(), Some("4"));
+        assert_eq!(add_ev["args"]["dtype"].as_str(), Some("f32"));
+        assert!(
+            events1
+                .iter()
+                .any(|e| e["name"].as_str() == Some("stablehlo.multiply"))
+        );
+        unsafe { castforge_session_destroy(sess1_raw) };
+
+        // 2. Legacy sidecar without op_profile_meta loads cleanly and falls back to op_{idx}.
+        let mut sidecar_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sidecar_path).expect("read sidecar"))
+                .expect("parse sidecar");
+        sidecar_json
+            .as_object_mut()
+            .expect("sidecar obj")
+            .remove("op_profile_meta");
+        std::fs::write(
+            &sidecar_path,
+            serde_json::to_string_pretty(&sidecar_json).expect("legacy json"),
+        )
+        .expect("write legacy sidecar");
+
+        let prefix2 = dir.join("precompiled_legacy");
+        let cfg2 = CString::new(
+            serde_json::json!({
+                "enable_profiling": true,
+                "profile_file_prefix": prefix2.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .expect("cfg2");
+        let mut sess2_raw: *mut CastForgeSession = std::ptr::null_mut();
+        let rc2 = unsafe {
+            castforge_session_create_from_lib_with_config(
+                lib_cstr.as_ptr(),
+                std::ptr::null(),
+                cfg2.as_ptr(),
+                &raw mut sess2_raw,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc2, 0, "legacy create_from_lib failed: {:?}", take_err(err));
+        let sess2 = unsafe { &*sess2_raw };
+        let mut ws2 = sess2.create_compiled_workspace().expect("ws2");
+        sess2
+            .run_typed_with_workspace(&[a_bytes.as_slice(), b_bytes.as_slice()], &mut ws2)
+            .expect("legacy workspace run");
+        let trace2 = sess2.end_profiling().expect("end_profiling 2");
+        let doc2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&trace2).expect("read trace2"))
+                .expect("parse trace2");
+        let names2: Vec<&str> = doc2["traceEvents"]
+            .as_array()
+            .expect("events2")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(
+            names2.contains(&"op_0"),
+            "expected op_0 fallback: {names2:?}"
+        );
+        assert!(
+            names2.contains(&"op_1"),
+            "expected op_1 fallback: {names2:?}"
+        );
+        unsafe { castforge_session_destroy(sess2_raw) };
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_session_profiling_child_span_clamping_and_max_spans_cap() {
+        let dir = create_secure_temp_dir("cf_prof_clamp_cap").expect("temp dir");
+        let prefix = dir.join("clamp_cap");
+        let state = SessionProfilerState::new(prefix.to_string_lossy().into_owned(), 4);
+        let start = Instant::now();
+
+        let oversized_children = vec![
+            TraceSpan {
+                name: "op_over".to_string(),
+                cat: "compiled".to_string(),
+                ts_us: 8.0,
+                dur_us: 20.0,
+                result_name: "%0".to_string(),
+                shape: "4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 1,
+                timing_source: None,
+                pid: None,
+                tid: None,
+            },
+            TraceSpan {
+                name: "op_past_end".to_string(),
+                cat: "compiled".to_string(),
+                ts_us: 25.0,
+                dur_us: 5.0,
+                result_name: "%1".to_string(),
+                shape: "4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 1,
+                timing_source: None,
+                pid: None,
+                tid: None,
+            },
+            TraceSpan {
+                name: "op_neg".to_string(),
+                cat: "compiled".to_string(),
+                ts_us: -3.0,
+                dur_us: 15.0,
+                result_name: "%2".to_string(),
+                shape: "4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 1,
+                timing_source: None,
+                pid: None,
+                tid: None,
+            },
+            TraceSpan {
+                name: "op_dropped".to_string(),
+                cat: "compiled".to_string(),
+                ts_us: 1.0,
+                dur_us: 1.0,
+                result_name: "%3".to_string(),
+                shape: "4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 1,
+                timing_source: None,
+                pid: None,
+                tid: None,
+            },
+        ];
+        // Parent + 4 children = 5 spans, cap = 4 -> 1 dropped span.
+        state.record_compiled_run(start, 10.0, "fn_test", &[], oversized_children);
+        assert_eq!(state.dropped_spans(), 1);
+
+        // Recording another batch beyond cap increments dropped_spans without growing memory.
+        state.record_compiled_run(start, 5.0, "fn_extra", &[], Vec::new());
+        assert_eq!(state.dropped_spans(), 2);
+
+        let path = state.end_and_write("compiled").expect("end_and_write");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read trace"))
+                .expect("parse trace");
+        let events = doc["traceEvents"].as_array().expect("traceEvents");
+        assert_eq!(events.len(), 4);
+        assert_eq!(doc["otherData"]["truncated"], true);
+        assert_eq!(doc["otherData"]["dropped_spans"], 2);
+        assert_eq!(doc["otherData"]["max_spans"], 4);
+
+        let parent = &events[0];
+        let p_ts = parent["ts"].as_f64().expect("p_ts");
+        let p_dur = parent["dur"].as_f64().expect("p_dur");
+        assert!((p_dur - 10.0).abs() < 1e-9);
+        for child in &events[1..] {
+            let c_ts = child["ts"].as_f64().expect("c_ts");
+            let c_dur = child["dur"].as_f64().expect("c_dur");
+            assert!(c_ts >= p_ts, "child ts {c_ts} < parent ts {p_ts}");
+            assert!(
+                c_ts + c_dur <= p_ts + p_dur + 1e-9,
+                "child end {} > parent end {}",
+                c_ts + c_dur,
+                p_ts + p_dur
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

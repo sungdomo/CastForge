@@ -818,6 +818,7 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
         openmp_enabled: false,
         intra_op_num_threads: None,
         arena_f32_len: 0,
+        op_profile_meta: Vec::new(),
     };
     let sidecar = sidecar_path_for_lib(&fake_so);
     fs::write(&sidecar, serde_json::to_string(&meta).expect("json")).expect("write sidecar");
@@ -2102,6 +2103,7 @@ fn test_abi_version_1_rejected_before_dlopen() {
         openmp_enabled: false,
         intra_op_num_threads: Some(1),
         arena_f32_len: 0,
+        op_profile_meta: Vec::new(),
     };
     let val_err = legacy_meta
         .validate_for_runtime()

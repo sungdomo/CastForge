@@ -22,6 +22,7 @@ _PY_ROOT = Path(__file__).resolve().parents[1]
 if str(_PY_ROOT) not in sys.path:
     sys.path.append(str(_PY_ROOT))
 
+import castforge  # noqa: E402
 from castforge import (  # noqa: E402
     _DL_DEVICE_CPU,
     _DL_DTYPE_BFLOAT,
@@ -32,9 +33,20 @@ from castforge import (  # noqa: E402
     _DLPACK_USED_CAPSULE_NAME,
     SUPPORTED_ABI_VERSION,
     CastForge,
+    CastForgeCompileError,
+    CastForgeDeviceError,
     CastForgeDType,
     CastForgeError,
+    CastForgeInvalidArgumentError,
+    CastForgeInvalidModelError,
+    CastForgeInvalidStateError,
+    CastForgeIOError,
+    CastForgeNotFoundError,
+    CastForgePanicError,
+    CastForgeRuntimeError,
+    CastForgeStatus,
     CastForgeTensor,
+    CastForgeUnsupportedError,
     InferenceSession,
     IOBinding,
     TargetConfig,
@@ -44,6 +56,7 @@ from castforge import (  # noqa: E402
     _DLManagedTensor,
     _DLManagedTensorDeleter,
     _DLTensor,
+    _make_error,
     _pycapsule_get_pointer,
     _pycapsule_is_valid,
     _pycapsule_new,
@@ -3223,14 +3236,33 @@ module @i64_id_mod {
                 outs_after = sess.run([a, b])
                 self.assertEqual([float(v) for v in outs_after[0]], [11.0, 22.0, 33.0, 44.0])
 
-            # Compiled session profiling (both default whole-run and profile_ops=True).
+            # Compiled session profiling: default (omitted profile_ops -> per-op spans) and
+            # explicit TargetConfig(profile_ops=False / True).
+            default_prefix = Path(tmpdir) / "py_compiled_default"
+            with self.cf.create_session(
+                ADD_MLIR,
+                execution_mode="compiled",
+                no_cache=True,
+                enable_profiling=True,
+                profile_file_prefix=default_prefix,
+            ) as default_sess:
+                outs = default_sess.run([a, b])
+                self.assertEqual([float(v) for v in outs[0]], [11.0, 22.0, 33.0, 44.0])
+                default_trace = default_sess.end_profiling()
+                doc = json.loads(Path(default_trace).read_text(encoding="utf-8"))
+                names = [ev["name"] for ev in doc["traceEvents"]]
+                self.assertIn("add", names)
+                self.assertIn("stablehlo.add", names)
+
             for profile_ops in (False, True):
                 comp_prefix = Path(tmpdir) / f"py_compiled_{int(profile_ops)}"
+                cfg = TargetConfig(profile_ops=profile_ops)
+                self.assertEqual(cfg.to_dict(), {"profile_ops": profile_ops})
                 with self.cf.create_session(
                     ADD_MLIR,
                     execution_mode="compiled",
                     no_cache=True,
-                    config={"profile_ops": profile_ops},
+                    config=cfg,
                     enable_profiling=True,
                     profile_file_prefix=comp_prefix,
                 ) as comp_sess:
@@ -3242,6 +3274,8 @@ module @i64_id_mod {
                     self.assertIn("add", names)
                     if profile_ops:
                         self.assertIn("stablehlo.add", names)
+                    else:
+                        self.assertNotIn("stablehlo.add", names)
 
         # Unprofiled session must reject end_profiling().
         with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as unprof:
@@ -3374,6 +3408,171 @@ module @i64_id_mod {
         )
         self.assertEqual(scalar_fallback.symbolic_shape, ())
         self.assertEqual(scalar_fallback.dim_params, ())
+
+    def test_typed_status_codes_and_ffi_exception_subclasses(self) -> None:
+        # 1. All subclasses inherit from CastForgeError & RuntimeError and are exported in __all__.
+        subclasses = [
+            CastForgeInvalidArgumentError,
+            CastForgeNotFoundError,
+            CastForgeInvalidModelError,
+            CastForgeUnsupportedError,
+            CastForgeIOError,
+            CastForgeCompileError,
+            CastForgeRuntimeError,
+            CastForgeDeviceError,
+            CastForgeInvalidStateError,
+            CastForgePanicError,
+        ]
+        self.assertIn("CastForgeStatus", castforge.__all__)
+        for cls in subclasses:
+            self.assertTrue(issubclass(cls, CastForgeError))
+            self.assertTrue(issubclass(cls, RuntimeError))
+            self.assertIn(cls.__name__, castforge.__all__)
+
+        # 2. status_name() matches canonical C enum names for all valid and unknown codes.
+        expected_names = {
+            CastForgeStatus.OK: "CASTFORGE_OK",
+            CastForgeStatus.ERR: "CASTFORGE_ERR",
+            CastForgeStatus.ERR_PANIC: "CASTFORGE_ERR_PANIC",
+            CastForgeStatus.ERR_INVALID_ARGUMENT: "CASTFORGE_ERR_INVALID_ARGUMENT",
+            CastForgeStatus.ERR_NOT_FOUND: "CASTFORGE_ERR_NOT_FOUND",
+            CastForgeStatus.ERR_INVALID_MODEL: "CASTFORGE_ERR_INVALID_MODEL",
+            CastForgeStatus.ERR_UNSUPPORTED: "CASTFORGE_ERR_UNSUPPORTED",
+            CastForgeStatus.ERR_IO: "CASTFORGE_ERR_IO",
+            CastForgeStatus.ERR_COMPILE: "CASTFORGE_ERR_COMPILE",
+            CastForgeStatus.ERR_RUNTIME: "CASTFORGE_ERR_RUNTIME",
+            CastForgeStatus.ERR_DEVICE: "CASTFORGE_ERR_DEVICE",
+            CastForgeStatus.ERR_INVALID_STATE: "CASTFORGE_ERR_INVALID_STATE",
+        }
+        for status, expected in expected_names.items():
+            self.assertEqual(self.cf.status_name(status), expected)
+            self.assertEqual(self.cf.status_name(int(status)), expected)
+        self.assertEqual(self.cf.status_name(999), "CASTFORGE_ERR_UNKNOWN")
+
+        # 3. FFI parse error -> CastForgeInvalidModelError + last_error_code.
+        with self.assertRaises(CastForgeInvalidModelError) as ctx_model:
+            self.cf.optimize("not valid mlir {{{", "")
+        self.assertIsInstance(ctx_model.exception, CastForgeError)
+        self.assertEqual(ctx_model.exception.code, CastForgeStatus.ERR_INVALID_MODEL)
+        self.assertEqual(ctx_model.exception.code_name, "CASTFORGE_ERR_INVALID_MODEL")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_INVALID_MODEL)
+
+        # 4. FFI missing file -> CastForgeNotFoundError.
+        with self.assertRaises(CastForgeNotFoundError) as ctx_nf:
+            self.cf.import_model("/tmp/castforge_missing_model_987654321.onnx")
+        self.assertEqual(ctx_nf.exception.code, CastForgeStatus.ERR_NOT_FOUND)
+        self.assertEqual(ctx_nf.exception.code_name, "CASTFORGE_ERR_NOT_FOUND")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_NOT_FOUND)
+
+        # 5. FFI unsupported format -> CastForgeUnsupportedError.
+        with self.assertRaises(CastForgeUnsupportedError) as ctx_unsup:
+            self.cf.import_model("/tmp/any.onnx", format="unknown_fmt")
+        self.assertEqual(ctx_unsup.exception.code, CastForgeStatus.ERR_UNSUPPORTED)
+        self.assertEqual(ctx_unsup.exception.code_name, "CASTFORGE_ERR_UNSUPPORTED")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_UNSUPPORTED)
+
+        # 6. FFI invalid pipeline pass -> CastForgeInvalidArgumentError.
+        valid_mlir = (
+            "module @ok {\n"
+            "  func.func @id(%x: tensor<2xf32>) -> tensor<2xf32> {\n"
+            "    return %x : tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.assertRaises(CastForgeInvalidArgumentError) as ctx_arg:
+            self.cf.optimize(valid_mlir, "definitely-not-a-pass")
+        self.assertEqual(ctx_arg.exception.code, CastForgeStatus.ERR_INVALID_ARGUMENT)
+        self.assertEqual(ctx_arg.exception.code_name, "CASTFORGE_ERR_INVALID_ARGUMENT")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_INVALID_ARGUMENT)
+
+        # 7. Subsequent successful FFI call resets thread-local last_error_code to OK.
+        opt_mlir, _ = self.cf.optimize(valid_mlir, "")
+        self.assertIn("func.func @id", opt_mlir)
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.OK)
+
+        # 8. FFI invalid state (end_profiling when profiling is disabled).
+        with self.cf.create_session(valid_mlir, execution_mode="interpreter") as sess:
+            with self.assertRaises(CastForgeInvalidStateError) as ctx_state:
+                sess.end_profiling()
+            self.assertEqual(ctx_state.exception.code, CastForgeStatus.ERR_INVALID_STATE)
+            self.assertEqual(ctx_state.exception.code_name, "CASTFORGE_ERR_INVALID_STATE")
+            self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_INVALID_STATE)
+
+    def test_python_validation_lifecycle_and_legacy_lib_fallbacks(self) -> None:
+        # 1. Missing native library -> CastForgeNotFoundError.
+        with self.assertRaises(CastForgeNotFoundError) as ctx_lib:
+            CastForge(lib_path="/tmp/nonexistent_libcastforge_987654321.so")
+        self.assertEqual(ctx_lib.exception.code, CastForgeStatus.ERR_NOT_FOUND)
+        self.assertEqual(ctx_lib.exception.code_name, "CASTFORGE_ERR_NOT_FOUND")
+
+        # 2. Missing model path in InferenceSession -> CastForgeNotFoundError.
+        with self.assertRaises(CastForgeNotFoundError) as ctx_path:
+            self.cf.create_session("/tmp/nonexistent_model_987654321.onnx")
+        self.assertEqual(ctx_path.exception.code, CastForgeStatus.ERR_NOT_FOUND)
+
+        # 3. Invalid config arguments -> CastForgeInvalidArgumentError.
+        valid_mlir = (
+            "module @ok {\n"
+            "  func.func @id(%x: tensor<2xf32>) -> tensor<2xf32> {\n"
+            "    return %x : tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.assertRaises(CastForgeInvalidArgumentError):
+            self.cf.create_session(valid_mlir, no_cache=True, cache_dir="/tmp/cf_cache")
+        with self.assertRaises(CastForgeInvalidArgumentError):
+            self.cf.create_session(valid_mlir, shape_cache_size=0)
+
+        # 4. Closed session, closed IOBinding, unbound IOBinding, and closed tensor -> InvalidState.
+        sess = self.cf.create_session(valid_mlir, execution_mode="interpreter")
+        io = sess.io_binding()
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.run_with_iobinding(io)
+        with self.assertRaises(CastForgeInvalidStateError):
+            io.get_outputs()
+        io.close()
+        with self.assertRaises(CastForgeInvalidStateError):
+            io.bind_input("x", array.array("f", [1.0, 2.0]))
+        with self.assertRaises(CastForgeInvalidStateError):
+            io.get_outputs()
+
+        tensors = sess.run([array.array("f", [1.0, 2.0])], return_tensors=True)
+        tensor = tensors[0]
+        self.assertIsInstance(tensor, CastForgeTensor)
+        tensor.close()
+        with self.assertRaises(CastForgeInvalidStateError):
+            tensor.__dlpack__()
+
+        sess.close()
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.run([array.array("f", [1.0, 2.0])])
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.end_profiling()
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.io_binding()
+
+        # 5. Legacy library fallback when castforge_last_error_code / status_name are absent.
+        class _LegacyLib:
+            pass
+
+        with mock.patch.object(self.cf, "_lib", _LegacyLib()):
+            self.assertEqual(self.cf.last_error_code(), CastForgeStatus.OK)
+            self.assertEqual(
+                self.cf.status_name(CastForgeStatus.ERR_NOT_FOUND),
+                "CASTFORGE_ERR_NOT_FOUND",
+            )
+            self.assertEqual(self.cf.status_name(999), "CASTFORGE_ERR_UNKNOWN")
+
+        # 6. Unknown/generic status code maps to base CastForgeError with raw code preserved.
+        generic_err = _make_error(int(CastForgeStatus.ERR), "generic error")
+        self.assertIs(type(generic_err), CastForgeError)
+        self.assertEqual(generic_err.code, CastForgeStatus.ERR)
+        self.assertEqual(generic_err.code_name, "CASTFORGE_ERR")
+
+        unknown_err = _make_error(99, "future status")
+        self.assertIs(type(unknown_err), CastForgeError)
+        self.assertEqual(unknown_err.code, 99)
+        self.assertEqual(unknown_err.code_name, "CASTFORGE_ERR_UNKNOWN")
 
 
 def _current_test_host_triple() -> str:
