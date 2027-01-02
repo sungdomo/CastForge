@@ -2384,6 +2384,10 @@ fn render_timeline_html_views(
     cursor: col-resize;
     user-select: none;
   }}
+  body.resizing-inspector {{
+    cursor: row-resize;
+    user-select: none;
+  }}
   .workspace {{
     flex: 1;
     display: grid;
@@ -2436,6 +2440,39 @@ fn render_timeline_html_views(
   .pane-splitter:hover .pane-splitter-grip,
   .pane-splitter.dragging .pane-splitter-grip {{
     background: var(--accent);
+  }}
+  .inspector-splitter {{
+    height: 6px;
+    flex-shrink: 0;
+    cursor: row-resize;
+    background: var(--splitter-bg);
+    border-top: 1px solid var(--border-interactive);
+    border-bottom: 1px solid var(--border-interactive);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    touch-action: none;
+    transition: background 0.15s;
+  }}
+  .inspector-splitter-grip {{
+    width: 32px;
+    height: 2px;
+    border-radius: 999px;
+    background: var(--muted);
+    transition: background 0.15s;
+  }}
+  .inspector-splitter:hover,
+  .inspector-splitter.dragging {{
+    background: var(--accent-soft-bg);
+  }}
+  .inspector-splitter:hover .inspector-splitter-grip,
+  .inspector-splitter.dragging .inspector-splitter-grip {{
+    background: var(--accent);
+  }}
+  .inspector-splitter:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }}
   .single-frame .sidebar {{
     display: none;
@@ -3551,11 +3588,13 @@ fn render_timeline_html_views(
     flex: 1;
     min-height: 0;
     min-width: 0;
+    overflow: hidden;
   }}
   .inspector-section {{
     display: flex;
     flex-direction: column;
     flex-shrink: 0;
+    min-height: 0;
     min-width: 0;
   }}
   .pane-header {{
@@ -3660,7 +3699,7 @@ fn render_timeline_html_views(
   }}
   pre {{
     flex: 1;
-    min-height: 180px;
+    min-height: 0;
     max-width: 100%;
     padding: 10px 0;
     overflow: auto;
@@ -3840,11 +3879,30 @@ fn render_timeline_html_views(
   .mlir-linkable.mlir-line-match .mlir-line-gutter-icon {{
     opacity: 1;
   }}
+  .arena-toggle-btn {{
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+  }}
+  .arena-toggle-icon {{
+    display: inline-block;
+    transition: transform 0.15s ease;
+  }}
+  .arena-toggle-btn[aria-expanded="false"] .arena-toggle-icon {{
+    transform: rotate(-90deg);
+  }}
   .arena-panel {{
     padding: 10px 12px;
     font-size: 12px;
     flex-shrink: 0;
     border-bottom: 1px solid var(--border);
+  }}
+  .arena-panel[hidden] {{
+    display: none;
   }}
   .arena-grid {{
     display: grid;
@@ -3938,8 +3996,8 @@ fn render_timeline_html_views(
     padding: 10px 14px;
     font-size: 12px;
     background: var(--panel);
+    height: var(--inspector-height, clamp(180px, 28vh, 260px));
     min-height: 135px;
-    max-height: 240px;
     overflow-y: auto;
     flex-shrink: 0;
     word-break: break-word;
@@ -4730,6 +4788,12 @@ fn render_timeline_html_views(
     .pane-splitter {{
       display: none;
     }}
+    .inspector-splitter {{
+      display: none;
+    }}
+    .inspector-expand-btn {{
+      display: none;
+    }}
     .pane-resize-controls {{
       display: none;
     }}
@@ -4767,6 +4831,7 @@ fn render_timeline_html_views(
     }}
     .inspector {{
       flex: 1;
+      height: auto;
       min-height: 0;
       max-height: none;
     }}
@@ -5311,8 +5376,34 @@ fn render_timeline_html_views(
         </div>
         <pre id="mlirCode" tabindex="0" role="region" aria-labelledby="mlirHeaderTitle"></pre>
       </div>
+      <div
+        id="inspectorSplitter"
+        class="inspector-splitter"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize selected operation inspector"
+        aria-controls="inspector"
+        aria-valuemin="135"
+        aria-valuemax="500"
+        aria-valuenow="240"
+        tabindex="0"
+        title="Drag or use Up/Down arrows to resize inspector (double-click to reset)"
+      >
+        <span class="inspector-splitter-grip" aria-hidden="true"></span>
+      </div>
       <div class="inspector-section" id="inspectorPanel">
-        <h2 class="pane-header">Arena Memory &amp; Liveness Summary</h2>
+        <div class="pane-header arena-header" id="arenaHeader">
+          <h2 class="pane-header-title">Arena Memory &amp; Liveness Summary</h2>
+          <button
+            id="arenaToggleBtn"
+            type="button"
+            class="mini-btn arena-toggle-btn"
+            aria-expanded="true"
+            aria-controls="arenaPanel"
+            aria-label="Collapse Arena Memory & Liveness Summary"
+            title="Collapse Arena Memory & Liveness Summary"
+          ><span class="arena-toggle-icon" aria-hidden="true">&#9662;</span></button>
+        </div>
         <div id="arenaPanel" class="arena-panel"></div>
         <div class="pane-header">
           <h2 class="pane-header-title">Selected Operation Inspector</h2>
@@ -5335,6 +5426,13 @@ fn render_timeline_html_views(
               <span>Clear</span>
               <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
             </button>
+            <button
+              id="inspectorExpandBtn"
+              type="button"
+              class="mini-btn inspector-expand-btn"
+              aria-pressed="false"
+              title="Expand inspector height"
+            >Expand</button>
           </div>
         </div>
         <div class="inspector" id="inspector" aria-live="polite">
@@ -5454,6 +5552,12 @@ const MIN_CODE_PANE_WIDTH = 280;
 const MIN_CANVAS_WIDTH = 420;
 const SPLITTER_WIDTH = 6;
 const SPLITTER_STEP = 32;
+const MIN_INSPECTOR_HEIGHT = 135;
+const MIN_MLIR_PANE_HEIGHT = 140;
+const INSPECTOR_SPLITTER_HEIGHT = 6;
+const INSPECTOR_SPLITTER_STEP = 32;
+const INSPECTOR_HEIGHT_STORAGE_KEY = 'castforge-viz-inspector-height';
+const ARENA_COLLAPSED_STORAGE_KEY = 'castforge-viz-arena-collapsed';
 const COPY_FEEDBACK_MS = 1600;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MIN_ZOOM = 0.25;
@@ -10396,6 +10500,7 @@ function renderMain() {{
   if (!selectedNodeKey && !selectedEdgeKey) resetInspector();
   renderGraph();
   syncSplitterAria();
+  clampInspectorHeightIfSet();
 }}
 
 function getCodePaneBounds() {{
@@ -10468,6 +10573,7 @@ function applyCodePaneWidth(px) {{
     splitter.setAttribute('aria-valuenow', String(clamped));
   }}
   syncPaneResizeButtons(clamped, bounds);
+  clampInspectorHeightIfSet();
   scheduleEdgeOverlayUpdate();
 }}
 
@@ -10476,6 +10582,7 @@ function resetCodePaneWidth() {{
   if (!ws) return;
   ws.style.removeProperty('--code-pane-width');
   syncSplitterAria();
+  clampInspectorHeightIfSet();
   scheduleEdgeOverlayUpdate();
 }}
 
@@ -10567,8 +10674,307 @@ function setupPaneSplitter() {{
     }} else {{
       syncSplitterAria();
     }}
+    clampInspectorHeightIfSet();
   }});
   syncSplitterAria();
+}}
+
+let arenaCollapsed = false;
+let inspectorExpanded = false;
+let inspectorHeightBeforeExpand = null;
+let arenaAutoCollapsedByExpand = false;
+
+function readStoredInspectorHeight() {{
+  try {{
+    const raw = window.localStorage.getItem(INSPECTOR_HEIGHT_STORAGE_KEY);
+    if (raw === null || raw === '') return null;
+    const num = Number(raw);
+    return Number.isFinite(num) && num > 0 ? num : null;
+  }} catch (_err) {{}}
+  return null;
+}}
+
+function writeStoredInspectorHeight(px) {{
+  try {{
+    if (px === null) {{
+      window.localStorage.removeItem(INSPECTOR_HEIGHT_STORAGE_KEY);
+    }} else {{
+      window.localStorage.setItem(INSPECTOR_HEIGHT_STORAGE_KEY, String(Math.round(px)));
+    }}
+  }} catch (_err) {{}}
+}}
+
+function readStoredArenaCollapsed() {{
+  try {{
+    return window.localStorage.getItem(ARENA_COLLAPSED_STORAGE_KEY) === '1';
+  }} catch (_err) {{}}
+  return false;
+}}
+
+function writeStoredArenaCollapsed(collapsed) {{
+  try {{
+    window.localStorage.setItem(ARENA_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+  }} catch (_err) {{}}
+}}
+
+function getInspectorBounds() {{
+  const codePane = document.getElementById('codePane');
+  const inspectorPanel = document.getElementById('inspectorPanel');
+  const inspector = document.getElementById('inspector');
+  const splitter = document.getElementById('inspectorSplitter');
+  if (!codePane || !inspectorPanel || !inspector) {{
+    return {{ min: MIN_INSPECTOR_HEIGHT, max: 500 }};
+  }}
+  const paneH = codePane.getBoundingClientRect().height;
+  const splitterH = splitter
+    ? (splitter.getBoundingClientRect().height || INSPECTOR_SPLITTER_HEIGHT)
+    : INSPECTOR_SPLITTER_HEIGHT;
+  const panelH = inspectorPanel.getBoundingClientRect().height;
+  const inspH = inspector.getBoundingClientRect().height;
+  const chromeH = Math.max(0, panelH - inspH);
+  const available = Math.floor(paneH - MIN_MLIR_PANE_HEIGHT - splitterH - chromeH);
+  const max = Math.max(MIN_INSPECTOR_HEIGHT, available);
+  return {{ min: MIN_INSPECTOR_HEIGHT, max }};
+}}
+
+function syncInspectorExpandButton() {{
+  const btn = document.getElementById('inspectorExpandBtn');
+  if (!btn) return;
+  btn.textContent = inspectorExpanded ? 'Restore' : 'Expand';
+  btn.setAttribute('aria-pressed', inspectorExpanded ? 'true' : 'false');
+  btn.title = inspectorExpanded ? 'Restore previous inspector height' : 'Expand inspector height';
+}}
+
+function syncInspectorSplitterAria() {{
+  const splitter = document.getElementById('inspectorSplitter');
+  const inspector = document.getElementById('inspector');
+  if (!splitter || !inspector) return;
+  const bounds = getInspectorBounds();
+  const cur = Math.round(inspector.getBoundingClientRect().height || bounds.min);
+  const clamped = Math.max(bounds.min, Math.min(bounds.max, cur));
+  splitter.setAttribute('aria-valuemin', String(bounds.min));
+  splitter.setAttribute('aria-valuemax', String(bounds.max));
+  splitter.setAttribute('aria-valuenow', String(clamped));
+  syncInspectorExpandButton();
+}}
+
+function applyInspectorHeight(px, persist) {{
+  const codePane = document.getElementById('codePane');
+  const splitter = document.getElementById('inspectorSplitter');
+  if (!codePane) return;
+  const bounds = getInspectorBounds();
+  const clamped = Math.round(Math.max(bounds.min, Math.min(bounds.max, px)));
+  codePane.style.setProperty('--inspector-height', clamped + 'px');
+  if (splitter) {{
+    splitter.setAttribute('aria-valuemin', String(bounds.min));
+    splitter.setAttribute('aria-valuemax', String(bounds.max));
+    splitter.setAttribute('aria-valuenow', String(clamped));
+  }}
+  if (persist) writeStoredInspectorHeight(clamped);
+  syncInspectorExpandButton();
+}}
+
+function resetInspectorHeight(persist) {{
+  const codePane = document.getElementById('codePane');
+  if (!codePane) return;
+  codePane.style.removeProperty('--inspector-height');
+  inspectorExpanded = false;
+  inspectorHeightBeforeExpand = null;
+  arenaAutoCollapsedByExpand = false;
+  if (persist !== false) writeStoredInspectorHeight(null);
+  syncInspectorSplitterAria();
+}}
+
+function clampInspectorHeightIfSet() {{
+  if (isCompactViewport()) return;
+  const codePane = document.getElementById('codePane');
+  if (!codePane) return;
+  const raw = codePane.style.getPropertyValue('--inspector-height');
+  if (raw) {{
+    const cur = parseFloat(raw);
+    if (!Number.isNaN(cur)) {{
+      applyInspectorHeight(cur, false);
+      return;
+    }}
+  }}
+  syncInspectorSplitterAria();
+}}
+
+function setArenaCollapsed(collapsed, persist, reallocate) {{
+  const arenaPanel = document.getElementById('arenaPanel');
+  const btn = document.getElementById('arenaToggleBtn');
+  const inspector = document.getElementById('inspector');
+  const codePane = document.getElementById('codePane');
+  const next = Boolean(collapsed);
+  const wasCollapsed = arenaCollapsed;
+  const canMeasure = Boolean(arenaPanel && inspector && !isCompactViewport());
+  const prevArenaH = (canMeasure && !wasCollapsed && next)
+    ? arenaPanel.getBoundingClientRect().height
+    : 0;
+  const prevInspectorH = canMeasure ? inspector.getBoundingClientRect().height : 0;
+
+  arenaCollapsed = next;
+  if (arenaPanel) arenaPanel.hidden = next;
+  if (btn) {{
+    btn.setAttribute('aria-expanded', next ? 'false' : 'true');
+    const label = next
+      ? 'Expand Arena Memory & Liveness Summary'
+      : 'Collapse Arena Memory & Liveness Summary';
+    btn.setAttribute('aria-label', label);
+    btn.title = label;
+  }}
+  if (persist) writeStoredArenaCollapsed(next);
+
+  if (canMeasure && reallocate && wasCollapsed !== next) {{
+    if (next && prevArenaH > 0) {{
+      applyInspectorHeight(prevInspectorH + prevArenaH, Boolean(persist));
+    }} else if (!next && arenaPanel) {{
+      const restoredArenaH = arenaPanel.getBoundingClientRect().height;
+      const hasCustom = Boolean(codePane && codePane.style.getPropertyValue('--inspector-height'));
+      if (hasCustom && restoredArenaH > 0) {{
+        applyInspectorHeight(Math.max(MIN_INSPECTOR_HEIGHT, prevInspectorH - restoredArenaH),
+          Boolean(persist));
+      }} else {{
+        clampInspectorHeightIfSet();
+      }}
+    }}
+  }} else {{
+    clampInspectorHeightIfSet();
+  }}
+}}
+
+function toggleInspectorExpanded() {{
+  if (isCompactViewport()) return;
+  const codePane = document.getElementById('codePane');
+  const inspector = document.getElementById('inspector');
+  if (!codePane || !inspector) return;
+  if (!inspectorExpanded) {{
+    const raw = codePane.style.getPropertyValue('--inspector-height');
+    const cur = raw ? parseFloat(raw) : NaN;
+    inspectorHeightBeforeExpand = !Number.isNaN(cur) ? cur : null;
+    arenaAutoCollapsedByExpand = false;
+    let bounds = getInspectorBounds();
+    if (!arenaCollapsed && inspector.scrollHeight > bounds.max) {{
+      arenaAutoCollapsedByExpand = true;
+      setArenaCollapsed(true, false, false);
+      bounds = getInspectorBounds();
+    }}
+    inspectorExpanded = true;
+    applyInspectorHeight(bounds.max, true);
+    announceStatus('Selected operation inspector expanded.');
+  }} else {{
+    inspectorExpanded = false;
+    if (arenaAutoCollapsedByExpand) {{
+      arenaAutoCollapsedByExpand = false;
+      setArenaCollapsed(false, false, false);
+    }}
+    if (inspectorHeightBeforeExpand !== null) {{
+      applyInspectorHeight(inspectorHeightBeforeExpand, true);
+      inspectorHeightBeforeExpand = null;
+    }} else {{
+      resetInspectorHeight(true);
+    }}
+    announceStatus('Selected operation inspector restored.');
+  }}
+}}
+
+function setupInspectorSplitter() {{
+  const splitter = document.getElementById('inspectorSplitter');
+  const inspector = document.getElementById('inspector');
+  const expandBtn = document.getElementById('inspectorExpandBtn');
+  const arenaBtn = document.getElementById('arenaToggleBtn');
+  if (!splitter || !inspector) return;
+  let dragging = false;
+  let startY = 0;
+  let startHeight = 0;
+
+  const stopDrag = (e) => {{
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove('dragging');
+    document.body.classList.remove('resizing-inspector');
+    if (e && typeof splitter.releasePointerCapture === 'function') {{
+      try {{ splitter.releasePointerCapture(e.pointerId); }} catch (_err) {{}}
+    }}
+    const cur = inspector.getBoundingClientRect().height;
+    writeStoredInspectorHeight(cur);
+  }};
+
+  splitter.addEventListener('pointerdown', e => {{
+    if (e.button !== 0 || isCompactViewport()) return;
+    e.preventDefault();
+    dragging = true;
+    inspectorExpanded = false;
+    arenaAutoCollapsedByExpand = false;
+    startY = e.clientY;
+    startHeight = inspector.getBoundingClientRect().height;
+    splitter.classList.add('dragging');
+    document.body.classList.add('resizing-inspector');
+    if (typeof splitter.setPointerCapture === 'function') {{
+      try {{ splitter.setPointerCapture(e.pointerId); }} catch (_err) {{}}
+    }}
+  }});
+  splitter.addEventListener('pointermove', e => {{
+    if (!dragging) return;
+    applyInspectorHeight(startHeight + (startY - e.clientY), false);
+  }});
+  splitter.addEventListener('pointerup', stopDrag);
+  splitter.addEventListener('pointercancel', stopDrag);
+  splitter.addEventListener('lostpointercapture', stopDrag);
+  splitter.addEventListener('dblclick', () => {{
+    resetInspectorHeight(true);
+    announceStatus('Selected operation inspector height reset.');
+  }});
+  splitter.addEventListener('keydown', e => {{
+    if (isCompactViewport()) return;
+    const bounds = getInspectorBounds();
+    const cur = inspector.getBoundingClientRect().height;
+    const step = e.shiftKey ? INSPECTOR_SPLITTER_STEP * 2 : INSPECTOR_SPLITTER_STEP;
+    if (e.key === 'ArrowUp') {{
+      e.preventDefault();
+      e.stopPropagation();
+      inspectorExpanded = false;
+      arenaAutoCollapsedByExpand = false;
+      applyInspectorHeight(cur + step, true);
+    }} else if (e.key === 'ArrowDown') {{
+      e.preventDefault();
+      e.stopPropagation();
+      inspectorExpanded = false;
+      arenaAutoCollapsedByExpand = false;
+      applyInspectorHeight(cur - step, true);
+    }} else if (e.key === 'Home') {{
+      e.preventDefault();
+      e.stopPropagation();
+      inspectorExpanded = false;
+      arenaAutoCollapsedByExpand = false;
+      applyInspectorHeight(bounds.min, true);
+    }} else if (e.key === 'End') {{
+      e.preventDefault();
+      e.stopPropagation();
+      inspectorExpanded = false;
+      arenaAutoCollapsedByExpand = false;
+      applyInspectorHeight(bounds.max, true);
+    }}
+  }});
+  if (expandBtn) {{
+    expandBtn.addEventListener('click', () => toggleInspectorExpanded());
+  }}
+  if (arenaBtn) {{
+    arenaBtn.addEventListener('click', () => {{
+      arenaAutoCollapsedByExpand = false;
+      const next = !arenaCollapsed;
+      setArenaCollapsed(next, true, true);
+      announceStatus(next ? 'Arena summary collapsed.' : 'Arena summary expanded.');
+    }});
+  }}
+  const savedArena = readStoredArenaCollapsed();
+  setArenaCollapsed(savedArena, false, false);
+  const savedHeight = readStoredInspectorHeight();
+  if (savedHeight !== null && !isCompactViewport()) {{
+    applyInspectorHeight(savedHeight, false);
+  }} else {{
+    syncInspectorSplitterAria();
+  }}
 }}
 
 document.getElementById('prevBtn').onclick = () => stepVisible(-1);
@@ -10860,6 +11266,7 @@ window.addEventListener('keydown', e => {{
     && (
       active.id === 'mlirCode'
       || active.id === 'paneSplitter'
+      || active.id === 'inspectorSplitter'
       || active.id === 'graphViewport'
       || active.closest('#mlirCode')
       || active.closest('#graphViewport')
@@ -10875,10 +11282,14 @@ window.addEventListener('keydown', e => {{
 }});
 
 if (compactViewportQuery) {{
+  const onCompactChange = () => {{
+    syncCompactTabpanelSemantics();
+    clampInspectorHeightIfSet();
+  }};
   if (typeof compactViewportQuery.addEventListener === 'function') {{
-    compactViewportQuery.addEventListener('change', syncCompactTabpanelSemantics);
+    compactViewportQuery.addEventListener('change', onCompactChange);
   }} else if (typeof compactViewportQuery.addListener === 'function') {{
-    compactViewportQuery.addListener(syncCompactTabpanelSemantics);
+    compactViewportQuery.addListener(onCompactChange);
   }}
 }}
 if (narrowViewportQuery) {{
@@ -10895,6 +11306,7 @@ if (narrowViewportQuery) {{
 syncCompactTabpanelSemantics();
 setupThemeSwitcher();
 setupPaneSplitter();
+setupInspectorSplitter();
 setupViewportPanZoom();
 setupMinimap();
 setupGraphExportControls();
@@ -13521,6 +13933,83 @@ module @weight_inspector_test {
         assert!(
             !html.contains("#475569"),
             "timeline HTML must not contain low-contrast #475569"
+        );
+    }
+
+    #[test]
+    fn timeline_html_emits_inspector_splitter_expand_and_collapsible_arena() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#"id="inspectorSplitter""#,
+            r#"class="inspector-splitter""#,
+            r#"role="separator""#,
+            r#"aria-orientation="horizontal""#,
+            r#"aria-controls="inspector""#,
+            r#"id="inspectorExpandBtn""#,
+            r#"class="mini-btn inspector-expand-btn""#,
+            r#"id="arenaToggleBtn""#,
+            r#"aria-controls="arenaPanel""#,
+            r#"aria-expanded="true""#,
+            "height: var(--inspector-height, clamp(180px, 28vh, 260px));",
+            "const INSPECTOR_HEIGHT_STORAGE_KEY = 'castforge-viz-inspector-height';",
+            "const ARENA_COLLAPSED_STORAGE_KEY = 'castforge-viz-arena-collapsed';",
+            "function getInspectorBounds()",
+            "function applyInspectorHeight(px, persist)",
+            "function resetInspectorHeight(persist)",
+            "function setArenaCollapsed(collapsed, persist, reallocate)",
+            "function toggleInspectorExpanded()",
+            "function setupInspectorSplitter()",
+            "splitter.addEventListener('lostpointercapture', stopDrag);",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing inspector splitter / arena invariant `{needle}`"
+            );
+        }
+
+        let inspector_rule = html
+            .split("  .inspector {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("desktop .inspector CSS rule must exist");
+        assert!(
+            !inspector_rule.contains("max-height: 240px"),
+            "desktop .inspector must not hard-cap max-height at 240px"
+        );
+
+        let splitter_rule = html
+            .split("  .inspector-splitter {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("desktop .inspector-splitter CSS rule must exist");
+        assert!(
+            splitter_rule.contains("border-top: 1px solid var(--border-interactive);"),
+            "desktop .inspector-splitter must use var(--border-interactive) for >= 3:1 contrast"
+        );
+
+        let grip_rule = html
+            .split("  .inspector-splitter-grip {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect(".inspector-splitter-grip CSS rule must exist");
+        assert!(
+            grip_rule.contains("background: var(--muted);"),
+            ".inspector-splitter-grip fill must use var(--muted) for >= 3:1 contrast"
+        );
+
+        let compact_block = html
+            .split("@media (max-width: 1024px) {")
+            .nth(1)
+            .and_then(|s| s.split("@media (max-width: 640px)").next())
+            .expect("compact @media (max-width: 1024px) block must exist");
+        assert!(
+            compact_block.contains(".inspector-splitter {\n      display: none;\n    }"),
+            "compact layout must hide desktop .inspector-splitter"
+        );
+        assert!(
+            compact_block.contains(".inspector-expand-btn {\n      display: none;\n    }"),
+            "compact layout must hide desktop .inspector-expand-btn"
         );
     }
 }
