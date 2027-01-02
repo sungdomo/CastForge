@@ -2687,8 +2687,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transform-origin: 0 0;
     will-change: transform;
     padding: 20px 24px 36px;
-    width: max-content;
-    min-width: 100%;
+    width: 100%;
+    min-width: 0;
   }}
   .graph-stage[hidden] {{
     display: none;
@@ -4792,6 +4792,8 @@ let edgeOverlayRaf = null;
 let minimapCollapsed = false;
 let minimapUserToggled = false;
 const minimapState = {{
+  worldX: 0,
+  worldY: 0,
   worldW: 1,
   worldH: 1,
   scale: 1,
@@ -7026,6 +7028,55 @@ function zoomByFactor(factor) {{
   zoomAroundPoint(zoomScale * factor, rect.width / 2, rect.height / 2);
 }}
 
+function measureGraphContentBounds() {{
+  const stage = document.getElementById('graphStage');
+  const canvas = document.getElementById('canvasContent');
+  const fallbackW = stage
+    ? Math.max(1, stage.scrollWidth, stage.offsetWidth)
+    : 1;
+  const fallbackH = stage
+    ? Math.max(1, stage.scrollHeight, stage.offsetHeight)
+    : 1;
+  const fallback = {{
+    x: 0,
+    y: 0,
+    width: fallbackW,
+    height: fallbackH,
+    hasContent: false
+  }};
+  if (!stage || !canvas) return fallback;
+  const stRect = stage.getBoundingClientRect();
+  if (stRect.width <= 0 || stRect.height <= 0) return fallback;
+  const safeZoom = Math.max(MIN_ZOOM, zoomScale || 1);
+  const sx = stage.offsetWidth > 0 ? stRect.width / stage.offsetWidth : safeZoom;
+  const sy = stage.offsetHeight > 0 ? stRect.height / stage.offsetHeight : safeZoom;
+  const items = canvas.querySelectorAll('.fn-section, .node-card, .arg-chip');
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  items.forEach(el => {{
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const left = (r.left - stRect.left) / sx;
+    const top = (r.top - stRect.top) / sy;
+    const right = (r.right - stRect.left) / sx;
+    const bottom = (r.bottom - stRect.top) / sy;
+    if (left < minX) minX = left;
+    if (top < minY) minY = top;
+    if (right > maxX) maxX = right;
+    if (bottom > maxY) maxY = bottom;
+  }});
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return fallback;
+  return {{
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+    hasContent: true
+  }};
+}}
+
 function fitGraphToViewport() {{
   if (isGraphOverlayActive()) return;
   const vp = document.getElementById('graphViewport');
@@ -7040,16 +7091,20 @@ function fitGraphToViewport() {{
   vp.scrollLeft = 0;
   vp.scrollTop = 0;
   const vpRect = vp.getBoundingClientRect();
-  const cw = Math.max(1, stage.scrollWidth);
-  const ch = Math.max(1, stage.scrollHeight);
+  const bounds = measureGraphContentBounds();
+  const cw = Math.max(1, bounds.width);
+  const ch = Math.max(1, bounds.height);
   const pad = 16;
   const availW = Math.max(60, vpRect.width - pad * 2);
   const availH = Math.max(60, vpRect.height - pad * 2);
   zoomScale = clampZoom(Math.min(availW / cw, availH / ch, 1));
-  panX = Math.round((vpRect.width - cw * zoomScale) / 2);
-  panY = ch * zoomScale < availH
-    ? Math.round((vpRect.height - ch * zoomScale) / 2)
+  const scaledW = cw * zoomScale;
+  const scaledH = ch * zoomScale;
+  panX = Math.round((vpRect.width - scaledW) / 2 - bounds.x * zoomScale);
+  const targetTop = scaledH < availH
+    ? (vpRect.height - scaledH) / 2
     : pad;
+  panY = Math.round(targetTop - bounds.y * zoomScale);
   applyViewportTransform();
 }}
 
@@ -7058,16 +7113,46 @@ function resetViewport() {{
   const vp = document.getElementById('graphViewport');
   const stage = document.getElementById('graphStage');
   zoomScale = 1;
-  panY = 0;
   if (vp && stage) {{
     vp.scrollLeft = 0;
     vp.scrollTop = 0;
-    const vpW = vp.getBoundingClientRect().width;
-    const stW = stage.scrollWidth;
-    panX = stW < vpW ? Math.round((vpW - stW) / 2) : 0;
+    const vpRect = vp.getBoundingClientRect();
+    const bounds = measureGraphContentBounds();
+    const pad = 16;
+    const centerX = bounds.x + bounds.width / 2;
+    panX = vpRect.width > 0 ? Math.round(vpRect.width / 2 - centerX) : 0;
+    panY = bounds.hasContent ? Math.round(pad - bounds.y) : 0;
   }} else {{
     panX = 0;
+    panY = 0;
   }}
+  applyViewportTransform();
+}}
+
+function frameInitialViewport() {{
+  if (isGraphOverlayActive()) return;
+  const vp = document.getElementById('graphViewport');
+  const stage = document.getElementById('graphStage');
+  if (!vp || !stage) {{
+    resetViewport();
+    return;
+  }}
+  vp.scrollLeft = 0;
+  vp.scrollTop = 0;
+  const vpRect = vp.getBoundingClientRect();
+  const bounds = measureGraphContentBounds();
+  const pad = 16;
+  const availW = Math.max(60, vpRect.width - pad * 2);
+  zoomScale = bounds.hasContent && bounds.width > availW
+    ? clampZoom(availW / bounds.width)
+    : 1;
+  const scaledW = bounds.width * zoomScale;
+  panX = vpRect.width > 0
+    ? Math.round((vpRect.width - scaledW) / 2 - bounds.x * zoomScale)
+    : 0;
+  panY = bounds.hasContent
+    ? Math.round(pad - bounds.y * zoomScale)
+    : 0;
   applyViewportTransform();
 }}
 
@@ -7513,8 +7598,10 @@ function updateMinimapViewport() {{
   const visWorldY = (vp.scrollTop - panY) / safeZoom;
   const visWorldW = vpRect.width / safeZoom;
   const visWorldH = vpRect.height / safeZoom;
-  const rawX = minimapState.offsetX + visWorldX * minimapState.scale;
-  const rawY = minimapState.offsetY + visWorldY * minimapState.scale;
+  const rawX = minimapState.offsetX
+    + (visWorldX - minimapState.worldX) * minimapState.scale;
+  const rawY = minimapState.offsetY
+    + (visWorldY - minimapState.worldY) * minimapState.scale;
   const rawW = visWorldW * minimapState.scale;
   const rawH = visWorldH * minimapState.scale;
   const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));
@@ -7539,14 +7626,17 @@ function renderMinimap() {{
     return;
   }}
   const items = canvas.querySelectorAll('.node-card, .arg-chip');
-  const worldW = Math.max(1, stage.scrollWidth, stage.offsetWidth);
-  const worldH = Math.max(1, stage.scrollHeight, stage.offsetHeight);
   const stRect = stage.getBoundingClientRect();
   if (items.length === 0 || stRect.width <= 0 || stRect.height <= 0) {{
     minimapState.hasNodes = false;
     updateMinimapViewport();
     return;
   }}
+  const bounds = measureGraphContentBounds();
+  const worldX = bounds.x;
+  const worldY = bounds.y;
+  const worldW = Math.max(1, bounds.width);
+  const worldH = Math.max(1, bounds.height);
   const sx = stage.offsetWidth > 0 ? stRect.width / stage.offsetWidth : (zoomScale || 1);
   const sy = stage.offsetHeight > 0 ? stRect.height / stage.offsetHeight : (zoomScale || 1);
   const availW = MINIMAP_W - MINIMAP_PAD * 2;
@@ -7554,6 +7644,8 @@ function renderMinimap() {{
   const mmScale = Math.min(availW / worldW, availH / worldH);
   const offsetX = (MINIMAP_W - worldW * mmScale) / 2;
   const offsetY = (MINIMAP_H - worldH * mmScale) / 2;
+  minimapState.worldX = worldX;
+  minimapState.worldY = worldY;
   minimapState.worldW = worldW;
   minimapState.worldH = worldH;
   minimapState.scale = mmScale;
@@ -7579,8 +7671,8 @@ function renderMinimap() {{
     const rect = document.createElementNS(SVG_NS, 'rect');
     rect.setAttribute('class', 'minimap-node');
     if (nid) rect.dataset.nodeId = nid;
-    rect.setAttribute('x', (offsetX + wx * mmScale).toFixed(1));
-    rect.setAttribute('y', (offsetY + wy * mmScale).toFixed(1));
+    rect.setAttribute('x', (offsetX + (wx - worldX) * mmScale).toFixed(1));
+    rect.setAttribute('y', (offsetY + (wy - worldY) * mmScale).toFixed(1));
     rect.setAttribute('width', Math.max(3, ww * mmScale).toFixed(1));
     rect.setAttribute('height', Math.max(2.5, wh * mmScale).toFixed(1));
     rect.setAttribute('rx', '1.5');
@@ -7600,8 +7692,8 @@ function panViewportFromMinimapEvent(e) {{
   if (svgRect.width <= 0 || svgRect.height <= 0) return;
   const mx = ((e.clientX - svgRect.left) / svgRect.width) * MINIMAP_W;
   const my = ((e.clientY - svgRect.top) / svgRect.height) * MINIMAP_H;
-  const wx = (mx - minimapState.offsetX) / minimapState.scale;
-  const wy = (my - minimapState.offsetY) / minimapState.scale;
+  const wx = minimapState.worldX + (mx - minimapState.offsetX) / minimapState.scale;
+  const wy = minimapState.worldY + (my - minimapState.offsetY) / minimapState.scale;
   const vpRect = vp.getBoundingClientRect();
   vp.scrollLeft = 0;
   vp.scrollTop = 0;
@@ -9640,7 +9732,7 @@ setMlirWrap(false);
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);
-resetViewport();
+frameInitialViewport();
 themeInitialized = true;
 </script>
 </body>
@@ -11728,6 +11820,40 @@ module @minimap_zoom_test {
             assert!(
                 !html.contains(forbidden),
                 "rendered HTML must not contain `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_html_constrains_stage_width_and_frames_by_content_bounds() {
+        let html = render_timeline_html(&[]);
+
+        let stage_rule = html
+            .split("  .graph-stage {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".graph-stage CSS rule must exist");
+        assert!(
+            stage_rule.contains("width: 100%;") && stage_rule.contains("min-width: 0;"),
+            ".graph-stage must constrain width to 100% with min-width: 0"
+        );
+        assert!(
+            !stage_rule.contains("width: max-content;"),
+            ".graph-stage must not inflate via width: max-content"
+        );
+
+        for needle in [
+            "function measureGraphContentBounds()",
+            "canvas.querySelectorAll('.fn-section, .node-card, .arg-chip')",
+            "function frameInitialViewport()",
+            "const bounds = measureGraphContentBounds();",
+            "minimapState.worldX = worldX;",
+            "minimapState.worldY = worldY;",
+            "selectStep(FRAMES.length - 1);\nframeInitialViewport();",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing content-bounds framing invariant `{needle}`"
             );
         }
     }
