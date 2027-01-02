@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CACHE_KEY_VERSION: &str = "v3";
@@ -28,6 +28,8 @@ const BINARY_MAGIC_PROBE_BYTES: usize = 64;
 const FULL_EXTERNAL_HASH_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_EXTERNAL_HASH_SLICE_BYTES: u64 = 64 * 1024 * 1024;
 const EXTERNAL_SAMPLE_BYTES: usize = 4096;
+const EVICTION_RECONCILE_WRITE_STRIDE: u64 = 256;
+const MAX_TRACKED_CACHE_ROOTS: usize = 256;
 
 /// Computes the lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -93,6 +95,58 @@ pub const DEFAULT_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 static COMPILER_VERSION_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+static WRITE_EVICTION_STATES: OnceLock<Mutex<HashMap<PathBuf, Arc<WriteEvictionState>>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static STREAMING_VERIFY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Debug, Default)]
+struct WriteEvictionState {
+    initialized: AtomicBool,
+    estimated_bytes: AtomicU64,
+    writes_since_scan: AtomicU64,
+    #[cfg(test)]
+    eviction_scan_count: AtomicU64,
+}
+
+impl WriteEvictionState {
+    fn record_scan_total(&self, total_bytes: u64) {
+        self.estimated_bytes.store(total_bytes, Ordering::Relaxed);
+        self.writes_since_scan.store(0, Ordering::Relaxed);
+        self.initialized.store(true, Ordering::Release);
+    }
+
+    fn subtract_bytes(&self, freed: u64) {
+        if freed == 0 {
+            return;
+        }
+        let _ = self
+            .estimated_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(freed))
+            });
+    }
+}
+
+fn eviction_state_for_root(root: &Path) -> Arc<WriteEvictionState> {
+    let map_lock = WRITE_EVICTION_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(root) {
+        return Arc::clone(existing);
+    }
+    if guard.len() >= MAX_TRACKED_CACHE_ROOTS {
+        guard.retain(|_, state| Arc::strong_count(state) > 1);
+        if guard.len() >= MAX_TRACKED_CACHE_ROOTS {
+            guard.clear();
+        }
+    }
+    let state = Arc::new(WriteEvictionState::default());
+    guard.insert(root.to_path_buf(), Arc::clone(&state));
+    state
+}
 
 /// Captures a process-local memoized version fingerprint for `compiler` (e.g. `cc` or `rustc`)
 /// by invoking `<compiler> --version` once per distinct executable name.
@@ -2052,6 +2106,9 @@ fn verify_regular_file_streaming(
     expected_len: u64,
     expected_sha256: &str,
 ) -> std::io::Result<bool> {
+    #[cfg(test)]
+    STREAMING_VERIFY_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+
     let (file, fmeta) = open_regular_file(path)?;
     if fmeta.len() != expected_len || expected_len == 0 {
         return Ok(false);
@@ -2204,15 +2261,19 @@ fn touch_file_mtime_best_effort(path: &Path) {
 pub struct DiskArtifactCache {
     root: PathBuf,
     max_bytes: Option<u64>,
+    eviction_state: Arc<WriteEvictionState>,
 }
 
 impl DiskArtifactCache {
     /// Creates a [`DiskArtifactCache`] rooted at `root`, using [`resolve_cache_max_bytes`] for
     /// automatic LRU eviction on writes.
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let eviction_state = eviction_state_for_root(&root);
         Self {
-            root: root.into(),
+            root,
             max_bytes: resolve_cache_max_bytes(),
+            eviction_state,
         }
     }
 
@@ -2314,8 +2375,14 @@ impl DiskArtifactCache {
         }
         let artifact = self.validated_artifact_path(key, ext)?;
         let sidecar = self.validated_sidecar_path(key, ext)?;
-        let _ = remove_regular_file_if_present(&artifact)?;
-        let _ = remove_regular_file_if_present(&sidecar)?;
+        let mut freed = 0u64;
+        if let Some(n) = remove_regular_file_if_present(&artifact)? {
+            freed = freed.saturating_add(n);
+        }
+        if let Some(n) = remove_regular_file_if_present(&sidecar)? {
+            freed = freed.saturating_add(n);
+        }
+        self.eviction_state.subtract_bytes(freed);
         Ok(())
     }
 
@@ -2675,8 +2742,39 @@ impl DiskArtifactCache {
             return Err(err);
         }
         drop(lock);
-        self.evict_lru_to_cap_best_effort(key, ext);
+        let written_bytes = (bytes.len() as u64).saturating_add(sidecar_bytes.len() as u64);
+        self.record_write_and_maybe_evict(key, ext, written_bytes);
         Ok(final_path)
+    }
+
+    fn record_write_and_maybe_evict(
+        &self,
+        protected_key: &str,
+        protected_ext: &str,
+        written_bytes: u64,
+    ) {
+        let prev_bytes = self
+            .eviction_state
+            .estimated_bytes
+            .fetch_add(written_bytes, Ordering::Relaxed);
+        let estimated_total = prev_bytes.saturating_add(written_bytes);
+        let writes = self
+            .eviction_state
+            .writes_since_scan
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+
+        let Some(limit_bytes) = self.max_bytes else {
+            return;
+        };
+
+        let initialized = self.eviction_state.initialized.load(Ordering::Acquire);
+        if !initialized
+            || estimated_total > limit_bytes
+            || writes >= EVICTION_RECONCILE_WRITE_STRIDE
+        {
+            self.evict_lru_to_cap_best_effort(protected_key, protected_ext);
+        }
     }
 
     fn evict_lru_to_cap_best_effort(&self, protected_key: &str, protected_ext: &str) {
@@ -2686,6 +2784,10 @@ impl DiskArtifactCache {
         let Ok(read_dir) = fs::read_dir(&self.root) else {
             return;
         };
+        #[cfg(test)]
+        self.eviction_state
+            .eviction_scan_count
+            .fetch_add(1, Ordering::Relaxed);
 
         let mut artifacts: HashMap<(String, String), (PathBuf, u64, SystemTime)> = HashMap::new();
         let mut sidecars: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
@@ -2759,6 +2861,7 @@ impl DiskArtifactCache {
         }
 
         if total_bytes <= limit_bytes {
+            self.eviction_state.record_scan_total(total_bytes);
             return;
         }
 
@@ -2776,6 +2879,7 @@ impl DiskArtifactCache {
         }
 
         if total_bytes <= limit_bytes {
+            self.eviction_state.record_scan_total(total_bytes);
             return;
         }
 
@@ -2800,6 +2904,7 @@ impl DiskArtifactCache {
             }
             total_bytes = total_bytes.saturating_sub(cand.entry_bytes);
         }
+        self.eviction_state.record_scan_total(total_bytes);
     }
 
     /// Inspects the cache directory in strictly read-only mode using fast metadata, sidecar,
@@ -2992,16 +3097,37 @@ impl DiskArtifactCache {
             }
         }
 
+        self.eviction_state.record_scan_total(0);
         Ok(report)
     }
 
-    /// Prunes corrupt entries, orphan sidecars, stale `.tmp.*` files, and valid entries exceeding
-    /// `max_age` or `max_bytes` (evicting oldest entries first). Operates safely on regular cache
-    /// entries only.
+    /// Prunes structurally corrupt entries, orphan sidecars, stale `.tmp.*` files, and entries
+    /// exceeding `max_age` or `max_bytes` (evicting oldest entries first) using fast metadata,
+    /// sidecar, and binary magic-header checks without hashing full artifact payloads.
+    ///
+    /// Use [`Self::prune_with_verify`] with `verify_hashes = true` to also stream SHA-256
+    /// verification over surviving entries.
     pub fn prune(
         &self,
         max_age: Option<Duration>,
         max_bytes: Option<u64>,
+    ) -> Result<DiskCacheCleanReport> {
+        self.prune_with_verify(max_age, max_bytes, false)
+    }
+
+    /// Prunes corrupt entries, orphan sidecars, stale `.tmp.*` files, and entries exceeding
+    /// `max_age` or `max_bytes` (evicting oldest entries first). Operates safely on regular cache
+    /// entries only.
+    ///
+    /// Structural checks, `max_age` expiration, and `max_bytes` LRU eviction run before payload
+    /// verification so evicted artifacts are never read or hashed. When `verify_hashes` is `true`,
+    /// surviving entries are additionally verified with streaming SHA-256 against their companion
+    /// sidecar and removed if corrupt.
+    pub fn prune_with_verify(
+        &self,
+        max_age: Option<Duration>,
+        max_bytes: Option<u64>,
+        verify_hashes: bool,
     ) -> Result<DiskCacheCleanReport> {
         let mut report = DiskCacheCleanReport::default();
         if !self.validate_existing_root_dir_if_present()? {
@@ -3049,7 +3175,7 @@ impl DiskArtifactCache {
             }
         }
 
-        // 1. Remove stale leftover temp files.
+        // 1. Remove stale leftover temp/lock files.
         let tmp_cutoff =
             max_age.map_or(STALE_TEMP_FILE_MAX_AGE, |d| d.min(STALE_TEMP_FILE_MAX_AGE));
         for (tmp_path, mtime) in temp_files {
@@ -3062,29 +3188,42 @@ impl DiskArtifactCache {
             }
         }
 
-        // 2. Partition artifacts into corrupt (evict immediately) vs valid candidates.
-        struct ValidEntry {
+        // 2. Remove orphan sidecars (metadata-only, before touching artifact payloads).
+        for (pair, (sc_path, _)) in &sidecars {
+            if !artifacts.contains_key(pair)
+                && let Some(freed) = remove_regular_file_if_present(sc_path)?
+            {
+                report.removed_files += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            }
+        }
+
+        // 3. Partition artifacts using metadata and sidecar byte-length checks only (no payload
+        //    reads or SHA-256 hashing). Remove zero-byte or missing/invalid-sidecar entries now.
+        struct PruneCandidate {
+            ext: String,
             art_path: PathBuf,
             sc_path: PathBuf,
+            sidecar: IntegritySidecar,
             total_bytes: u64,
             mtime: SystemTime,
         }
-        let mut valid_entries: Vec<ValidEntry> = Vec::new();
+        let mut candidates: Vec<PruneCandidate> = Vec::with_capacity(artifacts.len());
 
         for ((key, ext), (art_path, art_len, mtime)) in &artifacts {
             let sidecar_entry = sidecars.get(&(key.clone(), ext.clone()));
-            let is_valid = *art_len > 0
-                && sidecar_entry
-                    .and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
-                    .is_some_and(|sc| {
-                        verify_regular_file_streaming(art_path, ext, sc.byte_len, &sc.sha256)
-                            .unwrap_or(false)
-                    });
+            let valid_sidecar = if *art_len > 0 {
+                sidecar_entry.and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
+            } else {
+                None
+            };
 
-            if is_valid && let Some((sc_path, sc_len)) = sidecar_entry {
-                valid_entries.push(ValidEntry {
+            if let (Some(sidecar), Some((sc_path, sc_len))) = (valid_sidecar, sidecar_entry) {
+                candidates.push(PruneCandidate {
+                    ext: ext.clone(),
                     art_path: art_path.clone(),
                     sc_path: sc_path.clone(),
+                    sidecar,
                     total_bytes: art_len.saturating_add(*sc_len),
                     mtime: *mtime,
                 });
@@ -3108,19 +3247,9 @@ impl DiskArtifactCache {
             }
         }
 
-        // 3. Remove orphan sidecars.
-        for (pair, (sc_path, _)) in &sidecars {
-            if !artifacts.contains_key(pair)
-                && let Some(freed) = remove_regular_file_if_present(sc_path)?
-            {
-                report.removed_files += 1;
-                report.freed_bytes = report.freed_bytes.saturating_add(freed);
-            }
-        }
-
-        // 4. Evict entries exceeding max_age.
-        let mut remaining: Vec<ValidEntry> = Vec::with_capacity(valid_entries.len());
-        for entry in valid_entries {
+        // 4. Evict entries exceeding max_age before any payload reads or hashing.
+        let mut remaining: Vec<PruneCandidate> = Vec::with_capacity(candidates.len());
+        for entry in candidates {
             let expired = max_age.is_some_and(|limit| {
                 now.duration_since(entry.mtime).unwrap_or(Duration::ZERO) >= limit
             });
@@ -3144,14 +3273,57 @@ impl DiskArtifactCache {
             }
         }
 
-        // 5. Evict oldest entries first until total bytes <= max_bytes.
-        if let Some(limit_bytes) = max_bytes {
+        // 5. Evict oldest entries first until total bytes <= max_bytes (still before hashing).
+        let surviving: Vec<PruneCandidate> = if let Some(limit_bytes) = max_bytes {
             remaining.sort_by_key(|e| e.mtime);
             let mut total: u64 = remaining.iter().map(|e| e.total_bytes).sum();
+            let mut kept = Vec::with_capacity(remaining.len());
             for entry in remaining {
-                if total <= limit_bytes {
-                    break;
+                if total > limit_bytes {
+                    let mut removed_any = false;
+                    if let Some(freed) = remove_regular_file_if_present(&entry.art_path)? {
+                        report.removed_files += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                        removed_any = true;
+                    }
+                    if let Some(freed) = remove_regular_file_if_present(&entry.sc_path)? {
+                        report.removed_files += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(freed);
+                        removed_any = true;
+                    }
+                    if removed_any {
+                        report.removed_entries += 1;
+                    }
+                    total = total.saturating_sub(entry.total_bytes);
+                } else {
+                    kept.push(entry);
                 }
+            }
+            kept
+        } else {
+            remaining
+        };
+
+        // 6. Verify surviving entries only: fast magic-header probe by default, or full streaming
+        //    SHA-256 when `verify_hashes` is requested.
+        let mut surviving_bytes: u64 = 0;
+        for entry in surviving {
+            let is_valid = if verify_hashes {
+                verify_regular_file_streaming(
+                    &entry.art_path,
+                    &entry.ext,
+                    entry.sidecar.byte_len,
+                    &entry.sidecar.sha256,
+                )
+                .unwrap_or(false)
+            } else {
+                verify_regular_file_magic(&entry.art_path, &entry.ext, entry.sidecar.byte_len)
+                    .unwrap_or(false)
+            };
+
+            if is_valid {
+                surviving_bytes = surviving_bytes.saturating_add(entry.total_bytes);
+            } else {
                 let mut removed_any = false;
                 if let Some(freed) = remove_regular_file_if_present(&entry.art_path)? {
                     report.removed_files += 1;
@@ -3166,10 +3338,10 @@ impl DiskArtifactCache {
                 if removed_any {
                     report.removed_entries += 1;
                 }
-                total = total.saturating_sub(entry.total_bytes);
             }
         }
 
+        self.eviction_state.record_scan_total(surviving_bytes);
         Ok(report)
     }
 }
@@ -4259,6 +4431,228 @@ mod tests {
         assert_eq!(
             tiny_cap.get_bytes("entry_d", "so").expect("get D"),
             Some(payload_d)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_put_atomic_gates_eviction_scans_below_cap_and_enforces_cap() {
+        let dir = temp_cache_dir("gated_eviction_scans");
+        let cache = DiskArtifactCache::new(&dir).with_max_bytes(Some(DEFAULT_CACHE_MAX_BYTES));
+        let mut payload = b"\x7fELF".to_vec();
+        payload.extend_from_slice(&[0x5au8; 512]);
+
+        // Writing 100 entries well below the 2 GiB cap should perform only the initial baseline
+        // directory scan (O(1) scans instead of 100 scans).
+        for i in 0..100u32 {
+            let key = format!("below_cap_{i:04}");
+            cache
+                .put_atomic(&key, "so", &payload, true)
+                .expect("put below cap");
+        }
+        let scans_100 = cache
+            .eviction_state
+            .eviction_scan_count
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            scans_100, 1,
+            "expected 1 initial baseline scan for 100 writes below 2 GiB cap, got {scans_100}"
+        );
+
+        // Reaching the periodic reconciliation stride (256 writes) triggers one additional scan
+        // and refreshes estimated_bytes from actual directory totals.
+        for i in 100..300u32 {
+            let key = format!("below_cap_{i:04}");
+            cache
+                .put_atomic(&key, "so", &payload, true)
+                .expect("put below cap stride");
+        }
+        let scans_300 = cache
+            .eviction_state
+            .eviction_scan_count
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            scans_300, 2,
+            "expected 2 scans across 300 writes below 2 GiB cap, got {scans_300}"
+        );
+
+        // Now verify a tight cap still enforces LRU eviction as soon as estimated usage exceeds it.
+        let tight_dir = temp_cache_dir("gated_eviction_tight");
+        let entry_probe = DiskArtifactCache::new(&tight_dir).with_max_bytes(None);
+        entry_probe
+            .put_atomic("probe_0", "so", &payload, true)
+            .expect("put probe");
+        let one_entry_bytes = entry_probe.inspect().expect("inspect probe").total_bytes;
+        entry_probe.clear().expect("clear probe");
+
+        let cap = one_entry_bytes.saturating_mul(3);
+        let tight_cache = DiskArtifactCache::new(&tight_dir).with_max_bytes(Some(cap));
+        tight_cache
+            .eviction_state
+            .eviction_scan_count
+            .store(0, Ordering::Relaxed);
+
+        for i in 0..8u32 {
+            let key = format!("tight_{i:02}");
+            let path = tight_cache
+                .put_atomic(&key, "so", &payload, true)
+                .expect("put tight");
+            let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + u64::from(i) * 10);
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open tight entry")
+                .set_modified(mtime)
+                .expect("set mtime");
+        }
+        let report = tight_cache.inspect().expect("inspect tight");
+        assert!(
+            report.total_bytes <= cap,
+            "tight cache total_bytes {} exceeded cap {cap}",
+            report.total_bytes
+        );
+        assert_eq!(report.entry_count, 3, "expected 3 surviving entries");
+        assert!(
+            !tight_cache.artifact_path("tight_00", "so").exists(),
+            "oldest entry must be evicted"
+        );
+        assert!(
+            tight_cache.artifact_path("tight_07", "so").exists(),
+            "newest entry must survive"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&tight_dir);
+    }
+
+    #[test]
+    fn test_prune_skips_hashing_evicted_entries_and_prune_with_verify_catches_corruption() {
+        let dir = temp_cache_dir("prune_reorder_verify");
+        let cache = DiskArtifactCache::new(&dir).with_max_bytes(None);
+        let mut payload = b"\x7fELF".to_vec();
+        payload.extend_from_slice(&[0x33u8; 4096]);
+
+        let now = SystemTime::now();
+        let expired_time = now
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(UNIX_EPOCH);
+        let older_time = now
+            .checked_sub(Duration::from_secs(300))
+            .unwrap_or(UNIX_EPOCH);
+        let mid_time = now
+            .checked_sub(Duration::from_secs(120))
+            .unwrap_or(UNIX_EPOCH);
+        let newest_time = now
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or(UNIX_EPOCH);
+
+        let set_mtime = |path: &Path, t: SystemTime| {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open for mtime")
+                .set_modified(t)
+                .expect("set mtime");
+        };
+
+        let p_expired = cache
+            .put_atomic("expired_01", "so", &payload, true)
+            .expect("put expired");
+        let p_over_budget = cache
+            .put_atomic("over_budget_02", "so", &payload, true)
+            .expect("put over_budget");
+        let p_corrupt = cache
+            .put_atomic("corrupt_body_03", "so", &payload, true)
+            .expect("put corrupt");
+        let p_valid = cache
+            .put_atomic("valid_04", "so", &payload, true)
+            .expect("put valid");
+
+        set_mtime(&p_expired, expired_time);
+        set_mtime(&p_over_budget, older_time);
+        set_mtime(&p_corrupt, mid_time);
+        set_mtime(&p_valid, newest_time);
+
+        // Corrupt a body byte near the end of p_corrupt (magic header and length remain valid).
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .open(&p_corrupt)
+                .expect("open corrupt");
+            f.seek(SeekFrom::End(-1)).expect("seek end");
+            f.write_all(&[0xff]).expect("flip last byte");
+        }
+        set_mtime(&p_corrupt, mid_time);
+
+        // Also add a zero-byte artifact and an orphan sidecar.
+        let zero_art = dir.join("zero_entry.so");
+        fs::write(&zero_art, b"").expect("write zero artifact");
+        let orphan_sc = dir.join("orphan_only.so.sha256");
+        fs::write(&orphan_sc, b"{}").expect("write orphan sidecar");
+
+        let one_entry_bytes = fs::metadata(&p_valid).expect("meta valid").len()
+            + fs::metadata(cache.sidecar_path("valid_04", "so"))
+                .expect("meta sc")
+                .len();
+        let cap_for_two = one_entry_bytes.saturating_mul(2);
+
+        // 1. Default `prune` must evict expired, over-budget, zero-byte, and orphan files with
+        //    ZERO streaming SHA-256 hash calls.
+        STREAMING_VERIFY_CALLS.with(|c| c.set(0));
+        let fast_rep = cache
+            .prune(Some(Duration::from_secs(600)), Some(cap_for_two))
+            .expect("default prune");
+        let fast_hashes = STREAMING_VERIFY_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            fast_hashes, 0,
+            "default prune must not run streaming SHA-256 verification"
+        );
+        assert!(!p_expired.exists(), "expired entry must be evicted");
+        assert!(!p_over_budget.exists(), "over-budget entry must be evicted");
+        assert!(!zero_art.exists(), "zero-byte artifact must be removed");
+        assert!(!orphan_sc.exists(), "orphan sidecar must be removed");
+        assert!(p_valid.exists(), "newest valid entry must survive");
+        assert!(
+            p_corrupt.exists(),
+            "default prune skips full SHA-256 body verification on surviving entries"
+        );
+        assert!(fast_rep.removed_entries >= 3);
+
+        // 2. Add another expired + over-budget entry and run `prune_with_verify(..., true)`.
+        //    Eviction must happen BEFORE hashing so only the 2 surviving entries are hashed,
+        //    and the hash-corrupted survivor must be detected and removed.
+        let p_expired_2 = cache
+            .put_atomic("expired_05", "so", &payload, true)
+            .expect("put expired 2");
+        let p_over_budget_2 = cache
+            .put_atomic("over_budget_06", "so", &payload, true)
+            .expect("put over_budget 2");
+        set_mtime(&p_expired_2, expired_time);
+        set_mtime(&p_over_budget_2, older_time);
+
+        STREAMING_VERIFY_CALLS.with(|c| c.set(0));
+        let deep_rep = cache
+            .prune_with_verify(Some(Duration::from_secs(600)), Some(cap_for_two), true)
+            .expect("deep prune");
+        let deep_hashes = STREAMING_VERIFY_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            deep_hashes, 2,
+            "prune_with_verify(true) must hash only the 2 surviving entries, not evicted ones"
+        );
+        assert!(!p_expired_2.exists(), "expired_05 must be evicted");
+        assert!(!p_over_budget_2.exists(), "over_budget_06 must be evicted");
+        assert!(
+            !p_corrupt.exists(),
+            "prune_with_verify(true) must remove hash-corrupted surviving entry"
+        );
+        assert!(p_valid.exists(), "valid surviving entry must remain");
+        assert_eq!(deep_rep.removed_entries, 3);
+
+        // 3. Confirm get_bytes still performs full SHA-256 verification on read.
+        assert_eq!(
+            cache.get_bytes("valid_04", "so").expect("get valid"),
+            Some(payload)
         );
 
         let _ = fs::remove_dir_all(&dir);

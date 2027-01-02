@@ -2835,6 +2835,81 @@ fn bench_disk_cache_16mib_and_144mib() {
     );
 }
 
+#[test]
+#[ignore = "microbenchmark for 500-entry put_atomic scaling and prune runtime"]
+fn bench_disk_cache_500_entries_put_and_prune() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let dir = fresh_temp_dir("bench_500_put_prune");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache = DiskArtifactCache::new(&dir);
+
+    let mut payload = vec![0x42u8; 64 * 1024];
+    payload[..4].copy_from_slice(b"\x7fELF");
+
+    let t_first_100 = Instant::now();
+    for i in 0..100u32 {
+        let key = format!("entry_{i:04}");
+        let path = cache.put_atomic(&key, "so", &payload, true).expect("put");
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + u64::from(i));
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(mtime));
+    }
+    let first_100_ms = t_first_100.elapsed().as_secs_f64() * 1000.0;
+
+    let t_next_400 = Instant::now();
+    for i in 100..500u32 {
+        let key = format!("entry_{i:04}");
+        let path = cache.put_atomic(&key, "so", &payload, true).expect("put");
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + u64::from(i));
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(mtime));
+    }
+    let next_400_ms = t_next_400.elapsed().as_secs_f64() * 1000.0;
+
+    // Backdate 400 entries so prune evicts 400 and keeps 100.
+    let now = SystemTime::now();
+    let fresh_mtime = now
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or(UNIX_EPOCH);
+    for i in 400..500u32 {
+        let path = cache.artifact_path(&format!("entry_{i:04}"), "so");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(fresh_mtime));
+    }
+
+    let t_prune = Instant::now();
+    let report = cache
+        .prune(Some(Duration::from_secs(3600)), None)
+        .expect("prune 500 entries");
+    let prune_ms = t_prune.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(report.removed_entries, 400);
+
+    let t_prune_verify = Instant::now();
+    let verify_report = cache
+        .prune_with_verify(None, None, true)
+        .expect("prune_with_verify 100 surviving");
+    let prune_verify_ms = t_prune_verify.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(verify_report.removed_entries, 0);
+
+    println!(
+        "500x64 KiB put_atomic: first 100 = {first_100_ms:.2} ms ({:.3} ms/entry) | \
+         next 400 = {next_400_ms:.2} ms ({:.3} ms/entry)",
+        first_100_ms / 100.0,
+        next_400_ms / 400.0,
+    );
+    println!(
+        "prune (evict 400, keep 100): {prune_ms:.2} ms | \
+         prune_with_verify(true) on 100 survivors: {prune_verify_ms:.2} ms"
+    );
+}
+
 #[cfg(feature = "cli")]
 #[test]
 fn test_codegen_lib_free_dim_overrides_sidecar_and_precompiled_session() {
