@@ -9,10 +9,10 @@ use super::{
 };
 use crate::codegen::{
     ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, OpProfileMeta,
-    OpProfiler, TargetConfig, TraceSpan, WgslBindingKind, WgslStorageType, create_secure_temp_dir,
-    current_host_triple, current_trace_tid, evaluate_function, evaluate_function_profiled,
-    read_regular_file_bounded, sanitize_ident, sidecar_path_for_lib, trace_spans_from_records,
-    write_chrome_trace_with_metadata,
+    OpProfiler, STACK_ARENA_MAX_ELEMS, TargetConfig, TraceSpan, WgslBindingKind, WgslStorageType,
+    create_secure_temp_dir, current_host_triple, current_trace_tid, evaluate_function,
+    evaluate_function_profiled, read_regular_file_bounded, sanitize_ident, sidecar_path_for_lib,
+    trace_spans_from_records, write_chrome_trace_with_metadata,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type, f16_bits_to_f32, f32_to_f16_bits};
 use crate::passes::{Pass, SpecializeShapesPass};
@@ -980,8 +980,49 @@ struct CompiledNativeLib {
     fn_ptr: *mut c_void,
     session_abi_version: u32,
     arena_f32_len: usize,
+    arena_pool: Mutex<Vec<AlignedF32Arena>>,
+    arena_pool_cap: usize,
     temp_dir: Option<PathBuf>,
     op_profiler: Option<CompiledOpProfiler>,
+}
+
+struct PooledArenaGuard<'a> {
+    pool: &'a Mutex<Vec<AlignedF32Arena>>,
+    max_retained: usize,
+    arena: Option<AlignedF32Arena>,
+}
+
+impl PooledArenaGuard<'_> {
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        self.arena
+            .as_mut()
+            .map_or(&mut [], AlignedF32Arena::as_mut_slice)
+    }
+}
+
+impl Drop for PooledArenaGuard<'_> {
+    fn drop(&mut self) {
+        let Some(arena) = self.arena.take() else {
+            return;
+        };
+        let excess = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < self.max_retained {
+                pool.push(arena);
+                None
+            } else {
+                Some(arena)
+            }
+        };
+        drop(excess);
+    }
+}
+
+fn default_arena_pool_cap() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8)
 }
 
 // SAFETY: Compiled native kernels are pure stateless C functions loaded from an immutable `.so`.
@@ -1113,6 +1154,8 @@ impl CompiledNativeLib {
             fn_ptr,
             session_abi_version,
             arena_f32_len,
+            arena_pool: Mutex::new(Vec::new()),
+            arena_pool_cap: default_arena_pool_cap(),
             temp_dir,
             op_profiler,
         })
@@ -1210,13 +1253,36 @@ impl CompiledNativeLib {
         }
     }
 
+    fn needs_pooled_arena(&self) -> bool {
+        self.arena_f32_len > STACK_ARENA_MAX_ELEMS && self.session_abi_version >= 4
+    }
+
+    fn checkout_arena(&self) -> Option<PooledArenaGuard<'_>> {
+        if !self.needs_pooled_arena() {
+            return None;
+        }
+        let popped = {
+            let mut pool = self.arena_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        let arena = match popped {
+            Some(buf) if buf.len() >= self.arena_f32_len => buf,
+            _ => AlignedF32Arena::new(self.arena_f32_len),
+        };
+        Some(PooledArenaGuard {
+            pool: &self.arena_pool,
+            max_retained: self.arena_pool_cap,
+            arena: Some(arena),
+        })
+    }
+
     unsafe fn invoke(
         &self,
         input_ptrs: &[*const c_void],
         output_ptrs: &[*mut c_void],
         intra_op_num_threads: i32,
         arena: Option<&mut [f32]>,
-    ) {
+    ) -> Result<(), String> {
         // Hold a shared read lock on the DSO's C99 profiler lock whenever this `.so` was
         // compiled with `profile_ops` and this thread is not already holding the exclusive write
         // lock inside `invoke_profiled_with`. Concurrent unprofiled calls run in parallel while
@@ -1242,13 +1308,15 @@ impl CompiledNativeLib {
                 let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void) =
                     unsafe { std::mem::transmute(self.fn_ptr) };
                 unsafe { f(in_ptr, out_ptr) };
+                Ok(())
             }
             3 => {
                 let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void, i32) =
                     unsafe { std::mem::transmute(self.fn_ptr) };
                 unsafe { f(in_ptr, out_ptr, intra_op_num_threads) };
+                Ok(())
             }
-            _ => {
+            4 => {
                 let (arena_ptr, arena_elems) = match arena {
                     Some(buf) if !buf.is_empty() => (buf.as_mut_ptr(), buf.len()),
                     _ => (std::ptr::null_mut(), 0usize),
@@ -1269,6 +1337,42 @@ impl CompiledNativeLib {
                         arena_elems,
                     )
                 };
+                Ok(())
+            }
+            _ => {
+                let (arena_ptr, arena_elems) = match arena {
+                    Some(buf) if !buf.is_empty() => (buf.as_mut_ptr(), buf.len()),
+                    _ => (std::ptr::null_mut(), 0usize),
+                };
+                let f: unsafe extern "C" fn(
+                    *const *const c_void,
+                    *const *mut c_void,
+                    i32,
+                    *mut f32,
+                    usize,
+                ) -> i32 = unsafe { std::mem::transmute(self.fn_ptr) };
+                let status = unsafe {
+                    f(
+                        in_ptr,
+                        out_ptr,
+                        intra_op_num_threads,
+                        arena_ptr,
+                        arena_elems,
+                    )
+                };
+                match status {
+                    0 => Ok(()),
+                    -1 => Err(
+                        "Compiled kernel failed: out of memory allocating activation workspace"
+                            .to_string(),
+                    ),
+                    -2 => Err(format!(
+                        "Compiled kernel failed: caller-provided activation workspace is \
+                         undersized (provided {arena_elems} f32 elements, required {})",
+                        self.arena_f32_len
+                    )),
+                    code => Err(format!("Compiled kernel failed with status code {code}")),
+                }
             }
         }
     }
@@ -1972,16 +2076,13 @@ impl CastForgeSession {
         if let Some(ref prof) = self.profiling
             && prof.is_active()
         {
-            lib.invoke_profiled_with(prof, &self.function_name, &self.outputs, || {
-                unsafe {
-                    lib.invoke(
-                        &ptr_guard.workspace.input_ptrs,
-                        &ptr_guard.workspace.output_ptrs,
-                        num_threads,
-                        Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
-                    );
-                }
-                Ok(())
+            lib.invoke_profiled_with(prof, &self.function_name, &self.outputs, || unsafe {
+                lib.invoke(
+                    &ptr_guard.workspace.input_ptrs,
+                    &ptr_guard.workspace.output_ptrs,
+                    num_threads,
+                    Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
+                )
             })?;
         } else {
             unsafe {
@@ -1990,7 +2091,7 @@ impl CastForgeSession {
                     &ptr_guard.workspace.output_ptrs,
                     num_threads,
                     Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
-                );
+                )?;
             }
         }
         drop(ptr_guard);
@@ -2343,20 +2444,22 @@ impl CastForgeSession {
         } else {
             out_f32.as_mut_ptr().cast::<c_void>()
         };
+        let mut pooled_arena = lib.checkout_arena();
         unsafe {
             lib.invoke(
                 &input_ptrs,
                 &[out_ptr],
                 self.effective_runtime_num_threads_i32(),
-                None,
-            );
+                pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+            )?;
         }
         Ok(out_f32)
     }
 }
 
-/// Builds companion [`ArtifactMetadata`] for a module's target function suitable for emitting
-/// `<lib_path>.castforge.json` alongside `castforge codegen -t lib`.
+/// Builds companion [`ArtifactMetadata`] for a module's target function using default
+/// [`TargetConfig`] settings, suitable for emitting `<lib_path>.castforge.json` alongside
+/// `castforge codegen -t lib`.
 pub fn build_artifact_metadata(
     module: &Module,
     fn_opt: Option<&str>,
@@ -2462,11 +2565,17 @@ fn invoke_compiled_raw_with_lib(
         .map(|(out, dummy)| out.as_kernel_ptr(dummy))
         .collect();
 
-    // SAFETY: `input_ptrs` and `output_ptrs` point to aligned, non-overlapping buffers whose
-    // byte lengths match the compiled kernel signature validated against `validated_inputs` and
-    // `outputs`.
+    // SAFETY: `input_ptrs`, `output_ptrs`, and any checked-out `pooled_arena` point to aligned,
+    // non-overlapping buffers whose lengths match the compiled kernel signature validated against
+    // `validated_inputs`, `outputs`, and `lib.arena_f32_len`.
+    let mut pooled_arena = lib.checkout_arena();
     unsafe {
-        lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads, None);
+        lib.invoke(
+            &input_ptrs,
+            &output_ptrs,
+            intra_op_num_threads,
+            pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+        )?;
     }
 
     Ok(prepared_outputs
@@ -4701,15 +4810,16 @@ fn invoke_compiled_into_with_lib(
             &mut staged_outputs,
         );
 
-        // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
-        // match the validated compiled kernel signature.
+        // SAFETY: All `input_ptrs`, `output_ptrs`, and any checked-out `pooled_arena` are aligned,
+        // non-overlapping, and sized to match the validated compiled kernel signature.
+        let mut pooled_arena = lib.checkout_arena();
         unsafe {
             lib.invoke(
                 &input_ptrs[..num_inputs],
                 &output_ptrs[..num_outputs],
                 intra_op_num_threads,
-                None,
-            );
+                pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+            )?;
         }
     } else {
         let dummy_ins = vec![0u64; num_inputs];
@@ -4758,10 +4868,16 @@ fn invoke_compiled_into_with_lib(
             &mut staged_outputs,
         );
 
-        // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
-        // match the validated compiled kernel signature.
+        // SAFETY: All `input_ptrs`, `output_ptrs`, and any checked-out `pooled_arena` are aligned,
+        // non-overlapping, and sized to match the validated compiled kernel signature.
+        let mut pooled_arena = lib.checkout_arena();
         unsafe {
-            lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads, None);
+            lib.invoke(
+                &input_ptrs,
+                &output_ptrs,
+                intra_op_num_threads,
+                pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+            )?;
         }
     }
 
@@ -6151,20 +6267,24 @@ fn wgsl_storage_type_label(storage_type: WgslStorageType) -> &'static str {
 fn is_wgsl_storage_compatible(dtype: CastForgeDType, storage_type: WgslStorageType) -> bool {
     matches!(
         (dtype, storage_type),
-        (CastForgeDType::F32, WgslStorageType::F32)
-            | (CastForgeDType::F16, WgslStorageType::F32)
-            | (CastForgeDType::BF16, WgslStorageType::F32)
-            | (CastForgeDType::F64, WgslStorageType::F32)
-            | (CastForgeDType::I8, WgslStorageType::I32)
-            | (CastForgeDType::I16, WgslStorageType::I32)
-            | (CastForgeDType::I32, WgslStorageType::I32)
-            | (CastForgeDType::I64, WgslStorageType::I32)
-            | (CastForgeDType::Index, WgslStorageType::I32)
-            | (CastForgeDType::I1, WgslStorageType::U32)
-            | (CastForgeDType::U8, WgslStorageType::U32)
-            | (CastForgeDType::U16, WgslStorageType::U32)
-            | (CastForgeDType::U32, WgslStorageType::U32)
-            | (CastForgeDType::U64, WgslStorageType::U32)
+        (
+            CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 | CastForgeDType::F64,
+            WgslStorageType::F32,
+        ) | (
+            CastForgeDType::I8
+                | CastForgeDType::I16
+                | CastForgeDType::I32
+                | CastForgeDType::I64
+                | CastForgeDType::Index,
+            WgslStorageType::I32,
+        ) | (
+            CastForgeDType::I1
+                | CastForgeDType::U8
+                | CastForgeDType::U16
+                | CastForgeDType::U32
+                | CastForgeDType::U64,
+            WgslStorageType::U32,
+        )
     )
 }
 
@@ -6397,22 +6517,24 @@ fn wgsl_unmarshal_host_byte_len(
 fn wgsl_unmarshal_supported(dtype: CastForgeDType, storage_type: WgslStorageType) -> bool {
     matches!(
         (dtype, storage_type),
-        (CastForgeDType::F32, WgslStorageType::F32)
-            | (CastForgeDType::I32, WgslStorageType::I32)
-            | (CastForgeDType::U32, WgslStorageType::U32)
-            | (CastForgeDType::I1, WgslStorageType::U32)
-            | (CastForgeDType::I8, WgslStorageType::I32)
-            | (CastForgeDType::I16, WgslStorageType::I32)
-            | (CastForgeDType::U8, WgslStorageType::U32)
-            | (CastForgeDType::U16, WgslStorageType::U32)
-            | (
-                CastForgeDType::I64 | CastForgeDType::Index,
-                WgslStorageType::I32
-            )
-            | (CastForgeDType::U64, WgslStorageType::U32)
-            | (CastForgeDType::F16, WgslStorageType::F32)
-            | (CastForgeDType::BF16, WgslStorageType::F32)
-            | (CastForgeDType::F64, WgslStorageType::F32)
+        (
+            CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 | CastForgeDType::F64,
+            WgslStorageType::F32,
+        ) | (
+            CastForgeDType::I8
+                | CastForgeDType::I16
+                | CastForgeDType::I32
+                | CastForgeDType::I64
+                | CastForgeDType::Index,
+            WgslStorageType::I32,
+        ) | (
+            CastForgeDType::I1
+                | CastForgeDType::U8
+                | CastForgeDType::U16
+                | CastForgeDType::U32
+                | CastForgeDType::U64,
+            WgslStorageType::U32,
+        )
     )
 }
 
@@ -13404,6 +13526,165 @@ mod tests {
         assert_eq!(from_art_json["shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["symbolic_shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["dim_params"], serde_json::json!([null, null]));
+    }
+
+    fn dummy_compiled_lib(
+        session_abi_version: u32,
+        arena_f32_len: usize,
+        arena_pool_cap: usize,
+    ) -> CompiledNativeLib {
+        CompiledNativeLib {
+            handle: std::ptr::null_mut(),
+            fn_ptr: std::ptr::null_mut(),
+            session_abi_version,
+            arena_f32_len,
+            arena_pool: Mutex::new(Vec::new()),
+            arena_pool_cap,
+            temp_dir: None,
+            op_profiler: None,
+        }
+    }
+
+    #[test]
+    fn test_compiled_native_lib_arena_pool_gating_reuse_bounds_and_poison_recovery() {
+        // 0. Default cap is bounded to 1..=8.
+        let default_cap = default_arena_pool_cap();
+        assert!(
+            (1..=8).contains(&default_cap),
+            "default_arena_pool_cap must be clamped to 1..=8, got {default_cap}"
+        );
+
+        // 1. Gating: <= STACK_ARENA_MAX_ELEMS or ABI < 4 must not allocate pooled arenas.
+        for (abi, len) in [
+            (5, 0),
+            (5, STACK_ARENA_MAX_ELEMS),
+            (4, 0),
+            (4, STACK_ARENA_MAX_ELEMS),
+            (3, STACK_ARENA_MAX_ELEMS + 16),
+            (2, STACK_ARENA_MAX_ELEMS + 16),
+        ] {
+            let lib = dummy_compiled_lib(abi, len, 2);
+            assert!(!lib.needs_pooled_arena());
+            {
+                let guard = lib.checkout_arena();
+                assert!(guard.is_none());
+            }
+            assert_eq!(
+                lib.arena_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                0
+            );
+        }
+
+        // 2. Pointer reuse & 64-byte alignment across consecutive checkouts.
+        let arena_len = STACK_ARENA_MAX_ELEMS + 64;
+        let cap = 2usize;
+        let lib = Arc::new(dummy_compiled_lib(5, arena_len, cap));
+        assert!(lib.needs_pooled_arena());
+
+        let ptr1 = {
+            let mut guard = lib.checkout_arena().expect("expected pooled arena");
+            let slice = guard.as_mut_slice();
+            assert_eq!(slice.len(), arena_len);
+            let addr = slice.as_ptr().addr();
+            assert!(
+                addr.is_multiple_of(64),
+                "arena must be 64-byte aligned, got 0x{addr:x}"
+            );
+            slice[0] = 42.5;
+            addr
+        };
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        let ptr2 = {
+            let mut guard = lib.checkout_arena().expect("expected reused arena");
+            let slice = guard.as_mut_slice();
+            assert_eq!(slice.len(), arena_len);
+            slice.as_ptr().addr()
+        };
+        assert_eq!(
+            ptr1, ptr2,
+            "consecutive checkout must reuse cached AlignedF32Arena pointer"
+        );
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        // 3. Concurrency & bounded capacity: cap + 3 concurrent checkouts never alias and
+        //    excess arenas drop outside the mutex so pool len stays capped at `cap`.
+        let num_threads = cap + 3;
+        let barrier = Arc::new(std::sync::Barrier::new(num_threads));
+        let mut handles = Vec::with_capacity(num_threads);
+        for tid in 0..num_threads {
+            let lib_c = Arc::clone(&lib);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut guard = lib_c.checkout_arena().expect("concurrent pooled arena");
+                let slice = guard.as_mut_slice();
+                assert_eq!(slice.len(), arena_len);
+                let marker = (tid as f32) + 100.0;
+                slice[0] = marker;
+                let addr = slice.as_ptr().addr();
+                bar_c.wait();
+                assert_eq!(
+                    slice[0], marker,
+                    "arena slice must remain exclusive to thread {tid}"
+                );
+                addr
+            }));
+        }
+        let mut addrs = Vec::with_capacity(num_threads);
+        for h in handles {
+            addrs.push(h.join().expect("thread join"));
+        }
+        addrs.sort_unstable();
+        addrs.dedup();
+        assert_eq!(
+            addrs.len(),
+            num_threads,
+            "concurrent checkouts must never alias the same arena buffer"
+        );
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            cap,
+            "pool size must remain bounded at arena_pool_cap"
+        );
+
+        // 4. Poisoned mutex recovery in both checkout and drop.
+        let lib_poison = Arc::clone(&lib);
+        let poison_res = std::thread::spawn(move || {
+            let _guard = lib_poison.arena_pool.lock().expect("lock before poison");
+            panic!("intentional poison for recovery test");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!(lib.arena_pool.is_poisoned());
+        {
+            let mut guard = lib.checkout_arena().expect("checkout after poison");
+            assert_eq!(guard.as_mut_slice().len(), arena_len);
+        }
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            cap
+        );
     }
 
     #[test]

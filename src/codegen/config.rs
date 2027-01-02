@@ -950,7 +950,7 @@ pub(crate) fn create_secure_temp_dir(prefix: &str) -> Result<std::path::PathBuf>
         let dir = base.join(format!("{prefix}_{hex}"));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!("Failed to create secure temp dir {}", dir.display())

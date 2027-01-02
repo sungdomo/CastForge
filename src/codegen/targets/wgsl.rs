@@ -672,7 +672,7 @@ fn emit_wgsl_op_stmt(
 
     if op.is_op("func", "call") {
         let raw_callee = match op.attributes.get("callee") {
-            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
+            Some(Attribute::SymbolRef(s) | Attribute::String(s)) => {
                 s.trim_start_matches('@').to_string()
             }
             _ => "outlined_fn".to_string(),
@@ -2452,6 +2452,34 @@ impl OverwriteAnalyzer {
                         self.record_read(arg, None, local_slices);
                     }
                 }
+                LoopStmt::TiledGemm(g) => {
+                    self.record_read(&g.lhs, None, local_slices);
+                    self.record_read(&g.rhs, None, local_slices);
+                    if let Some(crate::ir::GemmRhsDequant::PerColScale { scale_buf }) =
+                        &g.rhs_dequant
+                    {
+                        self.record_read(scale_buf, None, local_slices);
+                    }
+                    if let Some(ep) = &g.epilogue {
+                        self.record_read(&ep.bias, None, local_slices);
+                        if let crate::ir::GemmEpilogueAct::BiasScale { scale_buf } = &ep.activation
+                        {
+                            self.record_read(scale_buf, None, local_slices);
+                        }
+                        if let Some(res) = &ep.residual {
+                            self.record_read(res, None, local_slices);
+                        }
+                    }
+                    if self.states.get(&g.dst) == Some(&BufInitState::Uninit)
+                        && self.active_loops.is_empty()
+                    {
+                        let buf_len = self.buf_lens.get(&g.dst).copied().unwrap_or(0);
+                        if buf_len > 0 && g.total_out() >= buf_len {
+                            self.states
+                                .insert(g.dst.clone(), BufInitState::FullyWritten);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2863,6 +2891,15 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
 
         let mut stages = Vec::new();
         if multi_stage {
+            for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
+                if let Some(g) = super::gpu_c::find_tiled_gemm(&stage.stmts) {
+                    let sh_lhs = format!("cf_sh_lhs_k{group_idx}_s{s_idx}");
+                    let sh_rhs = format!("cf_sh_rhs_k{group_idx}_s{s_idx}");
+                    super::loop_gemm::emit_wgsl_tiled_gemm_shared_decls(
+                        &mut out, g, wg_size, &sh_lhs, &sh_rhs,
+                    )?;
+                }
+            }
             let mut ws_desc: Vec<String> = Vec::new();
             if gpu_plan.arena_len > 0 {
                 ws_desc.push(format!("{arena_name}:{}xf32", gpu_plan.arena_len));
@@ -2883,21 +2920,112 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 } else {
                     format!("{}_stage_{s_idx}_wgsl", kernel.name)
                 };
+                let tiled_gemm = super::gpu_c::find_tiled_gemm(&stage.stmts);
+                let workgroups_x = if let Some(g) = tiled_gemm {
+                    super::loop_gemm::gpu_gemm_workgroups_x(g, wg_size, LoopDialect::Wgsl)?
+                } else {
+                    compute_workgroups_x(stage.extent, wg_size)?
+                };
                 stages.push(WgslStageDispatch {
                     entry_point: entry_name.clone(),
                     extent: stage.extent.max(1),
-                    workgroups_x: compute_workgroups_x(stage.extent, wg_size)?,
+                    workgroups_x,
                 });
                 writeln!(out, "@compute @workgroup_size({wg_size})")?;
-                writeln!(
-                    out,
-                    "fn {entry_name}(@builtin(global_invocation_id) gid: vec3<u32>) {{"
-                )?;
+                if tiled_gemm.is_some() {
+                    writeln!(
+                        out,
+                        "fn {entry_name}(@builtin(workgroup_id) wgid: vec3<u32>, \
+                         @builtin(local_invocation_id) lid: vec3<u32>) {{"
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "fn {entry_name}(@builtin(global_invocation_id) gid: vec3<u32>) {{"
+                    )?;
+                }
                 for c in &stage.comments {
                     let safe = crate::codegen::sanitize_comment(c);
                     writeln!(out, "    // {safe}")?;
                 }
                 for stmt in &stage.stmts {
+                    if let LoopStmt::TiledGemm(g) = stmt {
+                        let sh_lhs = format!("cf_sh_lhs_k{group_idx}_s{s_idx}");
+                        let sh_rhs = format!("cf_sh_rhs_k{group_idx}_s{s_idx}");
+                        super::loop_gemm::emit_wgsl_tiled_gemm(
+                            &mut out,
+                            g,
+                            wg_size,
+                            &sh_lhs,
+                            &sh_rhs,
+                            1,
+                            &kernel.buffer_dtypes,
+                            remap_ref,
+                        )?;
+                    } else {
+                        emit_wgsl_loop_stmt_with_threshold(
+                            stmt,
+                            &out_names,
+                            1,
+                            true,
+                            &kernel.buffer_dtypes,
+                            remap_ref,
+                            dense_const_fast_threshold,
+                            &mut out,
+                        )?;
+                    }
+                }
+                writeln!(out, "}}")?;
+            }
+        } else {
+            let tiled_gemm = super::gpu_c::find_tiled_gemm_in_slice(&kernel.body);
+            if let Some(g) = tiled_gemm {
+                let sh_lhs = format!("cf_sh_lhs_k{group_idx}_s0");
+                let sh_rhs = format!("cf_sh_rhs_k{group_idx}_s0");
+                super::loop_gemm::emit_wgsl_tiled_gemm_shared_decls(
+                    &mut out, g, wg_size, &sh_lhs, &sh_rhs,
+                )?;
+            }
+            let entry_name = format!("{}_wgsl", kernel.name);
+            let extent = single_stage_extent;
+            let workgroups_x = if let Some(g) = tiled_gemm {
+                super::loop_gemm::gpu_gemm_workgroups_x(g, wg_size, LoopDialect::Wgsl)?
+            } else {
+                compute_workgroups_x(extent, wg_size)?
+            };
+            stages.push(WgslStageDispatch {
+                entry_point: entry_name.clone(),
+                extent,
+                workgroups_x,
+            });
+            writeln!(out, "@compute @workgroup_size({wg_size})")?;
+            if tiled_gemm.is_some() {
+                writeln!(
+                    out,
+                    "fn {entry_name}(@builtin(workgroup_id) wgid: vec3<u32>, \
+                     @builtin(local_invocation_id) lid: vec3<u32>) {{"
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "fn {entry_name}(@builtin(global_invocation_id) gid: vec3<u32>) {{"
+                )?;
+            }
+            for stmt in &kernel.body {
+                if let LoopStmt::TiledGemm(g) = stmt {
+                    let sh_lhs = format!("cf_sh_lhs_k{group_idx}_s0");
+                    let sh_rhs = format!("cf_sh_rhs_k{group_idx}_s0");
+                    super::loop_gemm::emit_wgsl_tiled_gemm(
+                        &mut out,
+                        g,
+                        wg_size,
+                        &sh_lhs,
+                        &sh_rhs,
+                        1,
+                        &kernel.buffer_dtypes,
+                        remap_ref,
+                    )?;
+                } else {
                     emit_wgsl_loop_stmt_with_threshold(
                         stmt,
                         &out_names,
@@ -2909,32 +3037,6 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                         &mut out,
                     )?;
                 }
-                writeln!(out, "}}")?;
-            }
-        } else {
-            let entry_name = format!("{}_wgsl", kernel.name);
-            let extent = single_stage_extent;
-            stages.push(WgslStageDispatch {
-                entry_point: entry_name.clone(),
-                extent,
-                workgroups_x: compute_workgroups_x(extent, wg_size)?,
-            });
-            writeln!(out, "@compute @workgroup_size({wg_size})")?;
-            writeln!(
-                out,
-                "fn {entry_name}(@builtin(global_invocation_id) gid: vec3<u32>) {{"
-            )?;
-            for stmt in &kernel.body {
-                emit_wgsl_loop_stmt_with_threshold(
-                    stmt,
-                    &out_names,
-                    1,
-                    true,
-                    &kernel.buffer_dtypes,
-                    remap_ref,
-                    dense_const_fast_threshold,
-                    &mut out,
-                )?;
             }
             writeln!(out, "}}")?;
         }

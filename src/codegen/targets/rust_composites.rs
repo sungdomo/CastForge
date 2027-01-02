@@ -776,6 +776,17 @@ pub(crate) fn emit_rust_from_loop_ir_with_threshold(
             writeln!(out, "    let _ = workspace;")?;
         }
         for stmt in &kernel.body {
+            if let crate::codegen::LoopStmt::TiledGemm(g) = stmt {
+                let offs = use_arena.then_some(&kernel.arena_offsets);
+                super::loop_gemm::emit_rust_tiled_gemm(
+                    &mut out,
+                    g,
+                    1,
+                    &kernel.buffer_dtypes,
+                    offs,
+                )?;
+                continue;
+            }
             if use_arena
                 && let crate::codegen::LoopStmt::Alloc { name, .. } = stmt
                 && kernel.arena_offsets.contains_key(name)

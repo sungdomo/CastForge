@@ -32,8 +32,8 @@ pub enum DType {
     F64,
     Index,
     QuantUniform {
-        storage_type: Box<DType>,
-        expressed_type: Box<DType>,
+        storage_type: Box<Self>,
+        expressed_type: Box<Self>,
         scale: String,
         zero_point: i64,
     },
@@ -42,37 +42,37 @@ pub enum DType {
 impl DType {
     pub fn bit_width(&self) -> usize {
         match self {
-            DType::I1 => 1,
-            DType::I4 | DType::U4 => 4,
-            DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 8,
-            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 16,
-            DType::I32 | DType::U32 | DType::F32 => 32,
-            DType::I64 | DType::U64 | DType::F64 | DType::Index => 64,
-            DType::QuantUniform { storage_type, .. } => storage_type.bit_width(),
+            Self::I1 => 1,
+            Self::I4 | Self::U4 => 4,
+            Self::I8 | Self::U8 | Self::F8E4M3FN | Self::F8E5M2 => 8,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 16,
+            Self::I32 | Self::U32 | Self::F32 => 32,
+            Self::I64 | Self::U64 | Self::F64 | Self::Index => 64,
+            Self::QuantUniform { storage_type, .. } => storage_type.bit_width(),
         }
     }
 
     /// Returns the element storage byte width used by dense tensor encodings.
     pub(crate) const fn storage_byte_width(&self) -> usize {
         match self {
-            DType::I1
-            | DType::I4
-            | DType::U4
-            | DType::I8
-            | DType::U8
-            | DType::F8E4M3FN
-            | DType::F8E5M2
-            | DType::QuantUniform { .. } => 1,
-            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
-            DType::I32 | DType::U32 | DType::F32 => 4,
-            DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
+            Self::I1
+            | Self::I4
+            | Self::U4
+            | Self::I8
+            | Self::U8
+            | Self::F8E4M3FN
+            | Self::F8E5M2
+            | Self::QuantUniform { .. } => 1,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 | Self::Index => 8,
         }
     }
 
     pub fn is_float(&self) -> bool {
         matches!(
             self,
-            DType::F8E4M3FN | DType::F8E5M2 | DType::F16 | DType::BF16 | DType::F32 | DType::F64
+            Self::F8E4M3FN | Self::F8E5M2 | Self::F16 | Self::BF16 | Self::F32 | Self::F64
         )
     }
 }
@@ -80,25 +80,25 @@ impl DType {
 impl fmt::Display for DType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DType::I1 => write!(f, "i1"),
-            DType::I4 => write!(f, "i4"),
-            DType::I8 => write!(f, "i8"),
-            DType::I16 => write!(f, "i16"),
-            DType::I32 => write!(f, "i32"),
-            DType::I64 => write!(f, "i64"),
-            DType::U4 => write!(f, "ui4"),
-            DType::U8 => write!(f, "ui8"),
-            DType::U16 => write!(f, "ui16"),
-            DType::U32 => write!(f, "ui32"),
-            DType::U64 => write!(f, "ui64"),
-            DType::F8E4M3FN => write!(f, "f8E4M3FN"),
-            DType::F8E5M2 => write!(f, "f8E5M2"),
-            DType::F16 => write!(f, "f16"),
-            DType::BF16 => write!(f, "bf16"),
-            DType::F32 => write!(f, "f32"),
-            DType::F64 => write!(f, "f64"),
-            DType::Index => write!(f, "index"),
-            DType::QuantUniform {
+            Self::I1 => write!(f, "i1"),
+            Self::I4 => write!(f, "i4"),
+            Self::I8 => write!(f, "i8"),
+            Self::I16 => write!(f, "i16"),
+            Self::I32 => write!(f, "i32"),
+            Self::I64 => write!(f, "i64"),
+            Self::U4 => write!(f, "ui4"),
+            Self::U8 => write!(f, "ui8"),
+            Self::U16 => write!(f, "ui16"),
+            Self::U32 => write!(f, "ui32"),
+            Self::U64 => write!(f, "ui64"),
+            Self::F8E4M3FN => write!(f, "f8E4M3FN"),
+            Self::F8E5M2 => write!(f, "f8E5M2"),
+            Self::F16 => write!(f, "f16"),
+            Self::BF16 => write!(f, "bf16"),
+            Self::F32 => write!(f, "f32"),
+            Self::F64 => write!(f, "f64"),
+            Self::Index => write!(f, "index"),
+            Self::QuantUniform {
                 storage_type,
                 expressed_type,
                 scale,
@@ -122,9 +122,9 @@ pub enum Dim {
 impl fmt::Display for Dim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Dim::Static(d) => write!(f, "{d}"),
-            Dim::Dynamic => write!(f, "?"),
-            Dim::Symbolic(s) => write!(f, "{s}"),
+            Self::Static(d) => write!(f, "{d}"),
+            Self::Dynamic => write!(f, "?"),
+            Self::Symbolic(s) => write!(f, "{s}"),
         }
     }
 }
@@ -211,10 +211,10 @@ impl fmt::Display for TensorType {
 pub enum Type {
     Tensor(TensorType),
     Scalar(DType),
-    Tuple(Vec<Type>),
+    Tuple(Vec<Self>),
     Function {
-        inputs: Vec<Type>,
-        results: Vec<Type>,
+        inputs: Vec<Self>,
+        results: Vec<Self>,
     },
     Opaque(String),
 }
@@ -222,7 +222,7 @@ pub enum Type {
 impl Type {
     pub fn as_tensor(&self) -> Option<&TensorType> {
         match self {
-            Type::Tensor(t) => Some(t),
+            Self::Tensor(t) => Some(t),
             _ => None,
         }
     }
@@ -231,9 +231,9 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Type::Tensor(t) => write!(f, "{t}"),
-            Type::Scalar(d) => write!(f, "{d}"),
-            Type::Tuple(items) => {
+            Self::Tensor(t) => write!(f, "{t}"),
+            Self::Scalar(d) => write!(f, "{d}"),
+            Self::Tuple(items) => {
                 write!(f, "tuple<")?;
                 for (i, ty) in items.iter().enumerate() {
                     if i > 0 {
@@ -243,7 +243,7 @@ impl fmt::Display for Type {
                 }
                 write!(f, ">")
             }
-            Type::Function { inputs, results } => {
+            Self::Function { inputs, results } => {
                 write!(f, "(")?;
                 for (i, inp) in inputs.iter().enumerate() {
                     if i > 0 {
@@ -265,7 +265,7 @@ impl fmt::Display for Type {
                     write!(f, ")")
                 }
             }
-            Type::Opaque(raw) => write!(f, "{raw}"),
+            Self::Opaque(raw) => write!(f, "{raw}"),
         }
     }
 }
@@ -279,7 +279,7 @@ pub enum Attribute {
     String(String),
     SymbolRef(String),
     Type(Type),
-    Array(Vec<Attribute>),
+    Array(Vec<Self>),
     DenseIntArray(Vec<i64>),
     DenseF64Array(Vec<f64>),
     DenseElements {
@@ -291,7 +291,7 @@ pub enum Attribute {
         key: String,
         ty: TensorType,
     },
-    Dictionary(IndexMap<String, Attribute>),
+    Dictionary(IndexMap<String, Self>),
     Opaque(String),
 }
 
@@ -299,7 +299,7 @@ impl Attribute {
     /// Constructs a scalar splat `Attribute::DenseElements` directly from a single `f32` value
     /// without allocating or formatting a dense element vector.
     pub fn splat_f32(ty: TensorType, value: f32) -> Self {
-        Attribute::DenseElements {
+        Self::DenseElements {
             ty,
             raw_literal: Arc::from(format!("{value:?}")),
         }
@@ -307,14 +307,14 @@ impl Attribute {
 
     pub fn as_int_slice(&self) -> Option<&[i64]> {
         match self {
-            Attribute::DenseIntArray(v) => Some(v.as_slice()),
+            Self::DenseIntArray(v) => Some(v.as_slice()),
             _ => None,
         }
     }
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Attribute::String(s) | Attribute::SymbolRef(s) => Some(s.as_str()),
+            Self::String(s) | Self::SymbolRef(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -324,7 +324,7 @@ impl Attribute {
     /// value.
     pub fn as_splat_f64(&self) -> Option<f64> {
         match self {
-            Attribute::DenseElements { raw_literal, .. } => {
+            Self::DenseElements { raw_literal, .. } => {
                 let s = raw_literal.trim();
                 if !s.starts_with('[') {
                     return s.parse::<f64>().ok();
@@ -344,8 +344,8 @@ impl Attribute {
                 }
                 first
             }
-            Attribute::Float(f) => Some(*f),
-            Attribute::Int(i) => Some(*i as f64),
+            Self::Float(f) => Some(*f),
+            Self::Int(i) => Some(*i as f64),
             _ => None,
         }
     }
@@ -362,14 +362,14 @@ impl Attribute {
 
     pub fn as_bool(&self) -> Option<bool> {
         match self {
-            Attribute::Bool(b) => Some(*b),
+            Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
     pub fn as_float(&self) -> Option<f64> {
         match self {
-            Attribute::Float(f) => Some(*f),
+            Self::Float(f) => Some(*f),
             _ => None,
         }
     }
@@ -378,13 +378,13 @@ impl Attribute {
 impl fmt::Display for Attribute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Attribute::Bool(b) => write!(f, "{b}"),
-            Attribute::Int(i) => write!(f, "{i}"),
-            Attribute::Float(v) => write!(f, "{v:?}"),
-            Attribute::String(s) => write!(f, "\"{}\"", s.escape_default()),
-            Attribute::SymbolRef(s) => write!(f, "@{s}"),
-            Attribute::Type(ty) => write!(f, "{ty}"),
-            Attribute::Array(items) => {
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int(i) => write!(f, "{i}"),
+            Self::Float(v) => write!(f, "{v:?}"),
+            Self::String(s) => write!(f, "\"{}\"", s.escape_default()),
+            Self::SymbolRef(s) => write!(f, "@{s}"),
+            Self::Type(ty) => write!(f, "{ty}"),
+            Self::Array(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
@@ -394,7 +394,7 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, "]")
             }
-            Attribute::DenseIntArray(vals) => {
+            Self::DenseIntArray(vals) => {
                 write!(f, "array<i64: ")?;
                 for (i, v) in vals.iter().enumerate() {
                     if i > 0 {
@@ -404,7 +404,7 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, ">")
             }
-            Attribute::DenseF64Array(vals) => {
+            Self::DenseF64Array(vals) => {
                 write!(f, "array<f64: ")?;
                 for (i, v) in vals.iter().enumerate() {
                     if i > 0 {
@@ -414,13 +414,13 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, ">")
             }
-            Attribute::DenseElements { ty, raw_literal } => {
+            Self::DenseElements { ty, raw_literal } => {
                 write!(f, "dense<{raw_literal}> : {ty}")
             }
-            Attribute::TensorRef { key, ty } => {
+            Self::TensorRef { key, ty } => {
                 write!(f, "dense_resource<{key}> : {ty}")
             }
-            Attribute::Dictionary(map) => {
+            Self::Dictionary(map) => {
                 write!(f, "{{")?;
                 for (i, (k, v)) in map.iter().enumerate() {
                     if i > 0 {
@@ -430,7 +430,7 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, "}}")
             }
-            Attribute::Opaque(raw) => write!(f, "{raw}"),
+            Self::Opaque(raw) => write!(f, "{raw}"),
         }
     }
 }
@@ -550,46 +550,46 @@ pub enum VerifyError {
         expected: usize,
         tracked: usize,
     },
-    Multiple(Vec<VerifyError>),
+    Multiple(Vec<Self>),
 }
 
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VerifyError::InvalidRootRegion => {
+            Self::InvalidRootRegion => {
                 write!(f, "Module root_region does not exist in regions arena")
             }
-            VerifyError::DanglingOperand { op_name, ctx } => {
+            Self::DanglingOperand { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` references missing operand ValueId",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::DanglingResult { op_name, ctx } => {
+            Self::DanglingResult { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` references missing result ValueId",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::DanglingRegion { op_name, ctx } => {
+            Self::DanglingRegion { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` references missing RegionId",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::DanglingBlockArgument => {
+            Self::DanglingBlockArgument => {
                 write!(f, "Block references missing argument ValueId")
             }
-            VerifyError::DanglingBlock => write!(f, "Region references missing BlockId"),
-            VerifyError::DanglingOp => write!(f, "Block references missing OpId"),
-            VerifyError::InvalidValueDef => write!(
+            Self::DanglingBlock => write!(f, "Region references missing BlockId"),
+            Self::DanglingOp => write!(f, "Block references missing OpId"),
+            Self::InvalidValueDef => write!(
                 f,
                 "SSA Value definition metadata does not match owning Operation or Block"
             ),
-            VerifyError::DuplicateBlock {
+            Self::DuplicateBlock {
                 block_index,
                 label,
                 func_name,
@@ -608,38 +608,38 @@ impl fmt::Display for VerifyError {
                     ),
                 }
             }
-            VerifyError::DuplicateOp { op_name, ctx } => {
+            Self::DuplicateOp { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` appears in more than one Block",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ArenaKeyMismatch { kind } => {
+            Self::ArenaKeyMismatch { kind } => {
                 write!(f, "SlotMap key identity mismatch for `{kind}`")
             }
-            VerifyError::TerminatorNotLast { op_name, ctx } => {
+            Self::TerminatorNotLast { op_name, ctx } => {
                 write!(
                     f,
                     "{}Terminator operation `{op_name}` is not the final operation in its block",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::UseBeforeDef { op_name, ctx } => {
+            Self::UseBeforeDef { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` uses operand before its definition in scope",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::UnresolvedCallee { callee, ctx } => {
+            Self::UnresolvedCallee { callee, ctx } => {
                 write!(
                     f,
                     "{}Call operation references undefined function `@{callee}`",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::CallArityMismatch {
+            Self::CallArityMismatch {
                 callee,
                 expected,
                 got,
@@ -651,7 +651,7 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ShapeOrAttributeMismatch {
+            Self::ShapeOrAttributeMismatch {
                 op_name,
                 detail,
                 ctx,
@@ -662,7 +662,7 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::OpArityMismatch {
+            Self::OpArityMismatch {
                 op_name,
                 expected,
                 got,
@@ -674,14 +674,14 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::NonDominatingUse { op_name, ctx } => {
+            Self::NonDominatingUse { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` uses operand from a non-dominating sibling block",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ImplicitBroadcast {
+            Self::ImplicitBroadcast {
                 op_name,
                 lhs_shape,
                 rhs_shape,
@@ -694,24 +694,24 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ParentBlockIndexMismatch { op_name } => {
+            Self::ParentBlockIndexMismatch { op_name } => {
                 write!(f, "Parent-block index mismatch for operation `{op_name}`")
             }
-            VerifyError::UseDefIndexMismatch { expected, tracked } => {
+            Self::UseDefIndexMismatch { expected, tracked } => {
                 write!(
                     f,
                     "Use-def index mismatch for value: expected {expected} use(s), \
                      tracked {tracked}"
                 )
             }
-            VerifyError::RegionRefCountMismatch { expected, tracked } => {
+            Self::RegionRefCountMismatch { expected, tracked } => {
                 write!(
                     f,
                     "Region ownership index mismatch: expected {expected} owner(s), \
                      tracked {tracked}"
                 )
             }
-            VerifyError::Multiple(errors) => {
+            Self::Multiple(errors) => {
                 writeln!(f, "{} IR verification errors:", errors.len())?;
                 for (i, err) in errors.iter().enumerate() {
                     if i + 1 < errors.len() {
@@ -730,29 +730,29 @@ impl VerifyError {
     /// Returns the source [`Location`] attached to this verification error, if any.
     pub fn location(&self) -> Option<&Location> {
         match self {
-            VerifyError::DanglingOperand { ctx, .. }
-            | VerifyError::DanglingResult { ctx, .. }
-            | VerifyError::DanglingRegion { ctx, .. }
-            | VerifyError::DuplicateOp { ctx, .. }
-            | VerifyError::TerminatorNotLast { ctx, .. }
-            | VerifyError::UseBeforeDef { ctx, .. }
-            | VerifyError::UnresolvedCallee { ctx, .. }
-            | VerifyError::CallArityMismatch { ctx, .. }
-            | VerifyError::OpArityMismatch { ctx, .. }
-            | VerifyError::NonDominatingUse { ctx, .. }
-            | VerifyError::ImplicitBroadcast { ctx, .. }
-            | VerifyError::ShapeOrAttributeMismatch { ctx, .. } => Some(&ctx.location),
-            VerifyError::InvalidRootRegion
-            | VerifyError::DanglingBlockArgument
-            | VerifyError::DanglingBlock
-            | VerifyError::DanglingOp
-            | VerifyError::InvalidValueDef
-            | VerifyError::DuplicateBlock { .. }
-            | VerifyError::ArenaKeyMismatch { .. }
-            | VerifyError::ParentBlockIndexMismatch { .. }
-            | VerifyError::UseDefIndexMismatch { .. }
-            | VerifyError::RegionRefCountMismatch { .. }
-            | VerifyError::Multiple(_) => None,
+            Self::DanglingOperand { ctx, .. }
+            | Self::DanglingResult { ctx, .. }
+            | Self::DanglingRegion { ctx, .. }
+            | Self::DuplicateOp { ctx, .. }
+            | Self::TerminatorNotLast { ctx, .. }
+            | Self::UseBeforeDef { ctx, .. }
+            | Self::UnresolvedCallee { ctx, .. }
+            | Self::CallArityMismatch { ctx, .. }
+            | Self::OpArityMismatch { ctx, .. }
+            | Self::NonDominatingUse { ctx, .. }
+            | Self::ImplicitBroadcast { ctx, .. }
+            | Self::ShapeOrAttributeMismatch { ctx, .. } => Some(&ctx.location),
+            Self::InvalidRootRegion
+            | Self::DanglingBlockArgument
+            | Self::DanglingBlock
+            | Self::DanglingOp
+            | Self::InvalidValueDef
+            | Self::DuplicateBlock { .. }
+            | Self::ArenaKeyMismatch { .. }
+            | Self::ParentBlockIndexMismatch { .. }
+            | Self::UseDefIndexMismatch { .. }
+            | Self::RegionRefCountMismatch { .. }
+            | Self::Multiple(_) => None,
         }
     }
 }
@@ -794,9 +794,9 @@ pub enum Location {
 impl fmt::Display for Location {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Location::Unknown => write!(f, "loc(unknown)"),
-            Location::Named(name) => write!(f, "loc(\"{name}\")"),
-            Location::FileLineCol { file, line, col } => {
+            Self::Unknown => write!(f, "loc(unknown)"),
+            Self::Named(name) => write!(f, "loc(\"{name}\")"),
+            Self::FileLineCol { file, line, col } => {
                 write!(f, "loc(\"{file}\":{line}:{col})")
             }
         }
@@ -919,11 +919,10 @@ impl Operation {
             (self.name.dialect.as_str(), self.name.name.as_str()),
             ("builtin", "module")
                 | ("func", "func")
-                | ("stablehlo", "reduce")
-                | ("stablehlo", "reduce_window")
-                | ("stablehlo", "sort")
-                | ("stablehlo", "scatter")
-                | ("stablehlo", "map")
+                | (
+                    "stablehlo",
+                    "reduce" | "reduce_window" | "sort" | "scatter" | "map"
+                )
         )
     }
 
@@ -933,7 +932,7 @@ impl Operation {
             return false;
         }
         match (self.name.dialect.as_str(), self.name.name.as_str()) {
-            ("func", "return") | ("func", "func") | ("func", "call") => false,
+            ("func", "return" | "func" | "call") => false,
             ("stablehlo", "composite") => {
                 let comp_name = self.attributes.get("name").and_then(|a| a.as_str());
                 !matches!(
@@ -2261,7 +2260,7 @@ impl Module {
     /// Deep-clones `src_regions` from `src_module` into `self`, updating `val_map`.
     pub fn clone_regions_from(
         &mut self,
-        src_module: &Module,
+        src_module: &Self,
         src_regions: &[RegionId],
         val_map: &mut std::collections::HashMap<ValueId, ValueId>,
     ) -> Vec<RegionId> {
@@ -4718,8 +4717,10 @@ pub struct BlockRewriter {
     block: BlockId,
     initial_pos: SecondaryMap<OpId, usize>,
     member_ops: SecondaryMap<OpId, ()>,
-    insert_before: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
-    insert_after: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
+    insert_before: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    insert_after: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    move_after: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    move_gen: SecondaryMap<OpId, u32>,
     removed: SecondaryMap<OpId, ()>,
     inserted_count: usize,
     removed_count: usize,
@@ -4744,6 +4745,8 @@ impl BlockRewriter {
             member_ops,
             insert_before: SecondaryMap::new(),
             insert_after: SecondaryMap::new(),
+            move_after: SecondaryMap::new(),
+            move_gen: SecondaryMap::new(),
             removed: SecondaryMap::new(),
             inserted_count: 0,
             removed_count: 0,
@@ -4786,10 +4789,10 @@ impl BlockRewriter {
             "BlockRewriter::insert_before anchor must belong to this block"
         );
         if let Some(list) = self.insert_before.get_mut(anchor) {
-            list.push(new_op);
+            list.push((new_op, 0));
         } else {
             let mut list = SmallVec::new();
-            list.push(new_op);
+            list.push((new_op, 0));
             self.insert_before.insert(anchor, list);
         }
         self.member_ops.insert(new_op, ());
@@ -4808,14 +4811,103 @@ impl BlockRewriter {
             "BlockRewriter::insert_after anchor must belong to this block"
         );
         if let Some(list) = self.insert_after.get_mut(anchor) {
-            list.push(new_op);
+            list.push((new_op, 0));
         } else {
             let mut list = SmallVec::new();
-            list.push(new_op);
+            list.push((new_op, 0));
             self.insert_after.insert(anchor, list);
         }
         self.member_ops.insert(new_op, ());
         self.inserted_count += 1;
+        self.dirty = true;
+    }
+
+    /// Schedules an operation `op_id` to be relocated immediately before `anchor` when
+    /// [`apply`](Self::apply) runs.
+    ///
+    /// `op_id` may either already belong to this block or be an already-unlinked op being moved
+    /// in from another block. Repeated moves of the same `op_id` supersede earlier moves so
+    /// `op_id` is emitted once at its final destination. Multiple ops moved before the same
+    /// `anchor` are emitted in call order, matching [`Module::move_op_before`].
+    ///
+    /// **Chained moves & acyclicity:** Moves attach `op_id` to `anchor` in the deferred rewrite
+    /// graph, so if `op_a` is moved relative to `op_b` and `op_b` is later moved relative to
+    /// `op_c`, `op_a` stays attached to `op_b` and moves with it (unlike eager
+    /// [`Module::move_op_before`], which leaves `op_a` behind). Active move dependencies must
+    /// remain acyclic when [`apply`](Self::apply) runs; cyclic moves panic rather than silently
+    /// dropping live ops.
+    pub fn move_before(&mut self, op_id: OpId, anchor: OpId) {
+        if op_id == anchor {
+            return;
+        }
+        debug_assert!(
+            !self.removed.contains_key(op_id),
+            "BlockRewriter::move_before cannot move a removed op"
+        );
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::move_before anchor must belong to this block"
+        );
+        if !self.contains_initial(op_id) && !self.contains_op(op_id) {
+            self.inserted_count += 1;
+        }
+        let gen_id = self.move_gen.get(op_id).copied().unwrap_or(0) + 1;
+        self.move_gen.insert(op_id, gen_id);
+        if let Some(list) = self.insert_before.get_mut(anchor) {
+            list.push((op_id, gen_id));
+        } else {
+            let mut list = SmallVec::new();
+            list.push((op_id, gen_id));
+            self.insert_before.insert(anchor, list);
+        }
+        if !self.removed.contains_key(op_id) {
+            self.member_ops.insert(op_id, ());
+        }
+        self.dirty = true;
+    }
+
+    /// Schedules an operation `op_id` to be relocated immediately after `anchor` when
+    /// [`apply`](Self::apply) runs.
+    ///
+    /// `op_id` may either already belong to this block or be an already-unlinked op being moved
+    /// in from another block. Repeated moves of the same `op_id` supersede earlier moves so
+    /// `op_id` is emitted once at its final destination. Multiple ops moved after the same
+    /// `anchor` are placed immediately after `anchor` in LIFO order (most recent move closest to
+    /// `anchor`), matching [`Module::move_op_after`].
+    ///
+    /// **Chained moves & acyclicity:** Moves attach `op_id` to `anchor` in the deferred rewrite
+    /// graph, so if `op_a` is moved relative to `op_b` and `op_b` is later moved relative to
+    /// `op_c`, `op_a` stays attached to `op_b` and moves with it (unlike eager
+    /// [`Module::move_op_after`], which leaves `op_a` behind). Active move dependencies must
+    /// remain acyclic when [`apply`](Self::apply) runs; cyclic moves panic rather than silently
+    /// dropping live ops.
+    pub fn move_after(&mut self, op_id: OpId, anchor: OpId) {
+        if op_id == anchor {
+            return;
+        }
+        debug_assert!(
+            !self.removed.contains_key(op_id),
+            "BlockRewriter::move_after cannot move a removed op"
+        );
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::move_after anchor must belong to this block"
+        );
+        if !self.contains_initial(op_id) && !self.contains_op(op_id) {
+            self.inserted_count += 1;
+        }
+        let gen_id = self.move_gen.get(op_id).copied().unwrap_or(0) + 1;
+        self.move_gen.insert(op_id, gen_id);
+        if let Some(list) = self.move_after.get_mut(anchor) {
+            list.push((op_id, gen_id));
+        } else {
+            let mut list = SmallVec::new();
+            list.push((op_id, gen_id));
+            self.move_after.insert(anchor, list);
+        }
+        if !self.removed.contains_key(op_id) {
+            self.member_ops.insert(op_id, ());
+        }
         self.dirty = true;
     }
 
@@ -4863,6 +4955,11 @@ impl BlockRewriter {
 
     /// Rebuilds `block.ops` in a single $O(N)$ pass, refreshes block position indices, and
     /// deletes any remaining marked-removed operations from `module` arenas.
+    ///
+    /// # Panics
+    ///
+    /// Panics before mutating `module` if active move dependencies form a cycle or reference an
+    /// unreachable anchor such that one or more live operations would be dropped.
     pub fn apply(self, module: &mut Module) {
         if !self.dirty {
             return;
@@ -4876,17 +4973,21 @@ impl BlockRewriter {
             .saturating_add(self.inserted_count)
             .saturating_sub(self.removed_count);
         let mut new_ops = Vec::with_capacity(cap);
-        let mut stack: Vec<(OpId, u8)> = Vec::with_capacity(blk.ops.len());
+        let mut stack: Vec<(OpId, u8, u32)> = Vec::with_capacity(blk.ops.len());
         for &op_id in blk.ops.iter().rev() {
-            stack.push((op_id, 0));
+            stack.push((op_id, 0, 0));
         }
-        while let Some((op_id, phase)) = stack.pop() {
+        while let Some((op_id, phase, expected_gen)) = stack.pop() {
+            let current_gen = self.move_gen.get(op_id).copied().unwrap_or(0);
+            if expected_gen != current_gen {
+                continue;
+            }
             match phase {
                 0 => {
-                    stack.push((op_id, 1));
+                    stack.push((op_id, 1, expected_gen));
                     if let Some(before) = self.insert_before.get(op_id) {
-                        for &ins in before.iter().rev() {
-                            stack.push((ins, 0));
+                        for &(ins, g) in before.iter().rev() {
+                            stack.push((ins, 0, g));
                         }
                     }
                 }
@@ -4895,14 +4996,27 @@ impl BlockRewriter {
                         new_ops.push(op_id);
                     }
                     if let Some(after) = self.insert_after.get(op_id) {
-                        for &ins in after.iter().rev() {
-                            stack.push((ins, 0));
+                        for &(ins, g) in after.iter().rev() {
+                            stack.push((ins, 0, g));
+                        }
+                    }
+                    if let Some(moved_after) = self.move_after.get(op_id) {
+                        for &(mv, g) in moved_after {
+                            stack.push((mv, 0, g));
                         }
                     }
                 }
                 _ => {}
             }
         }
+        assert_eq!(
+            new_ops.len(),
+            self.member_ops.len(),
+            "BlockRewriter::apply detected cyclic or unreachable move dependencies \
+             (emitted {} of {} live ops)",
+            new_ops.len(),
+            self.member_ops.len(),
+        );
         module.set_block_ops(self.block, new_ops);
         for (op_id, ()) in self.removed {
             if module.ops.contains_key(op_id) {
@@ -6421,6 +6535,166 @@ module @rewriter_test {
             vec![op_a, mid_pre, mid1, mid_post, op_ret]
         );
         m.verify().expect("nested rewrite module must verify");
+    }
+
+    #[test]
+    fn test_block_rewriter_move_after_before_repeated_and_erase() {
+        let src = concat!(
+            "module @move_rw {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %b = stablehlo.abs %x : tensor<4xf32>\n",
+            "    %c = stablehlo.negate %x : tensor<4xf32>\n",
+            "    %d = stablehlo.sqrt %x : tensor<4xf32>\n",
+            "    func.return %d : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let ops = m.block_ops(blk);
+        let (op_a, op_b, op_c, op_d, op_ret) = (ops[0], ops[1], ops[2], ops[3], ops[4]);
+
+        // Move op_a after op_b, then move op_a again after op_c; move op_b after op_c (LIFO ->
+        // op_b immediately after op_c, before op_a); move op_d before op_c; then erase op_b.
+        let mut rw = BlockRewriter::new(&m, blk);
+        rw.move_after(op_a, op_b);
+        rw.move_after(op_a, op_c);
+        rw.move_after(op_b, op_c);
+        rw.move_before(op_d, op_c);
+        rw.erase_op(&mut m, op_b);
+        rw.apply(&mut m);
+
+        assert_eq!(m.block_ops(blk), vec![op_d, op_c, op_a, op_ret]);
+        assert!(!m.ops.contains_key(op_b));
+        m.verify().expect("moved module must verify");
+
+        // Verify LIFO ordering when two ops are moved after the same anchor.
+        let mut rw2 = BlockRewriter::new(&m, blk);
+        rw2.move_after(op_d, op_c);
+        rw2.move_after(op_a, op_c);
+        rw2.apply(&mut m);
+        assert_eq!(m.block_ops(blk), vec![op_c, op_a, op_d, op_ret]);
+        m.verify().expect("lifo move_after module must verify");
+
+        // Verify temporary move cycles broken by a superseding move succeed cleanly.
+        let mut rw3 = BlockRewriter::new(&m, blk);
+        rw3.move_after(op_a, op_d);
+        rw3.move_after(op_d, op_a);
+        rw3.move_after(op_a, op_c);
+        rw3.apply(&mut m);
+        assert_eq!(m.block_ops(blk), vec![op_c, op_a, op_d, op_ret]);
+        m.verify().expect("broken move cycle module must verify");
+    }
+
+    #[test]
+    fn test_block_rewriter_cross_block_move_after_is_lifo() {
+        let mut m = Module::new(Some("cross_block_lifo".into()));
+        let f32_4 = Type::Tensor(TensorType::new(vec![Dim::Static(4)], DType::F32));
+        let fn_blk = m.create_block(None);
+        let arg_x = m.add_block_argument(fn_blk, Some("x".into()), f32_4.clone());
+        let fn_reg = m.create_region(vec![fn_blk]);
+        let root = m.body_block();
+        m.add_operation(
+            root,
+            OpDesc {
+                attributes: [("sym_name".into(), Attribute::String("f".into()))]
+                    .into_iter()
+                    .collect(),
+                regions: vec![fn_reg],
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
+        );
+        let t1 = m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("t1".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            },
+        );
+        let t2 = m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("t2".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "negate"))
+            },
+        );
+        let inner_blk = m.create_block(None);
+        let inner_reg = m.create_region(vec![inner_blk]);
+        let anchor = m.add_operation(
+            inner_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("u".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "tanh"))
+            },
+        );
+        let u_val = m.ops[anchor].results[0];
+        let yld = m.add_operation(
+            inner_blk,
+            OpDesc {
+                operands: smallvec::smallvec![u_val],
+                ..OpDesc::new(OpName::new("scf", "yield"))
+            },
+        );
+        let if_op = m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("r".into()), f32_4)],
+                regions: vec![inner_reg],
+                ..OpDesc::new(OpName::new("scf", "if"))
+            },
+        );
+        let r_val = m.ops[if_op].results[0];
+        m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![r_val],
+                ..OpDesc::new(OpName::new("func", "return"))
+            },
+        );
+
+        let mut rw = BlockRewriter::new(&m, inner_blk);
+        m.retain_block_ops(fn_blk, |id| id != t2);
+        rw.move_after(t2, anchor);
+        m.retain_block_ops(fn_blk, |id| id != t1);
+        rw.move_after(t1, anchor);
+        rw.apply(&mut m);
+
+        // LIFO order: most recently moved cross-block op (t1) sits closest to anchor.
+        assert_eq!(m.block_ops(inner_blk), vec![anchor, t1, t2, yld]);
+        assert_eq!(m.parent_block(t1), Some(inner_blk));
+        assert_eq!(m.parent_block(t2), Some(inner_blk));
+        m.verify_strict()
+            .expect("cross-block LIFO move_after must verify_strict");
+    }
+
+    #[test]
+    #[should_panic(expected = "cyclic or unreachable move dependencies")]
+    fn test_block_rewriter_rejects_move_cycle() {
+        let src = concat!(
+            "module @move_cycle {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %b = stablehlo.abs %x : tensor<4xf32>\n",
+            "    func.return %b : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let ops = m.block_ops(blk);
+        let (op_a, op_b) = (ops[0], ops[1]);
+
+        let mut rw = BlockRewriter::new(&m, blk);
+        rw.move_after(op_a, op_b);
+        rw.move_after(op_b, op_a);
+        rw.apply(&mut m);
     }
 
     #[test]

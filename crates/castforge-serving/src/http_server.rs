@@ -33,7 +33,7 @@ use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{ErrorKind, IoSlice, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(windows)]
@@ -75,6 +75,21 @@ const IDLE_WAKE_TOKEN: Token = Token(0);
 const IDLE_POLL_EVENTS_CAPACITY: usize = 128;
 const IDLE_PROBE_BUF_BYTES: usize = 4096;
 const SHUTDOWN_ACCEPT_WAIT: Duration = Duration::from_secs(2);
+const METRICS_WORKER_COUNT: usize = 4;
+const METRICS_QUEUE_CAPACITY: usize = 16;
+const METRICS_MAX_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const METRICS_MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const METRICS_MAX_BODY_BYTES: usize = 0;
+
+fn metrics_socket_timeouts(
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> (Duration, Duration) {
+    (
+        read_timeout.min(METRICS_MAX_READ_TIMEOUT),
+        write_timeout.min(METRICS_MAX_WRITE_TIMEOUT),
+    )
+}
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const CORS_ALLOW_HEADERS: &str = "Content-Type, Content-Encoding, Authorization, X-API-Key, \
      Inference-Header-Content-Length, X-Request-Id, traceparent, tracestate";
@@ -83,7 +98,7 @@ const CORS_EXPOSE_HEADERS: &str =
 const SOCKET_READ_BUF_BYTES: usize = 16 * 1024;
 const TIMEOUT_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 const COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
-const MIN_COMPRESSION_BYTES: usize = 256;
+const MIN_COMPRESSION_BYTES: usize = 1024;
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
 
@@ -93,6 +108,23 @@ fn format_bind_addr(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+fn hosts_match(a: &str, b: &str) -> bool {
+    let norm_a = a
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| a.trim());
+    let norm_b = b
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| b.trim());
+    if let (Ok(ip_a), Ok(ip_b)) = (norm_a.parse::<IpAddr>(), norm_b.parse::<IpAddr>()) {
+        return ip_a == ip_b;
+    }
+    norm_a.eq_ignore_ascii_case(norm_b)
 }
 
 /// Stateless inference backend shared across HTTP worker threads via [`Arc`].
@@ -290,6 +322,13 @@ pub struct HttpServerConfig {
     /// Whether to expose Prometheus `GET /metrics` and KServe v2 `GET /v2/models/*/stats`
     /// endpoints (default: `true`).
     pub metrics_enabled: bool,
+    /// Optional bind host address for the dedicated Prometheus `GET /metrics` listener
+    /// (defaults to `host` when `metrics_port` is `Some`; requires `metrics_port` to be `Some`).
+    pub metrics_host: Option<String>,
+    /// Optional dedicated TCP port for Prometheus `GET /metrics` scraping (`None` serves
+    /// `/metrics` on the primary inference listener when `metrics_enabled` is `true`; `0`
+    /// requests an OS-assigned ephemeral port).
+    pub metrics_port: Option<u16>,
     /// Optional maximum combined batch size for opt-in dynamic request batching (`None` disables
     /// dynamic batching).
     pub max_batch_size: Option<usize>,
@@ -333,6 +372,8 @@ impl Default for HttpServerConfig {
             cors_allow_origin: None,
             api_key_verifier: None,
             metrics_enabled: true,
+            metrics_host: None,
+            metrics_port: None,
             max_batch_size: None,
             max_batch_delay: None,
             preferred_batch_sizes: Vec::new(),
@@ -382,6 +423,37 @@ impl HttpServerConfig {
             return Err(ServingError::invalid_arg(
                 "api_key_verifier must be enabled with at least one key when provided",
             ));
+        }
+        if !self.metrics_enabled && (self.metrics_port.is_some() || self.metrics_host.is_some()) {
+            return Err(ServingError::invalid_arg(
+                "metrics_port and metrics_host cannot be set when metrics_enabled is false",
+            ));
+        }
+        if self.metrics_host.is_some() && self.metrics_port.is_none() {
+            return Err(ServingError::invalid_arg(
+                "metrics_host requires metrics_port to be set",
+            ));
+        }
+        if let Some(ref metrics_host) = self.metrics_host
+            && metrics_host.trim().is_empty()
+        {
+            return Err(ServingError::invalid_arg("metrics_host must not be empty"));
+        }
+        if let Some(metrics_port) = self.metrics_port {
+            let primary_host = self.host.trim();
+            let effective_metrics_host =
+                self.metrics_host.as_deref().map_or(primary_host, str::trim);
+            if self.port != 0
+                && metrics_port == self.port
+                && hosts_match(primary_host, effective_metrics_host)
+            {
+                return Err(ServingError::invalid_arg(format!(
+                    "dedicated metrics listener address `{}` must differ from inference \
+                     listener address `{}`",
+                    format_bind_addr(effective_metrics_host, metrics_port),
+                    format_bind_addr(primary_host, self.port),
+                )));
+            }
         }
         match self.max_batch_size {
             None => {
@@ -441,6 +513,8 @@ impl HttpServerConfig {
 pub struct HttpServer {
     listener: TcpListener,
     local_addr: SocketAddr,
+    metrics_listener: Option<TcpListener>,
+    metrics_local_addr: Option<SocketAddr>,
     config: HttpServerConfig,
     registry: Arc<ModelRegistry>,
     access_log_writer: Option<Arc<Mutex<dyn Write + Send>>>,
@@ -483,9 +557,30 @@ impl HttpServer {
         let local_addr = listener.local_addr().map_err(|e| {
             ServingError::protocol(format!("failed to query bound local address: {e}"))
         })?;
+        let (metrics_listener, metrics_local_addr) = if let Some(metrics_port) = config.metrics_port
+        {
+            let metrics_host = config
+                .metrics_host
+                .as_deref()
+                .map_or_else(|| config.host.trim(), str::trim);
+            let metrics_bind_addr = format_bind_addr(metrics_host, metrics_port);
+            let m_listener = TcpListener::bind(&metrics_bind_addr).map_err(|e| {
+                ServingError::protocol(format!(
+                    "failed to bind metrics HTTP listener on `{metrics_bind_addr}`: {e}"
+                ))
+            })?;
+            let m_local_addr = m_listener.local_addr().map_err(|e| {
+                ServingError::protocol(format!("failed to query bound metrics local address: {e}"))
+            })?;
+            (Some(m_listener), Some(m_local_addr))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             listener,
             local_addr,
+            metrics_listener,
+            metrics_local_addr,
             config,
             registry,
             access_log_writer: None,
@@ -501,6 +596,12 @@ impl HttpServer {
     /// Returns the actual bound local socket address (useful when binding port `0`).
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns the actual bound local socket address of the dedicated Prometheus `/metrics`
+    /// listener, if configured (useful when binding port `0`).
+    pub fn metrics_local_addr(&self) -> Option<SocketAddr> {
+        self.metrics_local_addr
     }
 
     /// Runs the accept loop and bounded worker pool until `shutdown` becomes `true`, then stops
@@ -522,11 +623,13 @@ impl HttpServer {
         let ready = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let accept_exited = Arc::new(AtomicBool::new(false));
+        let metrics_accept_exited = Arc::new(AtomicBool::new(false));
         let queued_count = Arc::new(AtomicUsize::new(0));
         let metrics = self
             .config
             .metrics_enabled
             .then(|| Arc::new(ServingMetrics::new(Arc::clone(&queued_count))));
+        let serve_metrics_on_primary = self.metrics_listener.is_none();
         let access_logger = self.config.access_log_enabled.then(|| {
             AccessLogger::new(
                 self.config.access_log_format,
@@ -606,9 +709,7 @@ impl HttpServer {
                                 Err(TrySendError::Disconnected(_)) => break,
                             }
                         }
-                        Err(e) if e.kind() == ErrorKind::Interrupted => {
-                            continue;
-                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
                         Err(_) => {
                             if accept_stop.load(Ordering::Acquire) {
                                 break;
@@ -646,6 +747,84 @@ impl HttpServer {
             None => None,
         };
 
+        let metrics_runtime = if let (Some(metrics_listener), Some(metrics_arc)) =
+            (self.metrics_listener.as_ref(), metrics.as_ref())
+        {
+            let (metrics_tx, metrics_rx) = mpsc::sync_channel::<TcpStream>(METRICS_QUEUE_CAPACITY);
+            let shared_metrics_tx = Arc::new(Mutex::new(Some(metrics_tx)));
+            let shared_metrics_rx = Arc::new(Mutex::new(metrics_rx));
+            let (metrics_accept_done_tx, metrics_accept_done_rx) = mpsc::channel::<()>();
+            let metrics_accept_listener = metrics_listener.try_clone().map_err(|e| {
+                ServingError::protocol(format!(
+                    "failed to clone metrics HTTP listener for accept loop: {e}"
+                ))
+            })?;
+            let metrics_accept_stop = Arc::clone(&stop);
+            let metrics_accept_done = Arc::clone(&metrics_accept_exited);
+            let metrics_accept_tx_slot = Arc::clone(&shared_metrics_tx);
+
+            let _metrics_accept_handle = thread::Builder::new()
+                .name("castforge-http-metrics-accept".to_string())
+                .spawn(move || {
+                    loop {
+                        if metrics_accept_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match metrics_accept_listener.accept() {
+                            Ok((stream, _peer)) => {
+                                if metrics_accept_stop.load(Ordering::Acquire) {
+                                    drop(stream);
+                                    break;
+                                }
+                                let sent = {
+                                    let Ok(guard) = metrics_accept_tx_slot.lock() else {
+                                        break;
+                                    };
+                                    let Some(sender) = guard.as_ref() else {
+                                        break;
+                                    };
+                                    sender.try_send(stream)
+                                };
+                                match sent {
+                                    Ok(()) => {}
+                                    Err(TrySendError::Full(rejected)) => {
+                                        let _ = rejected.shutdown(Shutdown::Write);
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => break,
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => {
+                                if metrics_accept_stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                thread::sleep(ACCEPT_ERROR_BACKOFF);
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = metrics_accept_tx_slot.lock() {
+                        let _ = guard.take();
+                    }
+                    metrics_accept_done.store(true, Ordering::Release);
+                    let _ = metrics_accept_done_tx.send(());
+                })
+                .map_err(|e| {
+                    ServingError::resource_limit(format!(
+                        "failed to spawn HTTP metrics accept thread: {e}"
+                    ))
+                })?;
+
+            Some((
+                shared_metrics_tx,
+                shared_metrics_rx,
+                metrics_accept_done_rx,
+                Arc::clone(metrics_arc),
+            ))
+        } else {
+            metrics_accept_exited.store(true, Ordering::Release);
+            None
+        };
+
         thread::scope(|scope| {
             struct ScopeShutdownGuard<'a> {
                 ready: &'a AtomicBool,
@@ -653,7 +832,10 @@ impl HttpServer {
                 idle_waker: &'a Waker,
                 shared_tx: &'a Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
                 shared_overload_tx: &'a Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+                shared_metrics_tx: Option<&'a Mutex<Option<mpsc::SyncSender<TcpStream>>>>,
                 batch_shared: Option<&'a Arc<BatchCoordinatorShared<ParkedBatchRequest>>>,
+                metrics_local_addr: Option<SocketAddr>,
+                metrics_accept_exited: &'a AtomicBool,
             }
             impl Drop for ScopeShutdownGuard<'_> {
                 fn drop(&mut self) {
@@ -666,8 +848,18 @@ impl HttpServer {
                     if let Ok(mut guard) = self.shared_overload_tx.lock() {
                         guard.take();
                     }
+                    if let Some(metrics_tx) = self.shared_metrics_tx
+                        && let Ok(mut guard) = metrics_tx.lock()
+                    {
+                        guard.take();
+                    }
                     if let Some(batch) = self.batch_shared {
                         batch.begin_drain();
+                    }
+                    if let Some(metrics_addr) = self.metrics_local_addr
+                        && !self.metrics_accept_exited.load(Ordering::Acquire)
+                    {
+                        wake_listener(metrics_addr, self.metrics_accept_exited);
                     }
                 }
             }
@@ -677,7 +869,10 @@ impl HttpServer {
                 idle_waker: idle_waker.as_ref(),
                 shared_tx: &shared_tx,
                 shared_overload_tx: &shared_overload_tx,
+                shared_metrics_tx: metrics_runtime.as_ref().map(|(tx, ..)| tx.as_ref()),
                 batch_shared: batch_shared.as_ref(),
+                metrics_local_addr: self.metrics_local_addr,
+                metrics_accept_exited: &metrics_accept_exited,
             };
 
             let setup_batch_submitter = batch_shared
@@ -847,6 +1042,7 @@ impl HttpServer {
                                 verifier.as_deref(),
                                 cors.as_deref(),
                                 worker_metrics.as_ref(),
+                                serve_metrics_on_primary,
                                 worker_access_logger.as_ref(),
                                 max_body_bytes,
                                 max_header_bytes,
@@ -895,6 +1091,51 @@ impl HttpServer {
                     ))
                 })?;
 
+            if let Some((_, ref shared_metrics_rx, _, ref metrics_arc)) = metrics_runtime {
+                let max_header_bytes = self.config.max_header_bytes;
+                let (metrics_read_timeout, metrics_write_timeout) =
+                    metrics_socket_timeouts(self.config.read_timeout, self.config.write_timeout);
+
+                for idx in 0..METRICS_WORKER_COUNT {
+                    let rx_clone = Arc::clone(shared_metrics_rx);
+                    let worker_metrics = Arc::clone(metrics_arc);
+                    let worker_access_logger = access_logger.clone();
+                    let worker_stop = Arc::clone(&stop);
+                    thread::Builder::new()
+                        .name(format!("castforge-http-metrics-{idx}"))
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let stream = {
+                                    let Ok(guard) = rx_clone.lock() else {
+                                        break;
+                                    };
+                                    match guard.recv() {
+                                        Ok(s) => s,
+                                        Err(_) => break,
+                                    }
+                                };
+                                if worker_stop.load(Ordering::Acquire) {
+                                    let _ = stream.shutdown(Shutdown::Write);
+                                    continue;
+                                }
+                                handle_metrics_connection(
+                                    stream,
+                                    worker_metrics.as_ref(),
+                                    worker_access_logger.as_ref(),
+                                    max_header_bytes,
+                                    metrics_read_timeout,
+                                    metrics_write_timeout,
+                                );
+                            }
+                        })
+                        .map_err(|e| {
+                            ServingError::resource_limit(format!(
+                                "failed to spawn HTTP metrics worker {idx}: {e}"
+                            ))
+                        })?;
+                }
+            }
+
             while !should_stop() && !accept_exited.load(Ordering::Acquire) {
                 thread::sleep(SHUTDOWN_POLL_INTERVAL);
             }
@@ -910,11 +1151,22 @@ impl HttpServer {
             if let Ok(mut guard) = shared_overload_tx.lock() {
                 let _ = guard.take();
             }
+            if let Some((ref shared_metrics_tx, ..)) = metrics_runtime
+                && let Ok(mut guard) = shared_metrics_tx.lock()
+            {
+                let _ = guard.take();
+            }
             if let Some(ref batch) = batch_shared {
                 batch.begin_drain();
             }
             wake_listener(self.local_addr, &accept_exited);
+            if let Some(metrics_addr) = self.metrics_local_addr {
+                wake_listener(metrics_addr, &metrics_accept_exited);
+            }
             let _ = accept_done_rx.recv_timeout(SHUTDOWN_ACCEPT_WAIT);
+            if let Some((_, _, ref metrics_accept_done_rx, _)) = metrics_runtime {
+                let _ = metrics_accept_done_rx.recv_timeout(SHUTDOWN_ACCEPT_WAIT);
+            }
             Ok(())
         })
     }
@@ -1259,7 +1511,7 @@ fn run_idle_parker_inner(
                     obs.socket_reads.fetch_add(1, Ordering::Relaxed);
                 }
                 match entry.stream.read(&mut probe) {
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     other => break other,
                 }
             };
@@ -1328,7 +1580,7 @@ fn drain_unread_nonblocking(stream: &mut TcpStream, stop: &AtomicBool) {
             Ok(n) => {
                 drained = drained.saturating_add(n);
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -2023,6 +2275,7 @@ fn handle_connection(
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
     metrics: Option<&Arc<ServingMetrics>>,
+    serve_metrics_endpoint: bool,
     access_logger: Option<&AccessLogger>,
     max_body_bytes: usize,
     max_header_bytes: usize,
@@ -2079,6 +2332,7 @@ fn handle_connection(
                         api_key_verifier,
                         cors_allow_origin,
                         metrics.map(Arc::as_ref),
+                        serve_metrics_endpoint,
                         req_queue_wait,
                     ) {
                         DispatchOutcome::Response { response, log_meta } => (response, log_meta),
@@ -2209,6 +2463,123 @@ fn handle_connection(
     if let Some(conn) = conn_slot {
         let _ = conn.stream.shutdown(Shutdown::Write);
     }
+}
+
+fn handle_metrics_connection(
+    mut stream: TcpStream,
+    metrics: &ServingMetrics,
+    access_logger: Option<&AccessLogger>,
+    max_header_bytes: usize,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(write_timeout));
+
+    let mut conn_buf = ConnBuf::new();
+    let mut timeout_state = ReadTimeoutState::default();
+    let request_start = Instant::now();
+    let (response, response_encoding, req_ctx, method, path) = match read_http_request(
+        &mut stream,
+        &mut conn_buf,
+        None,
+        false,
+        max_header_bytes,
+        METRICS_MAX_BODY_BYTES,
+        read_timeout,
+        &mut timeout_state,
+    ) {
+        Ok(req) => {
+            let resp = if req.path == "/metrics" {
+                if req.method == "GET" {
+                    HttpResponse::text(
+                        200,
+                        "OK",
+                        PROMETHEUS_CONTENT_TYPE,
+                        metrics.render_prometheus(),
+                    )
+                } else {
+                    HttpResponse::method_not_allowed("GET", "expected GET for /metrics")
+                }
+            } else {
+                HttpResponse::error(404, "Not Found", format!("unknown endpoint `{}`", req.path))
+            };
+            (
+                resp,
+                req.response_encoding,
+                req.request_context,
+                req.method,
+                req.path,
+            )
+        }
+        Err(failure) => {
+            let failure = *failure;
+            let resp = match failure.error {
+                ReadRequestError::Closed => {
+                    let _ = stream.shutdown(Shutdown::Write);
+                    return;
+                }
+                ReadRequestError::Unauthorized(msg) => HttpResponse::unauthorized(msg),
+                ReadRequestError::NotAcceptable(msg) => {
+                    HttpResponse::error(406, "Not Acceptable", msg)
+                }
+                ReadRequestError::Timeout => {
+                    HttpResponse::error(408, "Request Timeout", "request timed out while reading")
+                }
+                ReadRequestError::HeadersTooLarge(msg) => {
+                    HttpResponse::error(431, "Request Header Fields Too Large", msg)
+                }
+                ReadRequestError::LengthRequired(msg) => {
+                    HttpResponse::error(411, "Length Required", msg)
+                }
+                ReadRequestError::PayloadTooLarge(msg) => {
+                    HttpResponse::error(413, "Payload Too Large", msg)
+                }
+                ReadRequestError::UnsupportedMediaType(msg) => {
+                    HttpResponse::error(415, "Unsupported Media Type", msg)
+                }
+                ReadRequestError::BadRequest(msg) => HttpResponse::error(400, "Bad Request", msg),
+            };
+            (
+                resp,
+                None,
+                failure.context,
+                failure.method.unwrap_or_else(|| "-".to_string()),
+                failure.path.unwrap_or_else(|| "-".to_string()),
+            )
+        }
+    };
+
+    let write_res = write_response(
+        &mut stream,
+        &response,
+        None,
+        None,
+        response_encoding,
+        &req_ctx,
+    );
+    let response_bytes = write_res.unwrap_or_else(|_| response.content_length().unwrap_or(0));
+
+    if let Some(logger) = access_logger {
+        logger.log(&AccessLogRecord {
+            timestamp: format_utc_iso8601(SystemTime::now()),
+            method,
+            path,
+            status: response.status,
+            response_bytes,
+            latency_ms: duration_to_ms(request_start.elapsed()),
+            queue_wait_ms: None,
+            inference_ms: None,
+            request_id: req_ctx.request_id,
+            trace_id: req_ctx.trace.trace_id,
+            span_id: req_ctx.trace.span_id,
+            model: None,
+            version: None,
+        });
+    }
+
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 enum ModelRoute<'a> {
@@ -2384,6 +2755,7 @@ fn dispatch_request(
     api_key_verifier: Option<&ApiKeyVerifier>,
     cors_allow_origin: Option<&str>,
     metrics: Option<&ServingMetrics>,
+    serve_metrics_endpoint: bool,
     queue_wait: Duration,
 ) -> DispatchOutcome {
     let path = req.path.as_str();
@@ -2393,7 +2765,8 @@ fn dispatch_request(
         return DispatchOutcome::response(HttpResponse::cors_preflight());
     }
 
-    if path == "/metrics"
+    if serve_metrics_endpoint
+        && path == "/metrics"
         && let Some(metrics) = metrics
     {
         if method != "GET" {
@@ -2585,10 +2958,11 @@ fn dispatch_request(
                     "expected GET for /v2/models/stats",
                 ));
             }
+            let loaded = registry.loaded_summary();
             return DispatchOutcome::response(HttpResponse::json(
                 200,
                 "OK",
-                &metrics.kserve_all_models_stats(),
+                &metrics.kserve_loaded_models_stats(&loaded),
             ));
         }
         if let Some(route) = parse_model_route(rest) {
@@ -2655,21 +3029,37 @@ fn dispatch_request(
                         Ok(name) => name,
                         Err(resp) => return DispatchOutcome::response(resp),
                     };
-                    let (resolved_version, _) =
-                        match resolve_model_and_version(registry, &model_name, version) {
-                            Ok(resolved) => resolved,
-                            Err(resp) => return DispatchOutcome::response(resp),
-                        };
-                    let resp = HttpResponse::json(
-                        200,
-                        "OK",
-                        &metrics.kserve_model_stats(&model_name, Some(&resolved_version)),
-                    );
+                    let (stats, log_version) = match version {
+                        Some(ver) => {
+                            let (resolved_version, _) =
+                                match resolve_model_and_version(registry, &model_name, Some(ver)) {
+                                    Ok(resolved) => resolved,
+                                    Err(resp) => return DispatchOutcome::response(resp),
+                                };
+                            let stats =
+                                metrics.kserve_model_stats(&model_name, Some(&resolved_version));
+                            let log_version =
+                                (!resolved_version.is_empty()).then_some(resolved_version);
+                            (stats, log_version)
+                        }
+                        None => {
+                            let Some(versions) = registry.loaded_versions(&model_name) else {
+                                return DispatchOutcome::response(
+                                    missing_model_or_version_response(registry, &model_name, None),
+                                );
+                            };
+                            (
+                                metrics.kserve_model_versions_stats(&model_name, &versions),
+                                None,
+                            )
+                        }
+                    };
+                    let resp = HttpResponse::json(200, "OK", &stats);
                     DispatchOutcome::response_with_meta(
                         resp,
                         AccessLogMeta {
                             model: Some(model_name),
-                            version: (!resolved_version.is_empty()).then_some(resolved_version),
+                            version: log_version,
                             ..AccessLogMeta::default()
                         },
                     )
@@ -4184,26 +4574,37 @@ fn read_bounded_decompressed<R: Read>(
     Ok(out)
 }
 
-fn compress_response_body(
-    body: &[u8],
+fn is_compression_eligible(
+    resp: &HttpResponse,
     binary_segments: &[OutputBuffer],
-    encoding: ResponseEncoding,
-) -> std::io::Result<Vec<u8>> {
+    uncompressed_len: usize,
+) -> bool {
+    if resp.status == 204 || uncompressed_len < MIN_COMPRESSION_BYTES || !binary_segments.is_empty()
+    {
+        return false;
+    }
+    let media_type = resp
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or(resp.content_type)
+        .trim();
+    !media_type.eq_ignore_ascii_case("application/octet-stream")
+}
+
+fn compress_response_body(body: &[u8], encoding: ResponseEncoding) -> std::io::Result<Vec<u8>> {
+    let initial_capacity = (body.len() / 2).clamp(256, MAX_INITIAL_BODY_ALLOC);
     match encoding {
         ResponseEncoding::Gzip => {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut encoder =
+                GzEncoder::new(Vec::with_capacity(initial_capacity), Compression::fast());
             encoder.write_all(body)?;
-            for seg in binary_segments {
-                encoder.write_all(seg.as_slice())?;
-            }
             encoder.finish()
         }
         ResponseEncoding::Deflate => {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            let mut encoder =
+                ZlibEncoder::new(Vec::with_capacity(initial_capacity), Compression::fast());
             encoder.write_all(body)?;
-            for seg in binary_segments {
-                encoder.write_all(seg.as_slice())?;
-            }
             encoder.finish()
         }
     }
@@ -4412,13 +4813,12 @@ fn read_socket_chunk(
         }
         match stream.read(dst) {
             Ok(n) => return Ok(n),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if Instant::now() >= deadline {
                     return Err(ReadRequestError::Timeout);
                 }
                 timeout_state.last_applied = None;
-                continue;
             }
             Err(_) => return Err(ReadRequestError::Closed),
         }
@@ -4496,7 +4896,7 @@ fn write_all_vectored<W: Write>(writer: &mut W, segments: &[&[u8]]) -> std::io::
                     ));
                 }
             }
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
@@ -4538,11 +4938,11 @@ fn write_response_to<W: Write>(
             std::io::Error::new(ErrorKind::InvalidInput, "response Content-Length overflow")
         })?
     };
-    let compression_eligible = resp.status != 204 && uncompressed_len >= MIN_COMPRESSION_BYTES;
+    let compression_eligible = is_compression_eligible(resp, binary_segments, uncompressed_len);
     let (compressed_body, content_encoding_header): (Option<Vec<u8>>, &str) =
         if compression_eligible {
             match response_encoding {
-                Some(enc) => match compress_response_body(&resp.body, binary_segments, enc) {
+                Some(enc) => match compress_response_body(&resp.body, enc) {
                     Ok(compressed) if compressed.len() < uncompressed_len => (
                         Some(compressed),
                         match enc {
@@ -8261,7 +8661,35 @@ mod tests {
             max_batch_size: Some(4),
             ..HttpServerConfig::default()
         };
-        assert!(HttpServer::bind(bad_bind_cfg, rank0).is_err());
+        assert!(HttpServer::bind(bad_bind_cfg.clone(), rank0).is_err());
+
+        for rank1_shape in [vec![1], vec![-1]] {
+            let rank1 = Arc::new(RankZeroBackend {
+                meta: ModelMetadataResponse {
+                    name: "rank1_batched".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape.clone(),
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape,
+                    }],
+                },
+            });
+            let err = HttpServer::bind(bad_bind_cfg.clone(), rank1)
+                .err()
+                .expect("HttpServer::bind must reject rank-1 batched tensors");
+            assert!(
+                err.message().contains("rank >= 2"),
+                "expected rank >= 2 error from HttpServer::bind, got: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]
@@ -8881,9 +9309,16 @@ mod tests {
                 format!("GET /v2/models/{encoded}/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
             let (st, stats_resp) = send_raw_http(addr, stats_req.as_bytes());
             assert_eq!(st, 200, "stats failed for `{encoded}`");
-            assert_eq!(stats_resp["model_stats"][0]["name"], decoded);
-            assert_eq!(stats_resp["model_stats"][0]["version"], "2");
-            assert_eq!(stats_resp["model_stats"][0]["inference_count"], json!(1));
+            let model_stats = stats_resp["model_stats"]
+                .as_array()
+                .expect("model_stats array");
+            assert_eq!(model_stats.len(), 2);
+            assert_eq!(model_stats[0]["name"], decoded);
+            assert_eq!(model_stats[0]["version"], "1");
+            assert_eq!(model_stats[0]["inference_count"], json!(1));
+            assert_eq!(model_stats[1]["name"], decoded);
+            assert_eq!(model_stats[1]["version"], "2");
+            assert_eq!(model_stats[1]["inference_count"], json!(1));
 
             let stats_v1_req = format!(
                 "GET /v2/models/{encoded}/versions/1/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -10880,9 +11315,9 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        let req_id_str = format!("comp-json-1-{}", "a".repeat(200));
+        let large_id = format!("comp-json-1-{}", "x".repeat(MIN_COMPRESSION_BYTES));
         let payload = serde_json::to_vec(&json!({
-            "id": req_id_str,
+            "id": large_id,
             "inputs": [
                 {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
                 {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
@@ -10910,7 +11345,7 @@ mod tests {
         );
         let decoded: Value =
             serde_json::from_slice(&gunzip_bytes(&resp_body)).expect("decoded gzip json");
-        assert_eq!(decoded["id"], req_id_str);
+        assert_eq!(decoded["id"], large_id);
         assert_eq!(
             decoded["outputs"][0]["data"],
             json!([11.0, 22.0, 33.0, 44.0])
@@ -10937,7 +11372,8 @@ mod tests {
             json!([11.0, 22.0, 33.0, 44.0])
         );
 
-        // 3. Deflate request + q=0 opt-out (uncompressed response still emits Vary on >= 256B).
+        // 3. Deflate request + q=0 opt-out (uncompressed response still emits Vary on eligible
+        // responses per RFC 9110 §12.5.5).
         let def_body = deflate_compress(&payload);
         let mut req_def = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
@@ -10958,7 +11394,8 @@ mod tests {
             json!([11.0, 22.0, 33.0, 44.0])
         );
 
-        // 4. Identity request encoding works identically to uncompressed and emits Vary on >= 256B.
+        // 4. Identity request encoding works identically to uncompressed and emits Vary on
+        // eligible responses.
         let mut req_id = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\nContent-Encoding: identity\r\n\
@@ -11000,7 +11437,7 @@ mod tests {
         // request header and response exceed MIN_COMPRESSION_BYTES while the compressed request
         // body is strictly smaller than `Inference-Header-Content-Length`.
         let pad = " ".repeat(256);
-        let bin_id = format!("bin-comp-{}", "b".repeat(200));
+        let bin_id = format!("bin-comp-{}", "b".repeat(MIN_COMPRESSION_BYTES));
         let json_header = format!(
             "{{\"id\":\"{bin_id}\",\"inputs\":[\
              {{\"name\":\"a\",\"shape\":[4],\"datatype\":\"FP32\",\
@@ -11039,27 +11476,22 @@ mod tests {
 
             let (st, head, resp_wire) = send_raw_http_bytes(addr, &req);
             assert_eq!(st, 200, "binary {req_enc} failed: {head}");
-            assert_eq!(header_value(&head, "Content-Encoding"), Some(resp_enc));
-            assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
+            assert!(header_value(&head, "Content-Encoding").is_none());
+            assert!(header_value(&head, "Vary").is_none());
             let resp_hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
                 .expect("Inference-Header-Content-Length header")
                 .parse()
                 .expect("numeric header length");
 
-            let decompressed = if resp_enc == "gzip" {
-                gunzip_bytes(&resp_wire)
-            } else {
-                inflate_bytes(&resp_wire)
-            };
-            assert_eq!(decompressed.len(), resp_hdr_len + 16);
+            assert_eq!(resp_wire.len(), resp_hdr_len + 16);
             let resp_meta: Value =
-                serde_json::from_slice(&decompressed[..resp_hdr_len]).expect("response json hdr");
+                serde_json::from_slice(&resp_wire[..resp_hdr_len]).expect("response json hdr");
             assert_eq!(resp_meta["id"], bin_id);
             assert_eq!(
                 resp_meta["outputs"][0]["parameters"]["binary_data_size"],
                 16
             );
-            let out_floats: Vec<f32> = decompressed[resp_hdr_len..]
+            let out_floats: Vec<f32> = resp_wire[resp_hdr_len..]
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -11087,57 +11519,60 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        // 1. Compressed and uncompressed >= 256B responses with specific CORS origin merge
-        // Vary: Origin, Accept-Encoding.
-        let cors_payload = serde_json::to_vec(&json!({
-            "id": format!("cors-vary-{}", "c".repeat(200)),
+        // 1. Eligible (>= 1024 B) compressed and uncompressed responses with specific CORS origin
+        // merge Vary: Origin, Accept-Encoding.
+        let cors_id = format!("cors-vary-{}", "v".repeat(MIN_COMPRESSION_BYTES));
+        let infer_body = serde_json::to_vec(&json!({
+            "id": cors_id,
             "inputs": [
                 {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
                 {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
             ]
         }))
-        .expect("serialize cors payload");
-        let mut req_gz = format!(
+        .expect("serialize cors infer body");
+        let mut cors_req = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\nAccept-Encoding: gzip\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
-            cors_payload.len()
+            infer_body.len()
         )
         .into_bytes();
-        req_gz.extend_from_slice(&cors_payload);
-        let (st, head, body) = send_raw_http_bytes(addr, &req_gz);
+        cors_req.extend_from_slice(&infer_body);
+        let (st, head, body) = send_raw_http_bytes(addr, &cors_req);
         assert_eq!(st, 200);
         assert_eq!(header_value(&head, "Content-Encoding"), Some("gzip"));
         assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
         let decoded: Value = serde_json::from_slice(&gunzip_bytes(&body)).expect("decoded infer");
-        assert_eq!(decoded["model_name"], "add_vec");
+        assert_eq!(decoded["id"], cors_id);
 
-        let mut req_plain = format!(
+        let mut cors_plain_req = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n",
-            cors_payload.len()
+            infer_body.len()
         )
         .into_bytes();
-        req_plain.extend_from_slice(&cors_payload);
-        let (st, head, body) = send_raw_http_bytes(addr, &req_plain);
+        cors_plain_req.extend_from_slice(&infer_body);
+        let (st, head, body) = send_raw_http_bytes(addr, &cors_plain_req);
         assert_eq!(st, 200);
         assert!(header_value(&head, "Content-Encoding").is_none());
         assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
         let decoded: Value = serde_json::from_slice(&body).expect("plain infer");
-        assert_eq!(decoded["model_name"], "add_vec");
+        assert_eq!(decoded["id"], cors_id);
 
-        // Sub-threshold health response skips compression and omits Accept-Encoding from Vary.
+        // 1b. Small (< 1024 B) response with specific CORS origin skips compression and emits
+        // Vary: Origin without Accept-Encoding.
         let (st, head, body) = send_raw_http_bytes(
             addr,
-            b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\
+            b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
               Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
         );
         assert_eq!(st, 200);
+        assert!(body.len() < MIN_COMPRESSION_BYTES);
         assert!(header_value(&head, "Content-Encoding").is_none());
         assert_eq!(header_value(&head, "Vary"), Some("Origin"));
-        let ready_json: Value = serde_json::from_slice(&body).expect("ready json");
-        assert_eq!(ready_json["ready"], true);
+        let meta: Value = serde_json::from_slice(&body).expect("plain metadata");
+        assert_eq!(meta["name"], "add_vec");
 
         // 2. Preflight 204 skips compression, keeps Vary: Origin, and allows Content-Encoding.
         let (st, head, body) = send_raw_http_bytes(
@@ -11291,8 +11726,8 @@ mod tests {
             .expect("serialize batch payload")
         };
 
-        let gz_id = format!("batch-gz-{}", "g".repeat(200));
-        let def_id = format!("batch-def-{}", "d".repeat(200));
+        let gz_id = format!("batch-gz-{}", "a".repeat(MIN_COMPRESSION_BYTES));
+        let def_id = format!("batch-def-{}", "b".repeat(MIN_COMPRESSION_BYTES));
         let gz_payload = gzip_compress(&mk_payload(&gz_id, 3.0));
         let def_payload = deflate_compress(&mk_payload(&def_id, 5.0));
 
@@ -11335,9 +11770,9 @@ mod tests {
         assert_eq!(v2["id"], def_id);
         assert_eq!(v2["outputs"][0]["data"], json!([10.0, 12.0]));
 
-        // Also verify dynamic batching honors identity preference with Vary on >= 256B bodies
+        // Also verify dynamic batching honors identity preference with Vary on >= 1024B bodies
         // and skips compression/Vary on sub-threshold bodies.
-        let id_pref_id = format!("batch-id-{}", "i".repeat(200));
+        let id_pref_id = format!("batch-id-{}", "i".repeat(MIN_COMPRESSION_BYTES));
         let id_pref_payload = mk_payload(&id_pref_id, 7.0);
         let small_payload = mk_payload("batch-sm", 2.0);
         let h3 = thread::spawn(move || {
@@ -11873,8 +12308,8 @@ mod tests {
                 head_str.starts_with("HTTP/1.1 200 OK\r\n"),
                 "unexpected status for {enc}: {head_str}"
             );
-            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc));
-            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
 
             let wire_body = &raw[hdr_end + 4..];
             let cl: usize = header_value(head_str, "Content-Length")
@@ -11888,71 +12323,244 @@ mod tests {
                 .parse()
                 .expect("ihcl usize");
 
-            let mut decoded = Vec::new();
-            if enc == "gzip" {
-                GzDecoder::new(wire_body)
-                    .read_to_end(&mut decoded)
-                    .expect("gunzip");
-            } else {
-                ZlibDecoder::new(wire_body)
-                    .read_to_end(&mut decoded)
-                    .expect("inflate");
-            }
-
-            assert_eq!(decoded.len(), ihcl + expected_binary.len());
+            assert_eq!(wire_body.len(), ihcl + expected_binary.len());
             let header_json: Value =
-                serde_json::from_slice(&decoded[..ihcl]).expect("parse decoded json header");
+                serde_json::from_slice(&wire_body[..ihcl]).expect("parse raw json header");
             assert_eq!(header_json["model_name"], "add_vec");
             assert_eq!(header_json["outputs"][0]["name"], "out");
             assert_eq!(
                 header_json["outputs"][0]["parameters"]["binary_data_size"],
                 16
             );
-            assert_eq!(&decoded[ihcl..], expected_binary.as_slice());
+            assert_eq!(&wire_body[ihcl..], expected_binary.as_slice());
         }
 
-        // Also verify multi-segment SharedSlice binary responses stream into both encoders.
-        let mut shared_bytes = vec![0xAAu8];
-        shared_bytes.extend(std::iter::repeat_n(1u8, 128));
-        shared_bytes.extend(std::iter::repeat_n(2u8, 128));
-        shared_bytes.push(0xBBu8);
-        let shared = Arc::new(shared_bytes);
+        // Verify multi-segment SharedSlice binary responses (>= 1024 B) skip compression and
+        // write directly through the zero-copy vectored path even with Accept-Encoding set.
+        let mut shared_buf = vec![0xAAu8; 1];
+        let seg0_bytes: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let seg1_bytes: Vec<u8> = (0..1024u32).map(|i| ((i + 7) % 251) as u8).collect();
+        shared_buf.extend_from_slice(&seg0_bytes);
+        shared_buf.extend_from_slice(&seg1_bytes);
+        shared_buf.push(0xBBu8);
+        let shared = Arc::new(shared_buf);
         let segs = vec![
-            OutputBuffer::from_shared_range(Arc::clone(&shared), 1, 129).expect("seg 0"),
-            OutputBuffer::from_shared_range(Arc::clone(&shared), 129, 257).expect("seg 1"),
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 1, 1025).expect("seg 0"),
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 1025, 2049).expect("seg 1"),
         ];
         let header_payload = json!({"model_name": "shared_cmp", "outputs": []});
         let resp = HttpResponse::binary_inference(200, "OK", &header_payload, segs);
-        for (enc, enc_name) in [
-            (ResponseEncoding::Gzip, "gzip"),
-            (ResponseEncoding::Deflate, "deflate"),
-        ] {
-            let mut wire = Vec::new();
-            let ctx = RequestContext::generate();
-            write_response_to(&mut wire, &resp, None, None, Some(enc), &ctx).expect("write");
-            let hdr_end = find_header_end(&wire).expect("header end");
-            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
-            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
-            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+        assert!(resp.content_length().expect("content_length") >= MIN_COMPRESSION_BYTES);
+
+        struct VectoredSliceSpy {
+            out: Vec<u8>,
+            max_slices_seen: usize,
+        }
+        impl Write for VectoredSliceSpy {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.max_slices_seen = self.max_slices_seen.max(bufs.len());
+                let mut written = 0;
+                for b in bufs {
+                    self.out.extend_from_slice(b);
+                    written += b.len();
+                }
+                Ok(written)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ctx = RequestContext::generate();
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut spy = VectoredSliceSpy {
+                out: Vec::new(),
+                max_slices_seen: 0,
+            };
+            write_response_to(&mut spy, &resp, None, None, Some(enc), &ctx).expect("write");
+            // Vectored path passes [head, resp.body, seg0, seg1] (4 slices) instead of
+            // flattening into a single compressed heap buffer (2 slices).
+            assert_eq!(spy.max_slices_seen, 4);
+            let hdr_end = find_header_end(&spy.out).expect("header end");
+            let head_str = std::str::from_utf8(&spy.out[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
             let ihcl: usize = header_value(head_str, "Inference-Header-Content-Length")
                 .expect("ihcl")
                 .parse()
                 .expect("ihcl usize");
-            let mut decoded = Vec::new();
-            match enc {
-                ResponseEncoding::Gzip => {
-                    GzDecoder::new(&wire[hdr_end + 4..])
-                        .read_to_end(&mut decoded)
-                        .expect("gunzip");
-                }
-                ResponseEncoding::Deflate => {
-                    ZlibDecoder::new(&wire[hdr_end + 4..])
-                        .read_to_end(&mut decoded)
-                        .expect("inflate");
-                }
+            let cl: usize = header_value(head_str, "Content-Length")
+                .expect("cl")
+                .parse()
+                .expect("cl usize");
+            let wire_body = &spy.out[hdr_end + 4..];
+            assert_eq!(cl, resp.body.len() + 2048);
+            assert_eq!(wire_body.len(), cl);
+            assert_eq!(&wire_body[..ihcl], resp.body.as_slice());
+            assert_eq!(&wire_body[ihcl..ihcl + 1024], seg0_bytes.as_slice());
+            assert_eq!(&wire_body[ihcl + 1024..], seg1_bytes.as_slice());
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_http_compression_threshold_content_type_and_health_gating() {
+        let ctx = RequestContext::generate();
+        // 1. Threshold boundary: 1023 bytes skips compression, 1024 bytes compresses
+        // for both application/json and text/plain across gzip and deflate.
+        for content_type in [
+            "application/json",
+            "text/plain; version=0.0.4; charset=utf-8",
+        ] {
+            let small_body = "a".repeat(MIN_COMPRESSION_BYTES - 1);
+            let small_resp = HttpResponse::text(200, "OK", content_type, small_body.clone());
+            for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+                let mut wire = Vec::new();
+                write_response_to(&mut wire, &small_resp, None, None, Some(enc), &ctx)
+                    .expect("write");
+                let hdr_end = find_header_end(&wire).expect("header end");
+                let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+                assert!(header_value(head_str, "Content-Encoding").is_none());
+                assert!(header_value(head_str, "Vary").is_none());
+                assert_eq!(
+                    header_value(head_str, "Content-Length"),
+                    Some((MIN_COMPRESSION_BYTES - 1).to_string().as_str())
+                );
+                assert_eq!(&wire[hdr_end + 4..], small_body.as_bytes());
             }
-            assert_eq!(&decoded[..ihcl], resp.body.as_slice());
-            assert_eq!(&decoded[ihcl..], &shared[1..257]);
+            let large_body = "b".repeat(MIN_COMPRESSION_BYTES);
+            let large_resp = HttpResponse::text(200, "OK", content_type, large_body.clone());
+            for (enc, enc_name) in [
+                (ResponseEncoding::Gzip, "gzip"),
+                (ResponseEncoding::Deflate, "deflate"),
+            ] {
+                let mut wire = Vec::new();
+                write_response_to(&mut wire, &large_resp, None, None, Some(enc), &ctx)
+                    .expect("write");
+                let hdr_end = find_header_end(&wire).expect("header end");
+                let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+                assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
+                assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+                let wire_body = &wire[hdr_end + 4..];
+                assert_eq!(
+                    header_value(head_str, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+                    Some(wire_body.len())
+                );
+                let decoded = match enc {
+                    ResponseEncoding::Gzip => gunzip_bytes(wire_body),
+                    ResponseEncoding::Deflate => inflate_bytes(wire_body),
+                };
+                assert_eq!(decoded, large_body.as_bytes());
+            }
+
+            // Eligible uncompressed response still emits Vary: Accept-Encoding (RFC 9110 §12.5.5).
+            let mut wire = Vec::new();
+            write_response_to(
+                &mut wire,
+                &large_resp,
+                None,
+                Some("https://app.example.com"),
+                None,
+                &ctx,
+            )
+            .expect("write uncompressed eligible");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert_eq!(
+                header_value(head_str, "Vary"),
+                Some("Origin, Accept-Encoding")
+            );
+            assert_eq!(&wire[hdr_end + 4..], large_body.as_bytes());
+        }
+
+        // 2. Incompressible >= 1024-byte text/plain payload skips compressed output (inflation
+        // guard) while still emitting Vary: Accept-Encoding.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut random_bytes = Vec::with_capacity(MIN_COMPRESSION_BYTES);
+        for _ in 0..MIN_COMPRESSION_BYTES {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            random_bytes.push((state >> 56) as u8);
+        }
+        let incompressible = HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "text/plain",
+            allow: None,
+            retry_after_secs: None,
+            www_authenticate: None,
+            is_preflight: false,
+            body: random_bytes.clone(),
+            binary_payload: None,
+        };
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut wire = Vec::new();
+            write_response_to(&mut wire, &incompressible, None, None, Some(enc), &ctx)
+                .expect("write incompressible");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(
+                header_value(head_str, "Content-Encoding").is_none(),
+                "incompressible body should not be inflated for {enc:?}"
+            );
+            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+            assert_eq!(&wire[hdr_end + 4..], random_bytes.as_slice());
+        }
+
+        // 3. application/octet-stream skips compression even when >= 1024 bytes and
+        // binary_segments is empty.
+        let octet_body = "c".repeat(MIN_COMPRESSION_BYTES * 2);
+        let octet_resp =
+            HttpResponse::text(200, "OK", "application/octet-stream", octet_body.clone());
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut wire = Vec::new();
+            write_response_to(&mut wire, &octet_resp, None, None, Some(enc), &ctx).expect("write");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
+            assert_eq!(&wire[hdr_end + 4..], octet_body.as_bytes());
+        }
+
+        // 4. Health and readiness probes with Accept-Encoding: gzip skip compression.
+        let server = HttpServer::bind(
+            HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            Arc::new(AddBackend::new()),
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        for path in ["/v2/health/live", "/v2/health/ready"] {
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\n\
+                 Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+            );
+            let (st, head, body) = send_raw_http_bytes(addr, req.as_bytes());
+            assert_eq!(st, 200, "health {path} failed: {head}");
+            assert!(header_value(&head, "Content-Encoding").is_none());
+            assert!(header_value(&head, "Vary").is_none());
+            assert_eq!(
+                header_value(&head, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+                Some(body.len())
+            );
+            let parsed: Value = serde_json::from_slice(&body).expect("uncompressed health json");
+            assert!(parsed.is_object());
         }
 
         shutdown.store(true, Ordering::Release);
@@ -12452,7 +13060,7 @@ mod tests {
     #[test]
     fn test_compression_threshold_boundary_and_inflation_guard() {
         let ctx = RequestContext::generate();
-        // 1. Sub-threshold (255 bytes) skips compression and omits Vary: Accept-Encoding.
+        // 1. Sub-threshold (1023 bytes) skips compression and omits Vary: Accept-Encoding.
         let below = HttpResponse::text(
             200,
             "OK",
@@ -12475,7 +13083,7 @@ mod tests {
         assert!(header_value(head, "Vary").is_none());
         assert_eq!(&wire[hdr_end + 4..], below.body.as_slice());
 
-        // 2. Exact threshold (256 bytes) compresses and emits Vary: Accept-Encoding.
+        // 2. Exact threshold (1024 bytes) compresses and emits Vary: Accept-Encoding.
         let at_threshold =
             HttpResponse::text(200, "OK", "text/plain", "a".repeat(MIN_COMPRESSION_BYTES));
         let mut wire = Vec::new();
@@ -12510,8 +13118,8 @@ mod tests {
         assert!(header_value(head, "Content-Encoding").is_none());
         assert_eq!(header_value(head, "Vary"), Some("Origin, Accept-Encoding"));
 
-        // 4. Incompressible >= 256-byte body skips compressed output (no payload inflation)
-        // while still emitting Vary: Accept-Encoding.
+        // 4. Incompressible >= 1024-byte text/plain body skips compressed output (no payload
+        // inflation) while still emitting Vary: Accept-Encoding.
         let mut state = 0x1234_5678_9ABC_DEF0u64;
         let mut random_bytes = Vec::with_capacity(MIN_COMPRESSION_BYTES);
         for _ in 0..MIN_COMPRESSION_BYTES {
@@ -12523,7 +13131,7 @@ mod tests {
         let incompressible = HttpResponse {
             status: 200,
             reason: "OK",
-            content_type: "application/octet-stream",
+            content_type: "text/plain",
             allow: None,
             retry_after_secs: None,
             www_authenticate: None,
@@ -12544,5 +13152,476 @@ mod tests {
             assert_eq!(header_value(head, "Vary"), Some("Accept-Encoding"));
             assert_eq!(&wire[hdr_end + 4..], random_bytes.as_slice());
         }
+    }
+
+    #[test]
+    fn test_dedicated_metrics_config_validation() {
+        // metrics_port with metrics_enabled = false is rejected.
+        let disabled_port = HttpServerConfig {
+            metrics_enabled: false,
+            metrics_port: Some(8002),
+            ..HttpServerConfig::default()
+        };
+        assert!(disabled_port.validate().is_err());
+
+        // metrics_host with metrics_enabled = false is rejected.
+        let disabled_host = HttpServerConfig {
+            metrics_enabled: false,
+            metrics_host: Some("127.0.0.1".to_string()),
+            ..HttpServerConfig::default()
+        };
+        assert!(disabled_host.validate().is_err());
+
+        // metrics_host without metrics_port is rejected.
+        let host_without_port = HttpServerConfig {
+            metrics_host: Some("127.0.0.1".to_string()),
+            metrics_port: None,
+            ..HttpServerConfig::default()
+        };
+        assert!(host_without_port.validate().is_err());
+
+        // Empty or whitespace-only metrics_host is rejected.
+        let empty_host = HttpServerConfig {
+            metrics_host: Some("   ".to_string()),
+            metrics_port: Some(8002),
+            ..HttpServerConfig::default()
+        };
+        assert!(empty_host.validate().is_err());
+
+        // Identical primary and metrics bind address (non-zero ports) is rejected.
+        let same_addr = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            metrics_host: None,
+            metrics_port: Some(8080),
+            ..HttpServerConfig::default()
+        };
+        assert!(same_addr.validate().is_err());
+
+        // Normalized IPv6 match on the same non-zero port is rejected.
+        let same_ipv6 = HttpServerConfig {
+            host: "::1".to_string(),
+            port: 8080,
+            metrics_host: Some("[::1]".to_string()),
+            metrics_port: Some(8080),
+            ..HttpServerConfig::default()
+        };
+        assert!(same_ipv6.validate().is_err());
+
+        // Ephemeral port 0 on both listeners is accepted.
+        let both_ephemeral = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            metrics_host: None,
+            metrics_port: Some(0),
+            ..HttpServerConfig::default()
+        };
+        assert!(both_ephemeral.validate().is_ok());
+
+        // Same port on a different host is accepted.
+        let diff_host = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            metrics_host: Some("127.0.0.2".to_string()),
+            metrics_port: Some(8080),
+            ..HttpServerConfig::default()
+        };
+        assert!(diff_host.validate().is_ok());
+
+        // Different port on the same host is accepted.
+        let diff_port = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            metrics_host: None,
+            metrics_port: Some(8002),
+            ..HttpServerConfig::default()
+        };
+        assert!(diff_port.validate().is_ok());
+    }
+
+    #[test]
+    fn test_dedicated_metrics_listener_isolates_metrics_and_preserves_stats() {
+        let server = HttpServer::bind(
+            HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                metrics_enabled: true,
+                metrics_host: Some("127.0.0.1".to_string()),
+                metrics_port: Some(0),
+                ..HttpServerConfig::default()
+            },
+            Arc::new(AddBackend::new()),
+        )
+        .expect("bind server with dedicated metrics listener");
+
+        let primary_addr = server.local_addr();
+        let metrics_addr = server
+            .metrics_local_addr()
+            .expect("dedicated metrics_local_addr must be Some");
+        assert_ne!(primary_addr, metrics_addr);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        let send_raw = |addr: SocketAddr, req: &str| -> (String, String) {
+            let mut stream = TcpStream::connect(addr).expect("connect");
+            stream.write_all(req.as_bytes()).expect("write request");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).expect("read response");
+            let hdr_end = find_header_end(&raw).expect("header end");
+            let head = std::str::from_utf8(&raw[..hdr_end])
+                .expect("utf8 head")
+                .to_string();
+            let body = std::str::from_utf8(&raw[hdr_end + 4..])
+                .expect("utf8 body")
+                .to_string();
+            (head, body)
+        };
+
+        // Run one inference request on the primary listener so metrics counters increment.
+        let infer_body = serde_json::to_string(&json!({
+            "inputs": [
+                { "name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0] },
+                { "name": "b", "shape": [4], "datatype": "FP32", "data": [5.0, 6.0, 7.0, 8.0] }
+            ]
+        }))
+        .expect("serialize infer body");
+        let infer_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {infer_body}",
+            infer_body.len()
+        );
+        let (infer_head, _) = send_raw(primary_addr, &infer_req);
+        assert!(
+            infer_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 on inference: {infer_head}"
+        );
+
+        // Primary listener must no longer serve /metrics.
+        let (primary_metrics_head, _) = send_raw(
+            primary_addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            primary_metrics_head.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "expected 404 for /metrics on primary port: {primary_metrics_head}"
+        );
+
+        // Primary listener must retain KSERVE_EXT_STATISTICS in /v2 and /v2/models/*/stats.
+        let (v2_head, v2_body) = send_raw(
+            primary_addr,
+            "GET /v2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(v2_head.starts_with("HTTP/1.1 200 OK\r\n"));
+        let v2_json: Value = serde_json::from_str(&v2_body).expect("parse /v2 json");
+        let exts = v2_json["extensions"].as_array().expect("extensions array");
+        assert!(
+            exts.iter()
+                .any(|v| v.as_str() == Some(KSERVE_EXT_STATISTICS)),
+            "expected statistics extension in /v2: {v2_body}"
+        );
+
+        let (stats_head, stats_body) = send_raw(
+            primary_addr,
+            "GET /v2/models/add_vec/stats HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            stats_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 on /v2/models/add_vec/stats: {stats_head}"
+        );
+        let stats_json: Value = serde_json::from_str(&stats_body).expect("parse stats json");
+        assert_eq!(
+            stats_json["model_stats"][0]["inference_stats"]["success"]["count"],
+            1
+        );
+
+        // Dedicated metrics listener must serve GET /metrics with Prometheus output.
+        let (metrics_head, metrics_body) = send_raw(
+            metrics_addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            metrics_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 on dedicated /metrics: {metrics_head}"
+        );
+        assert_eq!(
+            header_value(&metrics_head, "Content-Type"),
+            Some(PROMETHEUS_CONTENT_TYPE)
+        );
+        assert!(
+            metrics_body.contains("castforge_inference_requests_total"),
+            "expected inference metrics on dedicated listener: {metrics_body}"
+        );
+        assert!(
+            metrics_body.contains("model=\"add_vec\""),
+            "expected add_vec label on dedicated listener: {metrics_body}"
+        );
+
+        // Non-GET on dedicated /metrics must return 405 Method Not Allowed.
+        let (post_metrics_head, _) = send_raw(
+            metrics_addr,
+            "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+        );
+        assert!(
+            post_metrics_head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "expected 405 on POST /metrics: {post_metrics_head}"
+        );
+        assert_eq!(header_value(&post_metrics_head, "Allow"), Some("GET"));
+
+        // Non-/metrics paths on dedicated listener must return 404 Not Found.
+        for path in ["/health", "/v2", "/v2/models/add_vec/stats"] {
+            let req =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let (head, _) = send_raw(metrics_addr, &req);
+            assert!(
+                head.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "expected 404 for {path} on dedicated metrics listener: {head}"
+            );
+        }
+
+        // Clean shutdown must wake and exit both listeners.
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_metrics_socket_timeouts_clamped() {
+        assert_eq!(
+            metrics_socket_timeouts(Duration::from_secs(30), Duration::from_secs(30)),
+            (METRICS_MAX_READ_TIMEOUT, METRICS_MAX_WRITE_TIMEOUT)
+        );
+        assert_eq!(
+            metrics_socket_timeouts(Duration::from_secs(10), Duration::from_secs(60)),
+            (METRICS_MAX_READ_TIMEOUT, METRICS_MAX_WRITE_TIMEOUT)
+        );
+        assert_eq!(
+            metrics_socket_timeouts(Duration::from_millis(250), Duration::from_secs(2)),
+            (Duration::from_millis(250), Duration::from_secs(2))
+        );
+        assert!(METRICS_MAX_READ_TIMEOUT <= Duration::from_secs(5));
+        assert!(METRICS_MAX_WRITE_TIMEOUT <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_dedicated_metrics_listener_resists_slowloris_and_caps_body() {
+        let server = HttpServer::bind(
+            HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                read_timeout: Duration::from_secs(30),
+                write_timeout: Duration::from_secs(30),
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                metrics_enabled: true,
+                metrics_host: Some("127.0.0.1".to_string()),
+                metrics_port: Some(0),
+                ..HttpServerConfig::default()
+            },
+            Arc::new(AddBackend::new()),
+        )
+        .expect("bind server with dedicated metrics listener");
+
+        let metrics_addr = server
+            .metrics_local_addr()
+            .expect("dedicated metrics_local_addr must be Some");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Open a Slowloris connection that stalls mid-header without completing \r\n\r\n.
+        let mut slowloris = TcpStream::connect(metrics_addr).expect("connect slowloris");
+        slowloris
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: loc")
+            .expect("write partial headers");
+        slowloris.flush().expect("flush partial headers");
+
+        // A concurrent scrape must succeed promptly instead of stalling behind the Slowloris peer.
+        let scrape_start = Instant::now();
+        let mut scraper = TcpStream::connect(metrics_addr).expect("connect scraper");
+        scraper
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set scraper timeout");
+        scraper
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write scrape");
+        let mut scrape_raw = Vec::new();
+        scraper.read_to_end(&mut scrape_raw).expect("read scrape");
+        let scrape_head = std::str::from_utf8(
+            &scrape_raw[..find_header_end(&scrape_raw).expect("scrape header end")],
+        )
+        .expect("utf8 scrape head");
+        assert!(
+            scrape_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK while slowloris is open: {scrape_head}"
+        );
+        assert!(
+            scrape_start.elapsed() < Duration::from_secs(2),
+            "scrape should not stall behind Slowloris connection"
+        );
+
+        // Unauthenticated non-empty bodies on the metrics listener must be rejected with 413
+        // instead of inheriting inference's 16 MiB body cap.
+        for req in [
+            "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\
+             Connection: close\r\n\r\n0123456789abcdef",
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\
+             Connection: close\r\n\r\nx",
+            "POST /metrics HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect(metrics_addr).expect("connect body-cap client");
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set client timeout");
+            client.write_all(req.as_bytes()).expect("write request");
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).expect("read 413 response");
+            let head = std::str::from_utf8(&raw[..find_header_end(&raw).expect("header end")])
+                .expect("utf8 head");
+            assert!(
+                head.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                "expected 413 for metrics body request, got: {head}"
+            );
+        }
+
+        // Release Slowloris peer and verify clean shutdown.
+        drop(slowloris);
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_unversioned_and_all_models_stats_include_older_and_zero_traffic_versions() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        loader.add(
+            "canary",
+            vec![
+                ("1".to_string(), 2.0),
+                ("2".to_string(), 4.0),
+                ("10".to_string(), 10.0),
+            ],
+        );
+        loader.add("idle_model", vec![("1".to_string(), 1.0)]);
+
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
+        ));
+        registry.load_model("canary").expect("load canary");
+        registry.load_model("idle_model").expect("load idle_model");
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, registry).expect("bind_registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Right after startup (zero traffic), /v2/models/stats lists every loaded (model, ver).
+        let (st, startup_all) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let startup_entries = startup_all["model_stats"]
+            .as_array()
+            .expect("model_stats array");
+        assert_eq!(startup_entries.len(), 4);
+        assert_eq!(startup_entries[0]["name"], "canary");
+        assert_eq!(startup_entries[0]["version"], "1");
+        assert_eq!(startup_entries[0]["inference_count"], 0);
+        assert_eq!(startup_entries[1]["name"], "canary");
+        assert_eq!(startup_entries[1]["version"], "2");
+        assert_eq!(startup_entries[1]["inference_count"], 0);
+        assert_eq!(startup_entries[2]["name"], "canary");
+        assert_eq!(startup_entries[2]["version"], "10");
+        assert_eq!(startup_entries[2]["inference_count"], 0);
+        assert_eq!(startup_entries[3]["name"], "idle_model");
+        assert_eq!(startup_entries[3]["version"], "1");
+        assert_eq!(startup_entries[3]["inference_count"], 0);
+
+        // 2. Send traffic only to older version 1 of `canary` and to `idle_model`.
+        let infer_body =
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+        let req_v1 = format!(
+            "POST /v2/models/canary/versions/1/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, _) = send_raw_http(addr, req_v1.as_bytes());
+        assert_eq!(st, 200);
+
+        let req_idle = format!(
+            "POST /v2/models/idle_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, _) = send_raw_http(addr, req_idle.as_bytes());
+        assert_eq!(st, 200);
+
+        // 3. Unversioned GET /v2/models/canary/stats returns all 3 loaded versions in numeric
+        //    order, including traffic on older v1 and zero-traffic v2 and v10.
+        let (st, canary_stats) = send_raw_http(
+            addr,
+            b"GET /v2/models/canary/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let canary_entries = canary_stats["model_stats"]
+            .as_array()
+            .expect("canary model_stats array");
+        assert_eq!(canary_entries.len(), 3);
+        assert_eq!(canary_entries[0]["version"], "1");
+        assert_eq!(canary_entries[0]["inference_count"], 1);
+        assert_eq!(canary_entries[1]["version"], "2");
+        assert_eq!(canary_entries[1]["inference_count"], 0);
+        assert_eq!(canary_entries[2]["version"], "10");
+        assert_eq!(canary_entries[2]["inference_count"], 0);
+
+        // 4. Versioned GET /v2/models/canary/versions/2/stats still returns only version 2.
+        let (st, v2_only) = send_raw_http(
+            addr,
+            b"GET /v2/models/canary/versions/2/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let v2_entries = v2_only["model_stats"]
+            .as_array()
+            .expect("v2 model_stats array");
+        assert_eq!(v2_entries.len(), 1);
+        assert_eq!(v2_entries[0]["version"], "2");
+        assert_eq!(v2_entries[0]["inference_count"], 0);
+
+        // 5. Unloading `idle_model` removes it from GET /v2/models/stats despite prior traffic.
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/idle_model/unload HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+
+        let (st, after_unload) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let after_entries = after_unload["model_stats"]
+            .as_array()
+            .expect("after unload model_stats array");
+        assert_eq!(after_entries.len(), 3);
+        assert!(after_entries.iter().all(|e| e["name"] == "canary"));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
     }
 }

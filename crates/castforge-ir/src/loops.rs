@@ -111,15 +111,15 @@ pub enum IndexExpr {
     /// Indexed load from a buffer cast to an integer index (`(int)buf[index]`).
     LoadToInt {
         buf: String,
-        index: Box<IndexExpr>,
+        index: Box<Self>,
     },
-    Add(Box<IndexExpr>, Box<IndexExpr>),
-    Sub(Box<IndexExpr>, Box<IndexExpr>),
-    Mul(Box<IndexExpr>, Box<IndexExpr>),
-    Div(Box<IndexExpr>, Box<IndexExpr>),
-    Rem(Box<IndexExpr>, Box<IndexExpr>),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Mul(Box<Self>, Box<Self>),
+    Div(Box<Self>, Box<Self>),
+    Rem(Box<Self>, Box<Self>),
     Clamp {
-        val: Box<IndexExpr>,
+        val: Box<Self>,
         lo: i64,
         hi: i64,
     },
@@ -138,7 +138,7 @@ impl IndexExpr {
         Self::Var(name.into())
     }
 
-    pub fn load_int(buf: impl Into<String>, index: IndexExpr) -> Self {
+    pub fn load_int(buf: impl Into<String>, index: Self) -> Self {
         Self::LoadToInt {
             buf: buf.into(),
             index: Box::new(index),
@@ -147,35 +147,35 @@ impl IndexExpr {
 
     #[deprecated(note = "use the `+` operator (`std::ops::Add`) instead")]
     #[expect(clippy::should_implement_trait)]
-    pub fn add(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn add(lhs: Self, rhs: Self) -> Self {
         lhs + rhs
     }
 
     #[deprecated(note = "use the `-` operator (`std::ops::Sub`) instead")]
     #[expect(clippy::should_implement_trait)]
-    pub fn sub(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn sub(lhs: Self, rhs: Self) -> Self {
         lhs - rhs
     }
 
     #[deprecated(note = "use the `*` operator (`std::ops::Mul`) instead")]
     #[expect(clippy::should_implement_trait)]
-    pub fn mul(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn mul(lhs: Self, rhs: Self) -> Self {
         lhs * rhs
     }
 
     #[deprecated(note = "use the `/` operator (`std::ops::Div`) instead")]
     #[expect(clippy::should_implement_trait)]
-    pub fn div(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn div(lhs: Self, rhs: Self) -> Self {
         lhs / rhs
     }
 
     #[deprecated(note = "use the `%` operator (`std::ops::Rem`) instead")]
     #[expect(clippy::should_implement_trait)]
-    pub fn rem(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn rem(lhs: Self, rhs: Self) -> Self {
         lhs % rhs
     }
 
-    pub fn clamp(val: IndexExpr, lo: i64, hi: i64) -> Self {
+    pub fn clamp(val: Self, lo: i64, hi: i64) -> Self {
         Self::Clamp {
             val: Box::new(val),
             lo,
@@ -423,26 +423,26 @@ pub enum LoopExpr {
     },
     Unary {
         op: UnaryLoopOp,
-        arg: Box<LoopExpr>,
+        arg: Box<Self>,
     },
     Binary {
         op: BinaryLoopOp,
-        lhs: Box<LoopExpr>,
-        rhs: Box<LoopExpr>,
+        lhs: Box<Self>,
+        rhs: Box<Self>,
     },
     Compare {
         op: CmpLoopOp,
-        lhs: Box<LoopExpr>,
-        rhs: Box<LoopExpr>,
+        lhs: Box<Self>,
+        rhs: Box<Self>,
     },
     Select {
-        cond: Box<LoopExpr>,
-        on_true: Box<LoopExpr>,
-        on_false: Box<LoopExpr>,
+        cond: Box<Self>,
+        on_true: Box<Self>,
+        on_false: Box<Self>,
     },
-    IsNan(Box<LoopExpr>),
+    IsNan(Box<Self>),
     DequantI8 {
-        val: Box<LoopExpr>,
+        val: Box<Self>,
         scale: f32,
         zero_point: i64,
     },
@@ -468,14 +468,14 @@ impl LoopExpr {
         }
     }
 
-    pub fn unary(op: UnaryLoopOp, arg: LoopExpr) -> Self {
+    pub fn unary(op: UnaryLoopOp, arg: Self) -> Self {
         Self::Unary {
             op,
             arg: Box::new(arg),
         }
     }
 
-    pub fn binary(op: BinaryLoopOp, lhs: LoopExpr, rhs: LoopExpr) -> Self {
+    pub fn binary(op: BinaryLoopOp, lhs: Self, rhs: Self) -> Self {
         Self::Binary {
             op,
             lhs: Box::new(lhs),
@@ -483,7 +483,7 @@ impl LoopExpr {
         }
     }
 
-    pub fn cmp(op: CmpLoopOp, lhs: LoopExpr, rhs: LoopExpr) -> Self {
+    pub fn cmp(op: CmpLoopOp, lhs: Self, rhs: Self) -> Self {
         Self::Compare {
             op,
             lhs: Box::new(lhs),
@@ -491,7 +491,7 @@ impl LoopExpr {
         }
     }
 
-    pub fn select(cond: LoopExpr, on_true: LoopExpr, on_false: LoopExpr) -> Self {
+    pub fn select(cond: Self, on_true: Self, on_false: Self) -> Self {
         Self::Select {
             cond: Box::new(cond),
             on_true: Box::new(on_true),
@@ -499,11 +499,11 @@ impl LoopExpr {
         }
     }
 
-    pub fn is_nan(arg: LoopExpr) -> Self {
+    pub fn is_nan(arg: Self) -> Self {
         Self::IsNan(Box::new(arg))
     }
 
-    pub fn dequant_i8(val: LoopExpr, scale: f32, zero_point: i64) -> Self {
+    pub fn dequant_i8(val: Self, scale: f32, zero_point: i64) -> Self {
         Self::DequantI8 {
             val: Box::new(val),
             scale,
@@ -605,7 +605,7 @@ impl LoopExpr {
         &mut self,
         buf_name: &str,
         loop_var: &str,
-        replacement: &LoopExpr,
+        replacement: &Self,
     ) {
         match self {
             Self::ConstF32(_) | Self::Var(_) | Self::IndexAsF32(_) => {}
@@ -727,7 +727,7 @@ pub enum LoopCond {
     /// Checks `lo <= expr && expr < hi`.
     InBounds { expr: IndexExpr, lo: i64, hi: i64 },
     /// Logical conjunction `a && b`.
-    And(Box<LoopCond>, Box<LoopCond>),
+    And(Box<Self>, Box<Self>),
     /// Checks `expr != 0.0`.
     NonZero(LoopExpr),
 }
@@ -737,7 +737,7 @@ impl LoopCond {
         Self::InBounds { expr, lo, hi }
     }
 
-    pub fn and(lhs: LoopCond, rhs: LoopCond) -> Self {
+    pub fn and(lhs: Self, rhs: Self) -> Self {
         Self::And(Box::new(lhs), Box::new(rhs))
     }
 
@@ -797,6 +797,163 @@ pub enum ConstFillValues {
     DenseInt(Vec<i64>),
 }
 
+/// Loop permutation order for CPU cache-blocked [`TiledGemmStmt`] lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GemmTileOrder {
+    /// Classic inner-product order (`i -> j -> p`).
+    Mnk,
+    /// Broadcast-A / row-streaming order (`i -> p -> j`, unit-stride `rhs` and `dst`).
+    #[default]
+    Mkn,
+    /// Column-stationary order (`j -> p -> i`).
+    Nkm,
+}
+
+impl GemmTileOrder {
+    /// Canonical lowercase name for Loop-IR display and comments.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mnk => "mnk",
+            Self::Mkn => "mkn",
+            Self::Nkm => "nkm",
+        }
+    }
+}
+
+/// Optional RHS dequantization transform for [`TiledGemmStmt`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GemmRhsDequant {
+    /// Multiply loaded `rhs` by per-column `scale_buf[j]` (`fused_dequant_matmul`).
+    PerColScale { scale_buf: String },
+    /// Affine INT8 dequantization `(rhs - zero_point) * scale` (`fused_qmatmul`).
+    AffineI8 { scale: f32, zero_point: i64 },
+}
+
+/// Optional post-bias activation for [`TiledGemmStmt`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GemmEpilogueAct {
+    None,
+    Relu,
+    Silu,
+    Gelu,
+    Tanh,
+    /// Multiply `(acc + bias)` by per-column `scale_buf[j]`.
+    BiasScale {
+        scale_buf: String,
+    },
+}
+
+/// Optional fused bias + activation + residual epilogue for [`TiledGemmStmt`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GemmEpilogue {
+    /// Bias buffer identifier.
+    pub bias: String,
+    /// When `true`, `bias` is indexed by `j` (`bias_len <= n`); otherwise by `out_idx`.
+    pub bias_broadcast_n: bool,
+    /// Post-bias elementwise activation.
+    pub activation: GemmEpilogueAct,
+    /// Optional residual buffer added after activation, indexed by `out_idx`.
+    pub residual: Option<String>,
+}
+
+/// Structured tiled matrix multiplication statement in [`LoopStmt`].
+///
+/// Lowered to cache-blocked, unit-stride vectorized loops on CPU targets (C99, Rust) and to
+/// workgroup shared-memory tiled kernels with barriers on GPU targets (CUDA, HIP, MSL, OpenCL,
+/// WGSL).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TiledGemmStmt {
+    pub dst: String,
+    pub lhs: String,
+    pub rhs: String,
+    pub batch: usize,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub tile_m: usize,
+    pub tile_n: usize,
+    pub tile_k: usize,
+    pub lhs_transposed: bool,
+    pub packed_rhs: bool,
+    pub loop_order: GemmTileOrder,
+    pub parallel: bool,
+    pub vectorized: bool,
+    pub unroll: usize,
+    pub acc_dtype: LoopDType,
+    pub lhs_prologue: Option<UnaryLoopOp>,
+    pub rhs_dequant: Option<GemmRhsDequant>,
+    pub epilogue: Option<GemmEpilogue>,
+}
+
+impl TiledGemmStmt {
+    /// Total output elements (`batch * m * n`).
+    pub fn total_out(&self) -> usize {
+        self.batch
+            .saturating_mul(self.m)
+            .saturating_mul(self.n)
+            .max(1)
+    }
+
+    /// Returns `true` if `buf_name` is referenced by any operand, dequant scale, or epilogue.
+    pub fn references_buffer(&self, buf_name: &str) -> bool {
+        if self.dst == buf_name || self.lhs == buf_name || self.rhs == buf_name {
+            return true;
+        }
+        if let Some(GemmRhsDequant::PerColScale { scale_buf }) = &self.rhs_dequant
+            && scale_buf == buf_name
+        {
+            return true;
+        }
+        if let Some(ep) = &self.epilogue {
+            if ep.bias == buf_name {
+                return true;
+            }
+            if let GemmEpilogueAct::BiasScale { scale_buf } = &ep.activation
+                && scale_buf == buf_name
+            {
+                return true;
+            }
+            if ep.residual.as_deref() == Some(buf_name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Renames all buffer references matching `from` to `to`.
+    pub fn rename_buffer(&mut self, from: &str, to: &str) {
+        if self.dst == from {
+            self.dst = to.to_string();
+        }
+        if self.lhs == from {
+            self.lhs = to.to_string();
+        }
+        if self.rhs == from {
+            self.rhs = to.to_string();
+        }
+        if let Some(GemmRhsDequant::PerColScale { scale_buf }) = &mut self.rhs_dequant
+            && scale_buf == from
+        {
+            *scale_buf = to.to_string();
+        }
+        if let Some(ep) = &mut self.epilogue {
+            if ep.bias == from {
+                ep.bias = to.to_string();
+            }
+            if let GemmEpilogueAct::BiasScale { scale_buf } = &mut ep.activation
+                && scale_buf == from
+            {
+                *scale_buf = to.to_string();
+            }
+            if let Some(res) = &mut ep.residual
+                && res == from
+            {
+                *res = to.to_string();
+            }
+        }
+    }
+}
+
 /// Statement in the progressive typed Loop IR ([`LoopModule`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LoopStmt {
@@ -822,13 +979,13 @@ pub enum LoopStmt {
         parallel: bool,
         vectorized: bool,
         unroll: usize,
-        body: Vec<LoopStmt>,
+        body: Vec<Self>,
     },
     /// Conditional statement (`if cond { ... } else { ... }`).
     If {
         cond: LoopCond,
-        then_body: Vec<LoopStmt>,
-        else_body: Vec<LoopStmt>,
+        then_body: Vec<Self>,
+        else_body: Vec<Self>,
     },
     /// Indexed scalar assignment (`dst[idx] = expr;`).
     Assign {
@@ -843,6 +1000,8 @@ pub enum LoopStmt {
         dst: String,
         dst_len: usize,
     },
+    /// Structured tiled GEMM (shared-memory tiled on GPU; cache-blocked on CPU).
+    TiledGemm(Box<TiledGemmStmt>),
 }
 
 impl LoopStmt {
@@ -869,6 +1028,7 @@ impl LoopStmt {
                     || expr.references_buffer(buf_name)
             }
             Self::Call { dst, args, .. } => dst == buf_name || args.iter().any(|a| a == buf_name),
+            Self::TiledGemm(g) => g.references_buffer(buf_name),
         }
     }
 
@@ -919,6 +1079,7 @@ impl LoopStmt {
                     }
                 }
             }
+            Self::TiledGemm(g) => g.rename_buffer(from, to),
         }
     }
 
@@ -954,6 +1115,7 @@ impl LoopStmt {
                         .any(|s| s.has_non_pointwise_access(buf_name, loop_var))
             }
             Self::Call { dst, args, .. } => dst == buf_name || args.iter().any(|a| a == buf_name),
+            Self::TiledGemm(g) => g.references_buffer(buf_name),
         }
     }
 }
@@ -1191,6 +1353,40 @@ fn fmt_stmt(
                 f,
                 "{pad}{dst}: {dt}[{dst_len}] = call @{callee}({})",
                 args.join(", ")
+            )
+        }
+        LoopStmt::TiledGemm(g) => {
+            let mut tags = Vec::new();
+            if g.parallel {
+                tags.push("parallel".to_string());
+            }
+            if g.vectorized {
+                tags.push("vectorize".to_string());
+            }
+            if g.unroll > 1 {
+                tags.push(format!("unroll({})", g.unroll));
+            }
+            let attr = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" #[{}]", tags.join(", "))
+            };
+            writeln!(
+                f,
+                "{pad}tiled_gemm {} = {} @ {} [B={}, M={}, K={}, N={}] \
+                 tiles=({},{},{}) order={} acc={}{attr}",
+                g.dst,
+                g.lhs,
+                g.rhs,
+                g.batch,
+                g.m,
+                g.k,
+                g.n,
+                g.tile_m,
+                g.tile_n,
+                g.tile_k,
+                g.loop_order.as_str(),
+                g.acc_dtype.ir_name(),
             )
         }
     }

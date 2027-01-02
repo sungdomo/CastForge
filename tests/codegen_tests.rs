@@ -165,7 +165,8 @@ module @tiled_gemm_demo {
     let wgsl_tiled =
         generate_code_with_config(&module, CodegenTarget::Wgsl, &gpu_cfg).expect("tiled wgsl");
     assert!(wgsl_tiled.contains("@compute @workgroup_size(128)"));
-    assert!(wgsl_tiled.contains("_wgsl(@builtin(global_invocation_id)"));
+    assert!(wgsl_tiled.contains("_wgsl(@builtin(workgroup_id)"));
+    assert!(wgsl_tiled.contains("workgroupBarrier()"));
 }
 
 #[test]
@@ -367,7 +368,10 @@ module @multi_arch_demo {
 
     let ocl_code = generate_code(&module, CodegenTarget::OpenCl).expect("emit opencl");
     assert!(ocl_code.contains("__kernel void main_opencl_kernel("));
-    assert!(ocl_code.contains("get_global_id(0)"));
+    assert!(ocl_code.contains("__local"));
+    assert!(ocl_code.contains("barrier(CLK_LOCAL_MEM_FENCE)"));
+    assert!(ocl_code.contains("get_group_id(0)"));
+    assert!(ocl_code.contains("get_local_id(0)"));
 
     // 3. Pluggable `CodegenBackend` + `BackendRegistry` for adding a new target in ~15 lines
     struct CustomHalideBackend;
@@ -2633,8 +2637,20 @@ fn test_viz_label_and_category_color_parity_across_renderers() {
     assert!(mmd.contains("classDef shape fill:#f3e8ff,stroke:#9333ea"));
     assert!(dot.contains("fillcolor=\"#fef3c7\""));
     assert!(dot.contains("fillcolor=\"#f3e8ff\""));
-    assert!(html.contains(".cat-constant { border-color: #f59e0b; background: #382509; }"));
-    assert!(html.contains(".cat-shape { border-color: #a855f7; background: #2a1442; }"));
+    assert!(html.contains(concat!(
+        ".cat-constant { border-color: var(--cat-constant-border); ",
+        "background: var(--cat-constant-bg); }",
+    )));
+    assert!(html.contains(concat!(
+        ".cat-shape { border-color: var(--cat-shape-border); ",
+        "background: var(--cat-shape-bg); }",
+    )));
+    assert!(html.contains("--cat-constant-border: #f59e0b;"));
+    assert!(html.contains("--cat-constant-bg: #382509;"));
+    assert!(html.contains("--cat-constant-bg: #fef3c7;"));
+    assert!(html.contains("--cat-shape-border: #a855f7;"));
+    assert!(html.contains("--cat-shape-bg: #2a1442;"));
+    assert!(html.contains("--cat-shape-bg: #f3e8ff;"));
 }
 
 #[test]
@@ -3639,7 +3655,7 @@ fn test_c99_fused_attention_heap_fallback_and_stack_fast_path() {
     assert!(large_c.contains("if (r > 0) { for (int d = 0; d < 70000; ++d) o_acc[d] = 0.0f; }"));
     assert!(!large_c.contains("float o_acc[70000]"));
     assert!(large_c.contains(
-        "if (!o_acc) {\n            if (cf_arena_owned) free(arena);\n            return;"
+        "if (!o_acc) {\n            if (cf_arena_owned) free(arena);\n            return -1;"
     ));
 
     // 3. Compile and execute large_attn with C99 -Wall -Werror and verify multi-row parity.
@@ -4417,8 +4433,12 @@ module @gemv_epilogue {
             "{label} matmul must perform exactly one global store per output element:\n{src}"
         );
         assert!(
-            src.contains("(32u - 1u) / threads + 1u"),
-            "{label} GEMV must launch 32 threads without u32 overflow:\n{src}"
+            src.contains("const unsigned int blocks = 2u;"),
+            "{label} tiled GEMV must launch 2 tile workgroups for 1x8x32 with tile_n=16:\n{src}"
+        );
+        assert!(
+            src.contains("__shared__") && src.contains("__syncthreads();"),
+            "{label} tiled GEMV must stage tiles in shared memory with barriers:\n{src}"
         );
     }
 
