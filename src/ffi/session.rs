@@ -357,12 +357,22 @@ impl Serialize for SessionTensorSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ProviderFallbackRecord {
+    provider: String,
+    status: String,
+    status_code: i32,
+    error: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct SessionMetadata {
     function: String,
     execution_mode: String,
     providers: Vec<String>,
     provider_options: IndexMap<String, serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    provider_fallbacks: Vec<ProviderFallbackRecord>,
     openmp_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     intra_op_num_threads: Option<usize>,
@@ -1532,6 +1542,7 @@ pub struct CastForgeSession {
     function_name: String,
     execution_mode: ExecutionMode,
     active_provider_options: serde_json::Map<String, serde_json::Value>,
+    provider_fallbacks: Vec<ProviderFallbackRecord>,
     allow_lossy_narrowing: bool,
     openmp_enabled: bool,
     intra_op_num_threads: Option<usize>,
@@ -1539,6 +1550,8 @@ pub struct CastForgeSession {
     outputs: Vec<SessionTensorSpec>,
     compiled_lib: Option<CompiledNativeLib>,
     wgpu_executor: Option<crate::codegen::WgpuExecutor>,
+    dynamic_wgpu_device_uri: Option<String>,
+    dynamic_wgpu_adapter_name: Option<String>,
     shape_jit: Option<ShapeJitState>,
     profiling: Option<SessionProfilerState>,
 }
@@ -1721,6 +1734,7 @@ impl CastForgeSession {
             function_name: meta.function,
             execution_mode: ExecutionMode::Compiled,
             active_provider_options: serde_json::Map::new(),
+            provider_fallbacks: Vec::new(),
             allow_lossy_narrowing: false,
             openmp_enabled: meta.openmp_enabled,
             intra_op_num_threads: effective_threads,
@@ -1728,6 +1742,8 @@ impl CastForgeSession {
             outputs,
             compiled_lib: Some(lib),
             wgpu_executor: None,
+            dynamic_wgpu_device_uri: None,
+            dynamic_wgpu_adapter_name: None,
             shape_jit: None,
             profiling,
         })
@@ -3670,7 +3686,21 @@ enum PreparedProviderBackend {
     WgpuStatic {
         wgpu_executor: Box<crate::codegen::WgpuExecutor>,
     },
-    WgpuDynamic,
+    WgpuDynamic {
+        device_uri: String,
+        adapter_name: String,
+    },
+}
+
+fn resolve_dynamic_wgpu_adapter_metadata(
+    devices: &[crate::codegen::WgpuDeviceInfo],
+    wgpu_device: &crate::codegen::WgpuDeviceOptions,
+) -> Result<(String, String), FfiError> {
+    let selected = crate::codegen::select_adapter_from_list(devices, wgpu_device)
+        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
+    let device_uri = selected.uri.clone();
+    let adapter_name = format!("{} ({})", selected.name, selected.backend);
+    Ok((device_uri, adapter_name))
 }
 
 fn try_prepare_provider(
@@ -3729,12 +3759,12 @@ fn try_prepare_provider(
                     .map_err(FfiError::unsupported)?;
                 let devices = crate::codegen::list_wgpu_devices()
                     .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
-                if devices.is_empty() {
-                    return Err(FfiError::device(
-                        "No live `wgpu` compute adapters found on this host",
-                    ));
-                }
-                Ok(PreparedProviderBackend::WgpuDynamic)
+                let (device_uri, adapter_name) =
+                    resolve_dynamic_wgpu_adapter_metadata(&devices, &provider.wgpu_device)?;
+                Ok(PreparedProviderBackend::WgpuDynamic {
+                    device_uri,
+                    adapter_name,
+                })
             } else {
                 validate_wgpu_specs(inputs, outputs, provider.allow_lossy_narrowing)
                     .map_err(FfiError::unsupported)?;
@@ -3867,11 +3897,23 @@ unsafe fn build_session_from_module(
         )));
     };
 
+    let provider_fallbacks: Vec<ProviderFallbackRecord> = errors
+        .into_iter()
+        .map(|(provider, err)| ProviderFallbackRecord {
+            provider: provider.to_string(),
+            status: err.status.name().to_string(),
+            status_code: err.status.as_i32(),
+            error: err.message,
+        })
+        .collect();
+
     let execution_mode = chosen.mode;
     let allow_lossy_narrowing = chosen.allow_lossy_narrowing;
     let active_provider_options = chosen.raw_options;
     let mut compiled_lib = None;
     let mut wgpu_executor = None;
+    let mut dynamic_wgpu_device_uri = None;
+    let mut dynamic_wgpu_adapter_name = None;
     let mut shape_jit = None;
     let mut interpreter_state = None;
     let openmp_enabled;
@@ -3916,9 +3958,14 @@ unsafe fn build_session_from_module(
             intra_op_num_threads = None;
             wgpu_executor = Some(*exec);
         }
-        PreparedProviderBackend::WgpuDynamic => {
+        PreparedProviderBackend::WgpuDynamic {
+            device_uri,
+            adapter_name,
+        } => {
             openmp_enabled = false;
             intra_op_num_threads = None;
+            dynamic_wgpu_device_uri = Some(device_uri);
+            dynamic_wgpu_adapter_name = Some(adapter_name);
             shape_jit = Some(ShapeJitState::new(
                 module,
                 fn_id,
@@ -3940,6 +3987,7 @@ unsafe fn build_session_from_module(
         function_name,
         execution_mode,
         active_provider_options,
+        provider_fallbacks,
         allow_lossy_narrowing,
         openmp_enabled,
         intra_op_num_threads,
@@ -3947,6 +3995,8 @@ unsafe fn build_session_from_module(
         outputs,
         compiled_lib,
         wgpu_executor,
+        dynamic_wgpu_device_uri,
+        dynamic_wgpu_adapter_name,
         shape_jit,
         profiling,
     });
@@ -4234,6 +4284,7 @@ unsafe fn session_metadata_inner(
         execution_mode: active_provider.clone(),
         providers: vec![active_provider],
         provider_options,
+        provider_fallbacks: sess.provider_fallbacks.clone(),
         openmp_enabled: sess.openmp_enabled,
         intra_op_num_threads: sess.intra_op_num_threads,
         inputs: sess.inputs.clone(),
@@ -4241,11 +4292,13 @@ unsafe fn session_metadata_inner(
         device_uri: sess
             .wgpu_executor
             .as_ref()
-            .map(|e| e.device_uri().to_string()),
+            .map(|e| e.device_uri().to_string())
+            .or_else(|| sess.dynamic_wgpu_device_uri.clone()),
         adapter_name: sess
             .wgpu_executor
             .as_ref()
-            .map(|e| e.adapter_name().to_string()),
+            .map(|e| e.adapter_name().to_string())
+            .or_else(|| sess.dynamic_wgpu_adapter_name.clone()),
     };
     let json = serde_json::to_string(&meta).map_err(|e| FfiError::runtime(e.to_string()))?;
     unsafe { write_c_string(out_metadata_json, &json) };
@@ -14002,5 +14055,232 @@ mod tests {
         )
         .expect("disjoint input should stay borrowed");
         assert!(matches!(disjoint[0], Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn test_resolve_dynamic_wgpu_adapter_metadata_validation() {
+        use crate::codegen::{WgpuDeviceInfo, WgpuDeviceOptions, WgpuDispatchLimits};
+
+        let limits = WgpuDispatchLimits {
+            max_storage_buffers_per_shader_stage: 8,
+            max_storage_buffer_binding_size: 1 << 27,
+            max_buffer_size: 1 << 28,
+            max_compute_workgroup_size_x: 256,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroups_per_dimension: 65535,
+        };
+        let cpu_adapter = WgpuDeviceInfo {
+            uri: "cpu://0".to_string(),
+            name: "llvmpipe".to_string(),
+            backend: "vulkan".to_string(),
+            device_type: "cpu".to_string(),
+            is_cpu: true,
+            vendor_id: 0x10005,
+            device_id: 0,
+            driver: "llvmpipe".to_string(),
+            driver_info: "Mesa".to_string(),
+            limits,
+        };
+        let gpu_adapter = WgpuDeviceInfo {
+            uri: "vulkan://0".to_string(),
+            name: "Test GPU".to_string(),
+            backend: "vulkan".to_string(),
+            device_type: "discrete_gpu".to_string(),
+            is_cpu: false,
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            driver: "NVIDIA".to_string(),
+            driver_info: "550".to_string(),
+            limits,
+        };
+
+        // Empty adapter list fails with Device status.
+        let empty_err = resolve_dynamic_wgpu_adapter_metadata(&[], &WgpuDeviceOptions::default())
+            .expect_err("empty adapter list must fail");
+        assert_eq!(empty_err.status, CastForgeStatus::Device);
+
+        // CPU-only host succeeds when allow_cpu_fallback is true.
+        let (uri, name) = resolve_dynamic_wgpu_adapter_metadata(
+            std::slice::from_ref(&cpu_adapter),
+            &WgpuDeviceOptions {
+                device: None,
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect("cpu adapter should be selected when allowed");
+        assert_eq!(uri, "cpu://0");
+        assert_eq!(name, "llvmpipe (vulkan)");
+
+        // CPU-only host rejects when allow_cpu_fallback is false.
+        let no_cpu_err = resolve_dynamic_wgpu_adapter_metadata(
+            std::slice::from_ref(&cpu_adapter),
+            &WgpuDeviceOptions {
+                device: None,
+                allow_cpu_fallback: false,
+            },
+        )
+        .expect_err("cpu adapter must be rejected when allow_cpu_fallback is false");
+        assert_eq!(no_cpu_err.status, CastForgeStatus::Device);
+        assert!(
+            no_cpu_err.message.contains("CPU fallback disabled"),
+            "unexpected error: {}",
+            no_cpu_err.message
+        );
+
+        // Invalid device URI fails with Device status.
+        let bad_uri_err = resolve_dynamic_wgpu_adapter_metadata(
+            std::slice::from_ref(&cpu_adapter),
+            &WgpuDeviceOptions {
+                device: Some("vulkan://9".to_string()),
+                allow_cpu_fallback: true,
+            },
+        )
+        .expect_err("unknown device URI must fail");
+        assert_eq!(bad_uri_err.status, CastForgeStatus::Device);
+        assert!(bad_uri_err.message.contains("vulkan://9"));
+
+        // Hardware GPU adapter is selected over CPU adapter even with allow_cpu_fallback = false.
+        let (gpu_uri, gpu_name) = resolve_dynamic_wgpu_adapter_metadata(
+            &[cpu_adapter, gpu_adapter],
+            &WgpuDeviceOptions {
+                device: None,
+                allow_cpu_fallback: false,
+            },
+        )
+        .expect("hardware GPU should be selected");
+        assert_eq!(gpu_uri, "vulkan://0");
+        assert_eq!(gpu_name, "Test GPU (vulkan)");
+    }
+
+    #[test]
+    fn test_dynamic_session_provider_fallbacks_and_wgpu_metadata() {
+        let dyn_mlir = CString::new(
+            "module {\n\
+               func.func @main(%arg0: tensor<?xf32>, %arg1: tensor<?xf32>) -> tensor<?xf32> {\n\
+                 %0 = stablehlo.add %arg0, %arg1 : tensor<?xf32>\n\
+                 return %0 : tensor<?xf32>\n\
+               }\n\
+             }\n",
+        )
+        .expect("cstring");
+
+        let create_and_meta = |cfg_json: &str| -> Result<serde_json::Value, String> {
+            let cfg_c = CString::new(cfg_json).expect("cfg cstring");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    dyn_mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    cfg_c.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err_ptr,
+                )
+            };
+            if rc != 0 {
+                let msg = if err_ptr.is_null() {
+                    String::new()
+                } else {
+                    let s = unsafe { CStr::from_ptr(err_ptr) }
+                        .to_str()
+                        .expect("utf8")
+                        .to_string();
+                    unsafe { castforge_free_string(err_ptr) };
+                    s
+                };
+                return Err(msg);
+            }
+            let mut meta_ptr: *mut c_char = std::ptr::null_mut();
+            let mut meta_err: *mut c_char = std::ptr::null_mut();
+            let mrc =
+                unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut meta_err) };
+            assert_eq!(mrc, 0);
+            let meta_str = unsafe { CStr::from_ptr(meta_ptr) }
+                .to_str()
+                .expect("utf8")
+                .to_string();
+            unsafe {
+                castforge_free_string(meta_ptr);
+                castforge_session_destroy(sess);
+            }
+            Ok(serde_json::from_str(&meta_str).expect("parse metadata"))
+        };
+
+        // 1. Single succeeding provider omits `provider_fallbacks` from metadata JSON.
+        let single_meta =
+            create_and_meta(r#"{"providers": ["interpreter"]}"#).expect("interpreter session");
+        assert_eq!(single_meta["execution_mode"], "interpreter");
+        assert!(
+            single_meta.get("provider_fallbacks").is_none(),
+            "single succeeding provider must omit provider_fallbacks: {single_meta}"
+        );
+
+        // 2. Dynamic model with invalid wgpu device URI falls back to interpreter at session
+        // creation and records structured fallback diagnostics.
+        let fallback_meta = create_and_meta(
+            r#"{"providers":[{"name":"wgpu","options":{"device":"vulkan://9"}},"interpreter"]}"#,
+        )
+        .expect("dynamic wgpu invalid device should fall back to interpreter");
+        assert_eq!(fallback_meta["execution_mode"], "interpreter");
+        assert_eq!(
+            fallback_meta["providers"],
+            serde_json::json!(["interpreter"])
+        );
+        let fallbacks = fallback_meta["provider_fallbacks"]
+            .as_array()
+            .expect("provider_fallbacks array must be present");
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0]["provider"], "wgpu");
+        assert_eq!(fallbacks[0]["status"], CastForgeStatus::Device.name());
+        assert_eq!(
+            fallbacks[0]["status_code"],
+            CastForgeStatus::Device.as_i32()
+        );
+        let err_msg = fallbacks[0]["error"].as_str().expect("error string");
+        assert!(!err_msg.is_empty());
+
+        // 3. When gpu-wgpu is enabled and an adapter exists, dynamic wgpu reports device_uri and
+        // adapter_name immediately after creation without running inference.
+        #[cfg(feature = "gpu-wgpu")]
+        if let Ok(devices) = crate::codegen::list_wgpu_devices()
+            && !devices.is_empty()
+        {
+            let wgpu_meta =
+                create_and_meta(r#"{"providers": ["wgpu"]}"#).expect("dynamic wgpu session");
+            assert_eq!(wgpu_meta["execution_mode"], "wgpu");
+            assert!(wgpu_meta.get("provider_fallbacks").is_none());
+            assert!(
+                wgpu_meta["device_uri"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "dynamic wgpu session must report non-empty device_uri: {wgpu_meta}"
+            );
+            assert!(
+                wgpu_meta["adapter_name"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "dynamic wgpu session must report non-empty adapter_name: {wgpu_meta}"
+            );
+
+            // On CPU-only hosts, allow_cpu_fallback=false falls back to interpreter.
+            if devices.iter().all(|d| d.is_cpu) {
+                let no_cpu_cfg = concat!(
+                    r#"{"providers":[{"name":"wgpu","options":"#,
+                    r#"{"allow_cpu_fallback":false}},"interpreter"]}"#,
+                );
+                let no_cpu_meta = create_and_meta(no_cpu_cfg)
+                    .expect("cpu-only host with allow_cpu_fallback=false must fall back");
+                assert_eq!(no_cpu_meta["execution_mode"], "interpreter");
+                let fb = no_cpu_meta["provider_fallbacks"]
+                    .as_array()
+                    .expect("fallback record expected");
+                assert_eq!(fb.len(), 1);
+                assert_eq!(fb[0]["provider"], "wgpu");
+                assert_eq!(fb[0]["status"], CastForgeStatus::Device.name());
+                assert_eq!(fb[0]["status_code"], CastForgeStatus::Device.as_i32());
+            }
+        }
     }
 }
