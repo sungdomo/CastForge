@@ -1242,8 +1242,10 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     }
     if config.max_batch_size.is_some() {
         status_eprintln!(
-            "Notice: precompiled SessionInferenceBackend executes dynamic batches sequentially \
-             per item (default infer_batch)."
+            "Notice: precompiled SessionInferenceBackend does not support native cross-request \
+             batching; requests dispatch immediately across workers without waiting for \
+             max_batch_delay, and default per-item infer_batch is used only within individual \
+             multi-sample requests."
         );
     }
 
