@@ -363,7 +363,9 @@ pub(crate) fn emit_c99_tiled_gemm(
             out,
             "const int p_end = (p_tile + {tk} < {k}) ? (p_tile + {tk}) : {k};"
         )?;
-        write_c99_vec_pragma(out, cur + 5, c99_opts, g.vectorized, g.unroll)?;
+        // `p` reduces into outer scalar `cf_acc`, so suppress `#pragma omp simd` / `ivdep`
+        // (while still honoring explicit `unroll > 1`) to avoid an OpenMP SIMD data race.
+        write_c99_vec_pragma(out, cur + 5, c99_opts, false, g.unroll)?;
         write_indent(out, cur + 5);
         writeln!(out, "for (int p = p_tile; p < p_end; ++p) {{")?;
         write_indent(out, cur + 6);

@@ -348,6 +348,201 @@ module @i32_batched {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn test_compiled_c99_openmp_mnk_packed_rhs_tiled_gemm_parity() {
+    use castforge::ir::{LoopDType, LoopKernel, LoopModule, TiledGemmStmt};
+    use indexmap::IndexMap;
+
+    // Odd dimensions (13x19 x 17x19 -> 13x17) with contracting_dims = [1] x [1] (packed_rhs)
+    // and GemmLoopOrder::Mnk + parallel OpenMP enabled.
+    let mlir_f64 = r#"
+module @mnk_packed_rhs_f64 {
+  func.func @forward(%a: tensor<13x19xf64>, %b: tensor<17x19xf64>) -> tensor<13x17xf64> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [1]
+      : (tensor<13x19xf64>, tensor<17x19xf64>) -> tensor<13x17xf64>
+    func.return %c : tensor<13x17xf64>
+  }
+}
+"#;
+    let mlir_i32 = r#"
+module @mnk_packed_rhs_i32 {
+  func.func @forward(%a: tensor<13x19xi32>, %b: tensor<17x19xi32>) -> tensor<13x17xi32> {
+    %c = stablehlo.dot_general %a, %b, contracting_dims = [1] x [1]
+      : (tensor<13x19xi32>, tensor<17x19xi32>) -> tensor<13x17xi32>
+    func.return %c : tensor<13x17xi32>
+  }
+}
+"#;
+
+    let cfg = TargetConfig::cpu_tiled(8)
+        .with_loop_order(GemmLoopOrder::Mnk)
+        .with_parallel(true);
+    let tmp_dir = std::env::temp_dir().join(format!("cf_omp_mnk_packed_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    // 1. Verify f64 and i32 Mnk && packed_rhs under `cc -O3 -fopenmp`.
+    for (name, mlir, c_ty, is_float) in [
+        ("f64", mlir_f64, "double", true),
+        ("i32", mlir_i32, "int32_t", false),
+    ] {
+        let module = parse_mlir(mlir).expect("parse mlir");
+        let loop_mod = try_lower_to_loop_ir(&module, &cfg).expect("lower loop ir");
+        let tiled = loop_mod.kernels[0]
+            .body
+            .iter()
+            .find_map(|s| match s {
+                LoopStmt::TiledGemm(g) => Some(g.as_ref()),
+                _ => None,
+            })
+            .expect("expected LoopStmt::TiledGemm");
+        assert_eq!(tiled.loop_order, GemmTileOrder::Mnk);
+        assert!(tiled.packed_rhs);
+
+        let c_code = generate_code_with_config(&module, CodegenTarget::C, &cfg).expect("emit c");
+        assert!(
+            c_code.contains("#pragma omp parallel for"),
+            "expected outer OpenMP parallel for in {name}"
+        );
+        assert!(
+            !c_code.contains("#pragma omp simd"),
+            "Mnk && packed_rhs reduction loop must not emit #pragma omp simd without reduction"
+        );
+        assert!(
+            !c_code.contains("#pragma GCC ivdep"),
+            "Mnk && packed_rhs reduction loop must not emit #pragma GCC ivdep"
+        );
+
+        let a_len = 13 * 19;
+        let b_len = 17 * 19;
+        let out_len = 13 * 17;
+        let a_vals: Vec<i32> = (0..a_len).map(|i| ((i * 7) % 11) - 5).collect();
+        let b_vals: Vec<i32> = (0..b_len).map(|i| ((i * 5) % 9) - 4).collect();
+        let a_f32: Vec<f32> = a_vals.iter().map(|&v| v as f32).collect();
+        let b_f32: Vec<f32> = b_vals.iter().map(|&v| v as f32).collect();
+        let expected =
+            evaluate_function(&module, module.functions()[0], &[a_f32, b_f32]).expect("eval");
+
+        let a_init = a_vals
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let b_init = b_vals
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let print_stmt = if is_float {
+            "printf(\"%.6f\\n\", out[i]);"
+        } else {
+            "printf(\"%d\\n\", (int)out[i]);"
+        };
+        let driver = format!(
+            "{c_code}\n#include <stdio.h>\nint main(void) {{\n\
+             static const {c_ty} a[{a_len}] = {{ {a_init} }};\n\
+             static const {c_ty} b[{b_len}] = {{ {b_init} }};\n\
+             {c_ty} out[{out_len}] = {{0}};\n\
+             forward(a, b, out);\n\
+             for (int i = 0; i < {out_len}; ++i) {print_stmt}\n\
+             return 0;\n}}\n"
+        );
+        let c_src = tmp_dir.join(format!("mnk_packed_{name}.c"));
+        let c_bin = tmp_dir.join(format!("mnk_packed_{name}"));
+        std::fs::write(&c_src, driver).expect("write c");
+        let cc_out = Command::new("cc")
+            .args(["-O3", "-std=c99", "-Wall", "-Wextra", "-Werror", "-fopenmp"])
+            .arg(&c_src)
+            .arg("-lm")
+            .arg("-o")
+            .arg(&c_bin)
+            .output()
+            .expect("invoke cc -fopenmp");
+        assert!(
+            cc_out.status.success(),
+            "cc -O3 -fopenmp failed for {name}: {}",
+            String::from_utf8_lossy(&cc_out.stderr)
+        );
+        let run_c = Command::new(&c_bin)
+            .env("OMP_NUM_THREADS", "2")
+            .output()
+            .expect("run c omp bin");
+        assert!(run_c.status.success());
+        let actual: Vec<f32> = String::from_utf8_lossy(&run_c.stdout)
+            .lines()
+            .map(|l| l.trim().parse::<f32>().expect("parse omp c output"))
+            .collect();
+        let tol = if is_float { 1e-4 } else { 0.0 };
+        let rep = compare_output_tensors_with_tol(&expected, &[actual], tol, tol).expect("cmp");
+        assert!(
+            rep.passed,
+            "OpenMP C99 Mnk && packed_rhs mismatch for {name}: {}",
+            rep.format_failure()
+        );
+    }
+
+    // 2. Defensively verify that an outer `LoopStmt::For` wrapping `LoopStmt::TiledGemm`
+    //    does NOT emit `#pragma omp parallel for` or `#pragma omp simd` on the outer loop.
+    let wrapped_kernel = LoopKernel {
+        name: "wrapped_gemm".to_string(),
+        params: vec![("a".to_string(), 16), ("b".to_string(), 16)],
+        outputs: vec![("c".to_string(), 16)],
+        is_private: false,
+        buffer_dtypes: IndexMap::new(),
+        arena_len: 0,
+        arena_offsets: IndexMap::new(),
+        body: vec![LoopStmt::For {
+            var: "outer_idx".to_string(),
+            lower: 0,
+            upper: 2,
+            step: 1,
+            parallel: true,
+            vectorized: true,
+            unroll: 1,
+            body: vec![LoopStmt::TiledGemm(Box::new(TiledGemmStmt {
+                dst: "c".to_string(),
+                lhs: "a".to_string(),
+                rhs: "b".to_string(),
+                batch: 1,
+                m: 4,
+                k: 4,
+                n: 4,
+                tile_m: 4,
+                tile_n: 4,
+                tile_k: 4,
+                loop_order: GemmTileOrder::Mkn,
+                lhs_transposed: false,
+                packed_rhs: false,
+                lhs_prologue: None,
+                rhs_dequant: None,
+                acc_dtype: LoopDType::F32,
+                epilogue: None,
+                parallel: false,
+                vectorized: false,
+                unroll: 1,
+            }))],
+        }],
+    };
+    let wrapped_mod = LoopModule {
+        name: "wrapped_mod".to_string(),
+        kernels: vec![wrapped_kernel],
+    };
+    let wrapped_c = emit_c_from_loop_ir_with_config(&wrapped_mod, &cfg).expect("emit wrapped c");
+    let outer_pos = wrapped_c
+        .find("for (int outer_idx = 0;")
+        .expect("outer_idx loop in C99");
+    let before_outer = &wrapped_c[..outer_pos];
+    assert!(
+        !before_outer.contains("#pragma omp parallel for"),
+        "outer LoopStmt::For wrapping TiledGemm must not emit #pragma omp parallel for"
+    );
+    assert!(
+        !before_outer.contains("#pragma omp simd"),
+        "outer LoopStmt::For wrapping TiledGemm must not emit #pragma omp simd"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
 #[cfg(feature = "gpu-wgpu")]
 mod wgpu_tiled_gemm_tests {
     use super::*;
@@ -543,9 +738,7 @@ module @qmm {
             let a: Vec<f32> = (0..13 * 19)
                 .map(|i| ((i as f32 * 0.13) % 1.0) - 0.5)
                 .collect();
-            let w: Vec<f32> = (0..19 * 17)
-                .map(|i| (((i * 7) % 11) - 5) as f32)
-                .collect();
+            let w: Vec<f32> = (0..19 * 17).map(|i| (((i * 7) % 11) - 5) as f32).collect();
             let bias: Vec<f32> = (0..17).map(|i| (i as f32) * 0.05).collect();
             let actual = exec
                 .execute(&[a.clone(), w.clone(), bias.clone()])

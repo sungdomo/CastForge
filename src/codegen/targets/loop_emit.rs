@@ -2771,7 +2771,7 @@ pub(crate) struct C99LoopEmitOptions {
 
 fn stmts_contain_for(stmts: &[LoopStmt]) -> bool {
     stmts.iter().any(|s| match s {
-        LoopStmt::For { .. } => true,
+        LoopStmt::For { .. } | LoopStmt::TiledGemm(_) => true,
         LoopStmt::If {
             then_body,
             else_body,
@@ -2789,7 +2789,7 @@ fn is_c99_loop_body_pragma_safe(body: &[LoopStmt], ret_names: &[&str]) -> bool {
     ) -> bool {
         for stmt in stmts {
             match stmt {
-                LoopStmt::Call { .. } => return false,
+                LoopStmt::Call { .. } | LoopStmt::TiledGemm(_) => return false,
                 LoopStmt::Alloc { name, len } => {
                     if !ret_names.contains(&name.as_str()) && (*len).max(1) > STACK_ARENA_MAX_ELEMS
                     {
@@ -2824,10 +2824,7 @@ fn is_c99_loop_body_pragma_safe(body: &[LoopStmt], ret_names: &[&str]) -> bool {
                         return false;
                     }
                 }
-                LoopStmt::Comment(_)
-                | LoopStmt::ConstFill { .. }
-                | LoopStmt::Assign { .. }
-                | LoopStmt::TiledGemm(_) => {}
+                LoopStmt::Comment(_) | LoopStmt::ConstFill { .. } | LoopStmt::Assign { .. } => {}
             }
         }
         true
