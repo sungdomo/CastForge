@@ -11110,7 +11110,7 @@ fn test_project_config_upward_discovery_priority_and_relative_paths() {
         .save_safetensors_file(&weights_file)
         .expect("save weights");
 
-    // 1. pyproject.toml [tool.castforge] discovered from nested dir, with relative weights & cache.
+    // 1. pyproject.toml [tool.castforge] discovered from nested dir, with relative weights.
     fs::write(
         root.join("pyproject.toml"),
         concat!(
@@ -11120,8 +11120,7 @@ fn test_project_config_upward_discovery_priority_and_relative_paths() {
             "passes = \"dce\"\n",
             "weights = \"weights/model.safetensors\"\n",
             "target = \"c\"\n",
-            "arch = \"h100\"\n",
-            "cache_dir = \".cf-cache-py\"\n\n",
+            "arch = \"h100\"\n\n",
             "[tool.castforge.codegen]\n",
             "target = \"wgsl\"\n",
         ),
@@ -11197,12 +11196,19 @@ fn test_project_config_upward_discovery_priority_and_relative_paths() {
         "expected passes from pyproject.toml to trigger baseline+optimized profile"
     );
 
-    // `cache dir` from nested dir resolves relative `cache_dir` against `root`, not `nested`.
+    // Explicit `--config` resolves relative `cache_dir` against `root`, not `nested`.
+    let explicit_py_cfg = root.join("explicit_cache.toml");
+    fs::write(&explicit_py_cfg, "cache_dir = \".cf-cache-py\"\n").expect("write explicit cache");
     let cache_py = Command::new(bin_path())
         .current_dir(&nested)
         .env_remove("CASTFORGE_CACHE_DIR")
         .env_remove("CASTFORGE_NO_CACHE")
-        .args(["cache", "dir"])
+        .args([
+            "--config",
+            explicit_py_cfg.to_str().expect("explicit cfg utf8"),
+            "cache",
+            "dir",
+        ])
         .output()
         .expect("run cache dir");
     assert!(
@@ -11218,7 +11224,7 @@ fn test_project_config_upward_discovery_priority_and_relative_paths() {
     // 2. `.castforge.toml` takes precedence over `pyproject.toml` in the same directory.
     fs::write(
         root.join(".castforge.toml"),
-        "target = \"c\"\nweights = \"weights/model.safetensors\"\ncache_dir = \".cf-cache-dot\"\n",
+        "target = \"c\"\nweights = \"weights/model.safetensors\"\n",
     )
     .expect("write .castforge.toml");
     let cg_dot = Command::new(bin_path())
@@ -11240,8 +11246,7 @@ fn test_project_config_upward_discovery_priority_and_relative_paths() {
     // 3. `castforge.toml` takes precedence over `.castforge.toml` in the same directory.
     fs::write(
         root.join("castforge.toml"),
-        "target = \"header\"\nweights = \"weights/model.safetensors\"\n\
-         cache_dir = \".cf-cache-plain\"\n",
+        "target = \"header\"\nweights = \"weights/model.safetensors\"\n",
     )
     .expect("write castforge.toml");
     let cg_plain = Command::new(bin_path())
@@ -11311,7 +11316,6 @@ fn test_project_config_precedence_cli_env_subcommand_and_bench() {
         concat!(
             "passes = \"dce\"\n",
             "target = \"c\"\n",
-            "cache_dir = \".cfg-cache\"\n",
             "tolerance = 0.05\n\n",
             "[codegen]\n",
             "target = \"wgsl\"\n\n",
@@ -11321,6 +11325,10 @@ fn test_project_config_precedence_cli_env_subcommand_and_bench() {
         ),
     )
     .expect("write castforge.toml");
+
+    let explicit_cache_cfg = root.join("explicit_cache.toml");
+    fs::write(&explicit_cache_cfg, "cache_dir = \".cfg-cache\"\n").expect("write explicit cache");
+    let explicit_cache_cfg_s = explicit_cache_cfg.to_str().expect("explicit cache utf8");
 
     // 1. Subcommand table `[codegen]` beats top-level `target = "c"`.
     let cg_sub = Command::new(bin_path())
@@ -11346,14 +11354,28 @@ fn test_project_config_precedence_cli_env_subcommand_and_bench() {
         "explicit `-t rust` must override [codegen].target = wgsl"
     );
 
-    // 3. Env var `CASTFORGE_CACHE_DIR` beats config `cache_dir`; CLI `--cache-dir` beats env.
+    // 3. Env var `CASTFORGE_CACHE_DIR` beats explicit `--config` `cache_dir`;
+    //    CLI `--cache-dir` beats env.
     let env_cache = root.join("env-cache");
     let cli_cache = root.join("cli-cache");
+    let cache_explicit = Command::new(bin_path())
+        .current_dir(&nested)
+        .env_remove("CASTFORGE_CACHE_DIR")
+        .env_remove("CASTFORGE_NO_CACHE")
+        .args(["--config", explicit_cache_cfg_s, "cache", "dir"])
+        .output()
+        .expect("run cache dir with explicit config");
+    assert!(cache_explicit.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&cache_explicit.stdout).trim(),
+        root.join(".cfg-cache").display().to_string()
+    );
+
     let cache_env = Command::new(bin_path())
         .current_dir(&nested)
         .env("CASTFORGE_CACHE_DIR", &env_cache)
         .env_remove("CASTFORGE_NO_CACHE")
-        .args(["cache", "dir"])
+        .args(["--config", explicit_cache_cfg_s, "cache", "dir"])
         .output()
         .expect("run cache dir with env");
     assert!(cache_env.status.success());
@@ -11366,7 +11388,7 @@ fn test_project_config_precedence_cli_env_subcommand_and_bench() {
         .current_dir(&nested)
         .env("CASTFORGE_NO_CACHE", "1")
         .env_remove("CASTFORGE_CACHE_DIR")
-        .args(["cache", "dir", "--json"])
+        .args(["--config", explicit_cache_cfg_s, "cache", "dir", "--json"])
         .output()
         .expect("run cache dir with CASTFORGE_NO_CACHE");
     assert!(cache_no_env.status.success());
@@ -11379,6 +11401,8 @@ fn test_project_config_precedence_cli_env_subcommand_and_bench() {
         .env("CASTFORGE_CACHE_DIR", &env_cache)
         .env("CASTFORGE_NO_CACHE", "1")
         .args([
+            "--config",
+            explicit_cache_cfg_s,
             "cache",
             "dir",
             "--cache-dir",
@@ -12022,4 +12046,170 @@ fn test_cli_six_core_commands_load_external_models_and_reject_split_input() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_discovered_config_rejects_cache_dir_across_subcommands_and_allows_explicit() {
+    let root = unique_tmp_path("disc_cache_dir_sec", "dir");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).expect("create root dir");
+
+    let mlir_path = root.join("model.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @m {\n",
+            "  func.func @forward(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write model.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+    let lib_out = root.join("out.so");
+    let lib_out_s = lib_out.to_str().expect("lib_out utf8");
+
+    // 1. Auto-discovered `castforge.toml` with top-level `cache_dir` is rejected across
+    //    `bench`, `autotune --bench-jit`, `codegen -t lib`, and `cache dir`.
+    let cfg_path = root.join("castforge.toml");
+    let untrusted_cache = root.join(".cf-cache");
+    fs::write(&cfg_path, "cache_dir = \"./.cf-cache\"\n").expect("write castforge.toml");
+
+    let commands: [&[&str]; 4] = [
+        &[
+            "bench",
+            mlir_s,
+            "--warmup",
+            "0",
+            "--iters",
+            "1",
+            "--skip-verify",
+        ],
+        &["autotune", mlir_s, "--bench-jit"],
+        &["codegen", mlir_s, "-t", "lib", "-o", lib_out_s],
+        &["cache", "dir"],
+    ];
+    for args in commands {
+        let out = Command::new(bin_path())
+            .current_dir(&root)
+            .env_remove("CASTFORGE_CACHE_DIR")
+            .env_remove("CASTFORGE_NO_CACHE")
+            .args(args)
+            .output()
+            .expect("run subcommand with untrusted castforge.toml");
+        assert!(
+            !out.status.success(),
+            "expected failure for `{args:?}`, got stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cache_dir"),
+            "missing key in stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("--cache-dir")
+                && stderr.contains("CASTFORGE_CACHE_DIR")
+                && stderr.contains("--config"),
+            "missing actionable guidance in stderr: {stderr}"
+        );
+        assert!(
+            !untrusted_cache.exists(),
+            "must never create or touch untrusted cache_dir for `{args:?}`"
+        );
+    }
+
+    // 2. Subcommand-level `cache_dir` in `.castforge.toml` and `pyproject.toml` is also rejected.
+    fs::remove_file(&cfg_path).expect("remove castforge.toml");
+    for (filename, body, expected_key) in [
+        (
+            ".castforge.toml",
+            "[bench]\ncache_dir = \"./.cf-cache\"\n",
+            "bench.cache_dir",
+        ),
+        (
+            ".castforge.toml",
+            "[codegen]\ncache_dir = \"./.cf-cache\"\n",
+            "codegen.cache_dir",
+        ),
+        (
+            ".castforge.toml",
+            "[autotune]\ncache_dir = \"./.cf-cache\"\n",
+            "autotune.cache_dir",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.castforge]\ncache_dir = \"./.cf-cache\"\n",
+            "cache_dir",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.castforge.bench]\ncache_dir = \"./.cf-cache\"\n",
+            "bench.cache_dir",
+        ),
+    ] {
+        let p = root.join(filename);
+        fs::write(&p, body).expect("write config");
+        let out = Command::new(bin_path())
+            .current_dir(&root)
+            .env_remove("CASTFORGE_CACHE_DIR")
+            .env_remove("CASTFORGE_NO_CACHE")
+            .args(["cache", "dir"])
+            .output()
+            .expect("run cache dir");
+        assert!(
+            !out.status.success(),
+            "expected failure for {filename} ({expected_key})"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_key),
+            "expected `{expected_key}` in stderr for {filename}: {stderr}"
+        );
+        assert!(!untrusted_cache.exists(), "must not create cache_dir");
+
+        // 3. Explicit `--config <PATH>` honors `cache_dir` for the same file.
+        if expected_key == "cache_dir" {
+            let explicit_out = Command::new(bin_path())
+                .current_dir(&root)
+                .env_remove("CASTFORGE_CACHE_DIR")
+                .env_remove("CASTFORGE_NO_CACHE")
+                .args(["--config", p.to_str().expect("cfg utf8"), "cache", "dir"])
+                .output()
+                .expect("run cache dir with explicit --config");
+            assert!(
+                explicit_out.status.success(),
+                "explicit --config failed for {filename}: {}",
+                String::from_utf8_lossy(&explicit_out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&explicit_out.stdout).trim(),
+                root.join("./.cf-cache").display().to_string()
+            );
+        }
+
+        // 4. `--no-config` skips auto-discovery and succeeds using the default cache.
+        let no_cfg_out = Command::new(bin_path())
+            .current_dir(&root)
+            .env_remove("CASTFORGE_CACHE_DIR")
+            .env_remove("CASTFORGE_NO_CACHE")
+            .args(["--no-config", "cache", "dir"])
+            .output()
+            .expect("run cache dir with --no-config");
+        assert!(
+            no_cfg_out.status.success(),
+            "--no-config failed for {filename}: {}",
+            String::from_utf8_lossy(&no_cfg_out.stderr)
+        );
+        assert!(
+            !String::from_utf8_lossy(&no_cfg_out.stdout).contains(".cf-cache"),
+            "--no-config must not use discovered cache_dir"
+        );
+
+        fs::remove_file(&p).expect("remove config");
+    }
+
+    let _ = fs::remove_dir_all(&root);
 }
