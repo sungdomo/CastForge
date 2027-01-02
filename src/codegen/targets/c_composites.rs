@@ -2,7 +2,8 @@
 //! C99 backend.
 
 use super::c::{
-    c_idx, checked_mul_i32, checked_tensor_len, ensure_positive_i32_extent, write_omp_parallel_for,
+    c_idx, checked_mul_i32, checked_tensor_len, emit_openmp_thread_helper,
+    ensure_positive_i32_extent, write_omp_parallel_for,
 };
 use crate::codegen::config::{ArchProfileSpec, target_catalog};
 use crate::codegen::targets::loop_emit::{
@@ -2240,25 +2241,7 @@ pub fn emit_c_from_loop_ir_with_config(
     {
         writeln!(out, "#include <stdlib.h>")?;
     }
-    writeln!(out, "#ifdef _OPENMP")?;
-    writeln!(out, "#include <omp.h>")?;
-    writeln!(
-        out,
-        "static inline int cf_resolve_num_threads(int32_t requested) {{"
-    )?;
-    writeln!(out, "    if (requested > 0) return (int)requested;")?;
-    writeln!(out, "    int n = omp_get_max_threads();")?;
-    writeln!(out, "    return n > 0 ? n : 1;")?;
-    writeln!(out, "}}")?;
-    writeln!(out, "#else")?;
-    writeln!(
-        out,
-        "static inline int cf_resolve_num_threads(int32_t requested) {{"
-    )?;
-    writeln!(out, "    (void)requested;")?;
-    writeln!(out, "    return 1;")?;
-    writeln!(out, "}}")?;
-    writeln!(out, "#endif")?;
+    emit_openmp_thread_helper(&mut out)?;
     writeln!(out)?;
     emit_half_conversion_helpers(&mut out, LoopDialect::C99, need_f16, need_bf16)?;
     super::loop_emit::emit_round_ties_even_helpers(&mut out, LoopDialect::C99, loop_mod)?;
