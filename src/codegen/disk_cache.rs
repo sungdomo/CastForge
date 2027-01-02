@@ -46,7 +46,7 @@ pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
         match file.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
@@ -1653,7 +1653,7 @@ fn read_file_sample(f: &mut fs::File, offset: u64, buf: &mut [u8]) -> Option<usi
         match f.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
     }
@@ -1726,7 +1726,7 @@ fn hash_external_file_ref<'a>(
                     hasher.update(&buf[..n]);
                     remaining = remaining.saturating_sub(n as u64);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => {
                     hasher.update_len_prefixed(b"ext_io_err", b"read");
                     break;
@@ -2039,7 +2039,7 @@ fn verify_regular_file_magic(path: &Path, ext: &str, expected_len: u64) -> std::
         match file.read(&mut header[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
@@ -2588,7 +2588,7 @@ impl DiskArtifactCache {
                 .open(&candidate)
             {
                 Ok(f) => break (candidate, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => {
                     return Err(e).with_context(|| {
                         format!("Failed to create temp cache file `{}`", candidate.display())

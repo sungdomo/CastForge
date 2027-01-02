@@ -574,9 +574,7 @@ impl HttpServer {
                                 Err(TrySendError::Disconnected(_)) => break,
                             }
                         }
-                        Err(e) if e.kind() == ErrorKind::Interrupted => {
-                            continue;
-                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
                         Err(_) => {
                             if accept_stop.load(Ordering::Acquire) {
                                 break;
@@ -1217,7 +1215,7 @@ fn run_idle_parker_inner(
                     obs.socket_reads.fetch_add(1, Ordering::Relaxed);
                 }
                 match entry.stream.read(&mut probe) {
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     other => break other,
                 }
             };
@@ -1286,7 +1284,7 @@ fn drain_unread_nonblocking(stream: &mut TcpStream, stop: &AtomicBool) {
             Ok(n) => {
                 drained = drained.saturating_add(n);
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -3883,13 +3881,12 @@ fn read_socket_chunk(
         }
         match stream.read(dst) {
             Ok(n) => return Ok(n),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 if Instant::now() >= deadline {
                     return Err(ReadRequestError::Timeout);
                 }
                 timeout_state.last_applied = None;
-                continue;
             }
             Err(_) => return Err(ReadRequestError::Closed),
         }
@@ -3967,7 +3964,7 @@ fn write_all_vectored<W: Write>(writer: &mut W, segments: &[&[u8]]) -> std::io::
                     ));
                 }
             }
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }

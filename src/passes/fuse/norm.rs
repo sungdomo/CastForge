@@ -228,7 +228,6 @@ pub(super) fn fuse_norm_single_traversal(
                             );
                             modified += m_res;
                             created += c_res;
-                            continue;
                         }
                     }
                 }
@@ -252,7 +251,6 @@ pub(super) fn fuse_norm_single_traversal(
                         {
                             rewrite_to_layernorm(module, op_id, x_val, gamma_opt, beta_opt, eps);
                             created += 1;
-                            continue;
                         }
                     }
                 }
@@ -261,7 +259,6 @@ pub(super) fn fuse_norm_single_traversal(
                         let op_owned = op.clone();
                         if try_fuse_softmax_at_op(module, op_id, &op_owned) {
                             created += 1;
-                            continue;
                         }
                     }
                 }
@@ -282,7 +279,6 @@ pub(super) fn fuse_norm_single_traversal(
                             };
                             rewrite_to_log_softmax(module, op_id, x_val, axis);
                             created += 1;
-                            continue;
                         }
                     }
                 }
@@ -294,7 +290,6 @@ pub(super) fn fuse_norm_single_traversal(
                     {
                         rewrite_to_log_softmax(module, op_id, x_val, axis);
                         created += 1;
-                        continue;
                     }
                 }
                 "dot_general" => {

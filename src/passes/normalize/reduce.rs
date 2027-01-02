@@ -71,7 +71,7 @@ impl TempMlirFile {
                     }
                     return Ok(Self { path });
                 }
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
                 Err(err) => {
                     return Err(err).with_context(|| {
                         format!("Failed to create temporary MLIR file {}", path.display())
