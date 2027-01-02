@@ -4910,7 +4910,6 @@ fn resize_linear_weight(dist: f64) -> f64 {
 
 type ResizeFilterTaps = (Vec<Vec<i64>>, Vec<Vec<f32>>);
 
-#[allow(clippy::too_many_arguments)]
 fn build_resize_filter_taps(
     in_len: i64,
     out_len: i64,
