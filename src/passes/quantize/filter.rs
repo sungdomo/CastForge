@@ -273,14 +273,14 @@ impl<'a> FilterTracker<'a> {
     }
 
     /// Emits a non-fatal stderr warning for each configured pattern that matched zero operations
-    /// or constants in the module, unless `quiet` is `true`.
+    /// or constants in the module, unless `quiet` or global quiet mode is active.
     pub fn warn_unmatched(&self, pass_name: &str, quiet: bool) {
         if quiet || self.filter.is_empty() {
             return;
         }
         for (pat, &hit) in self.filter.exclude_nodes.iter().zip(&self.exclude_hits) {
             if !hit {
-                eprintln!(
+                crate::diagnostics::warn_eprintln!(
                     "[castforge:warn] {pass_name}: filter option `exclude_nodes` pattern `{pat}` \
                      matched zero operations or constants in module"
                 );
@@ -288,7 +288,7 @@ impl<'a> FilterTracker<'a> {
         }
         for (pat, &hit) in self.filter.include_nodes.iter().zip(&self.include_hits) {
             if !hit {
-                eprintln!(
+                crate::diagnostics::warn_eprintln!(
                     "[castforge:warn] {pass_name}: filter option `include_nodes` pattern `{pat}` \
                      matched zero operations or constants in module"
                 );
@@ -296,7 +296,7 @@ impl<'a> FilterTracker<'a> {
         }
         for (pat, &hit) in self.filter.op_types.iter().zip(&self.op_type_hits) {
             if !hit {
-                eprintln!(
+                crate::diagnostics::warn_eprintln!(
                     "[castforge:warn] {pass_name}: filter option `op_types` pattern `{pat}` \
                      matched zero operations or constants in module"
                 );
@@ -490,5 +490,32 @@ module @wildcard_compute {
             }
         }
         assert_eq!(allowed_ops, vec!["stablehlo.dot_general"]);
+    }
+
+    #[test]
+    fn test_warn_unmatched_respects_global_and_pass_quiet() {
+        use crate::diagnostics::Verbosity;
+        use crate::diagnostics::test_support::ScopedVerbosityGuard;
+
+        let filter = QuantizeFilter {
+            exclude_nodes: vec!["never_matched_exclude*".to_string()],
+            include_nodes: vec!["never_matched_include*".to_string()],
+            op_types: vec!["never_matched_op".to_string()],
+        };
+        let tracker = filter.tracker();
+
+        // Pass-local quiet suppresses warnings regardless of global verbosity.
+        {
+            let _guard = ScopedVerbosityGuard::set(Verbosity::Normal);
+            assert!(!crate::diagnostics::is_quiet());
+            tracker.warn_unmatched("quantize-weights", true);
+        }
+
+        // Global quiet mode suppresses warnings even when pass-local `quiet` is false.
+        {
+            let _guard = ScopedVerbosityGuard::set(Verbosity::Quiet);
+            assert!(crate::diagnostics::is_quiet());
+            tracker.warn_unmatched("quantize-weights", false);
+        }
     }
 }

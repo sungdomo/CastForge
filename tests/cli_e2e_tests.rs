@@ -13533,3 +13533,236 @@ fn test_project_config_new_subcommand_tables_and_empty_passes_clear() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_cli_quantize_filter_fail_fast_direct_pass_parity_and_quiet() {
+    let dir = unique_tmp_path("quantize_filter_parity", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let mlir_src = r#"
+module @cli_quantize_parity {
+  func.func @main(
+      %x: tensor<2x4xf32>,
+      %img: tensor<1x2x2x2xf32>) -> (tensor<2x4xf32>, tensor<1x2x2x2xf32>) {
+    %decoder_0_w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %lm_head = stablehlo.constant dense<2.0> : tensor<4x4xf32>
+    %w_conv = stablehlo.constant dense<0.5> : tensor<2x2x1x1xf32>
+    %h = stablehlo.dot_general %x, %decoder_0_w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %y = stablehlo.dot_general %h, %lm_head, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %c = stablehlo.convolution %img, %w_conv
+      {window_strides = [1, 1], padding = [[0, 0], [0, 0]]}
+      : (tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>) -> tensor<1x2x2x2xf32>
+    func.return %y, %c : tensor<2x4xf32>, tensor<1x2x2x2xf32>
+  }
+}
+"#;
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("utf8");
+
+    // 1. `castforge opt` with default `canonicalize` pipeline fails fast with actionable error.
+    let (ok_def, _out_def, err_def) =
+        run_cli_capture(&["opt", "--quantize-exclude-nodes", "foo", mlir_s]);
+    assert!(
+        !ok_def,
+        "opt with default canonicalize must fail fast when filter is unconsumed"
+    );
+    assert!(
+        err_def.contains("canonicalize")
+            && err_def.contains("--quantize-exclude-nodes")
+            && err_def.contains("quantize-weights"),
+        "expected pipeline name and compatible passes in error, got: {err_def}"
+    );
+
+    // 2. `castforge opt -p O2 --quantize-op-types dot_general` fails fast naming O2.
+    let (ok_o2, _out_o2, err_o2) = run_cli_capture(&[
+        "opt",
+        "-p",
+        "O2",
+        "--quantize-op-types",
+        "dot_general",
+        mlir_s,
+    ]);
+    assert!(!ok_o2, "opt -p O2 must fail fast when filter is unconsumed");
+    assert!(
+        err_o2.contains("O2")
+            && err_o2.contains("--quantize-op-types")
+            && err_o2.contains("quantize-fp8"),
+        "expected O2 and compatible passes in error, got: {err_o2}"
+    );
+
+    // 3. Empty or whitespace/semicolon-only filter values fail fast in opt and direct passes.
+    for args in [
+        vec!["opt", "--quantize-exclude-nodes=", "-p", "quantize", mlir_s],
+        vec![
+            "opt",
+            "--quantize-exclude-nodes",
+            " ; ",
+            "-p",
+            "quantize",
+            mlir_s,
+        ],
+        vec![
+            "opt",
+            "--quantize-include-nodes",
+            "   ",
+            "-p",
+            "quantize",
+            mlir_s,
+        ],
+        vec!["opt", "--quantize-op-types", ";;", "-p", "quantize", mlir_s],
+        vec!["quantize", "--quantize-exclude-nodes=", mlir_s],
+        vec!["quantize", "--quantize-exclude-nodes", " ; ", mlir_s],
+        vec!["quantize", "--quantize-include-nodes=", mlir_s],
+        vec!["quantize", "--quantize-op-types=", mlir_s],
+    ] {
+        let (ok, _out, err) = run_cli_capture(&args);
+        assert!(!ok, "empty/whitespace filter {args:?} must fail fast");
+        assert!(
+            err.contains("Empty or whitespace-only") || err.contains("Missing"),
+            "expected actionable empty-pattern error for {args:?}, got: {err}"
+        );
+    }
+
+    // 4. Direct pass `castforge quantize --quantize-exclude-nodes lm_head` matches `opt -p`.
+    let (ok_opt_q, out_opt_q, err_opt_q) = run_cli_capture(&[
+        "opt",
+        "-p",
+        "quantize",
+        "--quantize-exclude-nodes",
+        "lm_head",
+        "--quantize-op-types",
+        "dot_general",
+        mlir_s,
+    ]);
+    assert!(ok_opt_q, "opt -p quantize failed: {err_opt_q}");
+    let (ok_dir_q, out_dir_q, err_dir_q) = run_cli_capture(&[
+        "quantize",
+        "--quantize-exclude-nodes",
+        "lm_head",
+        "--quantize-op-types=dot_general",
+        mlir_s,
+    ]);
+    assert!(ok_dir_q, "direct quantize failed: {err_dir_q}");
+    assert_eq!(
+        out_dir_q, out_opt_q,
+        "direct `quantize` must match `opt -p quantize` output"
+    );
+
+    // 5. Direct pass `castforge quantize-fp8 --quantize-op-types=dot_general` matches `opt -p`.
+    let (ok_opt_fp8, out_opt_fp8, err_opt_fp8) = run_cli_capture(&[
+        "opt",
+        "-p",
+        "quantize-fp8",
+        "--quantize-op-types=dot_general",
+        "--quantize-include-nodes",
+        "decoder_0_w",
+        mlir_s,
+    ]);
+    assert!(ok_opt_fp8, "opt -p quantize-fp8 failed: {err_opt_fp8}");
+    let (ok_dir_fp8, out_dir_fp8, err_dir_fp8) = run_cli_capture(&[
+        "quantize-fp8",
+        "--quantize-op-types=dot_general",
+        "--quantize-include-nodes",
+        "decoder_0_w",
+        mlir_s,
+    ]);
+    assert!(ok_dir_fp8, "direct quantize-fp8 failed: {err_dir_fp8}");
+    assert_eq!(
+        out_dir_fp8, out_opt_fp8,
+        "direct `quantize-fp8` must match `opt -p quantize-fp8` output"
+    );
+
+    // 6. Repeatable filter flags work in direct pass.
+    let (ok_rep, out_rep, err_rep) = run_cli_capture(&[
+        "quantize-weights",
+        "--quantize-exclude-nodes",
+        "lm_head",
+        "--quantize-exclude-nodes=w_conv",
+        mlir_s,
+    ]);
+    assert!(ok_rep, "repeatable direct-pass filter failed: {err_rep}");
+    assert_eq!(
+        out_rep.matches("stablehlo.uniform_dequantize").count(),
+        1,
+        "only decoder_0_w should be quantized: {out_rep}"
+    );
+
+    // 7. Non-quantizing direct pass fails fast with unconsumed filter error (not unrecognized arg).
+    let (ok_canon, _out_canon, err_canon) =
+        run_cli_capture(&["canonicalize", "--quantize-exclude-nodes", "foo", mlir_s]);
+    assert!(
+        !ok_canon,
+        "canonicalize direct pass must fail fast when filter is unconsumed"
+    );
+    assert!(
+        !err_canon.contains("Unrecognized argument")
+            && err_canon.contains("canonicalize")
+            && err_canon.contains("consumes quantization filters"),
+        "expected unconsumed filter error for direct canonicalize, got: {err_canon}"
+    );
+
+    // 8. `castforge quantize --help` lists all three flags under `Direct-Pass Flags`.
+    let (ok_help, out_help, err_help) = run_cli_capture(&["quantize", "--help"]);
+    assert!(ok_help, "quantize --help failed: {err_help}");
+    let flags_section = out_help
+        .split("Direct-Pass Flags:")
+        .nth(1)
+        .expect("Direct-Pass Flags section in help output");
+    assert!(
+        flags_section.contains("--quantize-exclude-nodes")
+            && flags_section.contains("--quantize-include-nodes")
+            && flags_section.contains("--quantize-op-types"),
+        "missing quantize filter flags in Direct-Pass Flags:\n{flags_section}"
+    );
+
+    // 9. Unmatched filter warning on direct pass and global `-q` suppression via warn_eprintln!.
+    let (ok_warn, _out_warn, err_warn) = run_cli_capture(&[
+        "quantize",
+        "--quantize-exclude-nodes",
+        "does_not_exist*",
+        mlir_s,
+    ]);
+    assert!(
+        ok_warn,
+        "direct quantize unmatched pattern failed: {err_warn}"
+    );
+    assert!(
+        err_warn.contains("[castforge:warn]") && err_warn.contains("does_not_exist*"),
+        "expected unmatched pattern warning on direct pass stderr: {err_warn}"
+    );
+
+    let (ok_quiet_dir, _out_quiet_dir, err_quiet_dir) = run_cli_capture(&[
+        "-q",
+        "quantize",
+        "--quantize-exclude-nodes",
+        "does_not_exist*",
+        mlir_s,
+    ]);
+    assert!(
+        ok_quiet_dir,
+        "quiet direct quantize failed: {err_quiet_dir}"
+    );
+    assert!(
+        !err_quiet_dir.contains("[castforge:warn]"),
+        "global -q must suppress direct-pass unmatched filter warning: {err_quiet_dir}"
+    );
+
+    // Global `-q` also suppresses unmatched filter warnings via diagnostics::warn_eprintln!
+    // in commands like `inspect` that run passes with pass-local options.
+    let (ok_insp_quiet, _out_insp_quiet, err_insp_quiet) = run_cli_capture(&[
+        "-q",
+        "inspect",
+        mlir_s,
+        "-p",
+        "quantize-weights(exclude_nodes=does_not_exist*)",
+    ]);
+    assert!(ok_insp_quiet, "quiet inspect failed: {err_insp_quiet}");
+    assert!(
+        !err_insp_quiet.contains("[castforge:warn]"),
+        "global -q must suppress unmatched filter warning in inspect: {err_insp_quiet}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
