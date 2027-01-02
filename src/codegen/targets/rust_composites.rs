@@ -7,11 +7,11 @@ use crate::codegen::targets::loop_emit::{
 };
 use crate::codegen::{
     DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams, FusedGatedMlpParams, LoopDType,
-    LoopModule, MemoryPlan, QMatmulParams, STACK_ARENA_MAX_ELEMS, format_rust_f32,
+    LoopModule, MemoryPlan, QMatmulParams, STACK_ARENA_MAX_ELEMS, TargetConfig, format_rust_f32,
     fused_attention_params, fused_gated_mlp_params, norm_params, parse_fused_loop_chain_steps,
     qmatmul_params, resolve_fused_loop_args, tensor_len, write_rust_f32, write_rust_f32_bits_array,
 };
-use crate::ir::{Module, ValueId};
+use crate::ir::{Attribute, Module, ValueId};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -72,39 +72,88 @@ pub(super) fn emit_rust_fused_attention(
         r_idx(module, plan, mask_id, &m_idx_s, names, counter)
     });
     let sc_s = format_rust_f32(scale);
+    let kv_tile = 64usize.min(seq_kv).max(1);
     writeln!(
         out,
-        "    // [attention:flash_online_softmax(O(1)_workspace, d_v={d_v})]"
+        "    // [attention:flash_online_softmax(O(1)_workspace, d_v={d_v}, kv_tile={kv_tile})]"
     )?;
+    if d_v == 0 {
+        return Ok(());
+    }
+    let use_stack_o = d_v <= STACK_ARENA_MAX_ELEMS;
     writeln!(out, "    for r in 0..{seq_q} {{")?;
-    writeln!(out, "        let mut o_acc = [0.0_f32; {d_v}];")?;
+    if use_stack_o {
+        writeln!(out, "        let mut o_acc = [0.0_f32; {d_v}];")?;
+    } else {
+        writeln!(out, "        for d in 0..{d_v} {{ {dst} = 0.0_f32; }}")?;
+    }
     writeln!(out, "        let mut m_prev = f32::NEG_INFINITY;")?;
     writeln!(out, "        let mut l_prev = 0.0_f32;")?;
-    writeln!(out, "        for c in 0..{seq_kv} {{")?;
-    writeln!(out, "            let mut acc = 0.0_f32;")?;
+    writeln!(out, "        let mut s_tile = [0.0_f32; {kv_tile}];")?;
+    writeln!(out, "        for c0 in (0..{seq_kv}).step_by({kv_tile}) {{")?;
     writeln!(
         out,
-        "            for kd in 0..{d_k} {{ acc += {q_idx} * {k_idx}; }}"
+        "            let c_end = (c0 + {kv_tile}).min({seq_kv});"
+    )?;
+    writeln!(out, "            let mut m_tile = f32::NEG_INFINITY;")?;
+    writeln!(out, "            for c in c0..c_end {{")?;
+    writeln!(out, "                let mut acc = 0.0_f32;")?;
+    writeln!(
+        out,
+        "                for kd in 0..{d_k} {{ acc += {q_idx} * {k_idx}; }}"
     )?;
     if let Some(m_e) = mask_expr {
-        writeln!(out, "            let s = acc * {sc_s} + ({m_e});")?;
+        writeln!(out, "                let s = acc * {sc_s} + ({m_e});")?;
     } else {
-        writeln!(out, "            let s = acc * {sc_s};")?;
+        writeln!(out, "                let s = acc * {sc_s};")?;
     }
-    writeln!(out, "            let m_new = m_prev.max(s);")?;
-    writeln!(out, "            let alpha = (m_prev - m_new).exp();")?;
-    writeln!(out, "            let beta = (s - m_new).exp();")?;
-    writeln!(out, "            l_prev = l_prev * alpha + beta;")?;
+    writeln!(out, "                s_tile[c - c0] = s;")?;
+    writeln!(out, "                m_tile = m_tile.max(s);")?;
+    writeln!(out, "            }}")?;
+    writeln!(out, "            let m_new = m_prev.max(m_tile);")?;
+    writeln!(out, "            if c0 > 0 {{")?;
+    writeln!(out, "                let alpha = (m_prev - m_new).exp();")?;
+    writeln!(out, "                l_prev *= alpha;")?;
+    if use_stack_o {
+        writeln!(
+            out,
+            "                for d in 0..{d_v} {{ o_acc[d] *= alpha; }}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "                for d in 0..{d_v} {{ {dst} *= alpha; }}"
+        )?;
+    }
+    writeln!(out, "            }}")?;
+    writeln!(out, "            for c in c0..c_end {{")?;
     writeln!(
         out,
-        "            for d in 0..{d_v} {{ o_acc[d] = o_acc[d] * alpha + beta * {v_idx}; }}"
+        "                let w = (s_tile[c - c0] - m_new).exp();"
     )?;
+    writeln!(out, "                l_prev += w;")?;
+    if use_stack_o {
+        writeln!(
+            out,
+            "                for d in 0..{d_v} {{ o_acc[d] += w * {v_idx}; }}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "                for d in 0..{d_v} {{ {dst} += w * {v_idx}; }}"
+        )?;
+    }
+    writeln!(out, "            }}")?;
     writeln!(out, "            m_prev = m_new;")?;
     writeln!(out, "        }}")?;
-    writeln!(
-        out,
-        "        for d in 0..{d_v} {{ {dst} = o_acc[d] / l_prev; }}"
-    )?;
+    if use_stack_o {
+        writeln!(
+            out,
+            "        for d in 0..{d_v} {{ {dst} = o_acc[d] / l_prev; }}"
+        )?;
+    } else {
+        writeln!(out, "        for d in 0..{d_v} {{ {dst} /= l_prev; }}")?;
+    }
     writeln!(out, "    }}")?;
     Ok(())
 }
@@ -153,6 +202,28 @@ pub(super) fn emit_rust_fused_loop_chain(
     Ok(())
 }
 
+fn rust_qmatmul_epilogue_expr(epilogue: &str, z_expr: Option<&str>) -> String {
+    match epilogue {
+        "bias_relu" | "relu" => {
+            let floor_e = z_expr.unwrap_or("0.0_f32");
+            format!("qval.max({floor_e})")
+        }
+        "bias_tanh" | "tanh" => "qval.tanh()".to_string(),
+        "bias_silu" | "silu" => "(qval / (1.0_f32 + (-qval).exp()))".to_string(),
+        "bias_gelu" | "gelu" => "(0.5_f32 * qval * (1.0_f32 + (0.79788456_f32 * \
+             (qval + 0.044715_f32 * qval * qval * qval)).tanh()))"
+            .to_string(),
+        "bias_scale" => {
+            if let Some(z_e) = z_expr {
+                format!("(qval * ({z_e}))")
+            } else {
+                "qval".to_string()
+            }
+        }
+        _ => "qval".to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_rust_qmatmul(
     module: &Module,
@@ -162,8 +233,13 @@ pub(super) fn emit_rust_qmatmul(
     res_val: ValueId,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    config: &TargetConfig,
     out: &mut String,
 ) -> Result<()> {
+    let packed_rhs = op
+        .attributes
+        .get("packed_rhs")
+        .is_some_and(|a| matches!(a, Attribute::Bool(true)));
     let QMatmulParams {
         m,
         k,
@@ -182,66 +258,137 @@ pub(super) fn emit_rust_qmatmul(
         counter,
     );
     let w_q = r_idx(module, plan, inputs[1], &b_idx, names, counter);
-    let dst = r_idx(module, plan, res_val, "idx", names, counter);
+    let dst = r_idx(
+        module,
+        plan,
+        res_val,
+        &format!("m * {n} + n"),
+        names,
+        counter,
+    );
     let sc_s = format_rust_f32(scale);
     let z_expr = inputs.get(3).map(|&z_id| {
         let z_len = tensor_len(module, z_id).max(1);
         let z_idx_s = if z_len <= n {
             format!("n % {z_len}")
         } else {
-            format!("idx % {z_len}")
+            format!("(m * {n} + n) % {z_len}")
         };
         r_idx(module, plan, z_id, &z_idx_s, names, counter)
     });
-    writeln!(
-        out,
-        "    // [qmatmul:on-the-fly dequant(scale={scale:?}, zp={zp})]"
-    )?;
-    writeln!(out, "    for m in 0..{m} {{")?;
-    writeln!(out, "        for n in 0..{n} {{")?;
-    writeln!(out, "            let mut acc = 0.0_f32;")?;
-    writeln!(out, "            for k in 0..{k} {{")?;
-    writeln!(
-        out,
-        "                let w_val = (({w_q} as i32 - {zp}) as f32) * {sc_s};"
-    )?;
-    writeln!(out, "                acc += {a} * w_val;")?;
-    writeln!(out, "            }}")?;
-    writeln!(out, "            let idx = m * {n} + n;")?;
-    if let Some(&bias_id) = inputs.get(2) {
+    let bias_expr = inputs.get(2).map(|&bias_id| {
         let bias_len = tensor_len(module, bias_id).max(1);
         let bias_idx_s = if bias_len <= n {
             format!("n % {bias_len}")
         } else {
-            "idx".to_string()
+            format!("m * {n} + n")
         };
-        let bias = r_idx(module, plan, bias_id, &bias_idx_s, names, counter);
-        writeln!(out, "            let qval = acc + {bias};")?;
-        let out_expr = match epilogue {
-            "bias_relu" | "relu" => {
-                let floor_e = z_expr.as_deref().unwrap_or("0.0_f32");
-                format!("qval.max({floor_e})")
-            }
-            "bias_tanh" | "tanh" => "qval.tanh()".to_string(),
-            "bias_silu" | "silu" => "(qval / (1.0_f32 + (-qval).exp()))".to_string(),
-            "bias_gelu" | "gelu" => "(0.5_f32 * qval * (1.0_f32 + (0.79788456_f32 * \
-                 (qval + 0.044715_f32 * qval * qval * qval)).tanh()))"
-                .to_string(),
-            "bias_scale" => {
-                if let Some(z_e) = z_expr.as_deref() {
-                    format!("(qval * ({z_e}))")
-                } else {
-                    "qval".to_string()
-                }
-            }
-            _ => "qval".to_string(),
-        };
-        writeln!(out, "            {dst} = {out_expr};")?;
+        r_idx(module, plan, bias_id, &bias_idx_s, names, counter)
+    });
+    let out_expr = rust_qmatmul_epilogue_expr(epilogue, z_expr.as_deref());
+    writeln!(
+        out,
+        "    // [qmatmul:on-the-fly dequant(scale={scale:?}, zp={zp})]"
+    )?;
+    if config.is_tiled() {
+        let (tm, tn, tk) = (
+            config.tile_m.max(1),
+            config.tile_n.max(1),
+            config.tile_k.max(1),
+        );
+        writeln!(out, "    for m0 in (0..{m}).step_by({tm}) {{")?;
+        writeln!(out, "        for n0 in (0..{n}).step_by({tn}) {{")?;
+        writeln!(out, "            let m_end = (m0 + {tm}).min({m});")?;
+        writeln!(out, "            let n_end = (n0 + {tn}).min({n});")?;
+        writeln!(out, "            for m in m0..m_end {{")?;
+        writeln!(
+            out,
+            "                for n in n0..n_end {{ {dst} = 0.0_f32; }}"
+        )?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for k0 in (0..{k}).step_by({tk}) {{")?;
+        writeln!(out, "                let k_end = (k0 + {tk}).min({k});")?;
+        if packed_rhs {
+            writeln!(out, "                for m in m0..m_end {{")?;
+            writeln!(out, "                    for n in n0..n_end {{")?;
+            writeln!(out, "                        let mut acc = {dst};")?;
+            writeln!(out, "                        for k in k0..k_end {{")?;
+            writeln!(
+                out,
+                "                            let w_val = \
+                 (({w_q} as i32 - {zp}) as f32) * {sc_s};"
+            )?;
+            writeln!(out, "                            acc += {a} * w_val;")?;
+            writeln!(out, "                        }}")?;
+            writeln!(out, "                        {dst} = acc;")?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        } else {
+            writeln!(out, "                for m in m0..m_end {{")?;
+            writeln!(out, "                    for k in k0..k_end {{")?;
+            writeln!(out, "                        let a_s = {a};")?;
+            writeln!(out, "                        for n in n0..n_end {{")?;
+            writeln!(
+                out,
+                "                            let w_val = \
+                 (({w_q} as i32 - {zp}) as f32) * {sc_s};"
+            )?;
+            writeln!(out, "                            {dst} += a_s * w_val;")?;
+            writeln!(out, "                        }}")?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        }
+        writeln!(out, "            }}")?;
+        if let Some(bias) = bias_expr {
+            writeln!(out, "            for m in m0..m_end {{")?;
+            writeln!(out, "                for n in n0..n_end {{")?;
+            writeln!(out, "                    let qval = {dst} + {bias};")?;
+            writeln!(out, "                    {dst} = {out_expr};")?;
+            writeln!(out, "                }}")?;
+            writeln!(out, "            }}")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
+    } else if packed_rhs {
+        writeln!(out, "    for m in 0..{m} {{")?;
+        writeln!(out, "        for n in 0..{n} {{")?;
+        writeln!(out, "            let mut acc = 0.0_f32;")?;
+        writeln!(out, "            for k in 0..{k} {{")?;
+        writeln!(
+            out,
+            "                let w_val = (({w_q} as i32 - {zp}) as f32) * {sc_s};"
+        )?;
+        writeln!(out, "                acc += {a} * w_val;")?;
+        writeln!(out, "            }}")?;
+        if let Some(bias) = bias_expr {
+            writeln!(out, "            let qval = acc + {bias};")?;
+            writeln!(out, "            {dst} = {out_expr};")?;
+        } else {
+            writeln!(out, "            {dst} = acc;")?;
+        }
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
     } else {
-        writeln!(out, "            {dst} = acc;")?;
+        writeln!(out, "    for m in 0..{m} {{")?;
+        writeln!(out, "        for n in 0..{n} {{ {dst} = 0.0_f32; }}")?;
+        writeln!(out, "        for k in 0..{k} {{")?;
+        writeln!(out, "            let a_s = {a};")?;
+        writeln!(out, "            for n in 0..{n} {{")?;
+        writeln!(
+            out,
+            "                let w_val = (({w_q} as i32 - {zp}) as f32) * {sc_s};"
+        )?;
+        writeln!(out, "                {dst} += a_s * w_val;")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+        if let Some(bias) = bias_expr {
+            writeln!(out, "        for n in 0..{n} {{")?;
+            writeln!(out, "            let qval = {dst} + {bias};")?;
+            writeln!(out, "            {dst} = {out_expr};")?;
+            writeln!(out, "        }}")?;
+        }
+        writeln!(out, "    }}")?;
     }
-    writeln!(out, "        }}")?;
-    writeln!(out, "    }}")?;
     Ok(())
 }
 
@@ -350,6 +497,20 @@ pub(super) fn emit_rust_layernorm(
     Ok(())
 }
 
+fn write_rust_gated_mlp_activation(out: &mut String, ind: &str, act: &str) -> Result<()> {
+    if act == "geglu" {
+        writeln!(
+            out,
+            "{ind}let g_act = 0.5_f32 * gate * \
+             (1.0_f32 + (0.79788456_f32 * \
+             (gate + 0.044715_f32 * gate * gate * gate)).tanh());"
+        )?;
+    } else {
+        writeln!(out, "{ind}let g_act = gate / (1.0_f32 + (-gate).exp());")?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_rust_gated_mlp(
     module: &Module,
@@ -361,8 +522,13 @@ pub(super) fn emit_rust_gated_mlp(
     res_len: usize,
     names: &mut HashMap<ValueId, String>,
     counter: &mut usize,
+    config: &TargetConfig,
     out: &mut String,
 ) -> Result<()> {
+    let packed_rhs = op
+        .attributes
+        .get("packed_rhs")
+        .is_some_and(|a| matches!(a, Attribute::Bool(true)));
     let FusedGatedMlpParams {
         m,
         k,
@@ -383,30 +549,131 @@ pub(super) fn emit_rust_gated_mlp(
         names,
         counter,
     );
-    writeln!(out, "    for m in 0..{m} {{")?;
-    writeln!(out, "        for n in 0..{n} {{")?;
-    writeln!(out, "            let mut gate = 0.0_f32;")?;
-    writeln!(out, "            let mut up = 0.0_f32;")?;
-    writeln!(out, "            for k in 0..{k} {{")?;
-    writeln!(out, "                let xv = {a};")?;
-    writeln!(out, "                gate += xv * {wg};")?;
-    writeln!(out, "                up += xv * {wu};")?;
-    writeln!(out, "            }}")?;
-    if act == "geglu" {
+    if config.is_tiled() {
+        let mut tm = config.tile_m.max(1);
+        let mut tn = config.tile_n.max(1);
+        let tk = config.tile_k.max(1);
+        let tm_cap = tm.min(m).max(1);
+        let tn_cap = tn.min(n).max(1);
+        let fits_stack = tm_cap
+            .checked_mul(tn_cap)
+            .and_then(|v| v.checked_mul(2))
+            .is_some_and(|v| v <= STACK_ARENA_MAX_ELEMS);
+        if !fits_stack {
+            tn = tn_cap.clamp(1, 256);
+            tm = tm_cap.min((STACK_ARENA_MAX_ELEMS / 2) / tn).max(1);
+        }
+        let tm_eff = tm.min(m).max(1);
+        let tn_eff = tn.min(n).max(1);
+        let tile_elems = tm_eff * tn_eff;
+        writeln!(out, "    for m0 in (0..{m}).step_by({tm}) {{")?;
+        writeln!(out, "        for n0 in (0..{n}).step_by({tn}) {{")?;
+        writeln!(out, "            let m_end = (m0 + {tm}).min({m});")?;
+        writeln!(out, "            let n_end = (n0 + {tn}).min({n});")?;
         writeln!(
             out,
-            "            let g_act = 0.5_f32 * gate * \
-             (1.0_f32 + (0.79788456_f32 * (gate + 0.044715_f32 * gate * gate * gate)).tanh());"
+            "            let mut gate_tile = [0.0_f32; {tile_elems}];"
         )?;
+        writeln!(
+            out,
+            "            let mut up_tile = [0.0_f32; {tile_elems}];"
+        )?;
+        writeln!(out, "            for k0 in (0..{k}).step_by({tk}) {{")?;
+        writeln!(out, "                let k_end = (k0 + {tk}).min({k});")?;
+        if packed_rhs {
+            writeln!(out, "                for m in m0..m_end {{")?;
+            writeln!(out, "                    for n in n0..n_end {{")?;
+            writeln!(
+                out,
+                "                        let tidx = (m - m0) * {tn_eff} + (n - n0);"
+            )?;
+            writeln!(
+                out,
+                "                        let mut gate = gate_tile[tidx];"
+            )?;
+            writeln!(out, "                        let mut up = up_tile[tidx];")?;
+            writeln!(out, "                        for k in k0..k_end {{")?;
+            writeln!(out, "                            let xv = {a};")?;
+            writeln!(out, "                            gate += xv * {wg};")?;
+            writeln!(out, "                            up += xv * {wu};")?;
+            writeln!(out, "                        }}")?;
+            writeln!(out, "                        gate_tile[tidx] = gate;")?;
+            writeln!(out, "                        up_tile[tidx] = up;")?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        } else {
+            writeln!(out, "                for m in m0..m_end {{")?;
+            writeln!(
+                out,
+                "                    let row_off = (m - m0) * {tn_eff};"
+            )?;
+            writeln!(out, "                    for k in k0..k_end {{")?;
+            writeln!(out, "                        let xv = {a};")?;
+            writeln!(out, "                        for n in n0..n_end {{")?;
+            writeln!(
+                out,
+                "                            gate_tile[row_off + (n - n0)] += xv * {wg};"
+            )?;
+            writeln!(
+                out,
+                "                            up_tile[row_off + (n - n0)] += xv * {wu};"
+            )?;
+            writeln!(out, "                        }}")?;
+            writeln!(out, "                    }}")?;
+            writeln!(out, "                }}")?;
+        }
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for m in m0..m_end {{")?;
+        writeln!(out, "                for n in n0..n_end {{")?;
+        writeln!(
+            out,
+            "                    let tidx = (m - m0) * {tn_eff} + (n - n0);"
+        )?;
+        writeln!(out, "                    let gate = gate_tile[tidx];")?;
+        writeln!(out, "                    let up = up_tile[tidx];")?;
+        write_rust_gated_mlp_activation(out, "                    ", act)?;
+        writeln!(out, "                    {dst} = g_act * up;")?;
+        writeln!(out, "                }}")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
+    } else if packed_rhs {
+        writeln!(out, "    for m in 0..{m} {{")?;
+        writeln!(out, "        for n in 0..{n} {{")?;
+        writeln!(out, "            let mut gate = 0.0_f32;")?;
+        writeln!(out, "            let mut up = 0.0_f32;")?;
+        writeln!(out, "            for k in 0..{k} {{")?;
+        writeln!(out, "                let xv = {a};")?;
+        writeln!(out, "                gate += xv * {wg};")?;
+        writeln!(out, "                up += xv * {wu};")?;
+        writeln!(out, "            }}")?;
+        write_rust_gated_mlp_activation(out, "            ", act)?;
+        writeln!(out, "            {dst} = g_act * up;")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
     } else {
-        writeln!(
-            out,
-            "            let g_act = gate / (1.0_f32 + (-gate).exp());"
-        )?;
+        let n_strip = 64usize.min(n).max(1);
+        writeln!(out, "    for m in 0..{m} {{")?;
+        writeln!(out, "        for n0 in (0..{n}).step_by({n_strip}) {{")?;
+        writeln!(out, "            let n_end = (n0 + {n_strip}).min({n});")?;
+        writeln!(out, "            let mut gate_buf = [0.0_f32; {n_strip}];")?;
+        writeln!(out, "            let mut up_buf = [0.0_f32; {n_strip}];")?;
+        writeln!(out, "            for k in 0..{k} {{")?;
+        writeln!(out, "                let xv = {a};")?;
+        writeln!(out, "                for n in n0..n_end {{")?;
+        writeln!(out, "                    gate_buf[n - n0] += xv * {wg};")?;
+        writeln!(out, "                    up_buf[n - n0] += xv * {wu};")?;
+        writeln!(out, "                }}")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "            for n in n0..n_end {{")?;
+        writeln!(out, "                let gate = gate_buf[n - n0];")?;
+        writeln!(out, "                let up = up_buf[n - n0];")?;
+        write_rust_gated_mlp_activation(out, "                ", act)?;
+        writeln!(out, "                {dst} = g_act * up;")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "        }}")?;
+        writeln!(out, "    }}")?;
     }
-    writeln!(out, "            {dst} = g_act * up;")?;
-    writeln!(out, "        }}")?;
-    writeln!(out, "    }}")?;
     Ok(())
 }
 

@@ -26,10 +26,10 @@ pub use chain::{
 pub use commands::run;
 pub use config::{
     AutotuneProjectConfig, BenchProjectConfig, ChainProjectConfig, CodegenProjectConfig,
-    DiffProjectConfig, ExportProjectConfig, ImportProjectConfig, InspectProjectConfig,
-    LinkProjectConfig, LoadedConfig, LoadedProjectConfig, MAX_PROJECT_CONFIG_BYTES,
-    OptProjectConfig, PROJECT_CONFIG_FILENAMES, ParseProjectConfig, ProfileProjectConfig,
-    ProjectConfig, ReduceProjectConfig, RunProjectConfig, VizProjectConfig,
+    ConfigSource, DiffProjectConfig, ExportProjectConfig, ImportProjectConfig,
+    InspectProjectConfig, LinkProjectConfig, LoadedConfig, LoadedProjectConfig,
+    MAX_PROJECT_CONFIG_BYTES, OptProjectConfig, PROJECT_CONFIG_FILENAMES, ParseProjectConfig,
+    ProfileProjectConfig, ProjectConfig, ReduceProjectConfig, RunProjectConfig, VizProjectConfig,
     discover_project_config, load_cli_config, load_explicit_config,
 };
 pub(crate) use diagnostics::{

@@ -15,7 +15,7 @@ use crate::cli::chain::{
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::config::{
-    LoadedConfig, ProjectConfig, load_cli_config, resolve_config_cache_dir,
+    ConfigSource, LoadedConfig, ProjectConfig, load_cli_config, resolve_config_cache_dir,
     resolve_config_codegen_threads, resolve_config_device, resolve_config_passes,
     resolve_config_verify_shapes, resolve_config_weights,
 };
@@ -150,6 +150,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             return Err(err);
         }
     };
+    let loaded_project = loaded_config.loaded_project();
     let project_cfg: Option<&ProjectConfig> = loaded_config.project();
 
     match cli.command {
@@ -377,10 +378,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             };
 
             pm.set_quiet(crate::cli::output::is_quiet());
-            if !calibration_data.is_empty() {
-                crate::passes::expand_calibration_paths(&calibration_data)?;
-                pm.set_calibration_data(&calibration_data);
-            }
+            apply_cli_calibration_data(&mut pm, &calibration_data)?;
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
@@ -1211,14 +1209,15 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let target_lower = target.trim().to_ascii_lowercase();
             let is_lib_target =
                 matches!(target_lower.as_str(), "lib" | "shared-lib" | "so" | "dylib");
-            let cache_dir = if let Some(cfg) = project_cfg
+            let cache_dir = if let Some(loaded) = loaded_project
                 && is_lib_target
             {
                 resolve_config_cache_dir(
                     cache_dir,
                     no_cache,
-                    cfg.codegen.cache_dir.as_ref(),
-                    cfg.cache_dir.as_ref(),
+                    loaded.source,
+                    loaded.config.codegen.cache_dir.as_ref(),
+                    loaded.config.cache_dir.as_ref(),
                 )
             } else {
                 cache_dir
@@ -1610,6 +1609,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     let cache_dir = resolve_config_cache_dir(
                         cache_dir,
                         no_cache,
+                        loaded_config.source().unwrap_or(ConfigSource::Discovered),
                         cfg.bench.cache_dir.as_ref(),
                         cfg.cache_dir.as_ref(),
                     );
@@ -2068,6 +2068,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     let cache_dir = resolve_config_cache_dir(
                         cache_dir,
                         no_cache,
+                        loaded_config.source().unwrap_or(ConfigSource::Discovered),
                         cfg.autotune.cache_dir.as_ref(),
                         cfg.cache_dir.as_ref(),
                     );
@@ -2895,9 +2896,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
         }
 
         Commands::Cache(mut args) => {
-            if let Some(cfg) = project_cfg {
-                args.cache_dir =
-                    resolve_config_cache_dir(args.cache_dir, false, None, cfg.cache_dir.as_ref());
+            if let Some(loaded) = loaded_project {
+                args.cache_dir = resolve_config_cache_dir(
+                    args.cache_dir,
+                    false,
+                    loaded.source,
+                    None,
+                    loaded.config.cache_dir.as_ref(),
+                );
             }
             run_cache_command(args)?;
         }
@@ -3040,12 +3046,24 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
+                let model_version_policy = match args.model_version_policy {
+                    crate::cli::args::ModelVersionPolicyArg::Latest { num_versions } => {
+                        castforge_serving::ModelVersionPolicy::Latest { num_versions }
+                    }
+                    crate::cli::args::ModelVersionPolicyArg::All => {
+                        castforge_serving::ModelVersionPolicy::All
+                    }
+                    crate::cli::args::ModelVersionPolicyArg::Specific(versions) => {
+                        castforge_serving::ModelVersionPolicy::Specific(versions)
+                    }
+                };
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
                     model: args.model.as_deref(),
                     model_repository: args.model_repository.as_deref(),
                     metadata: args.metadata.as_deref(),
                     model_control_mode,
                     repository_poll_secs: args.repository_poll_secs,
+                    model_version_policy,
                     exit_on_error: args.exit_on_error,
                     host: &args.host,
                     port: args.port,
@@ -3249,6 +3267,10 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(
         out,
+        "      --calibration-data <PATH>  Calibration dataset file or directory (repeatable)"
+    );
+    let _ = writeln!(
+        out,
         "      --generic              Emit canonical MLIR Generic Form"
     );
     let _ = writeln!(
@@ -3298,6 +3320,23 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(out, "  -h, --help                 Print help for this pass");
     write_text_output(None, &out)
+}
+
+fn apply_cli_calibration_data(pm: &mut PassManager, calibration_data: &[PathBuf]) -> Result<()> {
+    if calibration_data.is_empty() {
+        return Ok(());
+    }
+    if pm.set_calibration_data(calibration_data) == 0 {
+        let scheduled = pm.canonical_pipeline_spec();
+        anyhow::bail!(
+            "`--calibration-data` was supplied, but no scheduled pass in `{scheduled}` \
+             consumes calibration data. Use `calibrate-quantize`, `smooth-quantize`, or \
+             `quantize` with a calibrating scheme (`w8a8`, `calibrate`, `static`, \
+             `smoothquant`, or `smooth`)."
+        );
+    }
+    crate::passes::expand_calibration_paths(calibration_data)?;
+    Ok(())
 }
 
 fn parse_direct_pass_color_arg(raw: &str) -> Result<ColorChoice> {
@@ -3409,6 +3448,7 @@ fn run_direct_pass(
     let mut rtol: Option<f32> = None;
     let mut raw_inputs: Option<String> = None;
     let mut input_files: Vec<PathBuf> = Vec::new();
+    let mut calibration_data: Vec<PathBuf> = Vec::new();
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -3471,6 +3511,20 @@ fn run_direct_pass(
                     anyhow::bail!("Missing file path after `--save-weights=`");
                 }
                 save_weights_path = Some(PathBuf::from(val));
+            }
+            "--calibration-data" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing file or directory path after `--calibration-data`")
+                })?;
+                calibration_data.push(PathBuf::from(val));
+            }
+            arg if arg.starts_with("--calibration-data=") => {
+                let val = arg.strip_prefix("--calibration-data=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing file or directory path after `--calibration-data=`");
+                }
+                calibration_data.push(PathBuf::from(val));
             }
             "--tolerance" => {
                 idx += 1;
@@ -3742,6 +3796,7 @@ fn run_direct_pass(
 
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     pm.set_quiet(quiet);
+    apply_cli_calibration_data(&mut pm, &calibration_data)?;
     if bisect {
         let numeric_baseline = baseline_eval
             .as_ref()
@@ -6725,7 +6780,9 @@ fn execute_run_module(
         let baseline = evaluate_function(module, fn_id, &inputs)?;
         run_module_pass_pipeline(module, spec, cfg, (&inputs, &baseline))?;
         let opt_fn_id = resolve_target_func(module, cfg.func)?;
-        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let mut profiler = cfg
+            .enable_profile
+            .then(|| OpProfiler::with_span_collection(cfg.trace_out.is_some()));
         let optimized_out = if let Some(prof) = profiler.as_mut() {
             evaluate_function_profiled(module, opt_fn_id, &inputs, prof)?
         } else {
@@ -6779,7 +6836,9 @@ fn execute_run_module(
         };
         Ok((chunk_out, failure))
     } else {
-        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let mut profiler = cfg
+            .enable_profile
+            .then(|| OpProfiler::with_span_collection(cfg.trace_out.is_some()));
         let baseline = if let Some(prof) = profiler.as_mut() {
             evaluate_function_profiled(module, fn_id, &inputs, prof)?
         } else {

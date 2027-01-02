@@ -1684,6 +1684,89 @@ pub enum ModelControlModeArg {
     Poll,
 }
 
+/// Model version loading policy for `castforge serve --model-repository`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelVersionPolicyArg {
+    /// Load only the highest `num_versions` numeric version directories (default: `1`).
+    Latest {
+        /// Number of highest versions to keep loaded (must be `>= 1`).
+        num_versions: usize,
+    },
+    /// Load every numeric version directory present on disk.
+    All,
+    /// Load only the listed positive integer version numbers.
+    Specific(Vec<u64>),
+}
+
+impl Default for ModelVersionPolicyArg {
+    fn default() -> Self {
+        Self::Latest { num_versions: 1 }
+    }
+}
+
+fn parse_model_version_policy_arg(raw: &str) -> Result<ModelVersionPolicyArg, String> {
+    if raw == "all" {
+        return Ok(ModelVersionPolicyArg::All);
+    }
+    if raw == "latest" {
+        return Ok(ModelVersionPolicyArg::Latest { num_versions: 1 });
+    }
+    if let Some(rest) = raw.strip_prefix("latest:") {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "Invalid model version policy `{raw}`: expected `latest:<N>` with integer N >= 1"
+            ));
+        }
+        let num_versions = rest.parse::<usize>().map_err(|_| {
+            format!(
+                "Invalid model version policy `{raw}`: expected `latest:<N>` with integer N >= 1"
+            )
+        })?;
+        if num_versions == 0 {
+            return Err(format!(
+                "Invalid model version policy `{raw}`: `latest:<N>` requires N >= 1"
+            ));
+        }
+        return Ok(ModelVersionPolicyArg::Latest { num_versions });
+    }
+    if let Some(rest) = raw.strip_prefix("specific:") {
+        if rest.is_empty() {
+            return Err(format!(
+                "Invalid model version policy `{raw}`: expected `specific:<v1,v2,...>` \
+                 with positive integer version numbers"
+            ));
+        }
+        let mut versions = Vec::new();
+        for part in rest.split(',') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "Invalid model version policy `{raw}`: `{part}` is not a positive integer \
+                     version"
+                ));
+            }
+            let ver = part.parse::<u64>().map_err(|_| {
+                format!(
+                    "Invalid model version policy `{raw}`: `{part}` is not a valid positive \
+                     integer version"
+                )
+            })?;
+            if ver == 0 {
+                return Err(format!(
+                    "Invalid model version policy `{raw}`: version numbers must be >= 1"
+                ));
+            }
+            versions.push(ver);
+        }
+        versions.sort_unstable();
+        versions.dedup();
+        return Ok(ModelVersionPolicyArg::Specific(versions));
+    }
+    Err(format!(
+        "Invalid model version policy `{raw}`: expected `latest`, `latest:<N>`, `all`, \
+         or `specific:<v1,v2,...>`"
+    ))
+}
+
 /// CLI arguments for `castforge serve`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
@@ -1732,6 +1815,18 @@ pub struct ServeArgs {
         conflicts_with = "model"
     )]
     pub repository_poll_secs: u64,
+
+    /// Model version loading policy for `--model-repository`: `latest`, `latest:<N>` (`N >= 1`),
+    /// `all`, or `specific:<v1,v2,...>` (defaults to `latest:1`)
+    #[arg(
+        long = "model-version-policy",
+        value_name = "POLICY",
+        default_value = "latest:1",
+        value_parser = parse_model_version_policy_arg,
+        requires = "model_repository",
+        conflicts_with = "model"
+    )]
+    pub model_version_policy: ModelVersionPolicyArg,
 
     /// Exit immediately at startup if any model in `--model-repository` fails to load
     #[arg(
@@ -2097,10 +2192,80 @@ mod tests {
                 assert_eq!(args.model_repository, Some(PathBuf::from("/srv/models")));
                 assert_eq!(args.metadata, None);
                 assert_eq!(args.model_control_mode, ModelControlModeArg::Explicit);
+                assert_eq!(
+                    args.model_version_policy,
+                    ModelVersionPolicyArg::Latest { num_versions: 1 }
+                );
                 assert!(args.exit_on_error);
             }
             _ => panic!("expected Commands::Serve"),
         }
+
+        // --model-version-policy variants parse cleanly with --model-repository
+        for (raw, expected) in [
+            ("latest", ModelVersionPolicyArg::Latest { num_versions: 1 }),
+            (
+                "latest:3",
+                ModelVersionPolicyArg::Latest { num_versions: 3 },
+            ),
+            ("all", ModelVersionPolicyArg::All),
+            (
+                "specific:3,1,3",
+                ModelVersionPolicyArg::Specific(vec![1, 3]),
+            ),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model-repository",
+                "/srv/models",
+                "--model-version-policy",
+                raw,
+            ])
+            .expect("valid --model-version-policy should parse");
+            match parsed.command {
+                Commands::Serve(args) => assert_eq!(args.model_version_policy, expected),
+                _ => panic!("expected Commands::Serve"),
+            }
+        }
+
+        // Invalid --model-version-policy values -> error
+        for bad in [
+            "",
+            "latest:",
+            "latest:0",
+            "latest:-1",
+            "specific:",
+            "specific:0",
+            "specific:1,,2",
+            "unknown",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "castforge",
+                    "serve",
+                    "--model-repository",
+                    "/srv/models",
+                    "--model-version-policy",
+                    bad,
+                ])
+                .is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // --model-version-policy with --model -> error
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--model-version-policy",
+                "all",
+            ])
+            .is_err()
+        );
 
         // --exit-on-error without --model-repository -> error
         assert!(
