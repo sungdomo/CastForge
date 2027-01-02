@@ -479,7 +479,8 @@ module @moe_block {
     let rust_code = generate_code(&fused, CodegenTarget::Rust).expect("rust moe+flash");
     assert!(rust_code.contains("[moe:fused_routed_experts(num_experts=2)]"));
     assert!(rust_code.contains("[attention:flash_online_softmax(O(1)_workspace"));
-    assert!(rust_code.contains("m_prev.max(s)"));
+    assert!(rust_code.contains("m_tile.max(s)"));
+    assert!(rust_code.contains("m_prev.max(m_tile)"));
     let c_code = generate_code(&fused, CodegenTarget::C).expect("c moe+flash");
     assert!(c_code.contains("[moe:fused_routed_experts(num_experts=2)]"));
     assert!(c_code.contains("[attention:flash_online_softmax(O(1)_workspace"));
