@@ -3,7 +3,8 @@
 use crate::codegen::{validate_thread_count, validate_workgroup_size};
 use crate::ir::{
     DEFAULT_MAX_INLINE_RESOURCE_BYTES, DEFAULT_ONNX_EXTERNAL_DATA_THRESHOLD, MAX_BYTECODE_VERSION,
-    MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy, parse_safetensors_shard_size,
+    MIN_BYTECODE_VERSION, OnnxExternalDataMode, ResourceEmitPolicy, VizDirection,
+    parse_safetensors_shard_size,
 };
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -254,6 +255,25 @@ impl From<ColorChoiceArg> for crate::ir::ColorChoice {
             ColorChoiceArg::Auto => Self::Auto,
             ColorChoiceArg::Always => Self::Always,
             ColorChoiceArg::Never => Self::Never,
+        }
+    }
+}
+
+/// CLI `--direction` selector for `castforge viz`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum VizDirectionArg {
+    /// Top-to-bottom vertical layout (default).
+    #[default]
+    Td,
+    /// Left-to-right horizontal layout.
+    Lr,
+}
+
+impl From<VizDirectionArg> for VizDirection {
+    fn from(arg: VizDirectionArg) -> Self {
+        match arg {
+            VizDirectionArg::Td => Self::Td,
+            VizDirectionArg::Lr => Self::Lr,
         }
     }
 }
@@ -1395,6 +1415,10 @@ pub enum Commands {
         /// Optional output file path (e.g., trace.html)
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+
+        /// Graph layout direction: td (top-to-bottom, default) or lr (left-to-right)
+        #[arg(long = "direction", value_enum)]
+        direction: Option<VizDirectionArg>,
     },
 
     /// Generate executable source code (rust, c, wgsl, cuda, msl, hip, opencl, header, loop-ir)

@@ -14,7 +14,10 @@ pub mod viz;
 
 pub use viz::{
     GraphEdgeJson, GraphJson, GraphNodeJson, IrDiffTranslator, SharedTimelineFrame,
-    SnapshotIrTranslator, TimelineFrame, TimelineSnapshot, VizFormat, VizTranslator,
-    build_graph_json, diff_mlir_hunks, diff_mlir_strings, diff_modules, render_dot, render_json,
-    render_mermaid, render_module, render_shared_timeline_html, render_timeline_html,
+    SnapshotIrTranslator, TimelineFrame, TimelineSnapshot, VizDirection, VizFormat, VizTranslator,
+    build_graph_json, diff_mlir_hunks, diff_mlir_strings, diff_modules, render_dot,
+    render_dot_with_direction, render_json, render_mermaid, render_mermaid_with_direction,
+    render_module, render_module_with_direction, render_shared_timeline_html,
+    render_shared_timeline_html_with_direction, render_timeline_html,
+    render_timeline_html_with_direction,
 };
