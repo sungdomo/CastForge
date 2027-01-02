@@ -151,7 +151,7 @@ impl KServeDataType {
 
     /// Streams a raw KServe v2 JSON `data` array directly into contiguous little-endian bytes
     /// without materializing an intermediate `serde_json::Value` tree.
-    pub(crate) fn encode_json_raw_data(
+    fn encode_json_raw_data(
         self,
         raw: &RawValue,
         tensor_name: &str,
@@ -1133,7 +1133,7 @@ pub(crate) struct SelectedOutputSpec {
 
 /// Validates optional `request.outputs` names and per-output `binary_data` parameters, rejecting
 /// unknown or duplicate entries, and returns ordered [`SelectedOutputSpec`] entries.
-pub(crate) fn resolve_requested_outputs_with_binary(
+fn resolve_requested_outputs_with_binary(
     requested: Option<&[RequestOutput]>,
     metadata: &ModelMetadataResponse,
     default_binary_output: bool,
@@ -1181,7 +1181,7 @@ pub(crate) fn resolve_requested_outputs_with_binary(
 
 /// Validates optional `request.outputs` names and rejects unknown or duplicate entries, returning
 /// the ordered indices into `metadata.outputs` that should be serialized.
-pub(crate) fn resolve_requested_outputs(
+fn resolve_requested_outputs(
     requested: Option<&[RequestOutput]>,
     metadata: &ModelMetadataResponse,
 ) -> ServingResult<Vec<usize>> {

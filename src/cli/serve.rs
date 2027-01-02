@@ -8,8 +8,9 @@ use anyhow::{Context, Result};
 use castforge_serving::{
     AccessLogFormat, ApiKeyVerifier, CASTFORGE_PLATFORM, HttpServer, HttpServerConfig,
     InferenceBackend, KServeDataType, LoadedModelVersion, ModelControlMode, ModelFingerprint,
-    ModelLoader, ModelMetadataResponse, ModelRegistry, ServingError, ServingResult, TensorMetadata,
-    VersionFingerprint, validate_decoded_model_name, validate_version_dir_name,
+    ModelLoader, ModelMetadataResponse, ModelRegistry, ModelVersionPolicy, ServingError,
+    ServingResult, TensorMetadata, VersionFingerprint, validate_decoded_model_name,
+    validate_version_dir_name,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -238,6 +239,7 @@ impl SessionInferenceBackend {
 pub struct FilesystemModelLoader {
     repo_root: PathBuf,
     workspace_pool_capacity: usize,
+    version_policy: ModelVersionPolicy,
 }
 
 impl FilesystemModelLoader {
@@ -258,12 +260,20 @@ impl FilesystemModelLoader {
         Ok(Self {
             repo_root: canonical,
             workspace_pool_capacity: default_workspace_pool_capacity(),
+            version_policy: ModelVersionPolicy::default(),
         })
     }
 
     /// Configures the per-model-version workspace pool capacity used for loaded backends.
     pub fn with_workspace_pool_capacity(mut self, capacity: usize) -> Self {
         self.workspace_pool_capacity = capacity;
+        self
+    }
+
+    /// Configures the [`ModelVersionPolicy`] used to filter discovered version directories
+    /// (defaults to `latest:1`).
+    pub fn with_version_policy(mut self, policy: ModelVersionPolicy) -> Self {
+        self.version_policy = policy;
         self
     }
 
@@ -342,7 +352,7 @@ impl FilesystemModelLoader {
             ServingError::invalid_arg(format!("failed to read model directory `{validated}`"))
         })?;
 
-        let mut versions = Vec::new();
+        let mut candidate_dirs = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| {
                 eprintln!("castforge-serve: failed to read version entry for `{validated}`: {e}");
@@ -360,7 +370,20 @@ impl FilesystemModelLoader {
             if !ver_dir.is_dir() {
                 continue;
             }
+            candidate_dirs.push((ver_name, ver_dir));
+        }
 
+        candidate_dirs.sort_by(|(a, _), (b, _)| {
+            a.parse::<u64>()
+                .unwrap_or(0)
+                .cmp(&b.parse::<u64>().unwrap_or(0))
+        });
+        let selected_dirs = self
+            .version_policy
+            .select_versions(candidate_dirs, |(ver, _)| ver.parse::<u64>().ok());
+
+        let mut versions = Vec::with_capacity(selected_dirs.len());
+        for (ver_name, ver_dir) in selected_dirs {
             let mut so_files = Vec::new();
             let files = std::fs::read_dir(&ver_dir).map_err(|e| {
                 eprintln!(
@@ -406,11 +429,6 @@ impl FilesystemModelLoader {
             versions.push((ver_name, so_files.remove(0)));
         }
 
-        versions.sort_by(|(a, _), (b, _)| {
-            a.parse::<u64>()
-                .unwrap_or(0)
-                .cmp(&b.parse::<u64>().unwrap_or(0))
-        });
         Ok(versions)
     }
 }
@@ -639,7 +657,8 @@ impl ModelLoader for FilesystemModelLoader {
         let versions = self.discover_model_versions(model_name)?;
         if versions.is_empty() {
             return Err(ServingError::invalid_arg(format!(
-                "no valid version directories found for model `{model_name}`"
+                "no valid version directories found for model `{model_name}` matching policy `{}`",
+                self.version_policy
             )));
         }
         let mut loaded = Vec::with_capacity(versions.len());
@@ -701,7 +720,7 @@ impl ModelLoader for FilesystemModelLoader {
             let Ok(entries) = std::fs::read_dir(&canonical_model_dir) else {
                 continue;
             };
-            let mut versions = Vec::new();
+            let mut candidate_dirs = Vec::new();
             for entry in entries.flatten() {
                 let Some(ver_name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
@@ -715,6 +734,19 @@ impl ModelLoader for FilesystemModelLoader {
                 if !ver_dir.is_dir() {
                     continue;
                 }
+                candidate_dirs.push((ver_name, ver_dir));
+            }
+            candidate_dirs.sort_by(|(a, _), (b, _)| {
+                a.parse::<u64>()
+                    .unwrap_or(0)
+                    .cmp(&b.parse::<u64>().unwrap_or(0))
+            });
+            let selected_dirs = self
+                .version_policy
+                .select_versions(candidate_dirs, |(ver, _)| ver.parse::<u64>().ok());
+
+            let mut versions = Vec::with_capacity(selected_dirs.len());
+            for (ver_name, ver_dir) in selected_dirs {
                 let mut so_files = Vec::new();
                 if let Ok(files) = std::fs::read_dir(&ver_dir) {
                     for f in files.flatten() {
@@ -767,12 +799,6 @@ impl ModelLoader for FilesystemModelLoader {
                 };
                 versions.push(fp);
             }
-            versions.sort_by(|a, b| {
-                a.version
-                    .parse::<u64>()
-                    .unwrap_or(0)
-                    .cmp(&b.version.parse::<u64>().unwrap_or(0))
-            });
             out.insert(model_name, ModelFingerprint { versions });
         }
         Ok(out)
@@ -818,6 +844,8 @@ pub struct ServeOptions<'a> {
     pub model_control_mode: ModelControlMode,
     /// Repository polling interval in seconds when `model_control_mode == ModelControlMode::Poll`.
     pub repository_poll_secs: u64,
+    /// Model version selection policy for `--model-repository` (defaults to `latest:1`).
+    pub model_version_policy: ModelVersionPolicy,
     /// Exit immediately at startup if any model in `--model-repository` fails to load.
     pub exit_on_error: bool,
     /// Bind host address (default `"127.0.0.1"`).
@@ -1180,6 +1208,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         (Some(_), None) if opts.exit_on_error => {
             anyhow::bail!("--exit-on-error requires --model-repository");
         }
+        (Some(_), None) if opts.model_version_policy != ModelVersionPolicy::default() => {
+            anyhow::bail!("--model-version-policy requires --model-repository");
+        }
         (None, Some(_))
             if opts.model_control_mode == ModelControlMode::Poll
                 && opts.repository_poll_secs == 0 =>
@@ -1187,6 +1218,11 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             anyhow::bail!("--repository-poll-secs must be >= 1");
         }
         _ => {}
+    }
+    if opts.model_repository.is_some() {
+        opts.model_version_policy
+            .validate()
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
     }
 
     let env_api_key = match std::env::var(API_KEY_ENV_VAR) {
@@ -1251,7 +1287,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
 
     let (server, banner, poll_registry) = if let Some(repo_dir) = opts.model_repository {
         let loader = Arc::new(
-            FilesystemModelLoader::new(repo_dir)?.with_workspace_pool_capacity(worker_count),
+            FilesystemModelLoader::new(repo_dir)?
+                .with_workspace_pool_capacity(worker_count)
+                .with_version_policy(opts.model_version_policy.clone()),
         );
         let registry = Arc::new(ModelRegistry::with_repository(
             opts.model_control_mode,
@@ -1565,6 +1603,7 @@ mod tests {
             model_repository: None,
             model_control_mode: ModelControlMode::None,
             repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: false,
             metadata: None,
             host: "127.0.0.1",
@@ -1661,6 +1700,7 @@ mod tests {
             model_repository: None,
             model_control_mode: ModelControlMode::None,
             repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: true,
             metadata: None,
             host: "127.0.0.1",
@@ -1903,6 +1943,7 @@ mod tests {
             model_repository: None,
             model_control_mode: ModelControlMode::Poll,
             repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: false,
             metadata: None,
             host: "127.0.0.1",
@@ -2027,5 +2068,159 @@ mod tests {
             drop_start.elapsed() < Duration::from_secs(1),
             "RepositoryPollerGuard::drop must stop and join promptly"
         );
+    }
+
+    #[test]
+    fn test_filesystem_loader_version_policy_discovery_and_fingerprint_stability() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_version_policy_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (ver, content) in [("1", b"so-v1"), ("2", b"so-v2"), ("3", b"so-v3")] {
+            let vdir = dir.join("demo").join(ver);
+            std::fs::create_dir_all(&vdir).expect("create ver dir");
+            let so = vdir.join("libdemo.so");
+            std::fs::write(&so, content).expect("write so");
+            std::fs::write(sidecar_path_for_lib(&so), b"{}").expect("write sidecar");
+        }
+
+        // Default policy is latest:1 -> selects only version 3.
+        let latest1 = FilesystemModelLoader::new(&dir).expect("latest:1 loader");
+        let v_latest1: Vec<String> = latest1
+            .discover_model_versions("demo")
+            .expect("discover latest:1")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_latest1, vec!["3"]);
+
+        // list_repository_models continues to report all on-disk versions.
+        let mut all_listed = latest1.list_repository_models().expect("list models");
+        all_listed.sort();
+        assert_eq!(
+            all_listed,
+            vec![
+                ("demo".to_string(), "1".to_string()),
+                ("demo".to_string(), "2".to_string()),
+                ("demo".to_string(), "3".to_string()),
+            ]
+        );
+
+        // Modifying an unselected version (v1) does not change the latest:1 fingerprint.
+        let fp_before = latest1.discover_model_fingerprints().expect("fp before");
+        assert_eq!(
+            fp_before["demo"]
+                .versions
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            vec!["3"]
+        );
+        std::fs::write(dir.join("demo/1/libdemo.so"), b"so-v1-modified-longer").expect("modify v1");
+        let fp_after = latest1.discover_model_fingerprints().expect("fp after");
+        assert_eq!(fp_before, fp_after);
+
+        // latest:2 selects versions 2 and 3; latest:10 selects all 3 without error.
+        let latest2 = FilesystemModelLoader::new(&dir)
+            .expect("latest:2 loader")
+            .with_version_policy(ModelVersionPolicy::Latest { num_versions: 2 });
+        let v_latest2: Vec<String> = latest2
+            .discover_model_versions("demo")
+            .expect("discover latest:2")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_latest2, vec!["2", "3"]);
+
+        let latest10 = FilesystemModelLoader::new(&dir)
+            .expect("latest:10 loader")
+            .with_version_policy(ModelVersionPolicy::Latest { num_versions: 10 });
+        let v_latest10: Vec<String> = latest10
+            .discover_model_versions("demo")
+            .expect("discover latest:10")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_latest10, vec!["1", "2", "3"]);
+
+        // all selects every numeric version directory.
+        let all = FilesystemModelLoader::new(&dir)
+            .expect("all loader")
+            .with_version_policy(ModelVersionPolicy::All);
+        let v_all: Vec<String> = all
+            .discover_model_versions("demo")
+            .expect("discover all")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_all, vec!["1", "2", "3"]);
+
+        // specific:1,3 selects versions 1 and 3 and ignores changes to v2.
+        let specific = FilesystemModelLoader::new(&dir)
+            .expect("specific loader")
+            .with_version_policy(ModelVersionPolicy::Specific(vec![1, 3]));
+        let v_spec: Vec<String> = specific
+            .discover_model_versions("demo")
+            .expect("discover specific")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_spec, vec!["1", "3"]);
+        let spec_fp_before = specific.discover_model_fingerprints().expect("spec fp 1");
+        std::fs::write(dir.join("demo/2/libdemo.so"), b"so-v2-modified-longer").expect("modify v2");
+        let spec_fp_after = specific.discover_model_fingerprints().expect("spec fp 2");
+        assert_eq!(spec_fp_before, spec_fp_after);
+
+        // specific matching no existing version returns an error from load_model.
+        let specific_missing = FilesystemModelLoader::new(&dir)
+            .expect("specific missing loader")
+            .with_version_policy(ModelVersionPolicy::Specific(vec![99]));
+        assert!(specific_missing.load_model("demo").is_err());
+
+        // run_serve rejects non-default policy with --model and invalid policy with
+        // --model-repository.
+        let single_with_policy = ServeOptions {
+            model: Some(Path::new("dummy.so")),
+            model_repository: None,
+            model_control_mode: ModelControlMode::None,
+            repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::All,
+            exit_on_error: false,
+            metadata: None,
+            host: "127.0.0.1",
+            port: 0,
+            workers: Some(1),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: false,
+            max_batch_size: None,
+            max_batch_delay_us: None,
+            preferred_batch_sizes: &[],
+            access_log: false,
+            access_log_health: false,
+            log_format: AccessLogFormat::Text,
+        };
+        let err = run_serve(&single_with_policy)
+            .expect_err("non-default --model-version-policy with --model must fail");
+        assert!(
+            err.to_string().contains("--model-version-policy"),
+            "unexpected error: {err}"
+        );
+
+        let repo_invalid_policy = ServeOptions {
+            model: None,
+            model_repository: Some(&dir),
+            model_version_policy: ModelVersionPolicy::Latest { num_versions: 0 },
+            ..single_with_policy
+        };
+        assert!(run_serve(&repo_invalid_policy).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
