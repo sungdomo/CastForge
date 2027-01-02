@@ -2599,8 +2599,18 @@ module @ssa_identity_viz {
     let html = render_module(&module, VizFormat::Html);
     assert_eq!(html.matches("</script>").count(), 1);
     for needle in [
-        ".cat-constant { border-color: #f59e0b; background: #382509; }",
-        ".cat-shape { border-color: #a855f7; background: #2a1442; }",
+        concat!(
+            ".cat-constant { border-color: var(--cat-constant-border); ",
+            "background: var(--cat-constant-bg); }",
+        ),
+        concat!(
+            ".cat-shape { border-color: var(--cat-shape-border); ",
+            "background: var(--cat-shape-bg); }",
+        ),
+        "--cat-constant-border: #f59e0b;",
+        "--cat-constant-bg: #382509;",
+        "--cat-shape-border: #a855f7;",
+        "--cat-shape-bg: #2a1442;",
         ".node-head {",
         ".node-ssa {",
         ".node-body {",

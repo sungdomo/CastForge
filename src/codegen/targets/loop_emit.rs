@@ -5,6 +5,7 @@
 //! supporting native multi-dtype storage and compute (`f32`, `f64`, `f16`, `bf16`, `i8..i64`,
 //! `u8..u64`, and `bool`).
 
+use crate::codegen::targets::wgsl::WgslStorageType;
 use crate::codegen::{
     DEFAULT_DENSE_CONST_FAST_THRESHOLD, STACK_ARENA_MAX_ELEMS, sanitize_comment, write_c_f32,
     write_c_f32_hex_array, write_rust_f32, write_rust_f32_bits_array, write_wgsl_f32,
@@ -373,11 +374,47 @@ fn stmts_use_round_nearest_even(stmts: &[LoopStmt]) -> bool {
                 || stmts_use_round_nearest_even(then_body)
                 || stmts_use_round_nearest_even(else_body)
         }
+        LoopStmt::TiledGemm(g) => g.lhs_prologue == Some(UnaryLoopOp::RoundNearestEven),
         LoopStmt::Comment(_)
         | LoopStmt::Alloc { .. }
         | LoopStmt::ConstFill { .. }
         | LoopStmt::Call { .. } => false,
     })
+}
+
+/// Emits the deterministic `cf_round_ties_even_f32` helper (independent of host `fegetround()`
+/// state) for C-family dialects. When `wrap_ternary` is `true`, wraps the nested ternary onto a
+/// continuation line.
+pub(super) fn emit_round_ties_even_f32_helper(
+    out: &mut String,
+    dialect: LoopDialect,
+    wrap_ternary: bool,
+) -> Result<()> {
+    let qual = match dialect {
+        LoopDialect::C99 | LoopDialect::OpenCl => "static inline",
+        LoopDialect::Cuda | LoopDialect::Hip => "__device__ static inline",
+        LoopDialect::Msl => "inline",
+        LoopDialect::Rust | LoopDialect::Wgsl => return Ok(()),
+    };
+    let (abs_f, floor_f, cs_f) = match dialect {
+        LoopDialect::Msl | LoopDialect::OpenCl => ("fabs", "floor", "copysign"),
+        _ => ("fabsf", "floorf", "copysignf"),
+    };
+    let ternary_sep = if wrap_ternary { "\n        " } else { " " };
+    writeln!(
+        out,
+        "{qual} float cf_round_ties_even_f32(float x) {{\n\
+         \x20   if (!(x == x) || {abs_f}(x) >= 8388608.0f) return x;\n\
+         \x20   float a = {abs_f}(x);\n\
+         \x20   if (a < 0.5f) return {cs_f}(0.0f, x);\n\
+         \x20   float f = {floor_f}(a);\n\
+         \x20   float d = a - f;\n\
+         \x20   float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f{ternary_sep}\
+         : (({floor_f}(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));\n\
+         \x20   return {cs_f}(r, x);\n\
+         }}"
+    )?;
+    Ok(())
 }
 
 /// Emits deterministic round-to-nearest-even helpers (independent of host `fegetround()` state)
@@ -397,53 +434,31 @@ pub(crate) fn emit_round_ties_even_helpers(
     if !needed {
         return Ok(());
     }
+    emit_round_ties_even_f32_helper(out, dialect, true)?;
     let qual = match dialect {
         LoopDialect::C99 | LoopDialect::OpenCl => "static inline",
         LoopDialect::Cuda | LoopDialect::Hip => "__device__ static inline",
-        LoopDialect::Msl => "inline",
-        LoopDialect::Rust | LoopDialect::Wgsl => return Ok(()),
-    };
-    let (abs_f, floor_f, cs_f) = match dialect {
-        LoopDialect::Msl | LoopDialect::OpenCl => ("fabs", "floor", "copysign"),
-        _ => ("fabsf", "floorf", "copysignf"),
+        LoopDialect::Msl | LoopDialect::Rust | LoopDialect::Wgsl => return Ok(()),
     };
     writeln!(
         out,
-        "{qual} float cf_round_ties_even_f32(float x) {{\n\
-         \x20   if (!(x == x) || {abs_f}(x) >= 8388608.0f) return x;\n\
-         \x20   float a = {abs_f}(x);\n\
-         \x20   if (a < 0.5f) return {cs_f}(0.0f, x);\n\
-         \x20   float f = {floor_f}(a);\n\
-         \x20   float d = a - f;\n\
-         \x20   float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f\n\
-         \x20       : (({floor_f}(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));\n\
-         \x20   return {cs_f}(r, x);\n\
+        "{qual} double cf_round_ties_even_f64(double x) {{\n\
+         \x20   if (!(x == x) || fabs(x) >= 4503599627370496.0) return x;\n\
+         \x20   double a = fabs(x);\n\
+         \x20   if (a < 0.5) return copysign(0.0, x);\n\
+         \x20   double f = floor(a);\n\
+         \x20   double d = a - f;\n\
+         \x20   double r = (d > 0.5) ? (f + 1.0) : (d < 0.5) ? f\n\
+         \x20       : ((floor(f * 0.5) == f * 0.5) ? f : (f + 1.0));\n\
+         \x20   return copysign(r, x);\n\
          }}"
     )?;
-    if matches!(
-        dialect,
-        LoopDialect::C99 | LoopDialect::Cuda | LoopDialect::Hip | LoopDialect::OpenCl
-    ) {
-        writeln!(
-            out,
-            "{qual} double cf_round_ties_even_f64(double x) {{\n\
-             \x20   if (!(x == x) || fabs(x) >= 4503599627370496.0) return x;\n\
-             \x20   double a = fabs(x);\n\
-             \x20   if (a < 0.5) return copysign(0.0, x);\n\
-             \x20   double f = floor(a);\n\
-             \x20   double d = a - f;\n\
-             \x20   double r = (d > 0.5) ? (f + 1.0) : (d < 0.5) ? f\n\
-             \x20       : ((floor(f * 0.5) == f * 0.5) ? f : (f + 1.0));\n\
-             \x20   return copysign(r, x);\n\
-             }}"
-        )?;
-    }
     Ok(())
 }
 
 const INDENT_SPACES: &str = "                                                                ";
 
-fn write_indent(out: &mut String, indent: usize) {
+pub(super) fn write_indent(out: &mut String, indent: usize) {
     let mut remaining = indent.saturating_mul(4);
     while remaining > 0 {
         let chunk = remaining.min(INDENT_SPACES.len());
@@ -567,31 +582,71 @@ fn index_needs_signed(expr: &IndexExpr) -> bool {
     }
 }
 
-fn write_wgsl_buf_access(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WgslConstRef {
+    pub(crate) word_offset: usize,
+    pub(crate) storage_type: WgslStorageType,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WgslBufferRemap<'a> {
+    pub(crate) arena: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    pub(crate) consts: Option<(&'a str, &'a HashMap<&'a str, WgslConstRef>)>,
+}
+
+pub(super) fn write_wgsl_buf_access(
     out: &mut String,
     buf: &str,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
     write_idx: impl FnOnce(&mut String) -> Result<()>,
 ) -> Result<()> {
-    if let Some((arena_name, map)) = arena_offsets
-        && let Some(&off) = map.get(buf)
-    {
-        if off == 0 {
-            out.push_str(arena_name);
-            out.push('[');
-            write_idx(out)?;
-            out.push(']');
-        } else {
-            write!(out, "{arena_name}[{off}u + (")?;
-            write_idx(out)?;
-            out.push_str(")]");
+    if let Some(remap) = arena_offsets {
+        if let Some((arena_name, map)) = remap.arena
+            && let Some(&off) = map.get(buf)
+        {
+            if off == 0 {
+                out.push_str(arena_name);
+                out.push('[');
+                write_idx(out)?;
+                out.push(']');
+            } else {
+                write!(out, "{arena_name}[{off}u + (")?;
+                write_idx(out)?;
+                out.push_str(")]");
+            }
+            return Ok(());
         }
-    } else {
-        out.push_str(buf);
-        out.push('[');
-        write_idx(out)?;
-        out.push(']');
+        if let Some((consts_name, map)) = remap.consts
+            && let Some(cref) = map.get(buf)
+        {
+            let bitcast_prefix = match cref.storage_type {
+                WgslStorageType::F32 => Some("bitcast<f32>("),
+                WgslStorageType::I32 => Some("bitcast<i32>("),
+                WgslStorageType::U32 => None,
+            };
+            if let Some(prefix) = bitcast_prefix {
+                out.push_str(prefix);
+            }
+            if cref.word_offset == 0 {
+                out.push_str(consts_name);
+                out.push('[');
+                write_idx(out)?;
+                out.push(']');
+            } else {
+                write!(out, "{consts_name}[{}u + (", cref.word_offset)?;
+                write_idx(out)?;
+                out.push_str(")]");
+            }
+            if bitcast_prefix.is_some() {
+                out.push(')');
+            }
+            return Ok(());
+        }
     }
+    out.push_str(buf);
+    out.push('[');
+    write_idx(out)?;
+    out.push(']');
     Ok(())
 }
 
@@ -600,7 +655,7 @@ fn write_signed_index_typed(
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         IndexExpr::Const(v) => match dialect {
@@ -717,7 +772,7 @@ fn write_unsigned_index_typed(
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         IndexExpr::Const(v) => match dialect {
@@ -767,7 +822,7 @@ fn write_index_expr_typed(
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     let start = out.len();
     if index_needs_signed(expr) {
@@ -1107,6 +1162,31 @@ fn write_load_to_mode(
     }
 }
 
+fn write_narrow_f64_to_f32(
+    out: &mut String,
+    src_mode: ComputeMode,
+    dialect: LoopDialect,
+    write_expr: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
+    if src_mode == ComputeMode::F64 {
+        match dialect {
+            LoopDialect::Rust => {
+                out.push('(');
+                write_expr(out)?;
+                out.push_str(" as f32)");
+            }
+            _ => {
+                out.push_str("((float)(");
+                write_expr(out)?;
+                out.push_str("))");
+            }
+        }
+        Ok(())
+    } else {
+        write_expr(out)
+    }
+}
+
 fn write_cast_mode_for_store(
     out: &mut String,
     src_mode: ComputeMode,
@@ -1117,78 +1197,36 @@ fn write_cast_mode_for_store(
     match (src_mode, dst_dt) {
         (ComputeMode::F32, LoopDType::F32) | (ComputeMode::F64, LoopDType::F64) => write_expr(out),
         (ComputeMode::Int(m), dt) if m == dt => write_expr(out),
-        (_, LoopDType::F16) => {
-            let write_as_f32 = |out: &mut String| -> Result<()> {
-                if src_mode == ComputeMode::F64 {
-                    match dialect {
-                        LoopDialect::Rust => {
-                            out.push('(');
-                            write_expr(out)?;
-                            out.push_str(" as f32)");
-                        }
-                        _ => {
-                            out.push_str("((float)(");
-                            write_expr(out)?;
-                            out.push_str("))");
-                        }
-                    }
-                    Ok(())
-                } else {
-                    write_expr(out)
-                }
-            };
-            match dialect {
-                LoopDialect::Msl => {
-                    out.push_str("half(");
-                    let start = out.len();
-                    write_as_f32(out)?;
-                    strip_outer_parens_from(out, start);
-                    out.push(')');
-                    Ok(())
-                }
-                LoopDialect::Wgsl => write_as_f32(out),
-                _ => {
-                    out.push_str("cf_f32_to_f16(");
-                    let start = out.len();
-                    write_as_f32(out)?;
-                    strip_outer_parens_from(out, start);
-                    out.push(')');
-                    Ok(())
-                }
+        (_, LoopDType::F16) => match dialect {
+            LoopDialect::Msl => {
+                out.push_str("half(");
+                let start = out.len();
+                write_narrow_f64_to_f32(out, src_mode, dialect, write_expr)?;
+                strip_outer_parens_from(out, start);
+                out.push(')');
+                Ok(())
             }
-        }
-        (_, LoopDType::BF16) => {
-            let write_as_f32 = |out: &mut String| -> Result<()> {
-                if src_mode == ComputeMode::F64 {
-                    match dialect {
-                        LoopDialect::Rust => {
-                            out.push('(');
-                            write_expr(out)?;
-                            out.push_str(" as f32)");
-                        }
-                        _ => {
-                            out.push_str("((float)(");
-                            write_expr(out)?;
-                            out.push_str("))");
-                        }
-                    }
-                    Ok(())
-                } else {
-                    write_expr(out)
-                }
-            };
-            match dialect {
-                LoopDialect::Wgsl => write_as_f32(out),
-                _ => {
-                    out.push_str("cf_f32_to_bf16(");
-                    let start = out.len();
-                    write_as_f32(out)?;
-                    strip_outer_parens_from(out, start);
-                    out.push(')');
-                    Ok(())
-                }
+            LoopDialect::Wgsl => write_narrow_f64_to_f32(out, src_mode, dialect, write_expr),
+            _ => {
+                out.push_str("cf_f32_to_f16(");
+                let start = out.len();
+                write_narrow_f64_to_f32(out, src_mode, dialect, write_expr)?;
+                strip_outer_parens_from(out, start);
+                out.push(')');
+                Ok(())
             }
-        }
+        },
+        (_, LoopDType::BF16) => match dialect {
+            LoopDialect::Wgsl => write_narrow_f64_to_f32(out, src_mode, dialect, write_expr),
+            _ => {
+                out.push_str("cf_f32_to_bf16(");
+                let start = out.len();
+                write_narrow_f64_to_f32(out, src_mode, dialect, write_expr)?;
+                strip_outer_parens_from(out, start);
+                out.push(')');
+                Ok(())
+            }
+        },
         (_, LoopDType::Bool) => {
             let zero = match (src_mode, dialect) {
                 (ComputeMode::F64, LoopDialect::Rust) => "0.0_f64",
@@ -1242,7 +1280,7 @@ fn write_bool_expr_typed(
     dialect: LoopDialect,
     mode: ComputeMode,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         LoopExpr::Compare { op, lhs, rhs } => {
@@ -1328,7 +1366,7 @@ impl FloatPrecision {
 struct ExprEmitCtx<'a> {
     dialect: LoopDialect,
     buf_dtypes: &'a IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    arena_offsets: Option<&'a WgslBufferRemap<'a>>,
 }
 
 impl ExprEmitCtx<'_> {
@@ -1869,7 +1907,7 @@ fn write_expr_mode(
     dialect: LoopDialect,
     mode: ComputeMode,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         LoopExpr::ConstF32(v) => match mode {
@@ -2172,13 +2210,13 @@ fn write_expr_mode(
     Ok(())
 }
 
-fn write_top_loop_expr_for_dst(
+pub(super) fn write_top_loop_expr_for_dst(
     out: &mut String,
     expr: &LoopExpr,
     dst_dt: LoopDType,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     let mode = choose_compute_mode(dst_dt, expr, dialect, buf_dtypes);
     let start = out.len();
@@ -2194,7 +2232,7 @@ fn write_loop_cond_typed(
     cond: &LoopCond,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match cond {
         LoopCond::InBounds { expr, lo, hi } => match dialect {
@@ -2437,7 +2475,7 @@ struct ConstFillContext<'a> {
     dst: &'a str,
     dialect: LoopDialect,
     thread_var: &'a str,
-    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    arena_offsets: Option<&'a WgslBufferRemap<'a>>,
     dense_const_fast_threshold: usize,
 }
 
@@ -2461,6 +2499,7 @@ impl ConstFillContext<'_> {
             const WGSL_CHUNK_ELEMS: usize = 1024;
             let (dst_buf, base_offset) = match self
                 .arena_offsets
+                .and_then(|r| r.arena)
                 .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
             {
                 Some((arena_name, off)) => (arena_name, off),
@@ -2474,28 +2513,41 @@ impl ConstFillContext<'_> {
             let mut offset = 0usize;
             while offset < len {
                 let chunk_len = (len - offset).min(WGSL_CHUNK_ELEMS);
+                let end = offset + chunk_len;
                 write_indent(out, indent);
-                writeln!(out, "{{")?;
+                if offset == 0 {
+                    writeln!(out, "if ({thread_var} < {chunk_len}u) {{")?;
+                } else {
+                    writeln!(
+                        out,
+                        "if ({thread_var} >= {offset}u && {thread_var} < {end}u) {{"
+                    )?;
+                }
                 write_indent(out, indent + 1);
                 write!(
                     out,
                     "var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
                 )?;
-                write_range(out, offset..offset + chunk_len)?;
+                write_range(out, offset..end)?;
                 writeln!(out, ");")?;
-                let total_offset = base_offset + offset;
                 write_indent(out, indent + 1);
-                if total_offset == 0 {
+                if base_offset == 0 && offset == 0 {
+                    writeln!(out, "{dst_buf}[{thread_var}] = {tmp_name}[{thread_var}];")?;
+                } else if base_offset == 0 {
                     writeln!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                         _ci = _ci + 1u) {{ {dst_buf}[_ci] = {tmp_name}[_ci]; }}"
+                        "{dst_buf}[{thread_var}] = {tmp_name}[{thread_var} - {offset}u];"
+                    )?;
+                } else if offset == 0 {
+                    writeln!(
+                        out,
+                        "{dst_buf}[{base_offset}u + {thread_var}] = {tmp_name}[{thread_var}];"
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                         _ci = _ci + 1u) {{ {dst_buf}[{total_offset}u + _ci] = {tmp_name}[_ci]; }}"
+                        "{dst_buf}[{base_offset}u + {thread_var}] = \
+                         {tmp_name}[{thread_var} - {offset}u];"
                     )?;
                 }
                 write_indent(out, indent);
@@ -2683,28 +2735,23 @@ impl ConstFillContext<'_> {
             }
             LoopDialect::Wgsl => match self
                 .arena_offsets
+                .and_then(|r| r.arena)
                 .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
             {
                 Some((arena_name, 0)) => {
                     write!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                         {{ {arena_name}[_ci] = "
+                        "if ({thread_var} < {len}u) {{ {arena_name}[{thread_var}] = "
                     )?;
                 }
                 Some((arena_name, off)) => {
                     write!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                         {{ {arena_name}[{off}u + _ci] = "
+                        "if ({thread_var} < {len}u) {{ {arena_name}[{off}u + {thread_var}] = "
                     )?;
                 }
                 None => {
-                    write!(
-                        out,
-                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                         {{ {dst}[_ci] = "
-                    )?;
+                    write!(out, "if ({thread_var} < {len}u) {{ {dst}[{thread_var}] = ")?;
                 }
             },
             LoopDialect::Msl => {
@@ -2774,7 +2821,7 @@ pub(crate) struct C99LoopEmitOptions {
 
 fn stmts_contain_for(stmts: &[LoopStmt]) -> bool {
     stmts.iter().any(|s| match s {
-        LoopStmt::For { .. } => true,
+        LoopStmt::For { .. } | LoopStmt::TiledGemm(_) => true,
         LoopStmt::If {
             then_body,
             else_body,
@@ -2792,7 +2839,7 @@ fn is_c99_loop_body_pragma_safe(body: &[LoopStmt], ret_names: &[&str]) -> bool {
     ) -> bool {
         for stmt in stmts {
             match stmt {
-                LoopStmt::Call { .. } => return false,
+                LoopStmt::Call { .. } | LoopStmt::TiledGemm(_) => return false,
                 LoopStmt::Alloc { name, len } => {
                     if !ret_names.contains(&name.as_str()) && (*len).max(1) > STACK_ARENA_MAX_ELEMS
                     {
@@ -2847,7 +2894,7 @@ fn write_c99_unroll_pragma(out: &mut String, indent: usize, unroll: usize) -> Re
     Ok(())
 }
 
-fn write_c99_omp_or_unroll_pragma(
+pub(super) fn write_c99_omp_or_unroll_pragma(
     out: &mut String,
     indent: usize,
     omp_pragma: &str,
@@ -3102,6 +3149,22 @@ impl CFamilyLoopEmitter<'_> {
                 }
                 writeln!(out, "{dst});")?;
             }
+            LoopStmt::TiledGemm(g) => {
+                if matches!(dialect, LoopDialect::C99) {
+                    super::loop_gemm::emit_c99_tiled_gemm(
+                        out,
+                        g,
+                        indent,
+                        buf_dtypes,
+                        self.c99_opts,
+                        self.in_parallel_region,
+                    )?;
+                } else {
+                    super::loop_gemm::emit_gpu_c_tiled_gemm(
+                        out, g, dialect, 64, indent, buf_dtypes,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -3339,6 +3402,9 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
             }
             writeln!(out, ");")?;
         }
+        LoopStmt::TiledGemm(g) => {
+            super::loop_gemm::emit_rust_tiled_gemm(out, g, indent, buf_dtypes, None)?;
+        }
     }
     Ok(())
 }
@@ -3353,13 +3419,17 @@ pub fn emit_wgsl_loop_stmt(
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
     out: &mut String,
 ) -> Result<()> {
+    let remap = arena_offsets.map(|arena| WgslBufferRemap {
+        arena: Some(arena),
+        consts: None,
+    });
     emit_wgsl_loop_stmt_with_threshold(
         stmt,
         &[ret_name],
         indent,
         map_outer_to_gid,
         buf_dtypes,
-        arena_offsets,
+        remap.as_ref(),
         DEFAULT_DENSE_CONST_FAST_THRESHOLD,
         out,
     )
@@ -3368,7 +3438,7 @@ pub fn emit_wgsl_loop_stmt(
 struct WgslLoopEmitter<'a> {
     ret_names: &'a [&'a str],
     buf_dtypes: &'a IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    arena_offsets: Option<&'a WgslBufferRemap<'a>>,
     dense_const_fast_threshold: usize,
 }
 
@@ -3390,7 +3460,12 @@ impl WgslLoopEmitter<'_> {
             }
             LoopStmt::Alloc { name, len }
                 if !self.ret_names.contains(&name.as_str())
-                    && !arena_offsets.is_some_and(|(_, m)| m.contains_key(name.as_str())) =>
+                    && !arena_offsets
+                        .and_then(|r| r.arena)
+                        .is_some_and(|(_, m)| m.contains_key(name.as_str()))
+                    && !arena_offsets
+                        .and_then(|r| r.consts)
+                        .is_some_and(|(_, m)| m.contains_key(name.as_str())) =>
             {
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
                 let ty = target_type_name(dt, LoopDialect::Wgsl);
@@ -3404,7 +3479,7 @@ impl WgslLoopEmitter<'_> {
                     indent,
                     dst,
                     dialect: LoopDialect::Wgsl,
-                    thread_var: "",
+                    thread_var: "gid.x",
                     arena_offsets,
                     dense_const_fast_threshold: self.dense_const_fast_threshold,
                 }
@@ -3524,6 +3599,18 @@ impl WgslLoopEmitter<'_> {
                 }
                 writeln!(out, ") -> {dst}")?;
             }
+            LoopStmt::TiledGemm(g) => {
+                super::loop_gemm::emit_wgsl_tiled_gemm(
+                    out,
+                    g,
+                    64,
+                    "cf_sh_lhs",
+                    "cf_sh_rhs",
+                    indent,
+                    buf_dtypes,
+                    arena_offsets,
+                )?;
+            }
         }
         Ok(())
     }
@@ -3536,7 +3623,7 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
     indent: usize,
     map_outer_to_gid: bool,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
     dense_const_fast_threshold: usize,
     out: &mut String,
 ) -> Result<()> {

@@ -9,11 +9,12 @@ use crate::codegen::{
 use crate::ir::viz::{IrDiffTranslator, SnapshotIrTranslator, VizFormat, VizTranslator};
 use crate::ir::{
     BytecodeWriteOptions, DEFAULT_BYTECODE_VERSION, GgmlType, GgufExportOptions, GgufExportPreset,
-    GgufExportTranslator, GgufImportTranslator, HfConfigImportTranslator, MAX_BYTECODE_VERSION,
-    MIN_BYTECODE_VERSION, MlirBytecodeParseTranslator, MlirBytecodeWriteTranslator,
-    MlirParseTranslator, MlirPrintTranslator, OnnxBinaryExportTranslator,
-    OnnxBinaryImportTranslator, OnnxExportTranslator, OnnxImportTranslator, Payload, PrintOptions,
-    SafetensorsExportTranslator, SafetensorsImportTranslator, Translator, TranslatorChain,
+    GgufExportTranslator, GgufImportTranslator, GgufTensorTypeOverride, HfConfigImportTranslator,
+    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, MlirBytecodeParseTranslator,
+    MlirBytecodeWriteTranslator, MlirParseTranslator, MlirPrintTranslator,
+    OnnxBinaryExportTranslator, OnnxBinaryImportTranslator, OnnxExportTranslator,
+    OnnxImportTranslator, Payload, PrintOptions, SafetensorsExportTranslator,
+    SafetensorsImportTranslator, Translator, TranslatorChain,
 };
 use crate::passes::{OptionParser, PassRegistry, parse_pass_spec_item, split_pipeline_spec};
 use anyhow::{Context, Result};
@@ -323,6 +324,19 @@ pub fn build_translator_chain_with_input(
                 let leave_output_tensor = p.bool_or(&["leave_output_tensor"], false)?;
                 let output_tensor_type =
                     p.parse_opt(&["output_tensor_type"], GgmlType::parse_export_target)?;
+                let token_embedding_type =
+                    p.parse_opt(&["token_embedding_type"], GgmlType::parse_export_target)?;
+                let tensor_type_overrides = p
+                    .string_opt(&["tensor_type", "tensor_types", "tensor_type_overrides"])
+                    .map(|raw| {
+                        raw.split(';')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(GgufTensorTypeOverride::parse)
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
                 p.finish()?;
                 let options = GgufExportOptions {
                     target_type: None,
@@ -330,6 +344,9 @@ pub fn build_translator_chain_with_input(
                     pure,
                     leave_output_tensor,
                     output_tensor_type,
+                    token_embedding_type,
+                    tensor_type_overrides,
+                    imatrix: None,
                 };
                 options.validate()?;
                 chain.push(Box::new(GgufExportTranslator { options }));
@@ -610,12 +627,12 @@ fn infer_downstream_codegen_target(downstream_items: &[&str]) -> Result<Option<C
 }
 
 /// Builds a [`TargetConfig`] from translator stage options (`arch`, `tile_size`, `unroll`, etc.).
-pub(crate) fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<TargetConfig> {
+fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<TargetConfig> {
     Ok(parse_target_config_and_arch_opts(p)?.0)
 }
 
 /// Builds a [`TargetConfig`] and preserves the optional raw `arch` profile string.
-pub(crate) fn parse_target_config_and_arch_opts(
+fn parse_target_config_and_arch_opts(
     p: &mut OptionParser<'_>,
 ) -> Result<(TargetConfig, Option<String>)> {
     let arch = p.string_opt(&["arch"]);
@@ -678,7 +695,7 @@ pub(crate) fn parse_target_config_and_arch_opts(
 }
 
 /// Builds a [`HardwareRoofline`] from translator stage options (`arch`, `peak_gflops`, etc.).
-pub(crate) fn parse_roofline_opts(p: &mut OptionParser<'_>) -> Result<HardwareRoofline> {
+fn parse_roofline_opts(p: &mut OptionParser<'_>) -> Result<HardwareRoofline> {
     let mut roofline = match p.string_opt(&["arch"]) {
         Some(arch) => {
             validate_arch_profile(&arch)?;
@@ -998,7 +1015,10 @@ mod tests {
                 &raw mut aliased,
             )
         };
-        assert_eq!(alias_rc, 1);
+        assert_eq!(
+            alias_rc,
+            crate::ffi::CastForgeStatus::InvalidArgument.as_i32()
+        );
         assert!(!aliased.is_null());
         unsafe {
             castforge_free_string(aliased);
