@@ -25,7 +25,7 @@ pub use chain::{
 };
 pub use commands::run;
 pub use config::{
-    AutotuneProjectConfig, BenchProjectConfig, CodegenProjectConfig, LoadedConfig,
+    AutotuneProjectConfig, BenchProjectConfig, CodegenProjectConfig, ConfigSource, LoadedConfig,
     LoadedProjectConfig, MAX_PROJECT_CONFIG_BYTES, OptProjectConfig, PROJECT_CONFIG_FILENAMES,
     ParseProjectConfig, ProfileProjectConfig, ProjectConfig, RunProjectConfig, VizProjectConfig,
     discover_project_config, load_cli_config, load_explicit_config,
