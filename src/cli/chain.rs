@@ -49,6 +49,32 @@ impl Translator for LoadWeightsTranslator {
     }
 }
 
+/// CLI wrapper around [`GgufExportTranslator`] that surfaces GGUF export fallback notes and
+/// `[castforge:warn]` diagnostics (unmatched overrides, zero-K-quant imatrix) during `chain`.
+struct ChainGgufExportTranslator {
+    inner: GgufExportTranslator,
+}
+
+impl Translator for ChainGgufExportTranslator {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn input_kind(&self) -> &'static str {
+        self.inner.input_kind()
+    }
+
+    fn output_kind(&self) -> &'static str {
+        self.inner.output_kind()
+    }
+
+    fn translate(&mut self, input: Payload) -> Result<Payload> {
+        let (payload, report) = self.inner.translate_with_report(input)?;
+        crate::cli::commands::warn_gguf_export_fallbacks(&report);
+        Ok(payload)
+    }
+}
+
 /// Strictly validates and parses a [`CodegenTarget`] name, returning an error on unknown targets.
 pub(crate) fn parse_codegen_target_strict(s: &str) -> Result<CodegenTarget> {
     CodegenTarget::try_parse(s)
@@ -337,6 +363,16 @@ pub fn build_translator_chain_with_input(
                     })
                     .transpose()?
                     .unwrap_or_default();
+                let imatrix = p
+                    .string_opt(&["imatrix"])
+                    .map(|raw| {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            anyhow::bail!("Option `imatrix` for `export-gguf` cannot be empty");
+                        }
+                        Ok(PathBuf::from(trimmed))
+                    })
+                    .transpose()?;
                 p.finish()?;
                 let options = GgufExportOptions {
                     target_type: None,
@@ -346,10 +382,12 @@ pub fn build_translator_chain_with_input(
                     output_tensor_type,
                     token_embedding_type,
                     tensor_type_overrides,
-                    imatrix: None,
+                    imatrix,
                 };
                 options.validate()?;
-                chain.push(Box::new(GgufExportTranslator { options }));
+                chain.push(Box::new(ChainGgufExportTranslator {
+                    inner: GgufExportTranslator { options },
+                }));
                 last_out = "bytes";
             }
             "export-safetensors" => {
@@ -1781,5 +1819,61 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_export_gguf_chain_stage_imatrix_option_and_validation() {
+        let reg = PassRegistry::with_builtin_passes();
+
+        // Valid K-quant preset with imatrix parses cleanly.
+        let (chain, first_in, last_out) =
+            build_translator_chain(&reg, "export-gguf(type=q4_k_m,imatrix=calib.gguf)")
+                .expect("export-gguf with q4_k_m and imatrix should build");
+        assert_eq!(first_in, "text");
+        assert_eq!(last_out, "bytes");
+        assert!(
+            chain
+                .describe_stages()
+                .iter()
+                .any(|s| s.starts_with("export-gguf ")),
+            "expected export-gguf stage: {:?}",
+            chain.describe_stages()
+        );
+
+        // Non-K-quant base preset with K-quant tensor_type override also passes validation.
+        build_translator_chain(
+            &reg,
+            "export-gguf(type=q4_0,tensor_type=.*attn_v.*=q6_k,imatrix=calib.gguf)",
+        )
+        .expect("export-gguf with Q6_K override and imatrix should build");
+
+        // Incompatible non-K-quant preset or omitted preset fails fast during chain construction.
+        let Err(err_q4_0) =
+            build_translator_chain(&reg, "export-gguf(type=q4_0,imatrix=calib.gguf)")
+        else {
+            panic!("export-gguf with q4_0 and imatrix must fail validation");
+        };
+        assert!(
+            err_q4_0.to_string().contains("--imatrix") && err_q4_0.to_string().contains("Q4_K"),
+            "unexpected error: {err_q4_0}"
+        );
+
+        let Err(err_no_type) = build_translator_chain(&reg, "export-gguf(imatrix=calib.gguf)")
+        else {
+            panic!("export-gguf without type and with imatrix must fail validation");
+        };
+        assert!(
+            err_no_type.to_string().contains("Q4_K"),
+            "unexpected error: {err_no_type}"
+        );
+
+        let Err(err_empty) = build_translator_chain(&reg, "export-gguf(type=q4_k_m,imatrix=)")
+        else {
+            panic!("empty imatrix option must fail");
+        };
+        assert!(
+            err_empty.to_string().contains("imatrix"),
+            "unexpected error: {err_empty}"
+        );
     }
 }

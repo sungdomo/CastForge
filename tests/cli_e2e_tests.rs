@@ -12626,6 +12626,261 @@ fn cli_export_gguf_imatrix_supports_gguf_dat_json_and_validates_errors() {
 }
 
 #[test]
+fn cli_gguf_imatrix_fail_fast_override_warnings_and_chain_parity() {
+    use castforge::ir::{
+        DType, Dim, GgmlType, TensorBacking, TensorEntry, TensorStore, TensorType,
+    };
+
+    let dir = unique_tmp_path("cli_gguf_imatrix_warn_chain", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Build a 2-tensor SafeTensors model with K-quant-aligned shapes.
+    let mut store = TensorStore::new();
+    let q_vals: Vec<f32> = (0..512).map(|i| ((i % 29) as f32 - 14.0) * 0.125).collect();
+    let v_vals: Vec<f32> = (0..512).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+    store.insert(TensorEntry {
+        name: "blk.0.attn_q.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        backing: TensorBacking::F32Data(q_vals),
+    });
+    store.insert(TensorEntry {
+        name: "blk.0.attn_v.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        backing: TensorBacking::F32Data(v_vals),
+    });
+    let st_path = dir.join("model.safetensors");
+    store
+        .save_safetensors_file(&st_path)
+        .expect("write model safetensors");
+    let st_s = st_path.to_str().expect("st utf8");
+
+    // Write a valid JSON imatrix matching both tensors.
+    let im_path = dir.join("calib.imatrix.json");
+    let im_weights: Vec<f32> = (0..256).map(|i| 1.0 + (i % 16) as f32).collect();
+    let im_json = serde_json::json!({
+        "blk.0.attn_q.weight": im_weights,
+        "blk.0.attn_v.weight": im_weights,
+    });
+    fs::write(
+        &im_path,
+        serde_json::to_vec(&im_json).expect("serialize imatrix"),
+    )
+    .expect("write imatrix");
+    let im_s = im_path.to_str().expect("im utf8");
+
+    // 1. Fail-fast static rejection before loading nonexistent imatrix file.
+    let missing_im = dir.join("does_not_exist.imatrix.gguf");
+    let missing_im_s = missing_im.to_str().expect("missing im utf8");
+    let out_reject = dir.join("reject.gguf");
+    let out_reject_s = out_reject.to_str().expect("reject out utf8");
+
+    for extra_args in [&[][..], &["--gguf-type", "q4_0"][..]] {
+        let mut args = vec![
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--imatrix",
+            missing_im_s,
+            "-o",
+            out_reject_s,
+        ];
+        args.extend_from_slice(extra_args);
+        let res = run_cli(&args, None);
+        assert!(
+            !res.status.success(),
+            "expected failure for args {extra_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("--imatrix")
+                && stderr.contains("Q4_K")
+                && !stderr.contains("does_not_exist"),
+            "expected fail-fast K-quant error before file load, got:\n{stderr}"
+        );
+        assert!(!out_reject.exists());
+    }
+
+    // 2. Override K-quant opt-in (--gguf-type q4_0 + --gguf-tensor-type '.*attn_v.*=q6_k').
+    let out_optin = dir.join("optin.gguf");
+    let res_optin = run_cli(
+        &[
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_0",
+            "--gguf-tensor-type",
+            ".*attn_v.*=q6_k",
+            "--imatrix",
+            im_s,
+            "-o",
+            out_optin.to_str().expect("optin utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_optin.status.success(),
+        "override K-quant opt-in failed: {}",
+        String::from_utf8_lossy(&res_optin.stderr)
+    );
+    let imp_optin = castforge::ir::import_gguf_bytes(&fs::read(&out_optin).expect("read optin"))
+        .expect("import optin");
+    assert!(matches!(
+        imp_optin
+            .tensor_store
+            .get("blk.0.attn_v.weight")
+            .expect("v")
+            .backing,
+        TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::Q6_K,
+            ..
+        }
+    ));
+
+    // 3. Unmatched --gguf-tensor-type emits [castforge:warn] (and -q suppresses it).
+    let out_unmatched = dir.join("unmatched.gguf");
+    let res_unmatched = run_cli(
+        &[
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--gguf-tensor-type",
+            ".*ffn_gat_inp.*=f32",
+            "-o",
+            out_unmatched.to_str().expect("unmatched utf8"),
+        ],
+        None,
+    );
+    assert!(res_unmatched.status.success());
+    let stderr_unmatched = String::from_utf8_lossy(&res_unmatched.stderr);
+    assert!(
+        stderr_unmatched.contains("[castforge:warn]")
+            && stderr_unmatched.contains(".*ffn_gat_inp.*"),
+        "expected unmatched override warning, got:\n{stderr_unmatched}"
+    );
+
+    let res_unmatched_q = run_cli(
+        &[
+            "-q",
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--gguf-tensor-type",
+            ".*ffn_gat_inp.*=f32",
+            "-o",
+            out_unmatched.to_str().expect("unmatched utf8"),
+        ],
+        None,
+    );
+    assert!(res_unmatched_q.status.success());
+    assert!(
+        !String::from_utf8_lossy(&res_unmatched_q.stderr).contains("[castforge:warn]"),
+        "expected -q to suppress [castforge:warn]"
+    );
+
+    // 4. Runtime zero-K-quant fallback emits [castforge:warn] instead of neutral 0/0 note.
+    let mut low_rank_store = TensorStore::new();
+    low_rank_store.insert(TensorEntry {
+        name: "blk.0.attn_norm.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(256)], DType::F32),
+        backing: TensorBacking::F32Data(vec![1.0f32; 256]),
+    });
+    let lr_st_path = dir.join("low_rank.safetensors");
+    low_rank_store
+        .save_safetensors_file(&lr_st_path)
+        .expect("write low_rank safetensors");
+    let out_lr = dir.join("low_rank.gguf");
+    let res_lr = run_cli(
+        &[
+            "export",
+            lr_st_path.to_str().expect("lr st utf8"),
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--imatrix",
+            im_s,
+            "-o",
+            out_lr.to_str().expect("lr out utf8"),
+        ],
+        None,
+    );
+    assert!(res_lr.status.success());
+    let stderr_lr = String::from_utf8_lossy(&res_lr.stderr);
+    assert!(
+        stderr_lr.contains("[castforge:warn]")
+            && stderr_lr.contains("zero K-quant")
+            && !stderr_lr.contains("0/0 K-quant tensor(s)"),
+        "expected [castforge:warn] for zero K-quant imatrix, got:\n{stderr_lr}"
+    );
+
+    // 5. castforge chain export-gguf(type=q4_k_m,imatrix=...) matches export byte-for-byte
+    //    and surfaces unmatched override warnings.
+    let out_export = dir.join("export_q4km.gguf");
+    let res_export = run_cli(
+        &[
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--imatrix",
+            im_s,
+            "-o",
+            out_export.to_str().expect("export out utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_export.status.success(),
+        "export q4_k_m failed: {}",
+        String::from_utf8_lossy(&res_export.stderr)
+    );
+
+    let out_chain = dir.join("chain_q4km.gguf");
+    let chain_spec = format!(
+        "import-safetensors | export-gguf(type=q4_k_m,imatrix={im_s},tensor_type=.*typo.*=f32)"
+    );
+    let res_chain = run_cli(
+        &[
+            "chain",
+            st_s,
+            "-s",
+            &chain_spec,
+            "-o",
+            out_chain.to_str().expect("chain out utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_chain.status.success(),
+        "chain export-gguf failed: {}",
+        String::from_utf8_lossy(&res_chain.stderr)
+    );
+    let stderr_chain = String::from_utf8_lossy(&res_chain.stderr);
+    assert!(
+        stderr_chain.contains("[castforge:warn]") && stderr_chain.contains(".*typo.*"),
+        "expected chain export-gguf unmatched override warning, got:\n{stderr_chain}"
+    );
+    assert_eq!(
+        fs::read(&out_export).expect("read export bytes"),
+        fs::read(&out_chain).expect("read chain bytes"),
+        "chain export-gguf with imatrix must match export byte-for-byte"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_cli_opt_quantize_filter_flags_override_and_warnings() {
     let dir = unique_tmp_path("quantize_filter_cli_e2e", "dir");
     fs::create_dir_all(&dir).expect("create temp dir");

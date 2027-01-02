@@ -6652,12 +6652,16 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
                 report.imatrix_fallback_tensors,
                 preview.join(", ")
             ));
-        } else {
+        } else if total_k > 0 {
             sections.push(format!(
                 "imatrix matched {}/{total_k} K-quant tensor(s) ({} loaded)",
                 report.imatrix_matched_tensors, report.imatrix_entries
             ));
         }
+    }
+
+    if sections.is_empty() {
+        return None;
     }
 
     Some(format!(
@@ -6668,9 +6672,33 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
     ))
 }
 
-fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
+fn format_gguf_export_warnings(report: &GgufExportReport) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for pattern in &report.unmatched_tensor_type_overrides {
+        warnings.push(format!(
+            "[castforge:warn] export-gguf: `--gguf-tensor-type` pattern `{pattern}` \
+             matched zero tensors in model"
+        ));
+    }
+    if report.imatrix_entries > 0
+        && report.imatrix_matched_tensors + report.imatrix_fallback_tensors == 0
+    {
+        warnings.push(format!(
+            "[castforge:warn] export-gguf: importance matrix loaded ({} entries) \
+             but zero K-quant (`Q4_K`, `Q5_K`, `Q6_K`) tensors were encoded; \
+             importance weighting had no effect",
+            report.imatrix_entries
+        ));
+    }
+    warnings
+}
+
+pub(crate) fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
     if let Some(msg) = format_gguf_export_summary(report) {
         status_eprintln!("{msg}");
+    }
+    for warn in format_gguf_export_warnings(report) {
+        status_eprintln!("{warn}");
     }
 }
 
@@ -8285,6 +8313,32 @@ mod tests {
         assert!(
             im_msg
                 .contains("blk.0.attn_v.weight (imatrix length 128 does not divide inner dim 300)")
+        );
+        assert!(super::format_gguf_export_warnings(&imatrix_report).is_empty());
+
+        let zero_k_and_unmatched = GgufExportReport {
+            total_tensors: 2,
+            quantized_tensors: 0,
+            imatrix_entries: 4,
+            imatrix_matched_tensors: 0,
+            imatrix_fallback_tensors: 0,
+            unmatched_tensor_type_overrides: vec![".*ffn_gat_inp.*".to_string()],
+            ..GgufExportReport::default()
+        };
+        assert_eq!(format_gguf_export_summary(&zero_k_and_unmatched), None);
+        let warnings = super::format_gguf_export_warnings(&zero_k_and_unmatched);
+        assert_eq!(warnings.len(), 2, "expected 2 warnings: {warnings:?}");
+        assert!(
+            warnings[0].starts_with("[castforge:warn]") && warnings[0].contains(".*ffn_gat_inp.*"),
+            "unexpected unmatched override warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].starts_with("[castforge:warn]")
+                && warnings[1].contains("4 entries")
+                && warnings[1].contains("zero K-quant"),
+            "unexpected zero-K-quant warning: {}",
+            warnings[1]
         );
     }
 
