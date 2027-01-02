@@ -2,9 +2,10 @@
 //! `TensorToLoopTranslator`).
 
 use crate::codegen::{
-    MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan, compute_strides, conv2d_params,
-    matmul_dims_ex, sanitize_comment, sanitize_ident, sanitize_label, scatter_update_kind,
-    splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
+    MAX_INLINE_CONST_ELEMS, STACK_ARENA_MAX_ELEMS, TargetConfig, build_memory_plan,
+    compute_strides, conv2d_params, matmul_dims_ex, sanitize_comment, sanitize_ident,
+    sanitize_label, scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims,
+    value_ident,
 };
 use crate::ir::{
     Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, DType, IndexExpr, LoopCond, LoopDType,
@@ -2064,11 +2065,670 @@ fn lower_rowwise_norm_or_softmax(ctx: &mut LowerCtx<'_>, op_name: &str, body: &m
     ));
 }
 
+const ATTN_KV_TILE: usize = 64;
+const ATTN_SPLIT_KV_MAX_SEQ_Q: usize = 4;
+const ATTN_MAX_KV_SPLITS: usize = 64;
+const ATTN_NEG_INF_INIT: f32 = -1.0e30;
+
+struct FusedAttentionSpec {
+    q: String,
+    k: String,
+    v: String,
+    mask: Option<(String, usize)>,
+    seq_q: usize,
+    d_head: usize,
+    seq_kv: usize,
+    d_v: usize,
+    k_transposed: bool,
+    scale: f32,
+}
+
+fn attn_acc_idx(o_acc_base: Option<&IndexExpr>) -> IndexExpr {
+    match o_acc_base {
+        Some(base) => base.clone() + IndexExpr::var("dv"),
+        None => IndexExpr::var("dv"),
+    }
+}
+
+fn build_inv_sum_stmts(l_var: &str, inv_var: &str) -> Vec<LoopStmt> {
+    vec![
+        LoopStmt::LetScalar {
+            name: inv_var.to_string(),
+            init: LoopExpr::f32(0.0),
+        },
+        LoopStmt::If {
+            cond: LoopCond::non_zero(LoopExpr::cmp(
+                CmpLoopOp::Gt,
+                LoopExpr::var(l_var),
+                LoopExpr::f32(0.0),
+            )),
+            then_body: vec![LoopStmt::SetScalar {
+                name: inv_var.to_string(),
+                expr: LoopExpr::binary(BinaryLoopOp::Div, LoopExpr::f32(1.0), LoopExpr::var(l_var)),
+            }],
+            else_body: Vec::new(),
+        },
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_attn_tile_stmts(
+    ctx: &mut LowerCtx<'_>,
+    spec: &FusedAttentionSpec,
+    qi_expr: &IndexExpr,
+    kj_var: &str,
+    kj_expr: &IndexExpr,
+    tile_len: usize,
+    needs_bounds_guard: bool,
+    s_tile_buf: &str,
+    o_acc_buf: &str,
+    o_acc_base: Option<&IndexExpr>,
+    m_prev: &str,
+    l_prev: &str,
+    rescale_cond: Option<LoopCond>,
+) -> Vec<LoopStmt> {
+    let dot_s = ctx.fresh_scalar("attn_dot");
+    let score_s = ctx.fresh_scalar("attn_score");
+    let w_s = ctx.fresh_scalar("attn_w");
+
+    let q_idx = if spec.seq_q == 1 {
+        IndexExpr::var("dh")
+    } else {
+        qi_expr.clone() * IndexExpr::u(spec.d_head) + IndexExpr::var("dh")
+    };
+    let k_idx = if spec.k_transposed {
+        kj_expr.clone() * IndexExpr::u(spec.d_head) + IndexExpr::var("dh")
+    } else {
+        IndexExpr::var("dh") * IndexExpr::u(spec.seq_kv) + kj_expr.clone()
+    };
+
+    let dot_loop = seq_for(
+        "dh",
+        spec.d_head,
+        vec![LoopStmt::SetScalar {
+            name: dot_s.clone(),
+            expr: LoopExpr::binary(
+                BinaryLoopOp::Add,
+                LoopExpr::var(&dot_s),
+                LoopExpr::binary(
+                    BinaryLoopOp::Mul,
+                    LoopExpr::load(&spec.q, q_idx),
+                    LoopExpr::load(&spec.k, k_idx),
+                ),
+            ),
+        }],
+    );
+
+    let mut scaled_score = LoopExpr::binary(
+        BinaryLoopOp::Mul,
+        LoopExpr::var(&dot_s),
+        LoopExpr::f32(spec.scale),
+    );
+    if let Some((ref mask_name, mask_len)) = spec.mask {
+        let flat_pos = if spec.seq_q == 1 {
+            kj_expr.clone()
+        } else {
+            qi_expr.clone() * IndexExpr::u(spec.seq_kv) + kj_expr.clone()
+        };
+        let mask_idx = if mask_len >= spec.seq_q * spec.seq_kv {
+            flat_pos
+        } else {
+            flat_pos % IndexExpr::u(mask_len)
+        };
+        scaled_score = LoopExpr::binary(
+            BinaryLoopOp::Add,
+            scaled_score,
+            LoopExpr::load(mask_name, mask_idx),
+        );
+    }
+
+    let mut stmts = Vec::new();
+    let (m_score_target, m_exp_var, m_new_opt) = if rescale_cond.is_some() {
+        let m_tile = ctx.fresh_scalar("attn_mtile");
+        let m_new = ctx.fresh_scalar("attn_mnew");
+        stmts.push(LoopStmt::LetScalar {
+            name: m_tile.clone(),
+            init: LoopExpr::f32(ATTN_NEG_INF_INIT),
+        });
+        (m_tile, m_new.clone(), Some(m_new))
+    } else {
+        (m_prev.to_string(), m_prev.to_string(), None)
+    };
+
+    let score_inner = vec![
+        LoopStmt::LetScalar {
+            name: dot_s,
+            init: LoopExpr::f32(0.0),
+        },
+        dot_loop,
+        LoopStmt::LetScalar {
+            name: score_s.clone(),
+            init: scaled_score,
+        },
+        LoopStmt::Assign {
+            dst: s_tile_buf.to_string(),
+            index: IndexExpr::var(kj_var),
+            expr: LoopExpr::var(&score_s),
+        },
+        LoopStmt::SetScalar {
+            name: m_score_target.clone(),
+            expr: LoopExpr::binary(
+                BinaryLoopOp::Max,
+                LoopExpr::var(&m_score_target),
+                LoopExpr::var(&score_s),
+            ),
+        },
+    ];
+    let score_body = if needs_bounds_guard {
+        vec![LoopStmt::If {
+            cond: LoopCond::in_bounds(kj_expr.clone(), 0, spec.seq_kv as i64),
+            then_body: score_inner,
+            else_body: Vec::new(),
+        }]
+    } else {
+        score_inner
+    };
+    stmts.push(seq_for(kj_var, tile_len, score_body));
+
+    if let (Some(cond), Some(m_new)) = (rescale_cond, &m_new_opt) {
+        let alpha_s = ctx.fresh_scalar("attn_alpha");
+        let acc_idx = attn_acc_idx(o_acc_base);
+        stmts.push(LoopStmt::LetScalar {
+            name: m_new.clone(),
+            init: LoopExpr::binary(
+                BinaryLoopOp::Max,
+                LoopExpr::var(m_prev),
+                LoopExpr::var(&m_score_target),
+            ),
+        });
+        stmts.push(LoopStmt::If {
+            cond,
+            then_body: vec![
+                LoopStmt::LetScalar {
+                    name: alpha_s.clone(),
+                    init: LoopExpr::unary(
+                        UnaryLoopOp::Exp,
+                        LoopExpr::binary(
+                            BinaryLoopOp::Sub,
+                            LoopExpr::var(m_prev),
+                            LoopExpr::var(m_new),
+                        ),
+                    ),
+                },
+                LoopStmt::SetScalar {
+                    name: l_prev.to_string(),
+                    expr: LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::var(l_prev),
+                        LoopExpr::var(&alpha_s),
+                    ),
+                },
+                vec_for(
+                    "dv",
+                    spec.d_v,
+                    ctx.cfg,
+                    vec![LoopStmt::Assign {
+                        dst: o_acc_buf.to_string(),
+                        index: acc_idx.clone(),
+                        expr: LoopExpr::binary(
+                            BinaryLoopOp::Mul,
+                            LoopExpr::load(o_acc_buf, acc_idx),
+                            LoopExpr::var(&alpha_s),
+                        ),
+                    }],
+                ),
+            ],
+            else_body: Vec::new(),
+        });
+    }
+
+    let v_idx = kj_expr.clone() * IndexExpr::u(spec.d_v) + IndexExpr::var("dv");
+    let acc_idx = attn_acc_idx(o_acc_base);
+    let pv_inner = vec![
+        LoopStmt::LetScalar {
+            name: w_s.clone(),
+            init: LoopExpr::unary(
+                UnaryLoopOp::Exp,
+                LoopExpr::binary(
+                    BinaryLoopOp::Sub,
+                    LoopExpr::load(s_tile_buf, IndexExpr::var(kj_var)),
+                    LoopExpr::var(&m_exp_var),
+                ),
+            ),
+        },
+        LoopStmt::SetScalar {
+            name: l_prev.to_string(),
+            expr: LoopExpr::binary(
+                BinaryLoopOp::Add,
+                LoopExpr::var(l_prev),
+                LoopExpr::var(&w_s),
+            ),
+        },
+        vec_for(
+            "dv",
+            spec.d_v,
+            ctx.cfg,
+            vec![LoopStmt::Assign {
+                dst: o_acc_buf.to_string(),
+                index: acc_idx.clone(),
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Add,
+                    LoopExpr::load(o_acc_buf, acc_idx),
+                    LoopExpr::binary(
+                        BinaryLoopOp::Mul,
+                        LoopExpr::var(&w_s),
+                        LoopExpr::load(&spec.v, v_idx),
+                    ),
+                ),
+            }],
+        ),
+    ];
+    let pv_body = if needs_bounds_guard {
+        vec![LoopStmt::If {
+            cond: LoopCond::in_bounds(kj_expr.clone(), 0, spec.seq_kv as i64),
+            then_body: pv_inner,
+            else_body: Vec::new(),
+        }]
+    } else {
+        pv_inner
+    };
+    stmts.push(seq_for(kj_var, tile_len, pv_body));
+
+    if let Some(m_new) = m_new_opt {
+        stmts.push(LoopStmt::SetScalar {
+            name: m_prev.to_string(),
+            expr: LoopExpr::var(m_new),
+        });
+    }
+    stmts
+}
+
+fn lower_fused_attention_tiled(
+    ctx: &mut LowerCtx<'_>,
+    spec: &FusedAttentionSpec,
+    kv_tile: usize,
+    body: &mut Vec<LoopStmt>,
+) {
+    let num_tiles = spec.seq_kv.div_ceil(kv_tile);
+    let o_acc_buf = ctx.fresh_scalar("attn_oacc");
+    let s_tile_buf = ctx.fresh_scalar("attn_stile");
+    let m_prev = ctx.fresh_scalar("attn_max");
+    let l_prev = ctx.fresh_scalar("attn_sum");
+    let inv_sum = ctx.fresh_scalar("attn_inv");
+    let local_o_acc = spec.d_v <= STACK_ARENA_MAX_ELEMS;
+
+    if !local_o_acc {
+        body.push(LoopStmt::Alloc {
+            name: o_acc_buf.clone(),
+            len: spec.seq_q * spec.d_v,
+        });
+    }
+
+    let qi_expr = IndexExpr::var("qi");
+    let o_acc_base = if local_o_acc {
+        None
+    } else {
+        Some(qi_expr.clone() * IndexExpr::u(spec.d_v))
+    };
+
+    let mut row_body = Vec::new();
+    if local_o_acc {
+        row_body.push(LoopStmt::Alloc {
+            name: o_acc_buf.clone(),
+            len: spec.d_v,
+        });
+    } else {
+        let init_idx = attn_acc_idx(o_acc_base.as_ref());
+        row_body.push(vec_for(
+            "dv",
+            spec.d_v,
+            ctx.cfg,
+            vec![LoopStmt::Assign {
+                dst: o_acc_buf.clone(),
+                index: init_idx,
+                expr: LoopExpr::f32(0.0),
+            }],
+        ));
+    }
+    row_body.push(LoopStmt::Alloc {
+        name: s_tile_buf.clone(),
+        len: kv_tile,
+    });
+    row_body.push(LoopStmt::LetScalar {
+        name: m_prev.clone(),
+        init: LoopExpr::f32(ATTN_NEG_INF_INIT),
+    });
+    row_body.push(LoopStmt::LetScalar {
+        name: l_prev.clone(),
+        init: LoopExpr::f32(0.0),
+    });
+
+    if num_tiles == 1 {
+        let kj_expr = IndexExpr::var("kj");
+        let tile_stmts = build_attn_tile_stmts(
+            ctx,
+            spec,
+            &qi_expr,
+            "kj",
+            &kj_expr,
+            spec.seq_kv,
+            false,
+            &s_tile_buf,
+            &o_acc_buf,
+            o_acc_base.as_ref(),
+            &m_prev,
+            &l_prev,
+            None,
+        );
+        row_body.extend(tile_stmts);
+    } else {
+        let kj_expr = IndexExpr::var("kt") * IndexExpr::u(kv_tile) + IndexExpr::var("ti");
+        let needs_guard = !spec.seq_kv.is_multiple_of(kv_tile);
+        let tile_stmts = build_attn_tile_stmts(
+            ctx,
+            spec,
+            &qi_expr,
+            "ti",
+            &kj_expr,
+            kv_tile,
+            needs_guard,
+            &s_tile_buf,
+            &o_acc_buf,
+            o_acc_base.as_ref(),
+            &m_prev,
+            &l_prev,
+            Some(LoopCond::in_bounds(
+                IndexExpr::var("kt"),
+                1,
+                num_tiles as i64,
+            )),
+        );
+        row_body.push(seq_for("kt", num_tiles, tile_stmts));
+    }
+
+    row_body.extend(build_inv_sum_stmts(&l_prev, &inv_sum));
+    let acc_idx = attn_acc_idx(o_acc_base.as_ref());
+    let out_idx = qi_expr * IndexExpr::u(spec.d_v) + IndexExpr::var("dv");
+    row_body.push(vec_for(
+        "dv",
+        spec.d_v,
+        ctx.cfg,
+        vec![LoopStmt::Assign {
+            dst: ctx.dst.to_string(),
+            index: out_idx,
+            expr: LoopExpr::binary(
+                BinaryLoopOp::Mul,
+                LoopExpr::load(&o_acc_buf, acc_idx),
+                LoopExpr::var(&inv_sum),
+            ),
+        }],
+    ));
+
+    body.push(par_for("qi", spec.seq_q, ctx.cfg.parallel, row_body));
+}
+
+fn lower_fused_attention_split_kv(
+    ctx: &mut LowerCtx<'_>,
+    spec: &FusedAttentionSpec,
+    kv_tile: usize,
+    body: &mut Vec<LoopStmt>,
+) {
+    let total_tiles = spec.seq_kv.div_ceil(kv_tile);
+    let num_splits = total_tiles.clamp(2, ATTN_MAX_KV_SPLITS);
+    let tiles_per_split = total_tiles.div_ceil(num_splits);
+    let total_split_slots = spec.seq_q * num_splits;
+
+    let partial_max = ctx.fresh_scalar("attn_pmax");
+    let partial_sum = ctx.fresh_scalar("attn_psum");
+    let partial_acc = ctx.fresh_scalar("attn_pacc");
+    let s_tile_buf = ctx.fresh_scalar("attn_stile");
+    let m_prev = ctx.fresh_scalar("attn_max");
+    let l_prev = ctx.fresh_scalar("attn_sum");
+
+    body.push(LoopStmt::Alloc {
+        name: partial_max.clone(),
+        len: total_split_slots,
+    });
+    body.push(LoopStmt::Alloc {
+        name: partial_sum.clone(),
+        len: total_split_slots,
+    });
+    body.push(LoopStmt::Alloc {
+        name: partial_acc.clone(),
+        len: total_split_slots * spec.d_v,
+    });
+
+    // Stage 1: parallel online softmax across KV splits.
+    let (stage1_var, qi_expr, sp_expr, split_slot_expr) = if spec.seq_q == 1 {
+        (
+            "sp",
+            IndexExpr::u(0),
+            IndexExpr::var("sp"),
+            IndexExpr::var("sp"),
+        )
+    } else {
+        (
+            "qs",
+            IndexExpr::var("qs") / IndexExpr::u(num_splits),
+            IndexExpr::var("qs") % IndexExpr::u(num_splits),
+            IndexExpr::var("qs"),
+        )
+    };
+    let acc_base = split_slot_expr.clone() * IndexExpr::u(spec.d_v);
+
+    let mut stage1_body = vec![
+        LoopStmt::Alloc {
+            name: s_tile_buf.clone(),
+            len: kv_tile,
+        },
+        LoopStmt::LetScalar {
+            name: m_prev.clone(),
+            init: LoopExpr::f32(ATTN_NEG_INF_INIT),
+        },
+        LoopStmt::LetScalar {
+            name: l_prev.clone(),
+            init: LoopExpr::f32(0.0),
+        },
+        vec_for(
+            "dv",
+            spec.d_v,
+            ctx.cfg,
+            vec![LoopStmt::Assign {
+                dst: partial_acc.clone(),
+                index: acc_base.clone() + IndexExpr::var("dv"),
+                expr: LoopExpr::f32(0.0),
+            }],
+        ),
+    ];
+
+    let covered_kv = num_splits * tiles_per_split * kv_tile;
+    let needs_guard = covered_kv != spec.seq_kv;
+    if tiles_per_split == 1 {
+        let kj_expr = sp_expr * IndexExpr::u(kv_tile) + IndexExpr::var("ti");
+        let tile_stmts = build_attn_tile_stmts(
+            ctx,
+            spec,
+            &qi_expr,
+            "ti",
+            &kj_expr,
+            kv_tile,
+            needs_guard,
+            &s_tile_buf,
+            &partial_acc,
+            Some(&acc_base),
+            &m_prev,
+            &l_prev,
+            None,
+        );
+        stage1_body.extend(tile_stmts);
+    } else {
+        let tile_idx = sp_expr * IndexExpr::u(tiles_per_split) + IndexExpr::var("lt");
+        let kj_expr = tile_idx * IndexExpr::u(kv_tile) + IndexExpr::var("ti");
+        let tile_stmts = build_attn_tile_stmts(
+            ctx,
+            spec,
+            &qi_expr,
+            "ti",
+            &kj_expr,
+            kv_tile,
+            needs_guard,
+            &s_tile_buf,
+            &partial_acc,
+            Some(&acc_base),
+            &m_prev,
+            &l_prev,
+            Some(LoopCond::in_bounds(
+                IndexExpr::var("lt"),
+                1,
+                tiles_per_split as i64,
+            )),
+        );
+        stage1_body.push(seq_for("lt", tiles_per_split, tile_stmts));
+    }
+
+    stage1_body.push(LoopStmt::Assign {
+        dst: partial_max.clone(),
+        index: split_slot_expr.clone(),
+        expr: LoopExpr::var(&m_prev),
+    });
+    stage1_body.push(LoopStmt::Assign {
+        dst: partial_sum.clone(),
+        index: split_slot_expr,
+        expr: LoopExpr::var(&l_prev),
+    });
+
+    body.push(par_for(
+        stage1_var,
+        total_split_slots,
+        ctx.cfg.parallel,
+        stage1_body,
+    ));
+
+    // Stage 2: parallel merge of partial (max, sum, acc) states into dst.
+    let g_max = ctx.fresh_scalar("attn_gmax");
+    let g_sum = ctx.fresh_scalar("attn_gsum");
+    let g_acc = ctx.fresh_scalar("attn_gacc");
+    let alpha_s = ctx.fresh_scalar("attn_alpha");
+    let inv_sum = ctx.fresh_scalar("attn_inv");
+
+    let (stage2_var, stage2_upper, s2_base, s2_dv, out_idx) = if spec.seq_q == 1 {
+        (
+            "dv",
+            spec.d_v,
+            None,
+            IndexExpr::var("dv"),
+            IndexExpr::var("dv"),
+        )
+    } else {
+        (
+            "qd",
+            spec.seq_q * spec.d_v,
+            Some((IndexExpr::var("qd") / IndexExpr::u(spec.d_v)) * IndexExpr::u(num_splits)),
+            IndexExpr::var("qd") % IndexExpr::u(spec.d_v),
+            IndexExpr::var("qd"),
+        )
+    };
+    let s2_slot = match s2_base {
+        Some(base) => base + IndexExpr::var("sp"),
+        None => IndexExpr::var("sp"),
+    };
+    let pacc_idx = s2_slot.clone() * IndexExpr::u(spec.d_v) + s2_dv;
+
+    let mut stage2_body = vec![
+        LoopStmt::LetScalar {
+            name: g_max.clone(),
+            init: LoopExpr::f32(ATTN_NEG_INF_INIT),
+        },
+        seq_for(
+            "sp",
+            num_splits,
+            vec![LoopStmt::SetScalar {
+                name: g_max.clone(),
+                expr: LoopExpr::binary(
+                    BinaryLoopOp::Max,
+                    LoopExpr::var(&g_max),
+                    LoopExpr::load(&partial_max, s2_slot.clone()),
+                ),
+            }],
+        ),
+        LoopStmt::LetScalar {
+            name: g_sum.clone(),
+            init: LoopExpr::f32(0.0),
+        },
+        LoopStmt::LetScalar {
+            name: g_acc.clone(),
+            init: LoopExpr::f32(0.0),
+        },
+        seq_for(
+            "sp",
+            num_splits,
+            vec![
+                LoopStmt::LetScalar {
+                    name: alpha_s.clone(),
+                    init: LoopExpr::unary(
+                        UnaryLoopOp::Exp,
+                        LoopExpr::binary(
+                            BinaryLoopOp::Sub,
+                            LoopExpr::load(&partial_max, s2_slot.clone()),
+                            LoopExpr::var(&g_max),
+                        ),
+                    ),
+                },
+                LoopStmt::SetScalar {
+                    name: g_sum.clone(),
+                    expr: LoopExpr::binary(
+                        BinaryLoopOp::Add,
+                        LoopExpr::var(&g_sum),
+                        LoopExpr::binary(
+                            BinaryLoopOp::Mul,
+                            LoopExpr::load(&partial_sum, s2_slot),
+                            LoopExpr::var(&alpha_s),
+                        ),
+                    ),
+                },
+                LoopStmt::SetScalar {
+                    name: g_acc.clone(),
+                    expr: LoopExpr::binary(
+                        BinaryLoopOp::Add,
+                        LoopExpr::var(&g_acc),
+                        LoopExpr::binary(
+                            BinaryLoopOp::Mul,
+                            LoopExpr::load(&partial_acc, pacc_idx),
+                            LoopExpr::var(&alpha_s),
+                        ),
+                    ),
+                },
+            ],
+        ),
+    ];
+    stage2_body.extend(build_inv_sum_stmts(&g_sum, &inv_sum));
+    stage2_body.push(LoopStmt::Assign {
+        dst: ctx.dst.to_string(),
+        index: out_idx,
+        expr: LoopExpr::binary(
+            BinaryLoopOp::Mul,
+            LoopExpr::var(&g_acc),
+            LoopExpr::var(&inv_sum),
+        ),
+    });
+
+    body.push(par_for(
+        stage2_var,
+        stage2_upper,
+        ctx.cfg.parallel,
+        stage2_body,
+    ));
+}
+
 fn lower_fused_attention(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) {
     let q = ctx.ident(ctx.op.operands[0]);
     let k = ctx.ident(ctx.op.operands[1]);
     let v = ctx.ident(ctx.op.operands[2]);
-    let mask_opt = ctx.op.operands.get(3).map(|&m| ctx.ident(m));
+    let mask = ctx.op.operands.get(3).map(|&m| {
+        let name = ctx.ident(m);
+        let len = tensor_len(ctx.module, m).max(1);
+        (name, len)
+    });
     let q_dims = ctx.dims_of(ctx.op.operands[0]);
     let v_dims = ctx.dims_of(ctx.op.operands[2]);
     let seq_q = (*q_dims.first().unwrap_or(&1)).max(1);
@@ -2088,169 +2748,35 @@ fn lower_fused_attention(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<L
         .map(|s| s as f32)
         .unwrap_or(1.0);
 
-    body.push(LoopStmt::Comment(format!(
-        "Fused scaled dot-product attention ({op_name}) seq={seq_q} d_head={d_v}"
-    )));
-
-    let scores_buf = ctx.fresh_scalar("attn_scores");
-    body.push(LoopStmt::Alloc {
-        name: scores_buf.clone(),
-        len: seq_q * seq_kv,
-    });
-    let scores_idx = IndexExpr::var("qi") * IndexExpr::u(seq_kv) + IndexExpr::var("kj");
-
-    let q_idx = IndexExpr::var("qi") * IndexExpr::u(d_head) + IndexExpr::var("dh");
-    let k_idx = if k_transposed {
-        IndexExpr::var("kj") * IndexExpr::u(d_head) + IndexExpr::var("dh")
-    } else {
-        IndexExpr::var("dh") * IndexExpr::u(seq_kv) + IndexExpr::var("kj")
-    };
-    let v_idx = IndexExpr::var("kj") * IndexExpr::u(d_v) + IndexExpr::var("dv");
-    let out_idx = IndexExpr::var("qi") * IndexExpr::u(d_v) + IndexExpr::var("dv");
-
-    let dot_s = ctx.fresh_scalar("attn_dot");
-    let max_s = ctx.fresh_scalar("attn_max");
-    let sum_s = ctx.fresh_scalar("attn_sum");
-    let acc_s = ctx.fresh_scalar("attn_acc");
-
-    let dot_loop = seq_for(
-        "dh",
-        d_head,
-        vec![LoopStmt::SetScalar {
-            name: dot_s.clone(),
-            expr: LoopExpr::binary(
-                BinaryLoopOp::Add,
-                LoopExpr::var(&dot_s),
-                LoopExpr::binary(
-                    BinaryLoopOp::Mul,
-                    LoopExpr::load(q, q_idx),
-                    LoopExpr::load(k, k_idx),
-                ),
-            ),
-        }],
-    );
-    let mut scaled_score = LoopExpr::binary(
-        BinaryLoopOp::Mul,
-        LoopExpr::var(&dot_s),
-        LoopExpr::f32(scale),
-    );
-    if let Some(mask_name) = mask_opt {
-        let mask_idx = IndexExpr::var("qi") * IndexExpr::u(seq_kv) + IndexExpr::var("kj");
-        scaled_score = LoopExpr::binary(
-            BinaryLoopOp::Add,
-            scaled_score,
-            LoopExpr::load(mask_name, mask_idx),
-        );
-    }
-
-    let score_pass = seq_for(
-        "kj",
-        seq_kv,
-        vec![
-            LoopStmt::LetScalar {
-                name: dot_s,
-                init: LoopExpr::f32(0.0),
-            },
-            dot_loop,
-            LoopStmt::Assign {
-                dst: scores_buf.clone(),
-                index: scores_idx.clone(),
-                expr: scaled_score,
-            },
-            LoopStmt::SetScalar {
-                name: max_s.clone(),
-                expr: LoopExpr::binary(
-                    BinaryLoopOp::Max,
-                    LoopExpr::var(&max_s),
-                    LoopExpr::load(&scores_buf, scores_idx.clone()),
-                ),
-            },
-        ],
-    );
-
-    let exp_pass = seq_for(
-        "kj",
-        seq_kv,
-        vec![
-            LoopStmt::Assign {
-                dst: scores_buf.clone(),
-                index: scores_idx.clone(),
-                expr: LoopExpr::unary(
-                    UnaryLoopOp::Exp,
-                    LoopExpr::binary(
-                        BinaryLoopOp::Sub,
-                        LoopExpr::load(&scores_buf, scores_idx.clone()),
-                        LoopExpr::var(&max_s),
-                    ),
-                ),
-            },
-            LoopStmt::SetScalar {
-                name: sum_s.clone(),
-                expr: LoopExpr::binary(
-                    BinaryLoopOp::Add,
-                    LoopExpr::var(&sum_s),
-                    LoopExpr::load(&scores_buf, scores_idx.clone()),
-                ),
-            },
-        ],
-    );
-
-    let pv_loop = seq_for(
-        "kj",
-        seq_kv,
-        vec![LoopStmt::SetScalar {
-            name: acc_s.clone(),
-            expr: LoopExpr::binary(
-                BinaryLoopOp::Add,
-                LoopExpr::var(&acc_s),
-                LoopExpr::binary(
-                    BinaryLoopOp::Mul,
-                    LoopExpr::binary(
-                        BinaryLoopOp::Div,
-                        LoopExpr::load(&scores_buf, scores_idx),
-                        LoopExpr::var(&sum_s),
-                    ),
-                    LoopExpr::load(v, v_idx),
-                ),
-            ),
-        }],
-    );
-    let dv_loop = vec_for(
-        "dv",
-        d_v,
-        ctx.cfg,
-        vec![
-            LoopStmt::LetScalar {
-                name: acc_s.clone(),
-                init: LoopExpr::f32(0.0),
-            },
-            pv_loop,
-            LoopStmt::Assign {
-                dst: ctx.dst.to_string(),
-                index: out_idx,
-                expr: LoopExpr::var(acc_s),
-            },
-        ],
-    );
-
-    body.push(par_for(
-        "qi",
+    let kv_tile = ATTN_KV_TILE.min(seq_kv).max(1);
+    let use_split_kv = seq_q <= ATTN_SPLIT_KV_MAX_SEQ_Q && seq_kv > kv_tile;
+    let spec = FusedAttentionSpec {
+        q,
+        k,
+        v,
+        mask,
         seq_q,
-        ctx.cfg.parallel,
-        vec![
-            LoopStmt::LetScalar {
-                name: max_s,
-                init: LoopExpr::f32(-3.402_823_5e38),
-            },
-            score_pass,
-            LoopStmt::LetScalar {
-                name: sum_s,
-                init: LoopExpr::f32(0.0),
-            },
-            exp_pass,
-            dv_loop,
-        ],
-    ));
+        d_head,
+        seq_kv,
+        d_v,
+        k_transposed,
+        scale,
+    };
+
+    if use_split_kv {
+        let num_splits = spec.seq_kv.div_ceil(kv_tile).clamp(2, ATTN_MAX_KV_SPLITS);
+        body.push(LoopStmt::Comment(format!(
+            "Fused scaled dot-product attention (split-KV, {op_name}) seq_q={seq_q} \
+             seq_kv={seq_kv} d_v={d_v} kv_tile={kv_tile} splits={num_splits}"
+        )));
+        lower_fused_attention_split_kv(ctx, &spec, kv_tile, body);
+    } else {
+        body.push(LoopStmt::Comment(format!(
+            "Fused scaled dot-product attention (tiled online softmax, {op_name}) \
+             seq_q={seq_q} seq_kv={seq_kv} d_v={d_v} kv_tile={kv_tile}"
+        )));
+        lower_fused_attention_tiled(ctx, &spec, kv_tile, body);
+    }
 }
 
 fn lower_fused_gated_mlp(ctx: &mut LowerCtx<'_>, body: &mut Vec<LoopStmt>) {

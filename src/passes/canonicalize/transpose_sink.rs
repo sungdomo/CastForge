@@ -31,7 +31,7 @@ fn extract_int_list_attr(op: &Operation, key: &str) -> Option<Vec<i64>> {
     }
 }
 
-pub(crate) fn fuse_locations(locs: &[Location]) -> Location {
+fn fuse_locations(locs: &[Location]) -> Location {
     let mut parts: Vec<String> = Vec::new();
     let mut single_flc: Option<Location> = None;
     let mut non_unknown_count = 0usize;
