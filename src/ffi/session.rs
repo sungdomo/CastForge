@@ -12189,6 +12189,7 @@ mod tests {
             group: 0,
             workgroup_size: 64,
             bindings: Vec::new(),
+            const_buffer_data: Vec::new(),
             arena_elems: 0,
             non_arena_workspaces: Vec::new(),
             outputs: Vec::new(),
@@ -12225,6 +12226,7 @@ mod tests {
                 read_only: true,
                 needs_zero_init: false,
             }],
+            const_buffer_data: Vec::new(),
             arena_elems: 0,
             non_arena_workspaces: Vec::new(),
             outputs: vec![WgslOutputDesc {
