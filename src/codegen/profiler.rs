@@ -96,7 +96,7 @@ pub struct TraceSpan {
 ///
 /// Skips `func.return`, `stablehlo.return`, and `stablehlo.constant`. Also skips `func.call`
 /// wrappers targeting an internal function in `module` to avoid double-counting callee ops.
-pub(crate) fn is_profiled_op(module: &Module, op: &Operation) -> bool {
+fn is_profiled_op(module: &Module, op: &Operation) -> bool {
     if op.is_op("func", "return")
         || op.is_op("stablehlo", "return")
         || op.is_op("stablehlo", "constant")
@@ -128,7 +128,7 @@ pub(crate) fn is_profiled_codegen_op(module: &Module, op: &Operation) -> bool {
 }
 
 /// Extracts formatted [`OpProfileMeta`] for `op_id` at sequential index `op_index`.
-pub(crate) fn op_profile_metadata(module: &Module, op_id: OpId, op_index: usize) -> OpProfileMeta {
+fn op_profile_metadata(module: &Module, op_id: OpId, op_index: usize) -> OpProfileMeta {
     let op = &module.ops[op_id];
     let (op_name, dialect) = if op.name.name == "composite" {
         if let Some(Attribute::String(comp_name)) = op.attributes.get("name") {

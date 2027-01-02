@@ -1008,7 +1008,7 @@ pub struct Region {
 /// Adaptive per-value user list: inline `SmallVec` for low fanout, promoted to `HashMap` for
 /// high fanout so insertion, removal, and lookup stay $O(1)$ even on heavily shared values.
 #[derive(Debug, Clone)]
-pub(crate) enum UseList {
+enum UseList {
     Inline(SmallVec<[(OpId, u32); 4]>),
     Hashed(std::collections::HashMap<OpId, u32>),
 }
@@ -1098,9 +1098,9 @@ impl UseList {
 
 /// Per-`ValueId` incremental use-def tracking entry.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ValueUseEntry {
-    pub(crate) total_uses: usize,
-    pub(crate) users: UseList,
+struct ValueUseEntry {
+    total_uses: usize,
+    users: UseList,
 }
 
 /// Top-level CastForge Dual-Plane IR Module (SSA Compute Graph + Weight TensorStore).
@@ -1118,17 +1118,17 @@ pub struct Module {
     #[serde(default)]
     pub gguf_metadata: IndexMap<String, crate::GgufMetadataValue>,
     #[serde(skip)]
-    pub(crate) op_parent_block: SecondaryMap<OpId, BlockId>,
+    op_parent_block: SecondaryMap<OpId, BlockId>,
     #[serde(skip)]
-    pub(crate) op_block_pos: SecondaryMap<OpId, isize>,
+    op_block_pos: SecondaryMap<OpId, isize>,
     #[serde(skip)]
-    pub(crate) block_shift_hint: SecondaryMap<BlockId, isize>,
+    block_shift_hint: SecondaryMap<BlockId, isize>,
     #[serde(skip)]
-    pub(crate) block_tail_drift: SecondaryMap<BlockId, u8>,
+    block_tail_drift: SecondaryMap<BlockId, u8>,
     #[serde(skip)]
-    pub(crate) value_uses: SecondaryMap<ValueId, ValueUseEntry>,
+    value_uses: SecondaryMap<ValueId, ValueUseEntry>,
     #[serde(skip)]
-    pub(crate) region_ref_counts: SecondaryMap<RegionId, usize>,
+    region_ref_counts: SecondaryMap<RegionId, usize>,
 }
 
 impl<'de> Deserialize<'de> for Module {

@@ -336,8 +336,14 @@ pub struct OptArgs {
     pub mlir_print: MlirPrintArgs,
 
     /// Verify StableHLO shape & type inference rules after passes
-    #[arg(long = "verify-shapes")]
-    pub verify_shapes: bool,
+    /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+    #[arg(
+        long = "verify-shapes",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub verify_shapes: Option<bool>,
 
     /// Print pass execution statistics to stderr (--stats=false or -q to suppress)
     #[arg(
@@ -1278,8 +1284,14 @@ pub struct ReduceArgs {
     pub max_steps: usize,
 
     /// Verify StableHLO shape & type inference rules on every candidate
-    #[arg(long = "verify-shapes")]
-    pub verify_shapes: bool,
+    /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+    #[arg(
+        long = "verify-shapes",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub verify_shapes: Option<bool>,
 
     #[command(flatten)]
     pub resources: ResourceEmitArgs,
@@ -1356,8 +1368,14 @@ pub enum Commands {
         mlir_print: MlirPrintArgs,
 
         /// Verify StableHLO shape & type inference rules in addition to SSA dominance
-        #[arg(long = "verify-shapes")]
-        verify_shapes: bool,
+        /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+        #[arg(
+            long = "verify-shapes",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        verify_shapes: Option<bool>,
 
         /// Verify emitted diagnostics against inline `expected-*` comments
         /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
@@ -1666,6 +1684,16 @@ pub enum ModelControlModeArg {
     Poll,
 }
 
+/// Access log output format for `castforge serve`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormatArg {
+    /// Human-readable single-line `key=value` access logs.
+    #[default]
+    Text,
+    /// Structured single-line JSON access logs.
+    Json,
+}
+
 /// Model version loading policy for `castforge serve --model-repository`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelVersionPolicyArg {
@@ -1892,6 +1920,34 @@ pub struct ServeArgs {
         requires = "max_batch_size"
     )]
     pub preferred_batch_sizes: Vec<usize>,
+
+    /// Emit per-request HTTP access logs to stderr (`--access-log=false` to disable)
+    #[arg(
+        long = "access-log",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log: bool,
+
+    /// Format for HTTP access logs (`text` or `json`)
+    #[arg(
+        long = "log-format",
+        value_enum,
+        default_value_t = LogFormatArg::Text
+    )]
+    pub log_format: LogFormatArg,
+
+    /// Include `/v2/health/*`, `/health`, and `/metrics` probe requests in access logs
+    #[arg(
+        long = "access-log-health",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log_health: bool,
 }
 
 #[cfg(test)]
@@ -2546,6 +2602,53 @@ mod tests {
             Commands::Serve(args) => assert!(!args.metrics),
             _ => panic!("expected Commands::Serve"),
         }
+    }
+
+    #[test]
+    fn test_serve_access_log_flags_defaults_overrides_and_validation() {
+        let default_cli =
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so"]).expect("default serve");
+        match default_cli.command {
+            Commands::Serve(args) => {
+                assert!(args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Text);
+                assert!(!args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let overridden = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--access-log=false",
+            "--log-format",
+            "json",
+            "--access-log-health",
+        ])
+        .expect("serve access log overrides");
+        match overridden.command {
+            Commands::Serve(args) => {
+                assert!(!args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Json);
+                assert!(args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--log-format",
+                "xml",
+            ])
+            .is_err(),
+            "invalid --log-format value must be rejected"
+        );
     }
 
     #[test]
