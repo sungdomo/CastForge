@@ -6653,7 +6653,9 @@ fn execute_run_module(
         let baseline = evaluate_function(module, fn_id, &inputs)?;
         run_module_pass_pipeline(module, spec, cfg, (&inputs, &baseline))?;
         let opt_fn_id = resolve_target_func(module, cfg.func)?;
-        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let mut profiler = cfg
+            .enable_profile
+            .then(|| OpProfiler::with_span_collection(cfg.trace_out.is_some()));
         let optimized_out = if let Some(prof) = profiler.as_mut() {
             evaluate_function_profiled(module, opt_fn_id, &inputs, prof)?
         } else {
@@ -6707,7 +6709,9 @@ fn execute_run_module(
         };
         Ok((chunk_out, failure))
     } else {
-        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let mut profiler = cfg
+            .enable_profile
+            .then(|| OpProfiler::with_span_collection(cfg.trace_out.is_some()));
         let baseline = if let Some(prof) = profiler.as_mut() {
             evaluate_function_profiled(module, fn_id, &inputs, prof)?
         } else {
