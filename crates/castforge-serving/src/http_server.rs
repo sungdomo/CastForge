@@ -80,6 +80,7 @@ const TIMEOUT_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 const COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
+const MIN_COMPRESS_BODY_BYTES: usize = 1024;
 
 fn format_bind_addr(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -3655,26 +3656,39 @@ fn read_bounded_decompressed<R: Read>(
     Ok(out)
 }
 
-fn compress_response_body(
-    body: &[u8],
+fn is_compression_eligible(
+    resp: &HttpResponse,
     binary_segments: &[OutputBuffer],
-    encoding: ResponseEncoding,
-) -> std::io::Result<Vec<u8>> {
+    uncompressed_len: usize,
+) -> bool {
+    if resp.status == 204
+        || uncompressed_len < MIN_COMPRESS_BODY_BYTES
+        || !binary_segments.is_empty()
+    {
+        return false;
+    }
+    let media_type = resp
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or(resp.content_type)
+        .trim();
+    !media_type.eq_ignore_ascii_case("application/octet-stream")
+}
+
+fn compress_response_body(body: &[u8], encoding: ResponseEncoding) -> std::io::Result<Vec<u8>> {
+    let initial_capacity = (body.len() / 2).clamp(256, MAX_INITIAL_BODY_ALLOC);
     match encoding {
         ResponseEncoding::Gzip => {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut encoder =
+                GzEncoder::new(Vec::with_capacity(initial_capacity), Compression::fast());
             encoder.write_all(body)?;
-            for seg in binary_segments {
-                encoder.write_all(seg.as_slice())?;
-            }
             encoder.finish()
         }
         ResponseEncoding::Deflate => {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            let mut encoder =
+                ZlibEncoder::new(Vec::with_capacity(initial_capacity), Compression::fast());
             encoder.write_all(body)?;
-            for seg in binary_segments {
-                encoder.write_all(seg.as_slice())?;
-            }
             encoder.finish()
         }
     }
@@ -4007,9 +4021,9 @@ fn write_response_to<W: Write>(
         })?
     };
     let (compressed_body, content_encoding_header): (Option<Vec<u8>>, &str) =
-        if resp.status != 204 && uncompressed_len > 0 {
+        if is_compression_eligible(resp, binary_segments, uncompressed_len) {
             match response_encoding {
-                Some(enc) => match compress_response_body(&resp.body, binary_segments, enc) {
+                Some(enc) => match compress_response_body(&resp.body, enc) {
                     Ok(compressed) => (
                         Some(compressed),
                         match enc {
@@ -10193,8 +10207,9 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
+        let large_id = format!("comp-json-1-{}", "x".repeat(MIN_COMPRESS_BODY_BYTES));
         let payload = serde_json::to_vec(&json!({
-            "id": "comp-json-1",
+            "id": large_id,
             "inputs": [
                 {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
                 {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
@@ -10222,7 +10237,7 @@ mod tests {
         );
         let decoded: Value =
             serde_json::from_slice(&gunzip_bytes(&resp_body)).expect("decoded gzip json");
-        assert_eq!(decoded["id"], "comp-json-1");
+        assert_eq!(decoded["id"], large_id);
         assert_eq!(
             decoded["outputs"][0]["data"],
             json!([11.0, 22.0, 33.0, 44.0])
@@ -10348,27 +10363,22 @@ mod tests {
 
             let (st, head, resp_wire) = send_raw_http_bytes(addr, &req);
             assert_eq!(st, 200, "binary {req_enc} failed: {head}");
-            assert_eq!(header_value(&head, "Content-Encoding"), Some(resp_enc));
-            assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
+            assert!(header_value(&head, "Content-Encoding").is_none());
+            assert!(header_value(&head, "Vary").is_none());
             let resp_hdr_len: usize = header_value(&head, "Inference-Header-Content-Length")
                 .expect("Inference-Header-Content-Length header")
                 .parse()
                 .expect("numeric header length");
 
-            let decompressed = if resp_enc == "gzip" {
-                gunzip_bytes(&resp_wire)
-            } else {
-                inflate_bytes(&resp_wire)
-            };
-            assert_eq!(decompressed.len(), resp_hdr_len + 16);
+            assert_eq!(resp_wire.len(), resp_hdr_len + 16);
             let resp_meta: Value =
-                serde_json::from_slice(&decompressed[..resp_hdr_len]).expect("response json hdr");
+                serde_json::from_slice(&resp_wire[..resp_hdr_len]).expect("response json hdr");
             assert_eq!(resp_meta["id"], "bin-comp");
             assert_eq!(
                 resp_meta["outputs"][0]["parameters"]["binary_data_size"],
                 16
             );
-            let out_floats: Vec<f32> = decompressed[resp_hdr_len..]
+            let out_floats: Vec<f32> = resp_wire[resp_hdr_len..]
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -10396,16 +10406,44 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        // 1. Compressed response with specific CORS origin merges Vary: Origin, Accept-Encoding.
+        // 1. Eligible (>= 1024 B) compressed response with specific CORS origin merges
+        // Vary: Origin, Accept-Encoding.
+        let cors_id = format!("cors-vary-{}", "v".repeat(MIN_COMPRESS_BODY_BYTES));
+        let infer_body = serde_json::to_vec(&json!({
+            "id": cors_id,
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
+            ]
+        }))
+        .expect("serialize cors infer body");
+        let mut cors_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nAccept-Encoding: gzip\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            infer_body.len()
+        )
+        .into_bytes();
+        cors_req.extend_from_slice(&infer_body);
+        let (st, head, body) = send_raw_http_bytes(addr, &cors_req);
+        assert_eq!(st, 200);
+        assert_eq!(header_value(&head, "Content-Encoding"), Some("gzip"));
+        assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
+        let decoded: Value = serde_json::from_slice(&gunzip_bytes(&body)).expect("decoded infer");
+        assert_eq!(decoded["id"], cors_id);
+
+        // 1b. Small (< 1024 B) response with specific CORS origin skips compression and emits
+        // Vary: Origin without Accept-Encoding.
         let (st, head, body) = send_raw_http_bytes(
             addr,
             b"GET /v2/models/add_vec HTTP/1.1\r\nHost: localhost\r\n\
               Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
         );
         assert_eq!(st, 200);
-        assert_eq!(header_value(&head, "Content-Encoding"), Some("gzip"));
-        assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
-        let meta: Value = serde_json::from_slice(&gunzip_bytes(&body)).expect("decoded metadata");
+        assert!(body.len() < MIN_COMPRESS_BODY_BYTES);
+        assert!(header_value(&head, "Content-Encoding").is_none());
+        assert_eq!(header_value(&head, "Vary"), Some("Origin"));
+        let meta: Value = serde_json::from_slice(&body).expect("plain metadata");
         assert_eq!(meta["name"], "add_vec");
 
         // 2. Preflight 204 skips compression, keeps Vary: Origin, and allows Content-Encoding.
@@ -10558,8 +10596,10 @@ mod tests {
             .expect("serialize batch payload")
         };
 
-        let gz_payload = gzip_compress(&mk_payload("batch-gz", 3.0));
-        let def_payload = deflate_compress(&mk_payload("batch-def", 5.0));
+        let gz_id = format!("batch-gz-{}", "a".repeat(MIN_COMPRESS_BODY_BYTES));
+        let def_id = format!("batch-def-{}", "b".repeat(MIN_COMPRESS_BODY_BYTES));
+        let gz_payload = gzip_compress(&mk_payload(&gz_id, 3.0));
+        let def_payload = deflate_compress(&mk_payload(&def_id, 5.0));
 
         let h1 = thread::spawn(move || {
             let mut req = format!(
@@ -10589,7 +10629,7 @@ mod tests {
         assert_eq!(header_value(&head1, "Content-Encoding"), Some("gzip"));
         assert_eq!(header_value(&head1, "Vary"), Some("Accept-Encoding"));
         let v1: Value = serde_json::from_slice(&gunzip_bytes(&body1)).expect("decode batch gz");
-        assert_eq!(v1["id"], "batch-gz");
+        assert_eq!(v1["id"], gz_id);
         assert_eq!(v1["outputs"][0]["data"], json!([6.0, 8.0]));
 
         let (st2, head2, body2) = h2.join().expect("join def batch req");
@@ -10597,7 +10637,7 @@ mod tests {
         assert_eq!(header_value(&head2, "Content-Encoding"), Some("deflate"));
         assert_eq!(header_value(&head2, "Vary"), Some("Accept-Encoding"));
         let v2: Value = serde_json::from_slice(&inflate_bytes(&body2)).expect("decode batch def");
-        assert_eq!(v2["id"], "batch-def");
+        assert_eq!(v2["id"], def_id);
         assert_eq!(v2["outputs"][0]["data"], json!([10.0, 12.0]));
 
         shutdown.store(true, Ordering::Release);
@@ -11093,8 +11133,8 @@ mod tests {
                 head_str.starts_with("HTTP/1.1 200 OK\r\n"),
                 "unexpected status for {enc}: {head_str}"
             );
-            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc));
-            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
 
             let wire_body = &raw[hdr_end + 4..];
             let cl: usize = header_value(head_str, "Content-Length")
@@ -11108,65 +11148,186 @@ mod tests {
                 .parse()
                 .expect("ihcl usize");
 
-            let mut decoded = Vec::new();
-            if enc == "gzip" {
-                GzDecoder::new(wire_body)
-                    .read_to_end(&mut decoded)
-                    .expect("gunzip");
-            } else {
-                ZlibDecoder::new(wire_body)
-                    .read_to_end(&mut decoded)
-                    .expect("inflate");
-            }
-
-            assert_eq!(decoded.len(), ihcl + expected_binary.len());
+            assert_eq!(wire_body.len(), ihcl + expected_binary.len());
             let header_json: Value =
-                serde_json::from_slice(&decoded[..ihcl]).expect("parse decoded json header");
+                serde_json::from_slice(&wire_body[..ihcl]).expect("parse raw json header");
             assert_eq!(header_json["model_name"], "add_vec");
             assert_eq!(header_json["outputs"][0]["name"], "out");
             assert_eq!(
                 header_json["outputs"][0]["parameters"]["binary_data_size"],
                 16
             );
-            assert_eq!(&decoded[ihcl..], expected_binary.as_slice());
+            assert_eq!(&wire_body[ihcl..], expected_binary.as_slice());
         }
 
-        // Also verify multi-segment SharedSlice binary responses stream into both encoders.
-        let shared = Arc::new(vec![0xAAu8, 1, 2, 3, 4, 5, 6, 0xBB]);
+        // Verify multi-segment SharedSlice binary responses (>= 1024 B) skip compression and
+        // write directly through the zero-copy vectored path even with Accept-Encoding set.
+        let mut shared_buf = vec![0xAAu8; 1];
+        let seg0_bytes: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+        let seg1_bytes: Vec<u8> = (0..1024u32).map(|i| ((i + 7) % 251) as u8).collect();
+        shared_buf.extend_from_slice(&seg0_bytes);
+        shared_buf.extend_from_slice(&seg1_bytes);
+        shared_buf.push(0xBBu8);
+        let shared = Arc::new(shared_buf);
         let segs = vec![
-            OutputBuffer::from_shared_range(Arc::clone(&shared), 1, 4).expect("seg 0"),
-            OutputBuffer::from_shared_range(Arc::clone(&shared), 4, 7).expect("seg 1"),
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 1, 1025).expect("seg 0"),
+            OutputBuffer::from_shared_range(Arc::clone(&shared), 1025, 2049).expect("seg 1"),
         ];
         let header_payload = json!({"model_name": "shared_cmp", "outputs": []});
         let resp = HttpResponse::binary_inference(200, "OK", &header_payload, segs);
-        for (enc, enc_name) in [
-            (ResponseEncoding::Gzip, "gzip"),
-            (ResponseEncoding::Deflate, "deflate"),
-        ] {
-            let mut wire = Vec::new();
-            write_response_to(&mut wire, &resp, None, None, Some(enc)).expect("write");
-            let hdr_end = find_header_end(&wire).expect("header end");
-            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
-            assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
+        assert!(resp.content_length().expect("content_length") >= MIN_COMPRESS_BODY_BYTES);
+
+        struct VectoredSliceSpy {
+            out: Vec<u8>,
+            max_slices_seen: usize,
+        }
+        impl Write for VectoredSliceSpy {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.out.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                self.max_slices_seen = self.max_slices_seen.max(bufs.len());
+                let mut written = 0;
+                for b in bufs {
+                    self.out.extend_from_slice(b);
+                    written += b.len();
+                }
+                Ok(written)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut spy = VectoredSliceSpy {
+                out: Vec::new(),
+                max_slices_seen: 0,
+            };
+            write_response_to(&mut spy, &resp, None, None, Some(enc)).expect("write");
+            // Vectored path passes [head, resp.body, seg0, seg1] (4 slices) instead of
+            // flattening into a single compressed heap buffer (2 slices).
+            assert_eq!(spy.max_slices_seen, 4);
+            let hdr_end = find_header_end(&spy.out).expect("header end");
+            let head_str = std::str::from_utf8(&spy.out[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
             let ihcl: usize = header_value(head_str, "Inference-Header-Content-Length")
                 .expect("ihcl")
                 .parse()
                 .expect("ihcl usize");
-            let mut decoded = Vec::new();
-            match enc {
-                ResponseEncoding::Gzip => {
-                    GzDecoder::new(&wire[hdr_end + 4..])
-                        .read_to_end(&mut decoded)
-                        .expect("gunzip");
-                }
-                ResponseEncoding::Deflate => {
-                    ZlibDecoder::new(&wire[hdr_end + 4..])
-                        .read_to_end(&mut decoded)
-                        .expect("inflate");
-                }
+            let cl: usize = header_value(head_str, "Content-Length")
+                .expect("cl")
+                .parse()
+                .expect("cl usize");
+            let wire_body = &spy.out[hdr_end + 4..];
+            assert_eq!(cl, resp.body.len() + 2048);
+            assert_eq!(wire_body.len(), cl);
+            assert_eq!(&wire_body[..ihcl], resp.body.as_slice());
+            assert_eq!(&wire_body[ihcl..ihcl + 1024], seg0_bytes.as_slice());
+            assert_eq!(&wire_body[ihcl + 1024..], seg1_bytes.as_slice());
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_http_compression_threshold_content_type_and_health_gating() {
+        // 1. Threshold boundary: 1023 bytes skips compression, 1024 bytes compresses
+        // for both application/json and text/plain across gzip and deflate.
+        for content_type in [
+            "application/json",
+            "text/plain; version=0.0.4; charset=utf-8",
+        ] {
+            let small_body = "a".repeat(MIN_COMPRESS_BODY_BYTES - 1);
+            let small_resp = HttpResponse::text(200, "OK", content_type, small_body.clone());
+            for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+                let mut wire = Vec::new();
+                write_response_to(&mut wire, &small_resp, None, None, Some(enc)).expect("write");
+                let hdr_end = find_header_end(&wire).expect("header end");
+                let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+                assert!(header_value(head_str, "Content-Encoding").is_none());
+                assert!(header_value(head_str, "Vary").is_none());
+                assert_eq!(
+                    header_value(head_str, "Content-Length"),
+                    Some((MIN_COMPRESS_BODY_BYTES - 1).to_string().as_str())
+                );
+                assert_eq!(&wire[hdr_end + 4..], small_body.as_bytes());
             }
-            assert_eq!(&decoded[..ihcl], resp.body.as_slice());
-            assert_eq!(&decoded[ihcl..], &[1u8, 2, 3, 4, 5, 6]);
+
+            let large_body = "b".repeat(MIN_COMPRESS_BODY_BYTES);
+            let large_resp = HttpResponse::text(200, "OK", content_type, large_body.clone());
+            for (enc, enc_name) in [
+                (ResponseEncoding::Gzip, "gzip"),
+                (ResponseEncoding::Deflate, "deflate"),
+            ] {
+                let mut wire = Vec::new();
+                write_response_to(&mut wire, &large_resp, None, None, Some(enc)).expect("write");
+                let hdr_end = find_header_end(&wire).expect("header end");
+                let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+                assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
+                assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+                let wire_body = &wire[hdr_end + 4..];
+                assert_eq!(
+                    header_value(head_str, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+                    Some(wire_body.len())
+                );
+                let decoded = match enc {
+                    ResponseEncoding::Gzip => gunzip_bytes(wire_body),
+                    ResponseEncoding::Deflate => inflate_bytes(wire_body),
+                };
+                assert_eq!(decoded, large_body.as_bytes());
+            }
+        }
+
+        // 2. application/octet-stream skips compression even when >= 1024 bytes and
+        // binary_segments is empty.
+        let octet_body = "c".repeat(MIN_COMPRESS_BODY_BYTES * 2);
+        let octet_resp =
+            HttpResponse::text(200, "OK", "application/octet-stream", octet_body.clone());
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut wire = Vec::new();
+            write_response_to(&mut wire, &octet_resp, None, None, Some(enc)).expect("write");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert!(header_value(head_str, "Vary").is_none());
+            assert_eq!(&wire[hdr_end + 4..], octet_body.as_bytes());
+        }
+
+        // 3. Health and readiness probes with Accept-Encoding: gzip skip compression.
+        let server = HttpServer::bind(
+            HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                ..HttpServerConfig::default()
+            },
+            Arc::new(AddBackend::new()),
+        )
+        .expect("bind");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        for path in ["/v2/health/live", "/v2/health/ready"] {
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\n\
+                 Accept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+            );
+            let (st, head, body) = send_raw_http_bytes(addr, req.as_bytes());
+            assert_eq!(st, 200, "health {path} failed: {head}");
+            assert!(header_value(&head, "Content-Encoding").is_none());
+            assert!(header_value(&head, "Vary").is_none());
+            assert_eq!(
+                header_value(&head, "Content-Length").and_then(|v| v.parse::<usize>().ok()),
+                Some(body.len())
+            );
+            let parsed: Value = serde_json::from_slice(&body).expect("uncompressed health json");
+            assert!(parsed.is_object());
         }
 
         shutdown.store(true, Ordering::Release);
