@@ -2776,6 +2776,59 @@ fn test_cli_cache_status_fast_default_vs_verify_detects_body_corruption() {
     );
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_cache_prune_fast_default_vs_verify_removes_body_corruption() {
+    let dir = fresh_temp_dir("cli_cache_prune_verify");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let cache = DiskArtifactCache::new(&cache_dir);
+    let mut payload = b"\x7fELF".to_vec();
+    payload.extend_from_slice(&[0x42u8; 4096]);
+    let art_path = cache
+        .put_atomic("prune_verify_flag_key", "so", &payload, true)
+        .expect("put valid entry");
+
+    // Corrupt a byte deep inside the payload while keeping ELF magic and file length intact.
+    let mut corrupted = payload;
+    if let Some(last) = corrupted.last_mut() {
+        *last ^= 0xff;
+    }
+    fs::write(&art_path, &corrupted).expect("write body-corrupted artifact");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // Default `castforge cache prune` uses fast metadata+magic verification and skips full SHA-256.
+    let fast_out = Command::new(bin)
+        .args(["cache", "prune", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache prune fast");
+    assert!(fast_out.status.success());
+    let fast_json: serde_json::Value =
+        serde_json::from_slice(&fast_out.stdout).expect("fast prune json");
+    assert_eq!(fast_json["removed_entries"], 0);
+    assert!(
+        art_path.is_file(),
+        "default cache prune must skip full SHA-256 body verification"
+    );
+
+    // `castforge cache prune --verify` streams SHA-256 and removes the body-corrupted entry.
+    let verify_out = Command::new(bin)
+        .args(["cache", "prune", "--verify", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache prune --verify");
+    assert!(verify_out.status.success());
+    let verify_json: serde_json::Value =
+        serde_json::from_slice(&verify_out.stdout).expect("verify prune json");
+    assert_eq!(verify_json["removed_entries"], 1);
+    assert!(
+        !art_path.exists(),
+        "cache prune --verify must remove body-corrupted entry"
+    );
+}
+
 #[test]
 #[ignore = "microbenchmark for 16 MiB get_bytes/put_atomic and 144 MiB inspect latency"]
 fn bench_disk_cache_16mib_and_144mib() {
