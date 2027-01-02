@@ -126,7 +126,7 @@ impl QuantizeFilter {
     }
 
     /// Applies CLI-level default filter lists for any field not overridden by pass-local options.
-    pub fn apply_cli_defaults(&mut self, defaults: &QuantizeFilter) {
+    pub fn apply_cli_defaults(&mut self, defaults: &Self) {
         if self.exclude_nodes.is_empty() && !defaults.exclude_nodes.is_empty() {
             self.exclude_nodes.clone_from(&defaults.exclude_nodes);
         }

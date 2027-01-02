@@ -111,15 +111,15 @@ pub enum IndexExpr {
     /// Indexed load from a buffer cast to an integer index (`(int)buf[index]`).
     LoadToInt {
         buf: String,
-        index: Box<IndexExpr>,
+        index: Box<Self>,
     },
-    Add(Box<IndexExpr>, Box<IndexExpr>),
-    Sub(Box<IndexExpr>, Box<IndexExpr>),
-    Mul(Box<IndexExpr>, Box<IndexExpr>),
-    Div(Box<IndexExpr>, Box<IndexExpr>),
-    Rem(Box<IndexExpr>, Box<IndexExpr>),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Mul(Box<Self>, Box<Self>),
+    Div(Box<Self>, Box<Self>),
+    Rem(Box<Self>, Box<Self>),
     Clamp {
-        val: Box<IndexExpr>,
+        val: Box<Self>,
         lo: i64,
         hi: i64,
     },
@@ -138,7 +138,7 @@ impl IndexExpr {
         Self::Var(name.into())
     }
 
-    pub fn load_int(buf: impl Into<String>, index: IndexExpr) -> Self {
+    pub fn load_int(buf: impl Into<String>, index: Self) -> Self {
         Self::LoadToInt {
             buf: buf.into(),
             index: Box::new(index),
@@ -147,35 +147,35 @@ impl IndexExpr {
 
     #[deprecated(note = "use the `+` operator (`std::ops::Add`) instead")]
     #[allow(clippy::should_implement_trait)]
-    pub fn add(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn add(lhs: Self, rhs: Self) -> Self {
         lhs + rhs
     }
 
     #[deprecated(note = "use the `-` operator (`std::ops::Sub`) instead")]
     #[allow(clippy::should_implement_trait)]
-    pub fn sub(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn sub(lhs: Self, rhs: Self) -> Self {
         lhs - rhs
     }
 
     #[deprecated(note = "use the `*` operator (`std::ops::Mul`) instead")]
     #[allow(clippy::should_implement_trait)]
-    pub fn mul(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn mul(lhs: Self, rhs: Self) -> Self {
         lhs * rhs
     }
 
     #[deprecated(note = "use the `/` operator (`std::ops::Div`) instead")]
     #[allow(clippy::should_implement_trait)]
-    pub fn div(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn div(lhs: Self, rhs: Self) -> Self {
         lhs / rhs
     }
 
     #[deprecated(note = "use the `%` operator (`std::ops::Rem`) instead")]
     #[allow(clippy::should_implement_trait)]
-    pub fn rem(lhs: IndexExpr, rhs: IndexExpr) -> Self {
+    pub fn rem(lhs: Self, rhs: Self) -> Self {
         lhs % rhs
     }
 
-    pub fn clamp(val: IndexExpr, lo: i64, hi: i64) -> Self {
+    pub fn clamp(val: Self, lo: i64, hi: i64) -> Self {
         Self::Clamp {
             val: Box::new(val),
             lo,
@@ -423,26 +423,26 @@ pub enum LoopExpr {
     },
     Unary {
         op: UnaryLoopOp,
-        arg: Box<LoopExpr>,
+        arg: Box<Self>,
     },
     Binary {
         op: BinaryLoopOp,
-        lhs: Box<LoopExpr>,
-        rhs: Box<LoopExpr>,
+        lhs: Box<Self>,
+        rhs: Box<Self>,
     },
     Compare {
         op: CmpLoopOp,
-        lhs: Box<LoopExpr>,
-        rhs: Box<LoopExpr>,
+        lhs: Box<Self>,
+        rhs: Box<Self>,
     },
     Select {
-        cond: Box<LoopExpr>,
-        on_true: Box<LoopExpr>,
-        on_false: Box<LoopExpr>,
+        cond: Box<Self>,
+        on_true: Box<Self>,
+        on_false: Box<Self>,
     },
-    IsNan(Box<LoopExpr>),
+    IsNan(Box<Self>),
     DequantI8 {
-        val: Box<LoopExpr>,
+        val: Box<Self>,
         scale: f32,
         zero_point: i64,
     },
@@ -468,14 +468,14 @@ impl LoopExpr {
         }
     }
 
-    pub fn unary(op: UnaryLoopOp, arg: LoopExpr) -> Self {
+    pub fn unary(op: UnaryLoopOp, arg: Self) -> Self {
         Self::Unary {
             op,
             arg: Box::new(arg),
         }
     }
 
-    pub fn binary(op: BinaryLoopOp, lhs: LoopExpr, rhs: LoopExpr) -> Self {
+    pub fn binary(op: BinaryLoopOp, lhs: Self, rhs: Self) -> Self {
         Self::Binary {
             op,
             lhs: Box::new(lhs),
@@ -483,7 +483,7 @@ impl LoopExpr {
         }
     }
 
-    pub fn cmp(op: CmpLoopOp, lhs: LoopExpr, rhs: LoopExpr) -> Self {
+    pub fn cmp(op: CmpLoopOp, lhs: Self, rhs: Self) -> Self {
         Self::Compare {
             op,
             lhs: Box::new(lhs),
@@ -491,7 +491,7 @@ impl LoopExpr {
         }
     }
 
-    pub fn select(cond: LoopExpr, on_true: LoopExpr, on_false: LoopExpr) -> Self {
+    pub fn select(cond: Self, on_true: Self, on_false: Self) -> Self {
         Self::Select {
             cond: Box::new(cond),
             on_true: Box::new(on_true),
@@ -499,11 +499,11 @@ impl LoopExpr {
         }
     }
 
-    pub fn is_nan(arg: LoopExpr) -> Self {
+    pub fn is_nan(arg: Self) -> Self {
         Self::IsNan(Box::new(arg))
     }
 
-    pub fn dequant_i8(val: LoopExpr, scale: f32, zero_point: i64) -> Self {
+    pub fn dequant_i8(val: Self, scale: f32, zero_point: i64) -> Self {
         Self::DequantI8 {
             val: Box::new(val),
             scale,
@@ -605,7 +605,7 @@ impl LoopExpr {
         &mut self,
         buf_name: &str,
         loop_var: &str,
-        replacement: &LoopExpr,
+        replacement: &Self,
     ) {
         match self {
             Self::ConstF32(_) | Self::Var(_) | Self::IndexAsF32(_) => {}
@@ -727,7 +727,7 @@ pub enum LoopCond {
     /// Checks `lo <= expr && expr < hi`.
     InBounds { expr: IndexExpr, lo: i64, hi: i64 },
     /// Logical conjunction `a && b`.
-    And(Box<LoopCond>, Box<LoopCond>),
+    And(Box<Self>, Box<Self>),
     /// Checks `expr != 0.0`.
     NonZero(LoopExpr),
 }
@@ -737,7 +737,7 @@ impl LoopCond {
         Self::InBounds { expr, lo, hi }
     }
 
-    pub fn and(lhs: LoopCond, rhs: LoopCond) -> Self {
+    pub fn and(lhs: Self, rhs: Self) -> Self {
         Self::And(Box::new(lhs), Box::new(rhs))
     }
 
@@ -979,13 +979,13 @@ pub enum LoopStmt {
         parallel: bool,
         vectorized: bool,
         unroll: usize,
-        body: Vec<LoopStmt>,
+        body: Vec<Self>,
     },
     /// Conditional statement (`if cond { ... } else { ... }`).
     If {
         cond: LoopCond,
-        then_body: Vec<LoopStmt>,
-        else_body: Vec<LoopStmt>,
+        then_body: Vec<Self>,
+        else_body: Vec<Self>,
     },
     /// Indexed scalar assignment (`dst[idx] = expr;`).
     Assign {

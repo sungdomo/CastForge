@@ -53,18 +53,19 @@ impl ParseError {
     /// Returns the full byte-range and line/column [`Span`] of this parse error.
     pub fn span(&self) -> Span {
         match self {
-            ParseError::Syntax { span, .. }
-            | ParseError::UndefinedValue { span, .. }
-            | ParseError::MemoryBudgetExceeded { span, .. } => *span,
+            Self::Syntax { span, .. }
+            | Self::UndefinedValue { span, .. }
+            | Self::MemoryBudgetExceeded { span, .. } => *span,
         }
     }
 
     /// Returns the human-readable diagnostic message without a line/column prefix.
     pub fn message(&self) -> String {
         match self {
-            ParseError::Syntax { message, .. }
-            | ParseError::MemoryBudgetExceeded { message, .. } => message.clone(),
-            ParseError::UndefinedValue { name, .. } => format!("Undefined SSA value `%{name}`"),
+            Self::Syntax { message, .. } | Self::MemoryBudgetExceeded { message, .. } => {
+                message.clone()
+            }
+            Self::UndefinedValue { name, .. } => format!("Undefined SSA value `%{name}`"),
         }
     }
 }

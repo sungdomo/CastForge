@@ -144,10 +144,10 @@ pub(crate) enum DiagnosticSeverity {
 impl DiagnosticSeverity {
     fn as_str(self) -> &'static str {
         match self {
-            DiagnosticSeverity::Error => "error",
-            DiagnosticSeverity::Warning => "warning",
-            DiagnosticSeverity::Remark => "remark",
-            DiagnosticSeverity::Note => "note",
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Remark => "remark",
+            Self::Note => "note",
         }
     }
 }
