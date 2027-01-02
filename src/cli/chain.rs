@@ -611,12 +611,12 @@ fn infer_downstream_codegen_target(downstream_items: &[&str]) -> Result<Option<C
 }
 
 /// Builds a [`TargetConfig`] from translator stage options (`arch`, `tile_size`, `unroll`, etc.).
-pub(crate) fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<TargetConfig> {
+fn parse_target_config_opts(p: &mut OptionParser<'_>) -> Result<TargetConfig> {
     Ok(parse_target_config_and_arch_opts(p)?.0)
 }
 
 /// Builds a [`TargetConfig`] and preserves the optional raw `arch` profile string.
-pub(crate) fn parse_target_config_and_arch_opts(
+fn parse_target_config_and_arch_opts(
     p: &mut OptionParser<'_>,
 ) -> Result<(TargetConfig, Option<String>)> {
     let arch = p.string_opt(&["arch"]);
@@ -679,7 +679,7 @@ pub(crate) fn parse_target_config_and_arch_opts(
 }
 
 /// Builds a [`HardwareRoofline`] from translator stage options (`arch`, `peak_gflops`, etc.).
-pub(crate) fn parse_roofline_opts(p: &mut OptionParser<'_>) -> Result<HardwareRoofline> {
+fn parse_roofline_opts(p: &mut OptionParser<'_>) -> Result<HardwareRoofline> {
     let mut roofline = match p.string_opt(&["arch"]) {
         Some(arch) => {
             validate_arch_profile(&arch)?;
@@ -999,7 +999,10 @@ mod tests {
                 &raw mut aliased,
             )
         };
-        assert_eq!(alias_rc, 1);
+        assert_eq!(
+            alias_rc,
+            crate::ffi::CastForgeStatus::InvalidArgument.as_i32()
+        );
         assert!(!aliased.is_null());
         unsafe {
             castforge_free_string(aliased);
