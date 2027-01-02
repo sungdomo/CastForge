@@ -73,7 +73,7 @@ const _: () = {
     );
 };
 
-fn parse_cors_allow_origin_arg(raw: &str) -> Result<String, String> {
+pub(crate) fn parse_cors_allow_origin_arg(raw: &str) -> Result<String, String> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
         return Err("CORS origin must not contain ASCII control characters".to_string());
     }
@@ -1778,7 +1778,7 @@ impl Default for ModelVersionPolicyArg {
     }
 }
 
-fn parse_model_version_policy_arg(raw: &str) -> Result<ModelVersionPolicyArg, String> {
+pub(crate) fn parse_model_version_policy_arg(raw: &str) -> Result<ModelVersionPolicyArg, String> {
     if raw == "all" {
         return Ok(ModelVersionPolicyArg::All);
     }
@@ -1845,30 +1845,20 @@ fn parse_model_version_policy_arg(raw: &str) -> Result<ModelVersionPolicyArg, St
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
     /// Path to the precompiled `.so` shared library artifact
-    #[arg(
-        short = 'm',
-        long = "model",
-        required_unless_present = "model_repository",
-        conflicts_with = "model_repository"
-    )]
+    #[arg(short = 'm', long = "model", conflicts_with = "model_repository")]
     pub model: Option<PathBuf>,
 
     /// Path to a multi-model repository directory (`<dir>/<model>/<version>/*.so`)
     #[arg(
         long = "model-repository",
         value_name = "DIR",
-        required_unless_present = "model",
         conflicts_with = "model"
     )]
     pub model_repository: Option<PathBuf>,
 
     /// Optional path to the `.castforge.json` metadata sidecar (defaults to
     /// `<model>.castforge.json`; only valid with `--model`)
-    #[arg(
-        long = "metadata",
-        requires = "model",
-        conflicts_with = "model_repository"
-    )]
+    #[arg(long = "metadata", conflicts_with = "model_repository")]
     pub metadata: Option<PathBuf>,
 
     /// Model repository lifecycle control mode (`none`, `explicit`, or `poll`; only valid with
@@ -1877,7 +1867,6 @@ pub struct ServeArgs {
         long = "model-control-mode",
         value_enum,
         default_value_t = ModelControlModeArg::None,
-        requires = "model_repository",
         conflicts_with = "model"
     )]
     pub model_control_mode: ModelControlModeArg,
@@ -1887,7 +1876,6 @@ pub struct ServeArgs {
     #[arg(
         long = "repository-poll-secs",
         value_parser = parse_positive_u64_arg,
-        requires = "model_repository",
         conflicts_with = "model"
     )]
     pub repository_poll_secs: Option<u64>,
@@ -1899,7 +1887,6 @@ pub struct ServeArgs {
         value_name = "POLICY",
         default_value = "latest:1",
         value_parser = parse_model_version_policy_arg,
-        requires = "model_repository",
         conflicts_with = "model"
     )]
     pub model_version_policy: ModelVersionPolicyArg,
@@ -1908,7 +1895,9 @@ pub struct ServeArgs {
     #[arg(
         long = "exit-on-error",
         default_value_t = false,
-        requires = "model_repository",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set,
         conflicts_with = "model"
     )]
     pub exit_on_error: bool,
@@ -1976,8 +1965,8 @@ pub struct ServeArgs {
     pub metrics_port: Option<u16>,
 
     /// Host address to bind the dedicated Prometheus `/metrics` listener on (defaults to `--host`;
-    /// requires `--metrics-port`)
-    #[arg(long = "metrics-address", requires = "metrics_port")]
+    /// requires `--metrics-port` or `[serve].metrics_port`)
+    #[arg(long = "metrics-address")]
     pub metrics_address: Option<String>,
 
     /// Maximum combined batch size for opt-in dynamic request batching (disabled when omitted;
@@ -1990,15 +1979,14 @@ pub struct ServeArgs {
     pub max_batch_size: Option<usize>,
 
     /// Maximum delay window in microseconds before dispatching a partial dynamic batch
-    #[arg(long = "max-batch-delay-us", requires = "max_batch_size")]
+    #[arg(long = "max-batch-delay-us")]
     pub max_batch_delay_us: Option<u64>,
 
     /// Preferred batch size that triggers immediate dispatch when reached (repeatable,
     /// `1..=max-batch-size`)
     #[arg(
         long = "preferred-batch-size",
-        value_parser = parse_positive_usize_arg,
-        requires = "max_batch_size"
+        value_parser = parse_positive_usize_arg
     )]
     pub preferred_batch_sizes: Vec<usize>,
 
@@ -2508,8 +2496,9 @@ mod tests {
             _ => panic!("expected Commands::Serve"),
         }
 
-        // Neither --model nor --model-repository -> error
-        assert!(Cli::try_parse_from(["castforge", "serve"]).is_err());
+        // Neither --model nor --model-repository parses at clap level (validated post-merge with
+        // castforge.toml [serve]).
+        assert!(Cli::try_parse_from(["castforge", "serve"]).is_ok());
 
         // Both --model and --model-repository -> error
         assert!(
@@ -2549,7 +2538,8 @@ mod tests {
             ])
             .is_err()
         );
-        // Invalid batching flag combinations
+        // Cross-field batching flags without --max-batch-size parse at clap level so
+        // [serve].max_batch_size can satisfy them (validated post-merge).
         assert!(
             Cli::try_parse_from([
                 "castforge",
@@ -2559,7 +2549,7 @@ mod tests {
                 "--max-batch-delay-us",
                 "1000"
             ])
-            .is_err()
+            .is_ok()
         );
         assert!(
             Cli::try_parse_from([
@@ -2570,7 +2560,7 @@ mod tests {
                 "--preferred-batch-size",
                 "4"
             ])
-            .is_err()
+            .is_ok()
         );
         assert!(
             Cli::try_parse_from([
@@ -2748,6 +2738,8 @@ mod tests {
             _ => panic!("expected Commands::Serve"),
         }
 
+        // --metrics-address without --metrics-port parses at clap level so
+        // [serve].metrics_port can satisfy it (validated post-merge).
         assert!(
             Cli::try_parse_from([
                 "castforge",
@@ -2757,8 +2749,8 @@ mod tests {
                 "--metrics-address",
                 "127.0.0.1",
             ])
-            .is_err(),
-            "--metrics-address without --metrics-port must fail"
+            .is_ok(),
+            "--metrics-address without --metrics-port is validated post-merge"
         );
     }
 

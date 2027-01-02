@@ -2751,3 +2751,245 @@ fn test_castforge_serve_stats_multi_version_zero_traffic_and_unload() {
     assert_eq!(remaining.len(), 2);
     assert!(remaining.iter().all(|e| e["name"] == "arith"));
 }
+
+#[test]
+fn test_castforge_serve_zero_flag_from_castforge_toml_and_cli_overrides() {
+    let root = fresh_temp_dir("serve_toml_e2e");
+    let _cleanup = DirCleanup(root.clone());
+    let nested = root.join("sub").join("work");
+    fs::create_dir_all(&nested).expect("create nested cwd");
+
+    // Compile a standalone artifact and a multi-model repository under `root`.
+    let single_so = compile_mlir_artifact(&root.join("single"), ADD_MLIR, "libsingle.so");
+    compile_mlir_artifact(&root.join("repo/arith/1"), ADD_MLIR, "libarith.so");
+
+    let key_file = root.join("secrets/api_keys.txt");
+    fs::create_dir_all(key_file.parent().expect("parent")).expect("create secrets dir");
+    fs::write(&key_file, "toml-secret-key\n").expect("write api key file");
+
+    let cfg_path = root.join("castforge.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+threads = 2
+
+[serve]
+model_repository = "repo"
+model_control_mode = "none"
+model_version_policy = "latest:1"
+exit_on_error = true
+host = "127.0.0.1"
+port = 0
+api_key_file = "secrets/api_keys.txt"
+log_format = "json"
+"#,
+    )
+    .expect("write repo castforge.toml");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let cfg_str = cfg_path.to_str().expect("utf8 cfg path");
+
+    // 0. Auto-discovered castforge.toml with `[serve]` is refused for security with an actionable
+    // error pointing to `--config` and `--no-config`.
+    let discovered_out = Command::new(bin)
+        .current_dir(&nested)
+        .args(["serve"])
+        .output()
+        .expect("run castforge serve with auto-discovered [serve]");
+    assert!(
+        !discovered_out.status.success(),
+        "auto-discovered [serve] must be rejected"
+    );
+    let discovered_err = String::from_utf8_lossy(&discovered_out.stderr);
+    assert!(
+        discovered_err.contains("[serve]")
+            && discovered_err.contains("--config")
+            && discovered_err.contains("--no-config"),
+        "expected actionable --config/--no-config error, got:\n{discovered_err}"
+    );
+
+    // 0b. `--no-config` ignores the auto-discovered `[serve]` config cleanly.
+    let mut no_cfg_child = Command::new(bin)
+        .current_dir(&nested)
+        .args([
+            "--no-config",
+            "serve",
+            "--model",
+            single_so.to_str().expect("utf8 single_so"),
+            "--port",
+            "0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge --no-config serve");
+    let stdout = no_cfg_child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let no_cfg_guard = ChildGuard(Some(no_cfg_child));
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    drop(no_cfg_guard);
+
+    // 1. Explicit `--config` multi-model repository startup from nested cwd with relative paths.
+    let mut child = Command::new(bin)
+        .current_dir(&nested)
+        .args(["--config", cfg_str, "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn explicit-config castforge serve (repo)");
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let guard = ChildGuard(Some(child));
+
+    // Unauthenticated model request is rejected (api_key_file resolved relative to root).
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/models/arith/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 401);
+
+    // Authenticated request succeeds.
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/models/arith/ready HTTP/1.1\r\nHost: localhost\r\n\
+          Authorization: Bearer toml-secret-key\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    drop(guard);
+
+    // 1b. Auth precedence: CASTFORGE_API_KEY does not union `[serve].api_key_file`.
+    let mut env_auth_child = Command::new(bin)
+        .current_dir(&nested)
+        .env("CASTFORGE_API_KEY", "env-only-key")
+        .args(["--config", cfg_str, "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn explicit-config castforge serve with CASTFORGE_API_KEY");
+    let stdout = env_auth_child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let env_auth_guard = ChildGuard(Some(env_auth_child));
+
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/models/arith/ready HTTP/1.1\r\nHost: localhost\r\n\
+          Authorization: Bearer env-only-key\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/models/arith/ready HTTP/1.1\r\nHost: localhost\r\n\
+          Authorization: Bearer toml-secret-key\r\n\r\n",
+    );
+    assert_eq!(
+        st, 401,
+        "CASTFORGE_API_KEY must not union [serve].api_key_file"
+    );
+    drop(env_auth_guard);
+
+    // 2. Explicit CLI `--model` overrides config `model_repository` and ignores repo-only fields.
+    let mut override_child = Command::new(bin)
+        .current_dir(&nested)
+        .args([
+            "--config",
+            cfg_str,
+            "serve",
+            "--model",
+            single_so.to_str().expect("utf8 single_so"),
+            "--port",
+            "0",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve --model overriding repo castforge.toml");
+    let stdout = override_child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let override_guard = ChildGuard(Some(override_child));
+
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    drop(override_guard);
+
+    // 3. Explicit `--config` single-model startup from nested cwd with relative `model` path.
+    fs::write(
+        &cfg_path,
+        r#"
+[serve]
+model = "single/libsingle.so"
+host = "127.0.0.1"
+port = 0
+workers = 2
+"#,
+    )
+    .expect("write single-model castforge.toml");
+
+    let mut single_child = Command::new(bin)
+        .current_dir(&nested)
+        .args(["--config", cfg_str, "serve"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn explicit-config castforge serve (single model)");
+    let stdout = single_child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let single_guard = ChildGuard(Some(single_child));
+
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    drop(single_guard);
+
+    // 4. Invalid merged config (metrics_address without metrics_port) returns a clear error.
+    let bad_out = Command::new(bin)
+        .current_dir(&nested)
+        .args([
+            "--config",
+            cfg_str,
+            "serve",
+            "--metrics-address",
+            "127.0.0.1",
+        ])
+        .output()
+        .expect("run castforge serve with invalid merged config");
+    assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        stderr.contains("--metrics-address requires --metrics-port"),
+        "expected clear validation error, got:\n{stderr}"
+    );
+}
