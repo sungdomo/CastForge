@@ -65,7 +65,6 @@ fn build_frame_aad(
 }
 
 // Always stored behind `Arc<AesCipher>`, so keeping variants inline avoids double indirection.
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum AesCipher {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
