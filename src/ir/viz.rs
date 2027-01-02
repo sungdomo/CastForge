@@ -3488,13 +3488,13 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-size: 11.5px;
   }}
   .inspector-copy-btn:not(.copied) {{
-    border-color: rgba(56, 189, 248, 0.5);
+    border-color: var(--accent-border, rgba(56, 189, 248, 0.5));
     color: var(--accent);
   }}
   .inspector-copy-btn:not(.copied):hover:not(:disabled) {{
-    background: rgba(56, 189, 248, 0.14);
+    background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));
     border-color: var(--accent);
-    color: #e0f2fe;
+    color: var(--accent-text-strong, var(--text));
   }}
   .inspector-section-title {{
     margin: 10px 0 6px;
@@ -3508,7 +3508,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     margin-bottom: 8px;
   }}
   .inspector-init-card {{
-    background: #0f172a;
+    background: var(--surface-subtle, var(--bg));
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 8px 10px;
@@ -3517,7 +3517,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .inspector-init-head {{
     padding-bottom: 6px;
     margin-bottom: 6px;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+    border-bottom: 1px solid var(--node-head-border, rgba(148, 163, 184, 0.18));
   }}
   .inspector-init-key {{
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -3564,7 +3564,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .inspector-init-preview {{
     margin-top: 8px;
     padding-top: 6px;
-    border-top: 1px solid rgba(148, 163, 184, 0.18);
+    border-top: 1px solid var(--node-head-border, rgba(148, 163, 184, 0.18));
   }}
   .inspector-init-preview > summary {{
     cursor: pointer;
@@ -11939,6 +11939,10 @@ module @weight_inspector_test {
             "Object.entries(n.attributes).forEach(([k, v]) => {",
             "if (Array.isArray(n.initializers)) {",
             "if (e.tensor_type) hay.push(e.tensor_type);",
+            "background: var(--surface-subtle, var(--bg));",
+            "color: var(--accent-text-strong, var(--text));",
+            "border-color: var(--accent-border, rgba(56, 189, 248, 0.5));",
+            "background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));",
         ] {
             assert!(
                 html.contains(needle),
