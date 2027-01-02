@@ -4936,7 +4936,7 @@ fn render_timeline_html_views(
                   id="graphSearchInput"
                   class="graph-search-input"
                   type="search"
-                  placeholder="Find ops, SSA, or types (Ctrl+F)"
+                  placeholder="Find ops, SSA, types, attrs, or weights (Ctrl+F)"
                   aria-label="Find or filter graph nodes"
                   aria-keyshortcuts="Control+F Meta+F"
                 />
@@ -5854,6 +5854,7 @@ function syncActiveSearchMatch(shouldPan) {{
           prevFocus.id === 'graphSearchInput'
           || prevFocus.id === 'searchPrevBtn'
           || prevFocus.id === 'searchNextBtn'
+          || prevFocus.id === 'searchFilterOnlyBtn'
         )
       );
       if (
@@ -10630,8 +10631,7 @@ if (graphSearchInputEl) {{
     activeMatchIdx = -1;
     renderGraph(true);
     if (searchQuery.trim().length > 0 && activeMatchIdx >= 0) {{
-      const card = findRenderedCardById(searchMatchIds[activeMatchIdx]);
-      if (card) ensureCardInViewport(card);
+      syncActiveSearchMatch(true);
     }}
   }});
   graphSearchInputEl.addEventListener('keydown', e => {{
@@ -10667,6 +10667,9 @@ if (searchFilterOnlyBtn) {{
     searchFilterOnly = !searchFilterOnly;
     syncSearchControls();
     renderGraph(false);
+    if (searchQuery.trim().length > 0 && activeMatchIdx >= 0) {{
+      syncActiveSearchMatch(true);
+    }}
   }};
 }}
 document.getElementById('prevChangeBtn').onclick = () => {{
@@ -11918,7 +11921,7 @@ mod tests {
         for needle in [
             r#"id="graphSearchInput""#,
             r#"aria-keyshortcuts="Control+F Meta+F""#,
-            r#"placeholder="Find ops, SSA, or types (Ctrl+F)""#,
+            r#"placeholder="Find ops, SSA, types, attrs, or weights (Ctrl+F)""#,
             r#"id="searchPrevBtn""#,
             r#"id="searchNextBtn""#,
             r#"id="searchFilterOnlyBtn""#,
@@ -11970,6 +11973,11 @@ mod tests {
             "aria-atomic=\"true\"",
             "function clearGraphSearch(focusSelector)",
             "selectNode(target, card, false);",
+            "prevFocus.id === 'searchFilterOnlyBtn'",
+            "renderGraph(true);\n    if (searchQuery.trim().length > 0 && activeMatchIdx >= 0) \
+             {\n      syncActiveSearchMatch(true);\n    }",
+            "renderGraph(false);\n    if (searchQuery.trim().length > 0 && activeMatchIdx >= 0) \
+             {\n      syncActiveSearchMatch(true);\n    }",
             "if (e.target.closest('#searchZeroMatchBanner, #exportToast')) return;",
             "clearSearchBannerBtn.onclick = () => clearGraphSearch('#graphSearchInput');",
             "const hasActiveSearch = searchQuery.trim().length > 0;",
