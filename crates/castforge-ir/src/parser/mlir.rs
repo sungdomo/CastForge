@@ -3372,11 +3372,11 @@ fn resolve_loc_inner(loc_part: &str, aliases: &HashMap<String, Location>) -> Loc
     }
 }
 
-pub(crate) fn parse_dtype(s: &str) -> DType {
+fn parse_dtype(s: &str) -> DType {
     try_parse_dtype(s).unwrap_or(DType::F32)
 }
 
-pub(crate) fn try_parse_dtype(s: &str) -> Option<DType> {
+fn try_parse_dtype(s: &str) -> Option<DType> {
     let s = s.trim();
     if let Some(q_inner) = s
         .strip_prefix("!quant.uniform<")

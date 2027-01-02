@@ -1,7 +1,12 @@
 //! Binary GGUF v2/v3 importer and exporter with native K-quant storage, lazy `TensorStore`
 //! indexing, on-demand block dequantization, and lossless typed metadata round-trip.
 
+use super::gguf_imatrix::{
+    GgufImatrixFallback, GgufImatrixFallbackReason, ImatrixLookup, ImportanceMatrix,
+    load_imatrix_file,
+};
 use super::{ExportTensorView, sanitize_name};
+use crate::tensor_store::ExternalSliceReader;
 use crate::{
     Attribute, DType, Dim, GgmlBlockStorage, Module, OpDesc, OpName, TensorBacking, TensorEntry,
     TensorStore, TensorType, Type, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
@@ -9,6 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use indexmap::IndexMap;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashSet;
@@ -17,13 +23,17 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+pub(crate) const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_DEFAULT_ALIGNMENT: usize = 32;
 const MAX_GGUF_ALIGNMENT: usize = 1 << 20;
 const MAX_GGUF_HEADER_COUNTS: u64 = 65_536;
 const MAX_GGUF_ARRAY_DEPTH: usize = 32;
 const MAX_GGUF_ARRAY_LEN: usize = 1_000_000;
 const MAX_GGUF_SPLIT_COUNT: u32 = 99_999;
+/// Maximum number of `--gguf-tensor-type` regex override rules permitted in a single export.
+pub const MAX_GGUF_TENSOR_TYPE_OVERRIDES: usize = 256;
+const MAX_GGUF_OVERRIDE_REGEX_SIZE_BYTES: usize = 64 * 1024;
+const MAX_GGUF_OVERRIDE_REGEX_DFA_SIZE_BYTES: usize = 64 * 1024;
 const QK_K: usize = 256;
 const GGUF_SPLIT_METADATA_KEYS: [&str; 3] = ["split.no", "split.count", "split.tensors.count"];
 
@@ -117,6 +127,66 @@ impl GgufExportPreset {
     }
 }
 
+/// A single regex-based per-tensor GGML type override rule (`<regex=type>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufTensorTypeOverride {
+    /// Regular expression matched against tensor names (substring match, like `llama-quantize`).
+    pub pattern: String,
+    /// Target GGML encoding applied when `pattern` matches.
+    pub target_type: GgmlType,
+}
+
+fn compile_override_regex(pattern: &str) -> std::result::Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_GGUF_OVERRIDE_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_GGUF_OVERRIDE_REGEX_DFA_SIZE_BYTES)
+        .build()
+}
+
+impl GgufTensorTypeOverride {
+    /// Parses a `<regex=type>` tensor override specification, splitting on the last `=` so regex
+    /// patterns containing `=` remain valid.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let Some((pattern, target_str)) = spec.rsplit_once('=') else {
+            bail!(
+                "Invalid GGUF tensor type override `{spec}`: expected `<regex=type>` \
+                 (e.g. `.*ffn_gate_inp.*=f32`)"
+            );
+        };
+        if pattern.trim().is_empty() {
+            bail!("Invalid GGUF tensor type override `{spec}`: regex pattern cannot be empty");
+        }
+        let target_type = GgmlType::parse_export_target(target_str).with_context(|| {
+            format!("Invalid target type in GGUF tensor type override `{spec}`")
+        })?;
+        compile_override_regex(pattern)
+            .with_context(|| format!("Invalid regex in GGUF tensor type override `{spec}`"))?;
+        Ok(Self {
+            pattern: pattern.to_string(),
+            target_type,
+        })
+    }
+
+    fn compile_and_validate(&self) -> Result<(Regex, GgmlType)> {
+        if self.pattern.trim().is_empty() {
+            bail!("Invalid GGUF tensor type override: regex pattern cannot be empty");
+        }
+        validate_gguf_export_target(self.target_type).with_context(|| {
+            format!(
+                "Invalid target type in GGUF tensor type override `{}={:?}`",
+                self.pattern, self.target_type
+            )
+        })?;
+        let regex = compile_override_regex(&self.pattern).with_context(|| {
+            format!(
+                "Invalid regex in GGUF tensor type override `{}={:?}`",
+                self.pattern, self.target_type
+            )
+        })?;
+        Ok((regex, self.target_type))
+    }
+}
+
 /// Configuration options controlling GGUF v3 tensor quantization and fallback policies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -137,6 +207,16 @@ pub struct GgufExportOptions {
     pub leave_output_tensor: bool,
     /// Optional explicit GGML target override for the model output/head tensor.
     pub output_tensor_type: Option<GgmlType>,
+    /// Optional path to a `llama.cpp` `.gguf`, legacy `.dat`, or JSON importance-matrix file
+    /// used to weight `Q4_K`, `Q5_K`, and `Q6_K` least-squares quantization.
+    pub imatrix: Option<PathBuf>,
+    /// Optional explicit GGML target override for token embedding tensors (`token_embd.weight`,
+    /// `embed_tokens.weight`, etc.).
+    pub token_embedding_type: Option<GgmlType>,
+    /// Ordered list of regex-based per-tensor GGML target overrides (`<regex=type>`). Evaluated
+    /// in declaration order (first match wins) with higher precedence than `leave_output_tensor`,
+    /// `output_tensor_type`, `token_embedding_type`, and presets.
+    pub tensor_type_overrides: Vec<GgufTensorTypeOverride>,
 }
 
 impl GgufExportOptions {
@@ -155,6 +235,10 @@ impl GgufExportOptions {
     /// Validates that the configured GGUF export options are internally consistent and use
     /// supported GGML target types.
     pub fn validate(&self) -> Result<()> {
+        self.validate_and_compile_overrides().map(|_| ())
+    }
+
+    fn validate_and_compile_overrides(&self) -> Result<Vec<(Regex, GgmlType)>> {
         if let Some(target) = self.target_type {
             validate_gguf_export_target(target)?;
         }
@@ -164,6 +248,20 @@ impl GgufExportOptions {
         }
         if let Some(output_target) = self.output_tensor_type {
             validate_gguf_export_target(output_target)?;
+        }
+        if let Some(embd_target) = self.token_embedding_type {
+            validate_gguf_export_target(embd_target)?;
+        }
+        if self.tensor_type_overrides.len() > MAX_GGUF_TENSOR_TYPE_OVERRIDES {
+            bail!(
+                "Too many GGUF tensor type overrides: {} exceeds maximum allowed \
+                 ({MAX_GGUF_TENSOR_TYPE_OVERRIDES})",
+                self.tensor_type_overrides.len()
+            );
+        }
+        let mut compiled = Vec::with_capacity(self.tensor_type_overrides.len());
+        for rule in &self.tensor_type_overrides {
+            compiled.push(rule.compile_and_validate()?);
         }
         if self.leave_output_tensor && self.output_tensor_type.is_some() {
             bail!(
@@ -183,6 +281,20 @@ impl GgufExportOptions {
             bail!(
                 "Cannot combine `--gguf-pure` (`pure = true`) with `--gguf-output-tensor-type` \
                  (`output_tensor_type = Some(...)`): pure mode enforces uniform quantization \
+                 across all tensors"
+            );
+        }
+        if self.pure && self.token_embedding_type.is_some() {
+            bail!(
+                "Cannot combine `--gguf-pure` (`pure = true`) with \
+                 `--gguf-token-embedding-type` (`token_embedding_type = Some(...)`): pure mode \
+                 enforces uniform quantization across all tensors"
+            );
+        }
+        if self.pure && !self.tensor_type_overrides.is_empty() {
+            bail!(
+                "Cannot combine `--gguf-pure` (`pure = true`) with `--gguf-tensor-type` \
+                 (`tensor_type_overrides` non-empty): pure mode enforces uniform quantization \
                  across all tensors"
             );
         }
@@ -206,7 +318,7 @@ impl GgufExportOptions {
                  `{preset:?}`: pure mode enforces uniform quantization across all tensors"
             );
         }
-        Ok(())
+        Ok(compiled)
     }
 }
 
@@ -278,13 +390,23 @@ pub struct GgufExportReport {
     pub fallbacks: Vec<GgufFallbackTensor>,
     /// Disposition recorded for each output/head tensor present in the exported model.
     pub output_tensors: Vec<GgufOutputTensorDisposition>,
+    /// Number of entries loaded from the supplied importance matrix (`0` when omitted).
+    pub imatrix_entries: usize,
+    /// Number of K-quantized tensors that matched an importance-matrix entry.
+    pub imatrix_matched_tensors: usize,
+    /// Number of K-quantized tensors that fell back to unweighted heuristics because no compatible
+    /// importance-matrix entry was available.
+    pub imatrix_fallback_tensors: usize,
+    /// Diagnostic details for K-quantized tensors that fell back from importance-matrix weighting.
+    pub imatrix_fallbacks: Vec<GgufImatrixFallback>,
 }
 
 impl GgufExportReport {
-    /// Returns `true` if any tensor fell back from requested block quantization or an output
-    /// tensor was explicitly left unquantized.
+    /// Returns `true` if any tensor fell back from requested block quantization, fell back from
+    /// importance-matrix weighting, or an output tensor was explicitly left unquantized.
     pub fn has_fallbacks_or_skipped(&self) -> bool {
         !self.fallbacks.is_empty()
+            || !self.imatrix_fallbacks.is_empty()
             || self
                 .output_tensors
                 .iter()
@@ -572,19 +694,19 @@ struct GgufSplitInfo {
 }
 
 #[derive(Debug, Clone)]
-struct GgufTensorInfo {
-    name: String,
-    shape: Vec<i64>,
-    num_elems: usize,
-    ggml_type: GgmlType,
-    abs_offset: u64,
-    byte_len: usize,
+pub(crate) struct GgufTensorInfo {
+    pub(crate) name: String,
+    pub(crate) shape: Vec<i64>,
+    pub(crate) num_elems: usize,
+    pub(crate) ggml_type: GgmlType,
+    pub(crate) abs_offset: u64,
+    pub(crate) byte_len: usize,
 }
 
-struct ParsedGgufHeader {
-    model_name: String,
-    metadata: IndexMap<String, GgufMetadataValue>,
-    tensors: Vec<GgufTensorInfo>,
+pub(crate) struct ParsedGgufHeader {
+    pub(crate) model_name: String,
+    pub(crate) metadata: IndexMap<String, GgufMetadataValue>,
+    pub(crate) tensors: Vec<GgufTensorInfo>,
     split: GgufSplitInfo,
 }
 
@@ -704,7 +826,7 @@ fn read_gguf_value<R: Read>(
     }
 }
 
-fn parse_gguf_header<R: Read>(
+pub(crate) fn parse_gguf_header<R: Read>(
     inner: R,
     total_len: u64,
     max_total_elements: Option<usize>,
@@ -1102,7 +1224,7 @@ fn resolve_gguf_shard_path(canonical_base: &Path, shard_name: &str) -> Result<Pa
     Ok(canonical_shard)
 }
 
-fn parse_gguf_file_header(path: &Path) -> Result<ParsedGgufHeader> {
+pub(crate) fn parse_gguf_file_header(path: &Path) -> Result<ParsedGgufHeader> {
     let file =
         File::open(path).with_context(|| format!("Failed to open GGUF file {}", path.display()))?;
     let file_len = file
@@ -1638,12 +1760,19 @@ fn resolve_tensor_gguf_target(
     tensor: &TensorEntry,
     static_dims: &[u64],
     options: &GgufExportOptions,
+    compiled_overrides: &[(Regex, GgmlType)],
     layout: GgufModelLayout,
 ) -> Result<ResolvedGgufTarget> {
     let effective_preset = options.effective_preset();
+    let matched_override = compiled_overrides
+        .iter()
+        .find(|(re, _)| re.is_match(name))
+        .map(|(_, ty)| *ty);
     let is_output = is_output_tensor_name(name);
     let output_disposition = if is_output {
-        if options.leave_output_tensor {
+        if matched_override.is_some() {
+            Some(GgufOutputDispositionKind::ExplicitOverride)
+        } else if options.leave_output_tensor {
             Some(GgufOutputDispositionKind::LeftUnquantized)
         } else if options.output_tensor_type.is_some() {
             Some(GgufOutputDispositionKind::ExplicitOverride)
@@ -1656,7 +1785,9 @@ fn resolve_tensor_gguf_target(
         None
     };
 
-    let Some(requested) = (if is_output {
+    let Some(requested) = (if let Some(override_ty) = matched_override {
+        Some(override_ty)
+    } else if is_output {
         if options.leave_output_tensor {
             return Ok(ResolvedGgufTarget {
                 target: None,
@@ -1667,6 +1798,8 @@ fn resolve_tensor_gguf_target(
         options
             .output_tensor_type
             .or_else(|| effective_preset.map(|p| resolve_preset_tensor_type(name, p, layout)))
+    } else if is_token_embd_tensor_name(name) && options.token_embedding_type.is_some() {
+        options.token_embedding_type
     } else {
         effective_preset.map(|p| resolve_preset_tensor_type(name, p, layout))
     }) else {
@@ -1798,12 +1931,14 @@ struct GgufTensorPlan<'a> {
     byte_len: usize,
     padding: usize,
     mode: GgufWriteMode<'a>,
+    use_imatrix: bool,
 }
 
 struct GgufExportPlan<'a> {
     header_bytes: Vec<u8>,
     total_bytes: usize,
     tensors: Vec<GgufTensorPlan<'a>>,
+    imatrix: Option<ImportanceMatrix>,
     report: GgufExportReport,
 }
 
@@ -1830,6 +1965,7 @@ fn write_f32_as_ggml<W: Write>(
     vals: &[f32],
     target: GgmlType,
     name: &str,
+    imatrix: Option<&[f32]>,
     writer: &mut W,
 ) -> Result<()> {
     const BUF_BYTES: usize = 4096;
@@ -1871,7 +2007,7 @@ fn write_f32_as_ggml<W: Write>(
             Ok(())
         }
         _ => {
-            let encoded = encode_ggml_blocks(vals, target)
+            let encoded = encode_ggml_blocks_with_imatrix(vals, target, imatrix)
                 .with_context(|| format!("Failed to encode GGUF tensor `{name}` as {target:?}"))?;
             writer.write_all(&encoded)?;
             Ok(())
@@ -1979,7 +2115,12 @@ fn plan_gguf_export<'a>(
     view: &'a ExportTensorView<'a>,
     options: &GgufExportOptions,
 ) -> Result<GgufExportPlan<'a>> {
-    options.validate()?;
+    let compiled_overrides = options.validate_and_compile_overrides()?;
+    let loaded_imatrix = options
+        .imatrix
+        .as_deref()
+        .map(load_imatrix_file)
+        .transpose()?;
     let effective_preset = options.effective_preset();
 
     let layout = GgufModelLayout::from_view(view);
@@ -2051,6 +2192,7 @@ fn plan_gguf_export<'a>(
     let mut current_offset = 0usize;
     let mut report = GgufExportReport {
         total_tensors: view.len(),
+        imatrix_entries: loaded_imatrix.as_ref().map_or(0, ImportanceMatrix::len),
         ..GgufExportReport::default()
     };
 
@@ -2081,7 +2223,14 @@ fn plan_gguf_export<'a>(
             .unwrap_or(1)
             .max(1);
 
-        let resolved = resolve_tensor_gguf_target(name, tensor, &static_dims, options, layout)?;
+        let resolved = resolve_tensor_gguf_target(
+            name,
+            tensor,
+            &static_dims,
+            options,
+            &compiled_overrides,
+            layout,
+        )?;
         let resolved_target = resolved.target;
         let native_float = dtype_to_ggml_float(&tensor.ty.dtype);
         let passthrough_float = resolved_target.is_none() || resolved_target == Some(native_float);
@@ -2317,6 +2466,49 @@ fn plan_gguf_export<'a>(
             .checked_add(padded_len)
             .ok_or_else(|| anyhow!("GGUF data section offset overflow at tensor `{name}`"))?;
 
+        let encodes_k_quant = matches!(ggml_ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
+            && !matches!(
+                mode,
+                GgufWriteMode::InMemorySlice(_) | GgufWriteMode::ExternalStream { .. }
+            );
+        let use_imatrix = if encodes_k_quant {
+            if let Some(im) = loaded_imatrix.as_ref() {
+                let inner_dim = static_dims.last().copied().unwrap_or(1) as usize;
+                match im.resolve_for_tensor(name, inner_dim) {
+                    ImatrixLookup::Matched(_) => {
+                        report.imatrix_matched_tensors += 1;
+                        true
+                    }
+                    ImatrixLookup::Missing => {
+                        report.imatrix_fallback_tensors += 1;
+                        report.imatrix_fallbacks.push(GgufImatrixFallback {
+                            name: name.clone(),
+                            reason: GgufImatrixFallbackReason::MissingEntry,
+                        });
+                        false
+                    }
+                    ImatrixLookup::DimensionMismatch {
+                        entry_len,
+                        inner_dim,
+                    } => {
+                        report.imatrix_fallback_tensors += 1;
+                        report.imatrix_fallbacks.push(GgufImatrixFallback {
+                            name: name.clone(),
+                            reason: GgufImatrixFallbackReason::DimensionMismatch {
+                                entry_len,
+                                inner_dim,
+                            },
+                        });
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         tensors.push(GgufTensorPlan {
             name: name.as_str(),
             tensor,
@@ -2324,6 +2516,7 @@ fn plan_gguf_export<'a>(
             byte_len,
             padding,
             mode,
+            use_imatrix,
         });
     }
 
@@ -2343,6 +2536,7 @@ fn plan_gguf_export<'a>(
         header_bytes,
         total_bytes,
         tensors,
+        imatrix: loaded_imatrix,
         report,
     })
 }
@@ -2352,6 +2546,16 @@ fn write_gguf_plan<W: Write>(
     plan: &GgufExportPlan<'_>,
     writer: &mut W,
 ) -> Result<()> {
+    let mut ext_reader = ExternalSliceReader::new();
+    write_gguf_plan_with_reader(view, plan, writer, &mut ext_reader)
+}
+
+fn write_gguf_plan_with_reader<W: Write>(
+    view: &ExportTensorView<'_>,
+    plan: &GgufExportPlan<'_>,
+    writer: &mut W,
+    ext_reader: &mut ExternalSliceReader,
+) -> Result<()> {
     writer
         .write_all(&plan.header_bytes)
         .context("Failed to write GGUF header")?;
@@ -2360,6 +2564,11 @@ fn write_gguf_plan<W: Write>(
         let mut cw = GgufCountingWriter {
             inner: writer,
             written: 0,
+        };
+        let item_imatrix = if item.use_imatrix {
+            plan.imatrix.as_ref().and_then(|im| im.get(item.name))
+        } else {
+            None
         };
         match item.mode {
             GgufWriteMode::InMemorySlice(slice) => {
@@ -2372,15 +2581,15 @@ fn write_gguf_plan<W: Write>(
                 offset,
                 length,
             } => {
-                TensorStore::stream_external_slice(path, offset, length, &mut cw).with_context(
-                    || {
+                ext_reader
+                    .stream_slice(path, offset, length, &mut cw)
+                    .with_context(|| {
                         format!(
                             "Failed to stream external GGUF tensor `{}` from {}",
                             item.name,
                             path.display()
                         )
-                    },
-                )?;
+                    })?;
             }
             GgufWriteMode::RequantizeBlocks {
                 src_type,
@@ -2395,14 +2604,16 @@ fn write_gguf_plan<W: Write>(
                         offset,
                         length,
                     } => {
-                        raw_owned = TensorStore::read_external_slice(path, *offset, *length)
-                            .with_context(|| {
-                                format!(
-                                    "Failed to read external GGUF tensor `{}` from {}",
-                                    item.name,
-                                    path.display()
-                                )
-                            })?;
+                        raw_owned =
+                            ext_reader
+                                .read_slice(path, *offset, *length)
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to read external GGUF tensor `{}` from {}",
+                                        item.name,
+                                        path.display()
+                                    )
+                                })?;
                         raw_owned.as_slice()
                     }
                 };
@@ -2414,7 +2625,7 @@ fn write_gguf_plan<W: Write>(
                             item.name
                         )
                     })?;
-                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(&f32_vals, target, item.name, item_imatrix, &mut cw)?;
             }
             GgufWriteMode::QuantizedI8ToQ8_0 { data, scale } => {
                 write_q8_0_from_i8(data, scale, &mut cw).with_context(|| {
@@ -2430,10 +2641,10 @@ fn write_gguf_plan<W: Write>(
                 let zp = zero_point as f32;
                 let f32_vals: Vec<f32> =
                     data.iter().map(|&q| (f32::from(q) - zp) * scale).collect();
-                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(&f32_vals, target, item.name, item_imatrix, &mut cw)?;
             }
             GgufWriteMode::F32Slice { vals, target } => {
-                write_f32_as_ggml(vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(vals, target, item.name, item_imatrix, &mut cw)?;
             }
             GgufWriteMode::SplatF32 { val, target } => {
                 write_splat_as_ggml(val, item.expected_len, target, item.name, &mut cw)?;
@@ -2449,7 +2660,7 @@ fn write_gguf_plan<W: Write>(
                     .ok_or_else(|| {
                         anyhow!("Failed to resolve float tensor `{}` for GGUF", item.name)
                     })?;
-                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(&f32_vals, target, item.name, item_imatrix, &mut cw)?;
             }
         }
 
@@ -3031,6 +3242,31 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
 /// Encodes `f32` tensor values into raw GGML block bytes for `F32`, `F16`, `BF16`, `Q4_0`,
 /// `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, or `Q8_K`.
 pub fn encode_ggml_blocks(vals: &[f32], ggml_type: GgmlType) -> Result<Vec<u8>> {
+    encode_ggml_blocks_with_imatrix(vals, ggml_type, None)
+}
+
+/// Encodes `f32` tensor values into raw GGML block bytes, optionally applying per-column
+/// importance-matrix weights for `Q4_K`, `Q5_K`, and `Q6_K`.
+pub fn encode_ggml_blocks_with_imatrix(
+    vals: &[f32],
+    ggml_type: GgmlType,
+    imatrix: Option<&[f32]>,
+) -> Result<Vec<u8>> {
+    if let Some(im) = imatrix {
+        if im.is_empty() {
+            bail!("Importance matrix slice must not be empty");
+        }
+        if let Some((idx, &w)) = im
+            .iter()
+            .enumerate()
+            .find(|(_, w)| !w.is_finite() || **w < 0.0)
+        {
+            bail!(
+                "Importance matrix weight at index {idx} is invalid ({w}): \
+                 must be finite and non-negative"
+            );
+        }
+    }
     match ggml_type {
         GgmlType::F32 => {
             let mut b = Vec::with_capacity(vals.len() * 4);
@@ -3131,9 +3367,9 @@ pub fn encode_ggml_blocks(vals: &[f32], ggml_type: GgmlType) -> Result<Vec<u8>> 
             }
             Ok(b)
         }
-        GgmlType::Q4_K => Ok(super::gguf_quants::encode_q4_k(vals)),
-        GgmlType::Q5_K => Ok(super::gguf_quants::encode_q5_k(vals)),
-        GgmlType::Q6_K => Ok(super::gguf_quants::encode_q6_k(vals)),
+        GgmlType::Q4_K => Ok(super::gguf_quants::encode_q4_k(vals, imatrix)),
+        GgmlType::Q5_K => Ok(super::gguf_quants::encode_q5_k(vals, imatrix)),
+        GgmlType::Q6_K => Ok(super::gguf_quants::encode_q6_k(vals, imatrix)),
         other => bail!("Direct f32 encoding to {other:?} is not supported"),
     }
 }
@@ -3878,6 +4114,7 @@ mod tests {
             pure: false,
             leave_output_tensor: true,
             output_tensor_type: None,
+            ..GgufExportOptions::default()
         };
         let bytes = export_gguf_bytes_with_options(&module, &default_opts)
             .expect("export default quantized gguf");
@@ -3937,6 +4174,7 @@ mod tests {
             pure: false,
             leave_output_tensor: false,
             output_tensor_type: Some(GgmlType::Q6_K),
+            ..GgufExportOptions::default()
         };
         let bytes = export_gguf_bytes_with_options(&module, &override_opts)
             .expect("export with output_tensor_type");
@@ -3958,6 +4196,7 @@ mod tests {
             pure: true,
             leave_output_tensor: false,
             output_tensor_type: None,
+            ..GgufExportOptions::default()
         };
         let pure_err = export_gguf_bytes_with_options(&module, &pure_opts)
             .expect_err("pure mode must reject unaligned tensor");
@@ -5033,5 +5272,544 @@ mod tests {
                 actual_type: GgmlType::F16,
             }]
         );
+    }
+
+    #[test]
+    fn export_gguf_with_imatrix_weights_k_quants_and_reports_fallbacks() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_gguf_imatrix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let mut w_vals = vec![0.0f32; 512];
+        let mut im_weights = vec![1.0f32; 256];
+        for r in 0..2 {
+            for (c, im_w) in im_weights.iter_mut().enumerate() {
+                let idx = r * 256 + c;
+                let phase = ((idx as f32) * 0.37).sin();
+                if c % 16 == 0 {
+                    w_vals[idx] = if (c / 16) % 2 == 0 { 12.5 } else { -11.75 };
+                    *im_w = 0.01;
+                } else if c % 16 < 4 {
+                    w_vals[idx] = 0.85 * phase + 0.31;
+                    *im_w = 500.0;
+                } else {
+                    w_vals[idx] = 1.4 * phase - 0.2;
+                    *im_w = 1.0;
+                }
+            }
+        }
+
+        let mut module = Module::new(Some("imatrix_test".to_string()));
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "output.weight",
+        ] {
+            module.tensor_store.insert(TensorEntry::from_f32(
+                name.to_string(),
+                TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+                w_vals.clone(),
+            ));
+        }
+
+        // Write a partial + mismatched JSON imatrix:
+        // - blk.0.attn_q.weight: exact match (len 256)
+        // - blk.0.attn_k.weight: dimension mismatch (len 100 does not divide 256)
+        // - output.weight: missing
+        let im_json = serde_json::json!({
+            "entries": {
+                "blk.0.attn_q.weight": {
+                    "values": im_weights.iter().map(|&v| v * 4.0).collect::<Vec<f32>>(),
+                    "ncall": 4
+                },
+                "blk.0.attn_k.weight": {
+                    "values": vec![2.0f32; 100],
+                    "ncall": 2
+                }
+            }
+        });
+        let im_path = tmp_dir.join("partial.imatrix.json");
+        fs::write(
+            &im_path,
+            serde_json::to_vec(&im_json).expect("serialize imatrix json"),
+        )
+        .expect("write imatrix json");
+
+        let unweighted_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            ..GgufExportOptions::default()
+        };
+        let (unw_bytes, unw_report) =
+            export_gguf_bytes_with_report(&module, &unweighted_opts).expect("unweighted export");
+        assert_eq!(unw_report.imatrix_entries, 0);
+        assert_eq!(unw_report.imatrix_matched_tensors, 0);
+        assert_eq!(unw_report.imatrix_fallback_tensors, 0);
+
+        let weighted_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            imatrix: Some(im_path),
+            ..GgufExportOptions::default()
+        };
+        let (w_bytes, w_report) =
+            export_gguf_bytes_with_report(&module, &weighted_opts).expect("weighted export");
+        assert_eq!(w_report.imatrix_entries, 2);
+        assert_eq!(w_report.imatrix_matched_tensors, 1);
+        assert_eq!(w_report.imatrix_fallback_tensors, 2);
+        assert!(w_report.has_fallbacks_or_skipped());
+        assert_eq!(
+            w_report.imatrix_fallbacks,
+            vec![
+                GgufImatrixFallback {
+                    name: "blk.0.attn_k.weight".to_string(),
+                    reason: GgufImatrixFallbackReason::DimensionMismatch {
+                        entry_len: 100,
+                        inner_dim: 256,
+                    },
+                },
+                GgufImatrixFallback {
+                    name: "output.weight".to_string(),
+                    reason: GgufImatrixFallbackReason::MissingEntry,
+                },
+            ]
+        );
+
+        let imp_unw = import_gguf_bytes(&unw_bytes).expect("import unweighted");
+        let imp_w = import_gguf_bytes(&w_bytes).expect("import weighted");
+
+        // Matched tensor blk.0.attn_q.weight must achieve strictly lower weighted MSE.
+        let q_attr = Attribute::TensorRef {
+            key: "blk.0.attn_q.weight".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        };
+        let q_unw = imp_unw
+            .tensor_store
+            .resolve_f32_attr(&q_attr, 512)
+            .expect("resolve unw q");
+        let q_w = imp_w
+            .tensor_store
+            .resolve_f32_attr(&q_attr, 512)
+            .expect("resolve w q");
+        let wmse = |dec: &[f32]| -> f64 {
+            w_vals
+                .iter()
+                .zip(dec.iter())
+                .enumerate()
+                .map(|(i, (&orig, &d))| {
+                    let diff = f64::from(orig) - f64::from(d);
+                    f64::from(im_weights[i % 256]) * diff * diff
+                })
+                .sum()
+        };
+        assert!(
+            wmse(&q_w) < wmse(&q_unw),
+            "expected lower weighted MSE for matched tensor: {} vs {}",
+            wmse(&q_w),
+            wmse(&q_unw)
+        );
+
+        // Fallback tensors (missing and dimension-mismatched) must match unweighted bytes exactly.
+        for fallback_name in ["blk.0.attn_k.weight", "output.weight"] {
+            let t_unw = imp_unw.tensor_store.get(fallback_name).expect("unw");
+            let t_w = imp_w.tensor_store.get(fallback_name).expect("w");
+            assert_eq!(
+                t_unw.backing, t_w.backing,
+                "fallback tensor `{fallback_name}` must be bit-identical to unweighted export"
+            );
+        }
+
+        // Invalid/truncated imatrix fails fast before creating output file on disk.
+        let bad_im_path = tmp_dir.join("bad.dat");
+        fs::write(&bad_im_path, [1u8, 0, 0, 0, 5, 0, 0, 0, b'a']).expect("write bad dat");
+        let out_path = tmp_dir.join("should_not_exist.gguf");
+        let bad_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            imatrix: Some(bad_im_path),
+            ..GgufExportOptions::default()
+        };
+        assert!(export_gguf_file_with_report(&module, &out_path, &bad_opts).is_err());
+        assert!(
+            !out_path.exists(),
+            "output file must not be created when imatrix loading fails"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn gguf_tensor_type_override_parse_and_validate_rules() {
+        // Splits on the last '=' so regex patterns containing '=' remain valid.
+        let parsed = GgufTensorTypeOverride::parse(r"blk\.0\.foo=bar=q6_k")
+            .expect("parse regex containing '='");
+        assert_eq!(parsed.pattern, r"blk\.0\.foo=bar");
+        assert_eq!(parsed.target_type, GgmlType::Q6_K);
+
+        // Case-insensitive target type parsing.
+        let router =
+            GgufTensorTypeOverride::parse(".*ffn_gate_inp.*=F32").expect("parse uppercase target");
+        assert_eq!(router.pattern, ".*ffn_gate_inp.*");
+        assert_eq!(router.target_type, GgmlType::F32);
+
+        // Malformed rules, empty patterns, invalid regexes, and unsupported types fail cleanly.
+        for (spec, expected_substr) in [
+            ("no_equals_sign", "expected `<regex=type>`"),
+            ("=f32", "cannot be empty"),
+            ("   =f16", "cannot be empty"),
+            ("[unclosed=f32", "Invalid regex"),
+            (".*attn_q.*=q2_k", "Invalid target type"),
+            (".*attn_q.*=not_a_type", "Invalid target type"),
+        ] {
+            let err = GgufTensorTypeOverride::parse(spec)
+                .expect_err(&format!("expected parse failure for `{spec}`"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected_substr),
+                "expected `{expected_substr}` for `{spec}`, got: {msg}"
+            );
+        }
+
+        // GgufExportOptions::validate rejects pure conflicts, invalid rules, and unsupported types.
+        let invalid_opts = [
+            (
+                "pure + token_embedding_type",
+                GgufExportOptions {
+                    target_type: Some(GgmlType::Q4_K),
+                    pure: true,
+                    token_embedding_type: Some(GgmlType::Q6_K),
+                    ..GgufExportOptions::default()
+                },
+                "pure",
+            ),
+            (
+                "pure + tensor_type_overrides",
+                GgufExportOptions {
+                    target_type: Some(GgmlType::Q4_K),
+                    pure: true,
+                    tensor_type_overrides: vec![GgufTensorTypeOverride {
+                        pattern: ".*ffn_gate_inp.*".to_string(),
+                        target_type: GgmlType::F32,
+                    }],
+                    ..GgufExportOptions::default()
+                },
+                "pure",
+            ),
+            (
+                "unsupported token_embedding_type",
+                GgufExportOptions {
+                    token_embedding_type: Some(GgmlType::Q2_K),
+                    ..GgufExportOptions::default()
+                },
+                "Unsupported GGUF target type",
+            ),
+            (
+                "empty override pattern",
+                GgufExportOptions {
+                    tensor_type_overrides: vec![GgufTensorTypeOverride {
+                        pattern: "   ".to_string(),
+                        target_type: GgmlType::F32,
+                    }],
+                    ..GgufExportOptions::default()
+                },
+                "cannot be empty",
+            ),
+            (
+                "invalid override regex",
+                GgufExportOptions {
+                    tensor_type_overrides: vec![GgufTensorTypeOverride {
+                        pattern: "([unclosed".to_string(),
+                        target_type: GgmlType::F16,
+                    }],
+                    ..GgufExportOptions::default()
+                },
+                "Invalid regex",
+            ),
+            (
+                "unsupported override target type",
+                GgufExportOptions {
+                    tensor_type_overrides: vec![GgufTensorTypeOverride {
+                        pattern: ".*attn_q.*".to_string(),
+                        target_type: GgmlType::Q2_K,
+                    }],
+                    ..GgufExportOptions::default()
+                },
+                "Invalid target type",
+            ),
+        ];
+        for (label, opts, expected_substr) in invalid_opts {
+            let err = opts
+                .validate()
+                .expect_err(&format!("validate() should reject {label}"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(expected_substr),
+                "expected `{expected_substr}` for {label}, got: {msg}"
+            );
+        }
+
+        // Backward-compatible serde deserialization when new fields are omitted.
+        let legacy_json = r#"{
+            "target_type": "Q4_K",
+            "preset": null,
+            "pure": false,
+            "leave_output_tensor": true,
+            "output_tensor_type": null
+        }"#;
+        let decoded: GgufExportOptions =
+            serde_json::from_str(legacy_json).expect("deserialize legacy GgufExportOptions");
+        assert_eq!(decoded.target_type, Some(GgmlType::Q4_K));
+        assert!(decoded.leave_output_tensor);
+        assert_eq!(decoded.token_embedding_type, None);
+        assert!(decoded.tensor_type_overrides.is_empty());
+        decoded.validate().expect("legacy options validate");
+    }
+
+    #[test]
+    fn gguf_tensor_type_and_token_embedding_override_precedence_and_fallbacks() {
+        let mut module = Module::new(Some("override_precedence_test".to_string()));
+        let vals_2d: Vec<f32> = (0..(2 * QK_K)).map(|i| (i as f32) * 0.001).collect();
+        let shape_2d = TensorType::new(vec![Dim::Static(2), Dim::Static(QK_K as i64)], DType::F32);
+
+        for name in [
+            "token_embd.weight",
+            "model.embed_tokens.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "output.weight",
+        ] {
+            module.tensor_store.insert(TensorEntry::from_f32(
+                name,
+                shape_2d.clone(),
+                vals_2d.clone(),
+            ));
+        }
+        // 1D norm weight and unaligned 2D router weight to test fallback guards on explicit rules.
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.0.attn_norm.weight",
+            TensorType::new(vec![Dim::Static(QK_K as i64)], DType::F32),
+            vec![1.0; QK_K],
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "blk.1.unaligned_proj.weight",
+            TensorType::new(vec![Dim::Static(2), Dim::Static(100)], DType::F32),
+            vec![0.25; 200],
+        ));
+
+        // 1. Default Q4_K_M without new overrides produces bit-identical output when constructed
+        //    explicitly with empty overrides vs default.
+        let baseline_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            ..GgufExportOptions::default()
+        };
+        let baseline_bytes =
+            export_gguf_bytes_with_options(&module, &baseline_opts).expect("baseline export");
+        let explicit_empty_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            token_embedding_type: None,
+            tensor_type_overrides: Vec::new(),
+            ..GgufExportOptions::default()
+        };
+        let empty_bytes = export_gguf_bytes_with_options(&module, &explicit_empty_opts)
+            .expect("empty override export");
+        assert_eq!(baseline_bytes, empty_bytes);
+
+        // 2. Strict precedence:
+        //    - First matching regex wins: `blk\.0\.attn_q` -> Q8_0 beats `blk\.0\.attn_.*` -> Q6_K.
+        //    - Regex beats `leave_output_tensor` and `output_tensor_type` on `output.weight`.
+        //    - Regex beats `token_embedding_type` on `model.embed_tokens.weight`.
+        //    - `token_embedding_type` (Q6_K) applies to `token_embd.weight` (beats Q4_K_M preset).
+        //    - Explicit block-quantized regex overrides on 1D / unaligned tensors trigger fallbacks
+        //      and record them in GgufExportReport.
+        let opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            leave_output_tensor: true,
+            token_embedding_type: Some(GgmlType::Q6_K),
+            tensor_type_overrides: vec![
+                GgufTensorTypeOverride::parse(r"blk\.0\.ffn_gate_inp.*=f32").expect("router rule"),
+                GgufTensorTypeOverride::parse(r"blk\.0\.attn_q=q8_0").expect("attn_q rule"),
+                GgufTensorTypeOverride::parse(r"blk\.0\.attn_.*=q6_k").expect("attn_* rule"),
+                GgufTensorTypeOverride::parse(r"^output\.weight$=f16").expect("output rule"),
+                GgufTensorTypeOverride::parse(r"model\.embed_tokens\.weight=bf16")
+                    .expect("hf embd rule"),
+                GgufTensorTypeOverride::parse(r"unaligned_proj=q5_k").expect("unaligned rule"),
+            ],
+            ..GgufExportOptions::default()
+        };
+        let (bytes, report) =
+            export_gguf_bytes_with_report(&module, &opts).expect("export with overrides");
+        let imported = import_gguf_bytes(&bytes).expect("import overridden gguf");
+
+        let assert_quant = |name: &str, expected: GgmlType| {
+            let entry = imported.tensor_store.get(name).expect(name);
+            assert!(
+                matches!(
+                    entry.backing,
+                    TensorBacking::QuantizedBlocks { ggml_type, .. } if ggml_type == expected
+                ),
+                "expected `{name}` to be quantized as {expected:?}, got {:?}",
+                entry.backing
+            );
+        };
+        let assert_float = |name: &str, expected: DType| {
+            let entry = imported.tensor_store.get(name).expect(name);
+            assert_eq!(entry.ty.dtype, expected, "unexpected dtype for `{name}`");
+            assert!(
+                !matches!(entry.backing, TensorBacking::QuantizedBlocks { .. }),
+                "expected `{name}` to be float, got quantized"
+            );
+        };
+
+        assert_quant("token_embd.weight", GgmlType::Q6_K);
+        assert_float("model.embed_tokens.weight", DType::BF16);
+        assert_float("blk.0.ffn_gate_inp.weight", DType::F32);
+        assert_quant("blk.0.attn_q.weight", GgmlType::Q8_0);
+        assert_quant("blk.0.attn_k.weight", GgmlType::Q6_K);
+        assert_float("output.weight", DType::F16);
+        assert_float("blk.0.attn_norm.weight", DType::F32);
+        assert_float("blk.1.unaligned_proj.weight", DType::F16);
+
+        // Output tensor matched regex rule -> ExplicitOverride disposition (not LeftUnquantized).
+        assert_eq!(
+            report.output_tensors,
+            vec![GgufOutputTensorDisposition::ExplicitOverride {
+                name: "output.weight".to_string(),
+                actual_type: GgmlType::F16,
+            }]
+        );
+        // Both the 1D norm (matched `blk\.0\.attn_.*=q6_k`) and unaligned 2D tensor (matched
+        // `unaligned_proj=q5_k`) fell back safely and were recorded in `report.fallbacks`.
+        assert_eq!(
+            report.fallbacks,
+            vec![
+                GgufFallbackTensor {
+                    name: "blk.0.attn_norm.weight".to_string(),
+                    requested_type: GgmlType::Q6_K,
+                    actual_type: GgmlType::F32,
+                    reason: GgufFallbackReason::LowRank,
+                },
+                GgufFallbackTensor {
+                    name: "blk.1.unaligned_proj.weight".to_string(),
+                    requested_type: GgmlType::Q5_K,
+                    actual_type: GgmlType::F16,
+                    reason: GgufFallbackReason::UnalignedInnerDim {
+                        inner_dim: 100,
+                        block_elements: QK_K,
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn gguf_tensor_type_override_rejects_oversized_regex_and_excessive_rules() {
+        // Pattern expands well beyond MAX_GGUF_OVERRIDE_REGEX_SIZE_BYTES (64 KiB) while remaining
+        // under regex's default 10 MiB limit, verifying the custom size cap is enforced.
+        let oversized_pattern = "a{10000}";
+        let parse_err = GgufTensorTypeOverride::parse(&format!("{oversized_pattern}=f16"))
+            .expect_err("oversized regex pattern must fail parse");
+        let parse_msg = format!("{parse_err:#}");
+        assert!(
+            parse_msg.contains("Invalid regex") && parse_msg.contains("size limit"),
+            "unexpected parse error for oversized regex: {parse_msg}"
+        );
+
+        let validate_err = GgufExportOptions {
+            tensor_type_overrides: vec![GgufTensorTypeOverride {
+                pattern: oversized_pattern.to_string(),
+                target_type: GgmlType::F16,
+            }],
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect_err("oversized regex pattern must fail validate");
+        let validate_msg = format!("{validate_err:#}");
+        assert!(
+            validate_msg.contains("Invalid regex") && validate_msg.contains("size limit"),
+            "unexpected validate error for oversized regex: {validate_msg}"
+        );
+
+        // Rule count above MAX_GGUF_TENSOR_TYPE_OVERRIDES is rejected.
+        let too_many_rules = (0..=MAX_GGUF_TENSOR_TYPE_OVERRIDES)
+            .map(|i| GgufTensorTypeOverride {
+                pattern: format!("blk\\.{i}\\.attn_q"),
+                target_type: GgmlType::F16,
+            })
+            .collect();
+        let count_err = GgufExportOptions {
+            tensor_type_overrides: too_many_rules,
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect_err("exceeding MAX_GGUF_TENSOR_TYPE_OVERRIDES must fail validate");
+        let count_msg = format!("{count_err:#}");
+        assert!(
+            count_msg.contains("Too many GGUF tensor type overrides"),
+            "unexpected error for excessive rules: {count_msg}"
+        );
+    }
+
+    #[test]
+    fn test_gguf_export_reuses_shard_handles_across_many_external_tensors() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_gguf_cache_export_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        const NUM_SHARDS: usize = 3;
+        const TENSORS_PER_SHARD: usize = 50;
+        const ELEMS_PER_TENSOR: usize = 32;
+        const BYTES_PER_TENSOR: usize = ELEMS_PER_TENSOR * 4;
+
+        let mut module = Module::new(Some("gguf_cache_test".to_string()));
+        for shard_idx in 0..NUM_SHARDS {
+            let path = dir.join(format!("gguf_shard_{shard_idx}.bin"));
+            let mut shard_bytes = Vec::with_capacity(TENSORS_PER_SHARD * BYTES_PER_TENSOR);
+            for t_idx in 0..TENSORS_PER_SHARD {
+                let offset = shard_bytes.len() as u64;
+                for elem in 0..ELEMS_PER_TENSOR {
+                    let val = (shard_idx * 100 + t_idx * 10 + elem) as f32 * 0.5;
+                    shard_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                module.tensor_store.insert(TensorEntry {
+                    name: format!("blk.{shard_idx}.w_{t_idx:03}"),
+                    ty: TensorType::new(vec![Dim::Static(ELEMS_PER_TENSOR as i64)], DType::F32),
+                    backing: TensorBacking::ExternalFile {
+                        path: path.clone(),
+                        offset,
+                        length: BYTES_PER_TENSOR as u64,
+                    },
+                });
+            }
+            fs::write(&path, &shard_bytes).expect("write shard");
+        }
+
+        let opts = GgufExportOptions::default();
+        let view = ExportTensorView::from_module(&module);
+        let plan = plan_gguf_export(&module, &view, &opts).expect("plan gguf export");
+
+        let mut cached_bytes = Vec::with_capacity(plan.total_bytes);
+        let mut ext_reader = ExternalSliceReader::new();
+        write_gguf_plan_with_reader(&view, &plan, &mut cached_bytes, &mut ext_reader)
+            .expect("cached gguf export");
+
+        assert_eq!(
+            ext_reader.open_count(),
+            NUM_SHARDS,
+            "150 external GGUF tensors across 3 shards must open only 3 file handles"
+        );
+        assert_eq!(ext_reader.cached_handles(), NUM_SHARDS);
+
+        let reference = export_gguf_bytes(&module).expect("export gguf bytes");
+        assert_eq!(cached_bytes, reference);
+
+        let roundtrip = import_gguf_bytes(&cached_bytes).expect("import roundtrip gguf");
+        assert_eq!(roundtrip.tensor_store.len(), NUM_SHARDS * TENSORS_PER_SHARD);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

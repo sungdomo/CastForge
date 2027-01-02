@@ -6,10 +6,11 @@ use crate::codegen::sidecar_path_for_lib;
 use crate::ffi::{CastForgeDType, CastForgeSession, CompiledExecutionWorkspace};
 use anyhow::{Context, Result};
 use castforge_serving::{
-    ApiKeyVerifier, CASTFORGE_PLATFORM, HttpServer, HttpServerConfig, InferenceBackend,
-    KServeDataType, LoadedModelVersion, ModelControlMode, ModelFingerprint, ModelLoader,
-    ModelMetadataResponse, ModelRegistry, ServingError, ServingResult, TensorMetadata,
-    VersionFingerprint, validate_decoded_model_name, validate_version_dir_name,
+    AccessLogFormat, ApiKeyVerifier, ArtifactFingerprint, CASTFORGE_PLATFORM, HttpServer,
+    HttpServerConfig, InferenceBackend, KServeDataType, LoadedModelVersion, ModelControlMode,
+    ModelFingerprint, ModelLoadOutcome, ModelLoader, ModelMetadataResponse, ModelRegistry,
+    ModelVersionPolicy, ServingError, ServingResult, TensorMetadata, VersionFingerprint,
+    validate_decoded_model_name, validate_version_dir_name,
 };
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -238,6 +239,7 @@ impl SessionInferenceBackend {
 pub struct FilesystemModelLoader {
     repo_root: PathBuf,
     workspace_pool_capacity: usize,
+    version_policy: ModelVersionPolicy,
 }
 
 impl FilesystemModelLoader {
@@ -258,12 +260,20 @@ impl FilesystemModelLoader {
         Ok(Self {
             repo_root: canonical,
             workspace_pool_capacity: default_workspace_pool_capacity(),
+            version_policy: ModelVersionPolicy::default(),
         })
     }
 
     /// Configures the per-model-version workspace pool capacity used for loaded backends.
     pub fn with_workspace_pool_capacity(mut self, capacity: usize) -> Self {
         self.workspace_pool_capacity = capacity;
+        self
+    }
+
+    /// Configures the [`ModelVersionPolicy`] used to filter discovered version directories
+    /// (defaults to `latest:1`).
+    pub fn with_version_policy(mut self, policy: ModelVersionPolicy) -> Self {
+        self.version_policy = policy;
         self
     }
 
@@ -319,8 +329,93 @@ impl FilesystemModelLoader {
         Ok(names)
     }
 
+    fn resolve_version_artifact(
+        &self,
+        validated: &str,
+        ver_name: &str,
+        entry_path: &Path,
+    ) -> Result<Option<PathBuf>, (PathBuf, String)> {
+        let ver_dir = self
+            .ensure_within_repo(entry_path)
+            .map_err(|err| (entry_path.to_path_buf(), err.message().to_string()))?;
+        if !ver_dir.is_dir() {
+            return Ok(None);
+        }
+
+        let mut so_files = Vec::new();
+        let files = std::fs::read_dir(&ver_dir).map_err(|e| {
+            eprintln!(
+                "castforge-serve: failed to read version directory `{}`: {e}",
+                ver_dir.display()
+            );
+            (
+                ver_dir.clone(),
+                format!("failed to read version directory `{validated}/{ver_name}`"),
+            )
+        })?;
+        for f in files {
+            let f = f.map_err(|e| {
+                eprintln!(
+                    "castforge-serve: failed to read artifact entry in `{}`: {e}",
+                    ver_dir.display()
+                );
+                (
+                    ver_dir.clone(),
+                    format!("failed to read artifact entry in `{validated}/{ver_name}`"),
+                )
+            })?;
+            let path = f.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("so") {
+                let canonical_so = self
+                    .ensure_within_repo(&path)
+                    .map_err(|err| (path.clone(), err.message().to_string()))?;
+                if canonical_so.is_file() {
+                    let sidecar = sidecar_path_for_lib(&canonical_so);
+                    if sidecar.exists() {
+                        let _ = self
+                            .ensure_within_repo(&sidecar)
+                            .map_err(|err| (canonical_so.clone(), err.message().to_string()))?;
+                    }
+                    so_files.push(canonical_so);
+                }
+            }
+        }
+        if so_files.is_empty() {
+            return Err((
+                ver_dir,
+                format!("version directory `{validated}/{ver_name}` contains no `.so` artifact"),
+            ));
+        }
+        if so_files.len() > 1 {
+            return Err((
+                ver_dir,
+                format!(
+                    "version directory `{validated}/{ver_name}` contains multiple `.so` artifacts"
+                ),
+            ));
+        }
+        Ok(Some(so_files.remove(0)))
+    }
+
+    #[cfg(test)]
     fn discover_model_versions(&self, model_name: &str) -> ServingResult<Vec<(String, PathBuf)>> {
         let validated = validate_decoded_model_name(model_name)?;
+        let selected = self.discover_selected_version_entries(validated)?;
+        let mut versions = Vec::with_capacity(selected.len());
+        for (ver_name, entry_path) in selected {
+            match self.resolve_version_artifact(validated, &ver_name, &entry_path) {
+                Ok(Some(so_path)) => versions.push((ver_name, so_path)),
+                Ok(None) => {}
+                Err((_, msg)) => return Err(ServingError::invalid_arg(msg)),
+            }
+        }
+        Ok(versions)
+    }
+
+    fn discover_selected_version_entries(
+        &self,
+        validated: &str,
+    ) -> ServingResult<Vec<(String, PathBuf)>> {
         let model_dir = self.repo_root.join(validated);
         if !model_dir.exists() {
             return Err(ServingError::not_found(format!(
@@ -342,7 +437,7 @@ impl FilesystemModelLoader {
             ServingError::invalid_arg(format!("failed to read model directory `{validated}`"))
         })?;
 
-        let mut versions = Vec::new();
+        let mut version_entries = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| {
                 eprintln!("castforge-serve: failed to read version entry for `{validated}`: {e}");
@@ -356,62 +451,21 @@ impl FilesystemModelLoader {
             if !validate_version_dir_name(&ver_name) {
                 continue;
             }
-            let ver_dir = self.ensure_within_repo(&entry.path())?;
-            if !ver_dir.is_dir() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
                 continue;
             }
-
-            let mut so_files = Vec::new();
-            let files = std::fs::read_dir(&ver_dir).map_err(|e| {
-                eprintln!(
-                    "castforge-serve: failed to read version directory `{}`: {e}",
-                    ver_dir.display()
-                );
-                ServingError::invalid_arg(format!(
-                    "failed to read version directory `{validated}/{ver_name}`"
-                ))
-            })?;
-            for f in files {
-                let f = f.map_err(|e| {
-                    eprintln!(
-                        "castforge-serve: failed to read artifact entry in `{}`: {e}",
-                        ver_dir.display()
-                    );
-                    ServingError::invalid_arg(format!(
-                        "failed to read artifact entry in `{validated}/{ver_name}`"
-                    ))
-                })?;
-                let path = f.path();
-                if path.extension().and_then(|ext| ext.to_str()) == Some("so") {
-                    let canonical_so = self.ensure_within_repo(&path)?;
-                    if canonical_so.is_file() {
-                        let sidecar = sidecar_path_for_lib(&canonical_so);
-                        if sidecar.exists() {
-                            let _ = self.ensure_within_repo(&sidecar)?;
-                        }
-                        so_files.push(canonical_so);
-                    }
-                }
-            }
-            if so_files.is_empty() {
-                return Err(ServingError::invalid_arg(format!(
-                    "version directory `{validated}/{ver_name}` contains no `.so` artifact"
-                )));
-            }
-            if so_files.len() > 1 {
-                return Err(ServingError::invalid_arg(format!(
-                    "version directory `{validated}/{ver_name}` contains multiple `.so` artifacts"
-                )));
-            }
-            versions.push((ver_name, so_files.remove(0)));
+            version_entries.push((ver_name, path));
         }
-
-        versions.sort_by(|(a, _), (b, _)| {
+        version_entries.sort_by(|(a, _), (b, _)| {
             a.parse::<u64>()
                 .unwrap_or(0)
                 .cmp(&b.parse::<u64>().unwrap_or(0))
+                .then_with(|| a.cmp(b))
         });
-        Ok(versions)
+        Ok(self
+            .version_policy
+            .select_versions(version_entries, |(ver, _)| ver.parse::<u64>().ok()))
     }
 }
 
@@ -426,6 +480,13 @@ fn classify_load_error(raw: &str, is_backend_init: bool) -> &'static str {
             return "unsupported_backend_spec";
         }
         return "load_failed";
+    }
+
+    if raw.contains("contains no `.so` artifact") {
+        return "missing_artifact";
+    }
+    if raw.contains("contains multiple `.so` artifacts") {
+        return "ambiguous_artifact";
     }
 
     let lower = raw.to_ascii_lowercase();
@@ -636,56 +697,113 @@ impl ModelLoader for FilesystemModelLoader {
     }
 
     fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
-        let versions = self.discover_model_versions(model_name)?;
-        if versions.is_empty() {
-            return Err(ServingError::invalid_arg(format!(
-                "no valid version directories found for model `{model_name}`"
-            )));
+        let outcome = self.load_model_versions(model_name)?;
+        if !outcome.failed_versions.is_empty() {
+            let mut failed: Vec<(&String, &String)> = outcome.failed_versions.iter().collect();
+            failed.sort_by(|(a, _), (b, _)| {
+                a.parse::<u64>()
+                    .unwrap_or(0)
+                    .cmp(&b.parse::<u64>().unwrap_or(0))
+                    .then_with(|| a.cmp(b))
+            });
+            let summary = failed
+                .into_iter()
+                .map(|(_, reason)| reason.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ServingError::invalid_arg(summary));
         }
-        let mut loaded = Vec::with_capacity(versions.len());
-        for (version, so_path) in versions {
-            let session = CastForgeSession::from_precompiled_lib(&so_path, None).map_err(|e| {
-                eprintln!(
-                    "castforge-serve: failed to load `{model_name}` version `{version}` from \
-                     `{}`: {e}",
-                    so_path.display()
-                );
-                ServingError::invalid_arg(format_sanitized_load_error(
-                    model_name,
-                    &version,
-                    &e,
-                    &self.repo_root,
-                    &so_path,
-                    false,
-                ))
-            })?;
-            let backend = SessionInferenceBackend::new_with_name_and_version(
+        Ok(outcome.loaded)
+    }
+
+    fn load_model_versions(&self, model_name: &str) -> ServingResult<ModelLoadOutcome> {
+        let validated = validate_decoded_model_name(model_name)?;
+        let version_entries = self.discover_selected_version_entries(validated)?;
+
+        let mut outcome = ModelLoadOutcome::default();
+        for (version, entry_path) in version_entries {
+            let so_path = match self.resolve_version_artifact(validated, &version, &entry_path) {
+                Ok(Some(path)) => path,
+                Ok(None) => continue,
+                Err((err_path, raw_msg)) => {
+                    outcome.failed_versions.insert(
+                        version.clone(),
+                        format_sanitized_load_error(
+                            validated,
+                            &version,
+                            &raw_msg,
+                            &self.repo_root,
+                            &err_path,
+                            false,
+                        ),
+                    );
+                    continue;
+                }
+            };
+
+            let session = match CastForgeSession::from_precompiled_lib(&so_path, None) {
+                Ok(session) => session,
+                Err(e) => {
+                    eprintln!(
+                        "castforge-serve: failed to load `{validated}` version `{version}` from \
+                         `{}`: {e}",
+                        so_path.display()
+                    );
+                    outcome.failed_versions.insert(
+                        version.clone(),
+                        format_sanitized_load_error(
+                            validated,
+                            &version,
+                            &e,
+                            &self.repo_root,
+                            &so_path,
+                            false,
+                        ),
+                    );
+                    continue;
+                }
+            };
+
+            let backend = match SessionInferenceBackend::new_with_name_and_version(
                 Arc::new(session),
-                model_name.to_string(),
+                validated.to_string(),
                 version.clone(),
-            )
-            .map(|backend| backend.with_workspace_pool_capacity(self.workspace_pool_capacity))
-            .map_err(|e| {
-                let raw = format!("{e:#}");
-                eprintln!(
-                    "castforge-serve: failed to initialize backend for `{model_name}` version \
-                     `{version}`: {raw}"
-                );
-                ServingError::invalid_arg(format_sanitized_load_error(
-                    model_name,
-                    &version,
-                    &raw,
-                    &self.repo_root,
-                    &so_path,
-                    true,
-                ))
-            })?;
-            loaded.push(LoadedModelVersion {
+            ) {
+                Ok(backend) => backend.with_workspace_pool_capacity(self.workspace_pool_capacity),
+                Err(e) => {
+                    let raw = format!("{e:#}");
+                    eprintln!(
+                        "castforge-serve: failed to initialize backend for `{validated}` version \
+                         `{version}`: {raw}"
+                    );
+                    outcome.failed_versions.insert(
+                        version.clone(),
+                        format_sanitized_load_error(
+                            validated,
+                            &version,
+                            &raw,
+                            &self.repo_root,
+                            &so_path,
+                            true,
+                        ),
+                    );
+                    continue;
+                }
+            };
+
+            outcome.loaded.push(LoadedModelVersion {
                 version,
                 backend: Arc::new(backend),
             });
         }
-        Ok(loaded)
+
+        if outcome.loaded.is_empty() && outcome.failed_versions.is_empty() {
+            return Err(ServingError::invalid_arg(format!(
+                "no valid version directories found for model `{validated}` matching policy `{}`",
+                self.version_policy
+            )));
+        }
+        Ok(outcome)
     }
 
     fn discover_model_fingerprints(&self) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
@@ -701,7 +819,7 @@ impl ModelLoader for FilesystemModelLoader {
             let Ok(entries) = std::fs::read_dir(&canonical_model_dir) else {
                 continue;
             };
-            let mut versions = Vec::new();
+            let mut candidate_dirs = Vec::new();
             for entry in entries.flatten() {
                 let Some(ver_name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
@@ -715,6 +833,19 @@ impl ModelLoader for FilesystemModelLoader {
                 if !ver_dir.is_dir() {
                     continue;
                 }
+                candidate_dirs.push((ver_name, ver_dir));
+            }
+            candidate_dirs.sort_by(|(a, _), (b, _)| {
+                a.parse::<u64>()
+                    .unwrap_or(0)
+                    .cmp(&b.parse::<u64>().unwrap_or(0))
+            });
+            let selected_dirs = self
+                .version_policy
+                .select_versions(candidate_dirs, |(ver, _)| ver.parse::<u64>().ok());
+
+            let mut versions = Vec::with_capacity(selected_dirs.len());
+            for (ver_name, ver_dir) in selected_dirs {
                 let mut so_files = Vec::new();
                 if let Ok(files) = std::fs::read_dir(&ver_dir) {
                     for f in files.flatten() {
@@ -728,8 +859,8 @@ impl ModelLoader for FilesystemModelLoader {
                     }
                 }
                 so_files.sort();
-                let fp = if so_files.len() == 1 {
-                    let so_path = &so_files[0];
+                let mut artifacts = Vec::with_capacity(so_files.len());
+                for so_path in &so_files {
                     let artifact_name = so_path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -747,13 +878,24 @@ impl ModelLoader for FilesystemModelLoader {
                     } else {
                         (None, None)
                     };
-                    VersionFingerprint {
-                        version: ver_name,
+                    artifacts.push(ArtifactFingerprint {
                         artifact_name,
                         artifact_len,
                         artifact_modified,
                         sidecar_len,
                         sidecar_modified,
+                    });
+                }
+                artifacts.sort_by(|a, b| a.artifact_name.cmp(&b.artifact_name));
+                let fp = if let [single] = artifacts.as_slice() {
+                    VersionFingerprint {
+                        version: ver_name,
+                        artifact_name: single.artifact_name.clone(),
+                        artifact_len: single.artifact_len,
+                        artifact_modified: single.artifact_modified,
+                        sidecar_len: single.sidecar_len,
+                        sidecar_modified: single.sidecar_modified,
+                        artifacts,
                     }
                 } else {
                     VersionFingerprint {
@@ -763,16 +905,11 @@ impl ModelLoader for FilesystemModelLoader {
                         artifact_modified: None,
                         sidecar_len: None,
                         sidecar_modified: None,
+                        artifacts,
                     }
                 };
                 versions.push(fp);
             }
-            versions.sort_by(|a, b| {
-                a.version
-                    .parse::<u64>()
-                    .unwrap_or(0)
-                    .cmp(&b.version.parse::<u64>().unwrap_or(0))
-            });
             out.insert(model_name, ModelFingerprint { versions });
         }
         Ok(out)
@@ -818,6 +955,8 @@ pub struct ServeOptions<'a> {
     pub model_control_mode: ModelControlMode,
     /// Repository polling interval in seconds when `model_control_mode == ModelControlMode::Poll`.
     pub repository_poll_secs: u64,
+    /// Model version selection policy for `--model-repository` (defaults to `latest:1`).
+    pub model_version_policy: ModelVersionPolicy,
     /// Exit immediately at startup if any model in `--model-repository` fails to load.
     pub exit_on_error: bool,
     /// Bind host address (default `"127.0.0.1"`).
@@ -840,24 +979,39 @@ pub struct ServeOptions<'a> {
     pub api_key_file: Option<&'a Path>,
     /// Whether to expose Prometheus `/metrics` and KServe v2 `/v2/models/*/stats` endpoints.
     pub metrics_enabled: bool,
+    /// Optional dedicated TCP port for Prometheus `/metrics` scraping.
+    pub metrics_port: Option<u16>,
+    /// Optional bind host address for the dedicated Prometheus `/metrics` listener.
+    pub metrics_address: Option<&'a str>,
     /// Optional maximum combined batch size for opt-in dynamic batching (`None` disables batching).
     pub max_batch_size: Option<usize>,
     /// Optional maximum queue delay in microseconds before dispatching a partial batch.
     pub max_batch_delay_us: Option<u64>,
     /// Optional preferred batch sizes that trigger immediate dispatch when reached.
     pub preferred_batch_sizes: &'a [usize],
+    /// Whether to emit per-request HTTP access logs to stderr.
+    pub access_log: bool,
+    /// Structured access log output format (`text` or `json`).
+    pub log_format: AccessLogFormat,
+    /// Whether to include `/v2/health/*`, `/health`, and `/metrics` probes in access logs.
+    pub access_log_health: bool,
 }
 
 fn validate_session_dynamic_batching(metadata: &ModelMetadataResponse) -> Result<()> {
     for (kind, specs) in [("input", &metadata.inputs), ("output", &metadata.outputs)] {
         for spec in specs {
-            let Some(&leading) = spec.shape.first() else {
+            if spec.shape.len() < 2 {
                 anyhow::bail!(
-                    "dynamic batching requires rank >= 1, but {kind} tensor `{}` has rank 0",
-                    spec.name
+                    "dynamic batching requires rank >= 2 (a leading batch dimension of 1 plus at \
+                     least one inner dimension), but {kind} tensor `{}` has shape {:?} (rank {}); \
+                     reshape the tensor to include an inner dimension such as [1, 1] or disable \
+                     --max-batch-size",
+                    spec.name,
+                    spec.shape,
+                    spec.shape.len()
                 );
-            };
-            if leading != 1 {
+            }
+            if spec.shape[0] != 1 {
                 anyhow::bail!(
                     "dynamic batching with precompiled static artifact `{}` requires leading \
                      batch dimension 1, but {kind} tensor `{}` has shape {:?}",
@@ -886,9 +1040,14 @@ fn build_http_server_config(
         cors_allow_origin: opts.cors_allow_origin.map(str::to_owned),
         api_key_verifier,
         metrics_enabled: opts.metrics_enabled,
+        metrics_host: opts.metrics_address.map(str::to_owned),
+        metrics_port: opts.metrics_port,
         max_batch_size: opts.max_batch_size,
         max_batch_delay: opts.max_batch_delay_us.map(Duration::from_micros),
         preferred_batch_sizes: opts.preferred_batch_sizes.to_vec(),
+        access_log_enabled: opts.access_log,
+        access_log_format: opts.log_format,
+        access_log_health: opts.access_log_health,
         ..HttpServerConfig::default()
     };
     if let Some(workers) = opts.workers {
@@ -912,6 +1071,14 @@ fn is_loopback_host(host: &str) -> bool {
         return true;
     }
     trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn effective_metrics_host<'a>(opts: &'a ServeOptions<'a>) -> &'a str {
+    if opts.metrics_port.is_some() {
+        opts.metrics_address.unwrap_or(opts.host)
+    } else {
+        opts.host
+    }
 }
 
 fn zeroize_string(s: &mut String) {
@@ -1027,28 +1194,39 @@ fn format_auth_clause(auth: Option<&LoadedApiKeyAuth>) -> String {
     }
 }
 
+fn format_metrics_clause(metrics_addr: Option<std::net::SocketAddr>) -> String {
+    match metrics_addr {
+        Some(addr) => format!(", metrics: http://{addr}/metrics"),
+        None => String::new(),
+    }
+}
+
 fn format_startup_banner(
     model_name: &str,
     addr: std::net::SocketAddr,
+    metrics_addr: Option<std::net::SocketAddr>,
     worker_count: usize,
     auth: Option<&LoadedApiKeyAuth>,
 ) -> String {
     let auth_clause = format_auth_clause(auth);
+    let metrics_clause = format_metrics_clause(metrics_addr);
     format!(
         "CastForge serving model `{model_name}` on http://{addr} \
-         (workers: {worker_count}, {auth_clause})"
+         (workers: {worker_count}{metrics_clause}, {auth_clause})"
     )
 }
 
 fn format_repository_startup_banner(
     loaded: &[(String, Vec<String>)],
     addr: std::net::SocketAddr,
+    metrics_addr: Option<std::net::SocketAddr>,
     worker_count: usize,
     control_mode: ModelControlMode,
     poll_interval_secs: Option<u64>,
     auth: Option<&LoadedApiKeyAuth>,
 ) -> String {
     let auth_clause = format_auth_clause(auth);
+    let metrics_clause = format_metrics_clause(metrics_addr);
     let model_list = if loaded.is_empty() {
         "none".to_string()
     } else {
@@ -1066,7 +1244,7 @@ fn format_repository_startup_banner(
     };
     format!(
         "CastForge serving {} model(s) ({model_list}) on http://{addr} \
-         (workers: {worker_count}, control-mode: {}{poll_clause}, {auth_clause})",
+         (workers: {worker_count}, control-mode: {}{poll_clause}{metrics_clause}, {auth_clause})",
         loaded.len(),
         control_mode.as_str(),
     )
@@ -1115,13 +1293,15 @@ fn spawn_repository_poller(
                     })) {
                         Ok(Ok(report)) => {
                             for name in &report.loaded {
-                                eprintln!("castforge-serve: poll loaded model `{name}`");
+                                status_eprintln!("castforge-serve: poll loaded model `{name}`");
                             }
                             for name in &report.unloaded {
-                                eprintln!("castforge-serve: poll unloaded model `{name}`");
+                                status_eprintln!("castforge-serve: poll unloaded model `{name}`");
                             }
                             for (name, err) in &report.failed {
-                                eprintln!("Warning: poll failed to load model `{name}`: {err}");
+                                status_eprintln!(
+                                    "Warning: poll failed to load model `{name}`: {err}"
+                                );
                             }
                         }
                         Ok(Err(err)) => {
@@ -1171,6 +1351,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         (Some(_), None) if opts.exit_on_error => {
             anyhow::bail!("--exit-on-error requires --model-repository");
         }
+        (Some(_), None) if opts.model_version_policy != ModelVersionPolicy::default() => {
+            anyhow::bail!("--model-version-policy requires --model-repository");
+        }
         (None, Some(_))
             if opts.model_control_mode == ModelControlMode::Poll
                 && opts.repository_poll_secs == 0 =>
@@ -1178,6 +1361,11 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             anyhow::bail!("--repository-poll-secs must be >= 1");
         }
         _ => {}
+    }
+    if opts.model_repository.is_some() {
+        opts.model_version_policy
+            .validate()
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
     }
 
     let env_api_key = match std::env::var(API_KEY_ENV_VAR) {
@@ -1208,11 +1396,12 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             opts.host
         );
     }
-    if opts.metrics_enabled && !is_loopback_host(opts.host) {
+    let metrics_bind_host = effective_metrics_host(opts);
+    if opts.metrics_enabled && !is_loopback_host(metrics_bind_host) {
         status_eprintln!(
             "Notice: Prometheus /metrics is exposed without authentication on non-loopback host \
-             `{}`; restrict access via firewall/reverse proxy or pass --metrics=false.",
-            opts.host
+             `{metrics_bind_host}`; bind --metrics-port/--metrics-address to a loopback \
+             interface, restrict access via firewall/reverse proxy, or pass --metrics=false."
         );
     }
 
@@ -1233,14 +1422,18 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     }
     if config.max_batch_size.is_some() {
         status_eprintln!(
-            "Notice: precompiled SessionInferenceBackend executes dynamic batches sequentially \
-             per item (default infer_batch)."
+            "Notice: precompiled SessionInferenceBackend does not support native cross-request \
+             batching; requests dispatch immediately across workers without waiting for \
+             max_batch_delay, and default per-item infer_batch is used only within individual \
+             multi-sample requests."
         );
     }
 
     let (server, banner, poll_registry) = if let Some(repo_dir) = opts.model_repository {
         let loader = Arc::new(
-            FilesystemModelLoader::new(repo_dir)?.with_workspace_pool_capacity(worker_count),
+            FilesystemModelLoader::new(repo_dir)?
+                .with_workspace_pool_capacity(worker_count)
+                .with_version_policy(opts.model_version_policy.clone()),
         );
         let registry = Arc::new(ModelRegistry::with_repository(
             opts.model_control_mode,
@@ -1263,12 +1456,25 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
                 .list_top_level_model_names()
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             for name in model_names {
-                match loader.load_model(&name) {
-                    Ok(versions) => {
-                        for loaded in versions {
+                match loader.load_model_versions(&name) {
+                    Ok(outcome) => {
+                        for loaded in outcome.loaded {
                             registry
                                 .register(&name, loaded.version, loaded.backend)
                                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        }
+                        for (ver, reason) in &outcome.failed_versions {
+                            status_eprintln!(
+                                "Warning: failed to load model `{name}` version `{ver}` at \
+                                 startup: {reason}"
+                            );
+                            registry.record_version_unavailable(&name, ver, reason);
+                            if opts.exit_on_error {
+                                anyhow::bail!(
+                                    "failed to load model `{name}` at startup with \
+                                     --exit-on-error: {reason}"
+                                );
+                            }
                         }
                     }
                     Err(err) => {
@@ -1303,6 +1509,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         let banner = format_repository_startup_banner(
             &summary,
             server.local_addr(),
+            server.metrics_local_addr(),
             worker_count,
             opts.model_control_mode,
             Some(opts.repository_poll_secs),
@@ -1335,6 +1542,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         let banner = format_startup_banner(
             &model_name,
             server.local_addr(),
+            server.metrics_local_addr(),
             worker_count,
             loaded_auth.as_ref(),
         );
@@ -1354,8 +1562,10 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         None => None,
     };
 
-    println!("{banner}");
-    let _ = std::io::stdout().flush();
+    if !crate::cli::output::is_quiet() {
+        println!("{banner}");
+        let _ = std::io::stdout().flush();
+    }
 
     server
         .serve_until(|| SIGNAL_SHUTDOWN.load(Ordering::Acquire))
@@ -1512,18 +1722,26 @@ mod tests {
     #[test]
     fn test_format_startup_banner_with_and_without_auth() {
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().expect("parse addr");
+        let metrics_addr: std::net::SocketAddr = "127.0.0.1:8002".parse().expect("parse metrics");
 
-        let disabled = format_startup_banner("demo_model", addr, 2, None);
+        let disabled = format_startup_banner("demo_model", addr, None, 2, None);
         assert_eq!(
             disabled,
             "CastForge serving model `demo_model` on http://127.0.0.1:8080 \
              (workers: 2, auth: disabled)"
         );
 
+        let with_metrics = format_startup_banner("demo_model", addr, Some(metrics_addr), 2, None);
+        assert_eq!(
+            with_metrics,
+            "CastForge serving model `demo_model` on http://127.0.0.1:8080 \
+             (workers: 2, metrics: http://127.0.0.1:8002/metrics, auth: disabled)"
+        );
+
         let single_auth = load_api_key_auth(&[], None, Some("sk-env-secret"))
             .expect("load env auth")
             .expect("auth enabled");
-        let single_banner = format_startup_banner("demo_model", addr, 1, Some(&single_auth));
+        let single_banner = format_startup_banner("demo_model", addr, None, 1, Some(&single_auth));
         assert!(
             single_banner.contains("auth: enabled; 1 key from CASTFORGE_API_KEY"),
             "unexpected single-key banner: {single_banner}"
@@ -1537,7 +1755,7 @@ mod tests {
         )
         .expect("load multi auth")
         .expect("auth enabled");
-        let multi_banner = format_startup_banner("demo_model", addr, 4, Some(&multi_auth));
+        let multi_banner = format_startup_banner("demo_model", addr, None, 4, Some(&multi_auth));
         assert!(
             multi_banner.contains("auth: enabled; 3 keys from --api-key, CASTFORGE_API_KEY"),
             "unexpected multi-key banner: {multi_banner}"
@@ -1554,6 +1772,7 @@ mod tests {
             model_repository: None,
             model_control_mode: ModelControlMode::None,
             repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: false,
             metadata: None,
             host: "127.0.0.1",
@@ -1566,9 +1785,14 @@ mod tests {
             api_keys: &[],
             api_key_file: None,
             metrics_enabled: true,
+            metrics_port: None,
+            metrics_address: None,
             max_batch_size: Some(8),
             max_batch_delay_us: Some(2000),
             preferred_batch_sizes: &[2, 4],
+            access_log: true,
+            log_format: AccessLogFormat::Json,
+            access_log_health: true,
         };
         let repo_batch_opts = ServeOptions {
             model: None,
@@ -1584,6 +1808,9 @@ mod tests {
         assert_eq!(cfg.max_batch_size, Some(8));
         assert_eq!(cfg.max_batch_delay, Some(Duration::from_micros(2000)));
         assert_eq!(cfg.preferred_batch_sizes, vec![2, 4]);
+        assert!(cfg.access_log_enabled);
+        assert_eq!(cfg.access_log_format, AccessLogFormat::Json);
+        assert!(cfg.access_log_health);
 
         let bad_pref = ServeOptions {
             preferred_batch_sizes: &[16],
@@ -1632,9 +1859,37 @@ mod tests {
                 datatype: "FP32".to_string(),
                 shape: vec![],
             }],
+            ..ok_meta.clone()
+        };
+        let rank0_err = validate_session_dynamic_batching(&rank0).expect_err("rank 0 must fail");
+        assert!(rank0_err.to_string().contains("rank >= 2"));
+
+        let rank1_input = ModelMetadataResponse {
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1],
+            }],
+            ..ok_meta.clone()
+        };
+        let rank1_err =
+            validate_session_dynamic_batching(&rank1_input).expect_err("rank-1 [1] must fail");
+        let rank1_msg = rank1_err.to_string();
+        assert!(
+            rank1_msg.contains("rank >= 2"),
+            "unexpected msg: {rank1_msg}"
+        );
+        assert!(rank1_msg.contains("[1, 1]"), "unexpected msg: {rank1_msg}");
+
+        let rank1_output = ModelMetadataResponse {
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1],
+            }],
             ..ok_meta
         };
-        assert!(validate_session_dynamic_batching(&rank0).is_err());
+        assert!(validate_session_dynamic_batching(&rank1_output).is_err());
     }
 
     #[test]
@@ -1644,6 +1899,7 @@ mod tests {
             model_repository: None,
             model_control_mode: ModelControlMode::None,
             repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: true,
             metadata: None,
             host: "127.0.0.1",
@@ -1656,9 +1912,14 @@ mod tests {
             api_keys: &[],
             api_key_file: None,
             metrics_enabled: true,
+            metrics_port: None,
+            metrics_address: None,
             max_batch_size: None,
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
+            access_log: true,
+            log_format: AccessLogFormat::Text,
+            access_log_health: false,
         };
         let single_err =
             run_serve(&base_opts).expect_err("--exit-on-error with --model must be rejected");
@@ -1851,22 +2112,27 @@ mod tests {
     #[test]
     fn test_poll_mode_validation_banner_and_filesystem_fingerprints() {
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().expect("parse addr");
+        let metrics_addr: std::net::SocketAddr = "127.0.0.1:8002".parse().expect("parse metrics");
         let loaded = vec![("alpha".to_string(), vec!["1".to_string()])];
         let poll_banner = format_repository_startup_banner(
             &loaded,
             addr,
+            Some(metrics_addr),
             2,
             ModelControlMode::Poll,
             Some(15),
             None,
         );
         assert!(
-            poll_banner.contains("control-mode: poll, poll-interval: 15s"),
-            "expected poll interval in banner, got: {poll_banner}"
+            poll_banner.contains(
+                "control-mode: poll, poll-interval: 15s, metrics: http://127.0.0.1:8002/metrics"
+            ),
+            "expected poll interval and metrics addr in banner, got: {poll_banner}"
         );
         let none_banner = format_repository_startup_banner(
             &loaded,
             addr,
+            None,
             2,
             ModelControlMode::None,
             Some(15),
@@ -1876,6 +2142,10 @@ mod tests {
             !none_banner.contains("poll-interval"),
             "unexpected poll interval in none banner: {none_banner}"
         );
+        assert!(
+            !none_banner.contains("metrics:"),
+            "unexpected metrics addr in none banner: {none_banner}"
+        );
 
         // --model with poll control mode must be rejected.
         let poll_single_opts = ServeOptions {
@@ -1883,6 +2153,7 @@ mod tests {
             model_repository: None,
             model_control_mode: ModelControlMode::Poll,
             repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: false,
             metadata: None,
             host: "127.0.0.1",
@@ -1895,9 +2166,14 @@ mod tests {
             api_keys: &[],
             api_key_file: None,
             metrics_enabled: false,
+            metrics_port: None,
+            metrics_address: None,
             max_batch_size: None,
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
+            access_log: true,
+            log_format: AccessLogFormat::Text,
+            access_log_health: false,
         };
         let err = run_serve(&poll_single_opts).expect_err("poll with --model must fail");
         assert!(
@@ -1945,6 +2221,67 @@ mod tests {
         assert_ne!(fp1.get("demo"), fp2.get("demo"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_http_server_config_dedicated_metrics_and_effective_host() {
+        let base_opts = ServeOptions {
+            model: Some(Path::new("dummy.so")),
+            model_repository: None,
+            model_control_mode: ModelControlMode::None,
+            repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
+            exit_on_error: false,
+            metadata: None,
+            host: "0.0.0.0",
+            port: 8080,
+            workers: Some(2),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: true,
+            metrics_port: Some(8002),
+            metrics_address: Some("127.0.0.1"),
+            max_batch_size: None,
+            max_batch_delay_us: None,
+            preferred_batch_sizes: &[],
+            access_log: true,
+            log_format: AccessLogFormat::Text,
+            access_log_health: false,
+        };
+
+        let cfg = build_http_server_config(&base_opts, None).expect("valid dedicated metrics");
+        assert_eq!(cfg.metrics_port, Some(8002));
+        assert_eq!(cfg.metrics_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(effective_metrics_host(&base_opts), "127.0.0.1");
+        assert!(is_loopback_host(effective_metrics_host(&base_opts)));
+
+        let inherited_host_opts = ServeOptions {
+            metrics_address: None,
+            ..base_opts.clone()
+        };
+        assert_eq!(effective_metrics_host(&inherited_host_opts), "0.0.0.0");
+        assert!(!is_loopback_host(effective_metrics_host(
+            &inherited_host_opts
+        )));
+
+        let disabled_metrics_opts = ServeOptions {
+            metrics_enabled: false,
+            ..base_opts.clone()
+        };
+        assert!(build_http_server_config(&disabled_metrics_opts, None).is_err());
+
+        let same_addr_opts = ServeOptions {
+            host: "127.0.0.1",
+            port: 8080,
+            metrics_port: Some(8080),
+            metrics_address: None,
+            ..base_opts
+        };
+        assert!(build_http_server_config(&same_addr_opts, None).is_err());
     }
 
     #[test]
@@ -2004,5 +2341,361 @@ mod tests {
             drop_start.elapsed() < Duration::from_secs(1),
             "RepositoryPollerGuard::drop must stop and join promptly"
         );
+    }
+
+    fn compile_test_add_lib_with_sidecar(dir: &Path, lib_name: &str) -> PathBuf {
+        use crate::codegen::{
+            NativeCompileOptions, NativeEmitFormat, TargetConfig, compile_native_artifact_detailed,
+            plan_native_compile, sha256_hex,
+        };
+
+        std::fs::create_dir_all(dir).expect("create version dir");
+        let mlir = "module @m {\n\
+                    func.func @add_f32(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+                      %s = stablehlo.add %a, %b : tensor<4xf32>\n\
+                      func.return %s : tensor<4xf32>\n\
+                    }\n\
+                  }\n";
+        let module = castforge_ir::parser::parse_mlir(mlir).expect("parse test mlir");
+        let cfg = TargetConfig::default();
+        let native_opts = NativeCompileOptions {
+            emit_format: NativeEmitFormat::Shared,
+            no_cache: true,
+            ..NativeCompileOptions::default()
+        };
+        let plan =
+            plan_native_compile(&cfg, &native_opts, std::env::consts::ARCH).expect("compile plan");
+        let compiled =
+            compile_native_artifact_detailed(&module, &cfg, &native_opts).expect("compile lib");
+        let mut meta =
+            crate::ffi::build_artifact_metadata(&module, None, plan.target_triple.as_deref())
+                .expect("build metadata");
+        meta.lib_sha256 = sha256_hex(&compiled.bytes);
+
+        let so_path = dir.join(lib_name);
+        std::fs::write(&so_path, &compiled.bytes).expect("write .so");
+        let sidecar_path = sidecar_path_for_lib(&so_path);
+        std::fs::write(
+            &sidecar_path,
+            serde_json::to_string_pretty(&meta).expect("serialize sidecar"),
+        )
+        .expect("write sidecar");
+        so_path
+    }
+
+    #[test]
+    fn test_filesystem_loader_isolates_broken_versions_and_sanitizes_reasons() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_fs_version_isolation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create repo dir");
+
+        // v1: healthy compiled .so + sidecar
+        compile_test_add_lib_with_sidecar(&dir.join("alpha/1"), "libalpha.so");
+        // v2: empty directory (0 .so files)
+        std::fs::create_dir_all(dir.join("alpha/2")).expect("create empty v2");
+        // v3: multiple .so files
+        let v3_dir = dir.join("alpha/3");
+        std::fs::create_dir_all(&v3_dir).expect("create multi-so v3");
+        std::fs::write(v3_dir.join("liba.so"), b"fake-a").expect("write liba");
+        std::fs::write(v3_dir.join("libb.so"), b"fake-b").expect("write libb");
+        // v4: single .so missing its sidecar
+        let v4_dir = dir.join("alpha/4");
+        std::fs::create_dir_all(&v4_dir).expect("create missing-sidecar v4");
+        std::fs::write(v4_dir.join("libalpha.so"), b"fake-v4").expect("write v4 so");
+
+        let loader = Arc::new(
+            FilesystemModelLoader::new(&dir)
+                .expect("create loader")
+                .with_version_policy(ModelVersionPolicy::All),
+        );
+        let outcome = loader
+            .load_model_versions("alpha")
+            .expect("partial version load");
+        assert_eq!(outcome.loaded.len(), 1);
+        assert_eq!(outcome.loaded[0].version, "1");
+        assert_eq!(outcome.failed_versions.len(), 3);
+
+        let dir_str = dir.to_string_lossy();
+        let canon_str = std::fs::canonicalize(&dir)
+            .expect("canonicalize dir")
+            .to_string_lossy()
+            .into_owned();
+        let v2_reason = outcome.failed_versions.get("2").expect("v2 reason");
+        assert!(
+            v2_reason.contains("missing_artifact") && v2_reason.contains("alpha/2"),
+            "unexpected v2 reason: {v2_reason}"
+        );
+        let v3_reason = outcome.failed_versions.get("3").expect("v3 reason");
+        assert!(
+            v3_reason.contains("ambiguous_artifact") && v3_reason.contains("alpha/3"),
+            "unexpected v3 reason: {v3_reason}"
+        );
+        let v4_reason = outcome.failed_versions.get("4").expect("v4 reason");
+        assert!(
+            v4_reason.contains("missing_sidecar"),
+            "unexpected v4 reason: {v4_reason}"
+        );
+        for reason in outcome.failed_versions.values() {
+            assert!(
+                !reason.contains(&*dir_str) && !reason.contains(&canon_str),
+                "host path leaked in sanitized reason: {reason}"
+            );
+        }
+
+        // Reconciling via ModelRegistry keeps v1 READY, reports v2..v4 UNAVAILABLE with reasons,
+        // and skips unchanged broken disk states on the next poll.
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+        let r1 = registry.reconcile_repository().expect("r1");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert_eq!(r1.failed.len(), 1);
+
+        let idx = registry.repository_index(false).expect("index");
+        assert_eq!(idx.len(), 4);
+        assert_eq!(idx[0].version.as_deref(), Some("1"));
+        assert_eq!(idx[0].state, "READY");
+        assert_eq!(idx[0].reason, None);
+        for entry in &idx[1..] {
+            assert_eq!(entry.state, "UNAVAILABLE");
+            assert!(entry.reason.is_some(), "expected reason for {entry:?}");
+        }
+
+        let r2 = registry.reconcile_repository().expect("r2");
+        assert!(r2.loaded.is_empty());
+        assert!(r2.failed.is_empty());
+        assert_eq!(r2.unchanged, vec!["alpha"]);
+
+        // Removing broken v2..v4 restores the healthy v1 fingerprint without reloading v1.
+        std::fs::remove_dir_all(dir.join("alpha/2")).expect("rm v2");
+        std::fs::remove_dir_all(dir.join("alpha/3")).expect("rm v3");
+        std::fs::remove_dir_all(dir.join("alpha/4")).expect("rm v4");
+        let r3 = registry.reconcile_repository().expect("r3 rollback");
+        assert!(r3.loaded.is_empty());
+        assert!(r3.failed.is_empty());
+        assert_eq!(r3.unchanged, vec!["alpha"]);
+        let idx_after = registry.repository_index(false).expect("index after");
+        assert_eq!(idx_after.len(), 1);
+        assert_eq!(idx_after[0].version.as_deref(), Some("1"));
+        assert_eq!(idx_after[0].state, "READY");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_filesystem_fingerprints_distinguish_zero_one_and_multiple_so_files() {
+        let dir =
+            std::env::temp_dir().join(format!("castforge_multi_so_fp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ver_dir = dir.join("demo/1");
+        std::fs::create_dir_all(&ver_dir).expect("create empty version dir");
+
+        let loader = FilesystemModelLoader::new(&dir).expect("create loader");
+
+        // 0 .so files
+        let fp_zero = loader
+            .discover_model_fingerprints()
+            .expect("fp_zero")
+            .remove("demo")
+            .expect("demo fp_zero");
+        assert_eq!(fp_zero.versions.len(), 1);
+        assert!(fp_zero.versions[0].artifacts.is_empty());
+
+        // Transition 0 -> 2 .so files
+        let so_a = ver_dir.join("liba.so");
+        let so_b = ver_dir.join("libb.so");
+        std::fs::write(&so_a, b"aaaa").expect("write liba");
+        std::fs::write(&so_b, b"bbbb").expect("write libb");
+        let fp_two = loader
+            .discover_model_fingerprints()
+            .expect("fp_two")
+            .remove("demo")
+            .expect("demo fp_two");
+        assert_ne!(fp_zero, fp_two);
+        assert_eq!(fp_two.versions[0].artifacts.len(), 2);
+
+        // Edit one of the two .so files
+        std::fs::write(&so_b, b"bbbb-edited").expect("edit libb");
+        let fp_two_edited = loader
+            .discover_model_fingerprints()
+            .expect("fp_two_edited")
+            .remove("demo")
+            .expect("demo fp_two_edited");
+        assert_ne!(fp_two, fp_two_edited);
+
+        // Remove one .so file so only 1 remains
+        std::fs::remove_file(&so_b).expect("remove libb");
+        let fp_one = loader
+            .discover_model_fingerprints()
+            .expect("fp_one")
+            .remove("demo")
+            .expect("demo fp_one");
+        assert_ne!(fp_one, fp_zero);
+        assert_ne!(fp_one, fp_two);
+        assert_ne!(fp_one, fp_two_edited);
+        assert_eq!(fp_one.versions[0].artifacts.len(), 1);
+        assert_eq!(fp_one.versions[0].artifact_name, "liba.so");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_filesystem_loader_version_policy_discovery_and_fingerprint_stability() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_version_policy_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (ver, content) in [("1", b"so-v1"), ("2", b"so-v2"), ("3", b"so-v3")] {
+            let vdir = dir.join("demo").join(ver);
+            std::fs::create_dir_all(&vdir).expect("create ver dir");
+            let so = vdir.join("libdemo.so");
+            std::fs::write(&so, content).expect("write so");
+            std::fs::write(sidecar_path_for_lib(&so), b"{}").expect("write sidecar");
+        }
+
+        // Default policy is latest:1 -> selects only version 3.
+        let latest1 = FilesystemModelLoader::new(&dir).expect("latest:1 loader");
+        let v_latest1: Vec<String> = latest1
+            .discover_model_versions("demo")
+            .expect("discover latest:1")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_latest1, vec!["3"]);
+
+        // list_repository_models continues to report all on-disk versions.
+        let mut all_listed = latest1.list_repository_models().expect("list models");
+        all_listed.sort();
+        assert_eq!(
+            all_listed,
+            vec![
+                ("demo".to_string(), "1".to_string()),
+                ("demo".to_string(), "2".to_string()),
+                ("demo".to_string(), "3".to_string()),
+            ]
+        );
+
+        // Modifying an unselected version (v1) does not change the latest:1 fingerprint.
+        let fp_before = latest1.discover_model_fingerprints().expect("fp before");
+        assert_eq!(
+            fp_before["demo"]
+                .versions
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect::<Vec<_>>(),
+            vec!["3"]
+        );
+        std::fs::write(dir.join("demo/1/libdemo.so"), b"so-v1-modified-longer").expect("modify v1");
+        let fp_after = latest1.discover_model_fingerprints().expect("fp after");
+        assert_eq!(fp_before, fp_after);
+
+        // latest:2 selects versions 2 and 3; latest:10 selects all 3 without error.
+        let latest2 = FilesystemModelLoader::new(&dir)
+            .expect("latest:2 loader")
+            .with_version_policy(ModelVersionPolicy::Latest { num_versions: 2 });
+        let v_latest2: Vec<String> = latest2
+            .discover_model_versions("demo")
+            .expect("discover latest:2")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_latest2, vec!["2", "3"]);
+
+        let latest10 = FilesystemModelLoader::new(&dir)
+            .expect("latest:10 loader")
+            .with_version_policy(ModelVersionPolicy::Latest { num_versions: 10 });
+        let v_latest10: Vec<String> = latest10
+            .discover_model_versions("demo")
+            .expect("discover latest:10")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_latest10, vec!["1", "2", "3"]);
+
+        // all selects every numeric version directory.
+        let all = FilesystemModelLoader::new(&dir)
+            .expect("all loader")
+            .with_version_policy(ModelVersionPolicy::All);
+        let v_all: Vec<String> = all
+            .discover_model_versions("demo")
+            .expect("discover all")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_all, vec!["1", "2", "3"]);
+
+        // specific:1,3 selects versions 1 and 3 and ignores changes to v2.
+        let specific = FilesystemModelLoader::new(&dir)
+            .expect("specific loader")
+            .with_version_policy(ModelVersionPolicy::Specific(vec![1, 3]));
+        let v_spec: Vec<String> = specific
+            .discover_model_versions("demo")
+            .expect("discover specific")
+            .into_iter()
+            .map(|(v, _)| v)
+            .collect();
+        assert_eq!(v_spec, vec!["1", "3"]);
+        let spec_fp_before = specific.discover_model_fingerprints().expect("spec fp 1");
+        std::fs::write(dir.join("demo/2/libdemo.so"), b"so-v2-modified-longer").expect("modify v2");
+        let spec_fp_after = specific.discover_model_fingerprints().expect("spec fp 2");
+        assert_eq!(spec_fp_before, spec_fp_after);
+
+        // specific matching no existing version returns an error from load_model.
+        let specific_missing = FilesystemModelLoader::new(&dir)
+            .expect("specific missing loader")
+            .with_version_policy(ModelVersionPolicy::Specific(vec![99]));
+        assert!(specific_missing.load_model("demo").is_err());
+
+        // run_serve rejects non-default policy with --model and invalid policy with
+        // --model-repository.
+        let single_with_policy = ServeOptions {
+            model: Some(Path::new("dummy.so")),
+            model_repository: None,
+            model_control_mode: ModelControlMode::None,
+            repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::All,
+            exit_on_error: false,
+            metadata: None,
+            host: "127.0.0.1",
+            port: 0,
+            workers: Some(1),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: false,
+            metrics_port: None,
+            metrics_address: None,
+            max_batch_size: None,
+            max_batch_delay_us: None,
+            preferred_batch_sizes: &[],
+            access_log: false,
+            access_log_health: false,
+            log_format: AccessLogFormat::Text,
+        };
+        let err = run_serve(&single_with_policy)
+            .expect_err("non-default --model-version-policy with --model must fail");
+        assert!(
+            err.to_string().contains("--model-version-policy"),
+            "unexpected error: {err}"
+        );
+
+        let repo_invalid_policy = ServeOptions {
+            model: None,
+            model_repository: Some(&dir),
+            model_version_policy: ModelVersionPolicy::Latest { num_versions: 0 },
+            ..single_with_policy
+        };
+        assert!(run_serve(&repo_invalid_policy).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -81,7 +81,7 @@ pub(crate) fn source_label(input: Option<&PathBuf>) -> String {
 
 /// Parses MLIR text for a CLI command, rendering source-snippet diagnostics with the failing
 /// file path or `<stdin>` on error.
-pub(crate) fn parse_mlir_with_diagnostics(src: &str, input: Option<&PathBuf>) -> Result<Module> {
+fn parse_mlir_with_diagnostics(src: &str, input: Option<&PathBuf>) -> Result<Module> {
     parse_mlir_with_diagnostics_at_offset(src, input, 0)
 }
 
@@ -162,7 +162,7 @@ pub(crate) struct ObservedDiagnostic {
 
 /// A parsed inline `expected-(error|warning|remark|note)` comment directive.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ExpectedDiagnostic {
+struct ExpectedDiagnostic {
     pub severity: DiagnosticSeverity,
     pub target_line: Option<usize>,
     pub explicit_offset: bool,
@@ -402,7 +402,7 @@ fn parse_offset_spec<'a>(
 
 /// Parses all inline `expected-(error|warning|remark|note)` directives in `chunk_text`, mapping
 /// target line numbers through 0-based `line_offset`.
-pub(crate) fn parse_expected_diagnostics(
+fn parse_expected_diagnostics(
     chunk_text: &str,
     line_offset: usize,
     file_label: &str,

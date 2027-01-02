@@ -6,16 +6,20 @@ use crate::codegen::{
     generate_synthetic_inputs, inspect_module, validate_thread_count, validate_workgroup_size,
 };
 use crate::ir::{
-    ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset, Module, OpId,
-    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_options,
-    export_onnx_binary_file, export_onnx_file, import_gguf_bytes, import_gguf_file,
-    import_hf_config_json, import_hf_model_dir, import_onnx_bytes, import_onnx_file,
-    import_onnx_json, import_safetensors_bytes, import_safetensors_file, is_mlir_bytecode,
-    parse_mlir, parse_mlir_bytecode, print_mlir,
+    BytecodeError, ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset,
+    GgufTensorTypeOverride, MAX_GGUF_TENSOR_TYPE_OVERRIDES, Module, OpId, ParseError,
+    ShapeVerifyError, TensorResolveError, VerifyError, detect_export_format, detect_import_format,
+    export_gguf_file, export_gguf_file_with_options, export_onnx_binary_file, export_onnx_file,
+    import_gguf_bytes, import_gguf_file, import_hf_config_json, import_hf_model_dir,
+    import_onnx_bytes, import_onnx_file, import_onnx_json, import_safetensors_bytes,
+    import_safetensors_file, is_mlir_bytecode, parse_mlir, parse_mlir_bytecode, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char};
+use std::fmt;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
@@ -24,7 +28,8 @@ mod session;
 pub use session::{
     CastForgeDType, CastForgeSession, CastForgeTensor, CompiledExecutionWorkspace,
     SessionTensorData, SessionTensorInfo, ShapeCacheStats, build_artifact_metadata,
-    build_artifact_metadata_with_overrides, castforge_free_tensors, castforge_list_devices,
+    build_artifact_metadata_with_config, build_artifact_metadata_with_overrides,
+    castforge_available_providers, castforge_free_tensors, castforge_list_devices,
     castforge_session_create, castforge_session_create_from_bytes,
     castforge_session_create_from_file, castforge_session_create_from_lib,
     castforge_session_create_from_lib_with_config, castforge_session_destroy,
@@ -36,6 +41,319 @@ pub use session::{
 pub const CASTFORGE_ABI_VERSION: u32 = 1;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+const STATUS_UNKNOWN_CSTR: &[u8] = b"CASTFORGE_ERR_UNKNOWN\0";
+
+/// Typed status codes returned by CastForge FFI functions (matching `CastForgeStatus` in
+/// `include/castforge.h`).
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastForgeStatus {
+    /// Operation succeeded (`CASTFORGE_OK`).
+    Ok = 0,
+    /// Generic unclassified error (`CASTFORGE_ERR`).
+    Err = 1,
+    /// Uncaught Rust panic trapped at the FFI boundary (`CASTFORGE_ERR_PANIC`).
+    Panic = 2,
+    /// Invalid argument, null pointer, aliasing output, or bad config
+    /// (`CASTFORGE_ERR_INVALID_ARGUMENT`).
+    InvalidArgument = 3,
+    /// Requested file, symbol, function, or resource was not found (`CASTFORGE_ERR_NOT_FOUND`).
+    NotFound = 4,
+    /// Malformed or invalid model, IR, or bytecode (`CASTFORGE_ERR_INVALID_MODEL`).
+    InvalidModel = 5,
+    /// Unsupported format, dtype, operation, or feature (`CASTFORGE_ERR_UNSUPPORTED`).
+    Unsupported = 6,
+    /// Filesystem or stream I/O failure (`CASTFORGE_ERR_IO`).
+    Io = 7,
+    /// Optimization pass, lowering, or codegen/compilation failure (`CASTFORGE_ERR_COMPILE`).
+    Compile = 8,
+    /// Runtime execution failure (`CASTFORGE_ERR_RUNTIME`).
+    Runtime = 9,
+    /// GPU/compute device discovery, compilation, or dispatch failure (`CASTFORGE_ERR_DEVICE`).
+    Device = 10,
+    /// Invalid object or lifecycle state (`CASTFORGE_ERR_INVALID_STATE`).
+    InvalidState = 11,
+}
+
+impl CastForgeStatus {
+    /// Returns the raw `i32` ABI value.
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    /// Converts a raw `i32` status code into a [`CastForgeStatus`], or `None` if unknown.
+    pub const fn from_raw(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Ok),
+            1 => Some(Self::Err),
+            2 => Some(Self::Panic),
+            3 => Some(Self::InvalidArgument),
+            4 => Some(Self::NotFound),
+            5 => Some(Self::InvalidModel),
+            6 => Some(Self::Unsupported),
+            7 => Some(Self::Io),
+            8 => Some(Self::Compile),
+            9 => Some(Self::Runtime),
+            10 => Some(Self::Device),
+            11 => Some(Self::InvalidState),
+            _ => None,
+        }
+    }
+
+    /// Returns the static ASCII C enum name (without trailing NUL).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "CASTFORGE_OK",
+            Self::Err => "CASTFORGE_ERR",
+            Self::Panic => "CASTFORGE_ERR_PANIC",
+            Self::InvalidArgument => "CASTFORGE_ERR_INVALID_ARGUMENT",
+            Self::NotFound => "CASTFORGE_ERR_NOT_FOUND",
+            Self::InvalidModel => "CASTFORGE_ERR_INVALID_MODEL",
+            Self::Unsupported => "CASTFORGE_ERR_UNSUPPORTED",
+            Self::Io => "CASTFORGE_ERR_IO",
+            Self::Compile => "CASTFORGE_ERR_COMPILE",
+            Self::Runtime => "CASTFORGE_ERR_RUNTIME",
+            Self::Device => "CASTFORGE_ERR_DEVICE",
+            Self::InvalidState => "CASTFORGE_ERR_INVALID_STATE",
+        }
+    }
+
+    const fn c_name(self) -> &'static [u8] {
+        match self {
+            Self::Ok => b"CASTFORGE_OK\0",
+            Self::Err => b"CASTFORGE_ERR\0",
+            Self::Panic => b"CASTFORGE_ERR_PANIC\0",
+            Self::InvalidArgument => b"CASTFORGE_ERR_INVALID_ARGUMENT\0",
+            Self::NotFound => b"CASTFORGE_ERR_NOT_FOUND\0",
+            Self::InvalidModel => b"CASTFORGE_ERR_INVALID_MODEL\0",
+            Self::Unsupported => b"CASTFORGE_ERR_UNSUPPORTED\0",
+            Self::Io => b"CASTFORGE_ERR_IO\0",
+            Self::Compile => b"CASTFORGE_ERR_COMPILE\0",
+            Self::Runtime => b"CASTFORGE_ERR_RUNTIME\0",
+            Self::Device => b"CASTFORGE_ERR_DEVICE\0",
+            Self::InvalidState => b"CASTFORGE_ERR_INVALID_STATE\0",
+        }
+    }
+}
+
+thread_local! {
+    static LAST_ERROR_CODE: Cell<i32> = const { Cell::new(CastForgeStatus::Ok as i32) };
+}
+
+fn set_last_error_code(status: CastForgeStatus) {
+    LAST_ERROR_CODE.with(|slot| slot.set(status.as_i32()));
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FfiError {
+    pub(crate) status: CastForgeStatus,
+    pub(crate) message: String,
+}
+
+impl FfiError {
+    pub(crate) fn new(status: CastForgeStatus, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn invalid_argument(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::InvalidArgument, message)
+    }
+
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::NotFound, message)
+    }
+
+    pub(crate) fn invalid_model(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::InvalidModel, message)
+    }
+
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::Unsupported, message)
+    }
+
+    pub(crate) fn compile(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::Compile, message)
+    }
+
+    pub(crate) fn runtime(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::Runtime, message)
+    }
+
+    pub(crate) fn device(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::Device, message)
+    }
+
+    pub(crate) fn invalid_state(message: impl Into<String>) -> Self {
+        Self::new(CastForgeStatus::InvalidState, message)
+    }
+
+    pub(crate) fn from_io_with_context(err: &io::Error, message: impl Into<String>) -> Self {
+        let status = if err.kind() == io::ErrorKind::NotFound {
+            CastForgeStatus::NotFound
+        } else {
+            CastForgeStatus::Io
+        };
+        Self::new(status, message)
+    }
+}
+
+impl fmt::Display for FfiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<io::Error> for FfiError {
+    fn from(err: io::Error) -> Self {
+        let msg = err.to_string();
+        Self::from_io_with_context(&err, msg)
+    }
+}
+
+impl From<ParseError> for FfiError {
+    fn from(err: ParseError) -> Self {
+        Self::invalid_model(err.to_string())
+    }
+}
+
+impl From<VerifyError> for FfiError {
+    fn from(err: VerifyError) -> Self {
+        Self::invalid_model(err.to_string())
+    }
+}
+
+impl From<ShapeVerifyError> for FfiError {
+    fn from(err: ShapeVerifyError) -> Self {
+        Self::invalid_model(err.to_string())
+    }
+}
+
+impl From<BytecodeError> for FfiError {
+    fn from(err: BytecodeError) -> Self {
+        let status = match &err {
+            BytecodeError::UnsupportedVersion { .. } => CastForgeStatus::Unsupported,
+            _ => CastForgeStatus::InvalidModel,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+impl From<TensorResolveError> for FfiError {
+    fn from(err: TensorResolveError) -> Self {
+        let status = match &err {
+            TensorResolveError::ExternalIo { source, .. } => {
+                if source.kind() == io::ErrorKind::NotFound {
+                    CastForgeStatus::NotFound
+                } else {
+                    CastForgeStatus::Io
+                }
+            }
+            TensorResolveError::GgmlDecode { .. }
+            | TensorResolveError::RawDecodeMismatch { .. }
+            | TensorResolveError::BudgetExceeded { .. } => CastForgeStatus::InvalidModel,
+        };
+        Self::new(status, err.to_string())
+    }
+}
+
+pub(crate) fn classify_anyhow_error(
+    err: &anyhow::Error,
+    default_status: CastForgeStatus,
+) -> FfiError {
+    classify_anyhow_with_message(err, default_status, err.to_string())
+}
+
+pub(crate) fn classify_anyhow_with_message(
+    err: &anyhow::Error,
+    default_status: CastForgeStatus,
+    message: String,
+) -> FfiError {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            return FfiError::from_io_with_context(io_err, message);
+        }
+        if cause.downcast_ref::<ParseError>().is_some()
+            || cause.downcast_ref::<VerifyError>().is_some()
+            || cause.downcast_ref::<ShapeVerifyError>().is_some()
+        {
+            return FfiError::new(CastForgeStatus::InvalidModel, message);
+        }
+        if let Some(bc_err) = cause.downcast_ref::<BytecodeError>() {
+            let status = match bc_err {
+                BytecodeError::UnsupportedVersion { .. } => CastForgeStatus::Unsupported,
+                _ => CastForgeStatus::InvalidModel,
+            };
+            return FfiError::new(status, message);
+        }
+        if let Some(tr_err) = cause.downcast_ref::<TensorResolveError>() {
+            let status = match tr_err {
+                TensorResolveError::ExternalIo { source, .. } => {
+                    if source.kind() == io::ErrorKind::NotFound {
+                        CastForgeStatus::NotFound
+                    } else {
+                        CastForgeStatus::Io
+                    }
+                }
+                TensorResolveError::GgmlDecode { .. }
+                | TensorResolveError::RawDecodeMismatch { .. }
+                | TensorResolveError::BudgetExceeded { .. } => CastForgeStatus::InvalidModel,
+            };
+            return FfiError::new(status, message);
+        }
+    }
+
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not found")
+        || lower.contains("does not exist")
+        || lower.contains("no such file")
+    {
+        return FfiError::new(CastForgeStatus::NotFound, message);
+    }
+    if lower.contains("unsupported")
+        || lower.contains("unrecognized")
+        || lower.contains("requires `--features")
+        || lower.contains("requires --features")
+        || lower.contains("not enabled")
+        || lower.contains("not implemented")
+    {
+        return FfiError::new(CastForgeStatus::Unsupported, message);
+    }
+    FfiError::new(default_status, message)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TensorTypeOverrideJson {
+    Spec(String),
+    Object {
+        pattern: String,
+        #[serde(alias = "type")]
+        target_type: String,
+    },
+}
+
+impl TensorTypeOverrideJson {
+    fn into_override(self) -> Result<GgufTensorTypeOverride, FfiError> {
+        match self {
+            Self::Spec(spec) => GgufTensorTypeOverride::parse(&spec)
+                .map_err(|e| FfiError::invalid_argument(format!("{e:#}"))),
+            Self::Object {
+                pattern,
+                target_type,
+            } => {
+                let target_type = GgmlType::parse_export_target(&target_type)
+                    .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
+                Ok(GgufTensorTypeOverride {
+                    pattern,
+                    target_type,
+                })
+            }
+        }
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -48,6 +366,14 @@ struct ExportOptionsJson {
     leave_output_tensor: Option<bool>,
     #[serde(alias = "gguf_output_tensor_type")]
     output_tensor_type: Option<String>,
+    #[serde(alias = "gguf_token_embedding_type")]
+    token_embedding_type: Option<String>,
+    #[serde(
+        alias = "gguf_tensor_type",
+        alias = "tensor_type",
+        alias = "tensor_types"
+    )]
+    tensor_type_overrides: Vec<TensorTypeOverrideJson>,
 }
 
 impl ExportOptionsJson {
@@ -56,29 +382,53 @@ impl ExportOptionsJson {
             || self.pure.is_some()
             || self.leave_output_tensor.is_some()
             || self.output_tensor_type.is_some()
+            || self.token_embedding_type.is_some()
+            || !self.tensor_type_overrides.is_empty()
     }
 
-    fn into_gguf_options(self) -> Result<GgufExportOptions, String> {
+    fn into_gguf_options(self) -> Result<GgufExportOptions, FfiError> {
         let preset = self
             .gguf_type
             .as_deref()
             .map(GgufExportPreset::parse)
             .transpose()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
         let output_tensor_type = self
             .output_tensor_type
             .as_deref()
             .map(GgmlType::parse_export_target)
             .transpose()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
+        let token_embedding_type = self
+            .token_embedding_type
+            .as_deref()
+            .map(GgmlType::parse_export_target)
+            .transpose()
+            .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
+        if self.tensor_type_overrides.len() > MAX_GGUF_TENSOR_TYPE_OVERRIDES {
+            return Err(FfiError::invalid_argument(format!(
+                "Too many GGUF tensor type overrides: {} exceeds maximum allowed \
+                 ({MAX_GGUF_TENSOR_TYPE_OVERRIDES})",
+                self.tensor_type_overrides.len()
+            )));
+        }
+        let tensor_type_overrides = self
+            .tensor_type_overrides
+            .into_iter()
+            .map(TensorTypeOverrideJson::into_override)
+            .collect::<Result<Vec<_>, _>>()?;
         let opts = GgufExportOptions {
             target_type: None,
             preset,
             pure: self.pure.unwrap_or(false),
             leave_output_tensor: self.leave_output_tensor.unwrap_or(false),
             output_tensor_type,
+            token_embedding_type,
+            tensor_type_overrides,
+            imatrix: None,
         };
-        opts.validate().map_err(|e| e.to_string())?;
+        opts.validate()
+            .map_err(|e| FfiError::invalid_argument(format!("{e:#}")))?;
         Ok(opts)
     }
 }
@@ -117,6 +467,18 @@ pub extern "C" fn castforge_abi_version() -> u32 {
 /// Returns a static NUL-terminated version string matching `CARGO_PKG_VERSION`.
 pub extern "C" fn castforge_version() -> *const c_char {
     VERSION_CSTR.as_ptr().cast::<c_char>()
+}
+
+/// Returns the thread-local [`CastForgeStatus`] code from the latest FFI call on this thread.
+pub extern "C" fn castforge_last_error_code() -> i32 {
+    LAST_ERROR_CODE.with(Cell::get)
+}
+
+/// Returns a static NUL-terminated ASCII name for any [`CastForgeStatus`] code.
+pub extern "C" fn castforge_status_name(status_code: i32) -> *const c_char {
+    let bytes =
+        CastForgeStatus::from_raw(status_code).map_or(STATUS_UNKNOWN_CSTR, CastForgeStatus::c_name);
+    bytes.as_ptr().cast::<c_char>()
 }
 
 /// Frees a NUL-terminated string previously allocated and returned by CastForge FFI functions.
@@ -327,7 +689,9 @@ pub unsafe extern "C" fn castforge_export_model(
 /// `onnx`, `onnx-json`, or `safetensors`).
 ///
 /// For `gguf` export, `options_json` may specify `gguf_type` (or `type` / `target_type`), `pure`,
-/// `leave_output_tensor`, and `output_tensor_type`.
+/// `leave_output_tensor`, `output_tensor_type`, `token_embedding_type`, and
+/// `tensor_type_overrides` (list of `"<regex=type>"` strings or `{"pattern", "target_type"}`
+/// objects).
 ///
 /// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
 /// non-null).
@@ -444,30 +808,36 @@ fn run_ffi_checked<F>(
     f: F,
 ) -> i32
 where
-    F: FnOnce() -> Result<(), String>,
+    F: FnOnce() -> Result<(), FfiError>,
 {
     if has_aliasing_out_ptrs(out_ptrs) {
+        set_last_error_code(CastForgeStatus::InvalidArgument);
         unsafe {
             write_c_string(out_error, &format!("Aliasing output pointers in {fn_name}"));
         }
-        return 1;
+        return CastForgeStatus::InvalidArgument.as_i32();
     }
     run_ffi_guarded(out_error, f)
 }
 
 fn run_ffi_guarded<F>(out_error: *mut *mut c_char, f: F) -> i32
 where
-    F: FnOnce() -> Result<(), String>,
+    F: FnOnce() -> Result<(), FfiError>,
 {
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
-        Ok(Err(msg)) => {
-            unsafe { write_c_string(out_error, &msg) };
-            1
+        Ok(Ok(())) => {
+            set_last_error_code(CastForgeStatus::Ok);
+            CastForgeStatus::Ok.as_i32()
+        }
+        Ok(Err(err)) => {
+            set_last_error_code(err.status);
+            unsafe { write_c_string(out_error, &err.message) };
+            err.status.as_i32()
         }
         Err(_) => {
+            set_last_error_code(CastForgeStatus::Panic);
             unsafe { write_c_string(out_error, "panic caught across FFI boundary") };
-            2
+            CastForgeStatus::Panic.as_i32()
         }
     }
 }
@@ -477,22 +847,27 @@ unsafe fn optimize_mlir_inner(
     pipeline_spec: *const c_char,
     out_mlir: *mut *mut c_char,
     out_telemetry_json: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_mlir.is_null() || pipeline_spec.is_null() || out_mlir.is_null() {
-        return Err("Null pointer passed to castforge_optimize_mlir".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_optimize_mlir",
+        ));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let spec = unsafe { read_required_c_str(pipeline_spec, "pipeline_spec") }?.trim();
 
-    let mut module = parse_mlir(src).map_err(|e| e.to_string())?;
+    let mut module = parse_mlir(src).map_err(FfiError::from)?;
     let mut pm = build_pass_manager(spec)?;
     let telemetry = pm
         .run_with_telemetry(&mut module)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Compile))?;
 
     let printed = print_mlir(&module);
     let tel_json = if !out_telemetry_json.is_null() {
-        Some(PassManager::telemetry_to_json(&telemetry).map_err(|e| e.to_string())?)
+        Some(
+            PassManager::telemetry_to_json(&telemetry)
+                .map_err(|e| FfiError::runtime(e.to_string()))?,
+        )
     } else {
         None
     };
@@ -515,7 +890,7 @@ fn finalize_loaded_module(
     weights: Option<&str>,
     pipeline_spec: &str,
     weight_mode: WeightLoadMode,
-) -> Result<Module, String> {
+) -> Result<Module, FfiError> {
     if let Some(w_path) = weights {
         let p = Path::new(w_path);
         let load_res = match weight_mode {
@@ -528,11 +903,14 @@ fn finalize_loaded_module(
                 }
             }
         };
-        load_res.map_err(|e| format!("Failed to load weights `{w_path}`: {e}"))?;
+        load_res.map_err(|e| {
+            FfiError::from_io_with_context(&e, format!("Failed to load weights `{w_path}`: {e}"))
+        })?;
     }
     if !pipeline_spec.is_empty() {
         let mut pm = build_pass_manager(pipeline_spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
+        pm.run(&mut module)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Compile))?;
     }
     Ok(module)
 }
@@ -542,8 +920,8 @@ fn prepare_mlir_module(
     weights: Option<&str>,
     pipeline_spec: &str,
     weight_mode: WeightLoadMode,
-) -> Result<Module, String> {
-    let module = parse_mlir(src).map_err(|e| e.to_string())?;
+) -> Result<Module, FfiError> {
+    let module = parse_mlir(src).map_err(FfiError::from)?;
     finalize_loaded_module(module, weights, pipeline_spec, weight_mode)
 }
 
@@ -593,7 +971,7 @@ fn looks_like_mlir_text(text: &str) -> bool {
     false
 }
 
-fn load_module_from_file(path: &Path, fmt_opt: Option<&str>) -> Result<Module, String> {
+fn load_module_from_file(path: &Path, fmt_opt: Option<&str>) -> Result<Module, FfiError> {
     let fmt = match fmt_opt {
         Some(f) => f.to_ascii_lowercase(),
         None => {
@@ -602,7 +980,7 @@ fn load_module_from_file(path: &Path, fmt_opt: Option<&str>) -> Result<Module, S
                 "mlir".to_string()
             } else {
                 detect_import_format(path)
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Unsupported))?
                     .to_string()
             }
         }
@@ -610,131 +988,154 @@ fn load_module_from_file(path: &Path, fmt_opt: Option<&str>) -> Result<Module, S
 
     match fmt.as_str() {
         "mlir" | "mlir-text" => {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("Failed to read MLIR file `{}`: {e}", path.display()))?;
+            let bytes = std::fs::read(path).map_err(|e| {
+                FfiError::from_io_with_context(
+                    &e,
+                    format!("Failed to read MLIR file `{}`: {e}", path.display()),
+                )
+            })?;
             if is_mlir_bytecode(&bytes) {
-                parse_mlir_bytecode(&bytes).map_err(|e| e.to_string())
+                parse_mlir_bytecode(&bytes).map_err(FfiError::from)
             } else {
                 let text = std::str::from_utf8(&bytes).map_err(|e| {
-                    format!(
+                    FfiError::invalid_model(format!(
                         "MLIR file `{}` is not valid UTF-8 (and does not start with \
                          `ML\\xefR` bytecode magic): {e}",
                         path.display()
-                    )
+                    ))
                 })?;
-                parse_mlir(text).map_err(|e| e.to_string())
+                parse_mlir(text).map_err(FfiError::from)
             }
         }
         "mlirbc" | "mlir-bytecode" | "bytecode" => {
             let bytes = std::fs::read(path).map_err(|e| {
-                format!(
-                    "Failed to read MLIR bytecode file `{}`: {e}",
-                    path.display()
+                FfiError::from_io_with_context(
+                    &e,
+                    format!(
+                        "Failed to read MLIR bytecode file `{}`: {e}",
+                        path.display()
+                    ),
                 )
             })?;
-            parse_mlir_bytecode(&bytes).map_err(|e| e.to_string())
+            parse_mlir_bytecode(&bytes).map_err(FfiError::from)
         }
-        "gguf" => import_gguf_file(path).map_err(|e| e.to_string()),
-        "safetensors" | "st" => import_safetensors_file(path).map_err(|e| e.to_string()),
-        "hf_config" | "hf" | "huggingface" | "config.json" => {
-            import_hf_model_dir(path).map_err(|e| e.to_string())
-        }
-        "onnx" | "onnx.json" | "onnx-json" | "json" => {
-            import_onnx_file(path).map_err(|e| e.to_string())
-        }
-        other => Err(format!(
+        "gguf" => import_gguf_file(path)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel)),
+        "safetensors" | "st" => import_safetensors_file(path)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel)),
+        "hf_config" | "hf" | "huggingface" | "config.json" => import_hf_model_dir(path)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel)),
+        "onnx" | "onnx.json" | "onnx-json" | "json" => import_onnx_file(path)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel)),
+        other => Err(FfiError::unsupported(format!(
             "Unknown model format `{other}` (expected: mlir, mlirbc, onnx, onnx-json, gguf, \
              safetensors, or hf_config)"
-        )),
+        ))),
     }
 }
 
-fn load_module_from_bytes(bytes: &[u8], fmt_opt: Option<&str>) -> Result<Module, String> {
+fn load_module_from_bytes(bytes: &[u8], fmt_opt: Option<&str>) -> Result<Module, FfiError> {
     if bytes.is_empty() {
-        return Err("Model byte buffer must not be empty".to_string());
+        return Err(FfiError::invalid_argument(
+            "Model byte buffer must not be empty",
+        ));
     }
 
     if let Some(raw_fmt) = fmt_opt {
         let fmt = raw_fmt.to_ascii_lowercase();
         return match fmt.as_str() {
             "mlir" | "mlir-text" => {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|e| format!("Invalid UTF-8 in MLIR text buffer: {e}"))?;
-                parse_mlir(text).map_err(|e| e.to_string())
+                let text = std::str::from_utf8(bytes).map_err(|e| {
+                    FfiError::invalid_model(format!("Invalid UTF-8 in MLIR text buffer: {e}"))
+                })?;
+                parse_mlir(text).map_err(FfiError::from)
             }
             "mlirbc" | "mlir-bytecode" | "bytecode" => {
-                parse_mlir_bytecode(bytes).map_err(|e| e.to_string())
+                parse_mlir_bytecode(bytes).map_err(FfiError::from)
             }
-            "gguf" => import_gguf_bytes(bytes).map_err(|e| e.to_string()),
-            "safetensors" | "st" => import_safetensors_bytes(bytes).map_err(|e| e.to_string()),
+            "gguf" => import_gguf_bytes(bytes)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel)),
+            "safetensors" | "st" => import_safetensors_bytes(bytes)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel)),
             "onnx" => {
                 if is_json_object_bytes(bytes) {
-                    let text = std::str::from_utf8(bytes)
-                        .map_err(|e| format!("Invalid UTF-8 in ONNX JSON buffer: {e}"))?;
-                    import_onnx_json(text).map_err(|e| e.to_string())
+                    let text = std::str::from_utf8(bytes).map_err(|e| {
+                        FfiError::invalid_model(format!("Invalid UTF-8 in ONNX JSON buffer: {e}"))
+                    })?;
+                    import_onnx_json(text)
+                        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel))
                 } else {
-                    import_onnx_bytes(bytes).map_err(|e| e.to_string())
+                    import_onnx_bytes(bytes)
+                        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel))
                 }
             }
             "onnx.json" | "onnx-json" | "json" => {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|e| format!("Invalid UTF-8 in ONNX JSON buffer: {e}"))?;
-                import_onnx_json(text).map_err(|e| e.to_string())
+                let text = std::str::from_utf8(bytes).map_err(|e| {
+                    FfiError::invalid_model(format!("Invalid UTF-8 in ONNX JSON buffer: {e}"))
+                })?;
+                import_onnx_json(text)
+                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel))
             }
             "hf_config" | "hf" | "huggingface" | "config.json" => {
-                let text = std::str::from_utf8(bytes)
-                    .map_err(|e| format!("Invalid UTF-8 in HuggingFace config buffer: {e}"))?;
-                import_hf_config_json(text, None).map_err(|e| e.to_string())
+                let text = std::str::from_utf8(bytes).map_err(|e| {
+                    FfiError::invalid_model(format!(
+                        "Invalid UTF-8 in HuggingFace config buffer: {e}"
+                    ))
+                })?;
+                import_hf_config_json(text, None)
+                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel))
             }
-            other => Err(format!(
+            other => Err(FfiError::unsupported(format!(
                 "Unknown model format `{other}` (expected: mlir, mlirbc, onnx, onnx-json, gguf, \
                  safetensors, or hf_config)"
-            )),
+            ))),
         };
     }
 
     if is_mlir_bytecode(bytes) {
-        return parse_mlir_bytecode(bytes).map_err(|e| e.to_string());
+        return parse_mlir_bytecode(bytes).map_err(FfiError::from);
     }
     if bytes.starts_with(b"GGUF") {
-        return import_gguf_bytes(bytes).map_err(|e| e.to_string());
+        return import_gguf_bytes(bytes)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel));
     }
     if looks_like_safetensors_bytes(bytes) {
-        return import_safetensors_bytes(bytes).map_err(|e| e.to_string());
+        return import_safetensors_bytes(bytes)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel));
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
         if is_json_object_bytes(bytes) {
             let val: serde_json::Value = serde_json::from_str(text)
-                .map_err(|e| format!("Invalid JSON model buffer: {e}"))?;
+                .map_err(|e| FfiError::invalid_model(format!("Invalid JSON model buffer: {e}")))?;
             if let Some(obj) = val.as_object() {
                 if obj.contains_key("nodes")
                     || (obj.contains_key("inputs") && obj.contains_key("outputs"))
                 {
-                    return import_onnx_json(text).map_err(|e| e.to_string());
+                    return import_onnx_json(text)
+                        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel));
                 }
                 if obj.contains_key("model_type") || obj.contains_key("architectures") {
-                    return import_hf_config_json(text, None).map_err(|e| e.to_string());
+                    return import_hf_config_json(text, None)
+                        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::InvalidModel));
                 }
             }
-            return Err(
+            return Err(FfiError::invalid_model(
                 "Ambiguous JSON model buffer: unable to distinguish ONNX-JSON vs HuggingFace \
-                 config; specify `format` explicitly (`onnx-json` or `hf_config`)"
-                    .to_string(),
-            );
+                 config; specify `format` explicitly (`onnx-json` or `hf_config`)",
+            ));
         }
         if looks_like_mlir_text(text) {
-            return parse_mlir(text).map_err(|e| e.to_string());
+            return parse_mlir(text).map_err(FfiError::from);
         }
     }
     if let Ok(module) = import_onnx_bytes(bytes) {
         return Ok(module);
     }
 
-    Err(
+    Err(FfiError::invalid_model(
         "Unable to auto-detect model format from byte buffer; specify `format` explicitly \
-         (expected: mlir, mlirbc, onnx, onnx-json, gguf, safetensors, or hf_config)"
-            .to_string(),
-    )
+         (expected: mlir, mlirbc, onnx, onnx-json, gguf, safetensors, or hf_config)",
+    ))
 }
 
 unsafe fn compile_mlir_core(
@@ -744,15 +1145,15 @@ unsafe fn compile_mlir_core(
     weights: Option<&str>,
     cfg: &TargetConfig,
     out_code: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     let module = prepare_mlir_module(src, weights, pipeline_spec, WeightLoadMode::LazyPath)?;
     let cg_reg = BackendRegistry::with_builtin_backends();
     let backend = cg_reg
         .get(target_str)
-        .ok_or_else(|| format!("Unknown codegen target `{target_str}`"))?;
+        .ok_or_else(|| FfiError::unsupported(format!("Unknown codegen target `{target_str}`")))?;
     let code = backend
         .emit_module(&module, cfg)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Compile))?;
     unsafe { write_c_string(out_code, &code) };
     Ok(())
 }
@@ -762,13 +1163,15 @@ unsafe fn compile_mlir_inner(
     pipeline_spec: *const c_char,
     target_name: *const c_char,
     out_code: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_mlir.is_null()
         || pipeline_spec.is_null()
         || target_name.is_null()
         || out_code.is_null()
     {
-        return Err("Null pointer passed to castforge_compile_mlir".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_compile_mlir",
+        ));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let spec = unsafe { read_required_c_str(pipeline_spec, "pipeline_spec") }?.trim();
@@ -784,9 +1187,11 @@ unsafe fn compile_mlir_with_config_inner(
     config_json: *const c_char,
     weights_path: *const c_char,
     out_code: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_mlir.is_null() || target_name.is_null() || out_code.is_null() {
-        return Err("Null pointer passed to castforge_compile_mlir_with_config".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_compile_mlir_with_config",
+        ));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
@@ -810,13 +1215,15 @@ unsafe fn import_model_inner(
     pipeline_spec: *const c_char,
     save_weights_path: *const c_char,
     out_mlir: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_path.is_null() || out_mlir.is_null() {
-        return Err("Null pointer passed to castforge_import_model".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_import_model",
+        ));
     }
     let path_str = unsafe { read_required_c_str(input_path, "input_path") }?.trim();
     if path_str.is_empty() {
-        return Err("input_path must not be empty".to_string());
+        return Err(FfiError::invalid_argument("input_path must not be empty"));
     }
     let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
         .map(str::trim)
@@ -833,13 +1240,19 @@ unsafe fn import_model_inner(
 
     if !spec.is_empty() {
         let mut pm = build_pass_manager(spec)?;
-        pm.run(&mut module).map_err(|e| e.to_string())?;
+        pm.run(&mut module)
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Compile))?;
     }
     if let Some(sw_path) = save_weights {
         module
             .tensor_store
             .save_safetensors_file(Path::new(sw_path))
-            .map_err(|e| format!("Failed to save weights `{sw_path}`: {e}"))?;
+            .map_err(|e| {
+                FfiError::from_io_with_context(
+                    &e,
+                    format!("Failed to save weights `{sw_path}`: {e}"),
+                )
+            })?;
     }
     let printed = print_mlir(&module);
     unsafe { write_c_string(out_mlir, &printed) };
@@ -854,14 +1267,16 @@ unsafe fn export_model_inner(
     pipeline_spec: *const c_char,
     weights_path: *const c_char,
     options_json: *const c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_mlir.is_null() || output_path.is_null() {
-        return Err(format!("Null pointer passed to {fn_name}"));
+        return Err(FfiError::invalid_argument(format!(
+            "Null pointer passed to {fn_name}"
+        )));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let out_path_str = unsafe { read_required_c_str(output_path, "output_path") }?.trim();
     if out_path_str.is_empty() {
-        return Err("output_path must not be empty".to_string());
+        return Err(FfiError::invalid_argument("output_path must not be empty"));
     }
     let fmt_opt = unsafe { read_optional_c_str(format, "format") }?
         .map(str::trim)
@@ -877,7 +1292,8 @@ unsafe fn export_model_inner(
         .filter(|s| !s.is_empty());
 
     let parsed_opts: ExportOptionsJson = match opts_str {
-        Some(raw) => serde_json::from_str(raw).map_err(|e| format!("Invalid options_json: {e}"))?,
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| FfiError::invalid_argument(format!("Invalid options_json: {e}")))?,
         None => ExportOptionsJson::default(),
     };
 
@@ -885,15 +1301,15 @@ unsafe fn export_model_inner(
     let fmt = match fmt_opt {
         Some(f) => f.to_ascii_lowercase(),
         None => detect_export_format(out_path)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Unsupported))?
             .to_string(),
     };
 
     if fmt != "gguf" && parsed_opts.has_gguf_options() {
-        return Err(format!(
+        return Err(FfiError::invalid_argument(format!(
             "GGUF quantization options are only supported when exporting to `gguf` format \
              (resolved format: `{fmt}`)"
-        ));
+        )));
     }
 
     let gguf_options = if fmt == "gguf" && parsed_opts.has_gguf_options() {
@@ -907,31 +1323,32 @@ unsafe fn export_model_inner(
     match fmt.as_str() {
         "gguf" => match gguf_options {
             Some(opts) => export_gguf_file_with_options(&module, out_path, &opts)
-                .map_err(|e| e.to_string())?,
-            None => export_gguf_file(&module, out_path).map_err(|e| e.to_string())?,
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Io))?,
+            None => export_gguf_file(&module, out_path)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Io))?,
         },
         "safetensors" | "st" => {
             let view = ExportTensorView::from_module(&module);
-            view.save_safetensors_file(out_path)
-                .map_err(|e| e.to_string())?;
+            view.save_safetensors_file(out_path)?;
         }
         "onnx" | "onnx-bytes" => {
-            export_onnx_binary_file(&module, out_path).map_err(|e| e.to_string())?;
+            export_onnx_binary_file(&module, out_path)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Io))?;
         }
         "onnx-json" | "onnx.json" | "json" => {
-            export_onnx_file(&module, out_path).map_err(|e| e.to_string())?;
+            export_onnx_file(&module, out_path)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Io))?;
         }
         "hf_config" | "hf" | "huggingface" => {
-            return Err(
+            return Err(FfiError::unsupported(
                 "Format `hf_config` is import-only; supported export formats: gguf, onnx, \
-                 onnx-json, safetensors"
-                    .to_string(),
-            );
+                 onnx-json, safetensors",
+            ));
         }
         other => {
-            return Err(format!(
+            return Err(FfiError::unsupported(format!(
                 "Unknown export format `{other}` (expected: gguf, onnx, onnx-json, or safetensors)"
-            ));
+            )));
         }
     }
     Ok(())
@@ -942,9 +1359,11 @@ unsafe fn inspect_mlir_inner(
     pipeline_spec: *const c_char,
     weights_path: *const c_char,
     out_report_json: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_mlir.is_null() || out_report_json.is_null() {
-        return Err("Null pointer passed to castforge_inspect_mlir".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_inspect_mlir",
+        ));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let spec = unsafe { read_optional_c_str(pipeline_spec, "pipeline_spec") }?
@@ -957,7 +1376,7 @@ unsafe fn inspect_mlir_inner(
     let module = prepare_mlir_module(src, weights, spec, WeightLoadMode::LazyPath)?;
 
     let report = inspect_module(&module);
-    let json = serde_json::to_string(&report).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&report).map_err(|e| FfiError::runtime(e.to_string()))?;
     unsafe { write_c_string(out_report_json, &json) };
     Ok(())
 }
@@ -968,9 +1387,11 @@ unsafe fn run_mlir_inner(
     inputs_json: *const c_char,
     weights_path: *const c_char,
     out_result_json: *mut *mut c_char,
-) -> Result<(), String> {
+) -> Result<(), FfiError> {
     if input_mlir.is_null() || out_result_json.is_null() {
-        return Err("Null pointer passed to castforge_run_mlir".to_string());
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_run_mlir",
+        ));
     }
     let src = unsafe { read_required_c_str(input_mlir, "input_mlir") }?;
     let fn_opt = unsafe { read_optional_c_str(func_name, "func_name") }?
@@ -988,29 +1409,34 @@ unsafe fn run_mlir_inner(
     let (fn_id, resolved_name) = resolve_target_func(&module, fn_opt)?;
     let inputs: Vec<Vec<f32>> = match inputs_str {
         Some(raw) => serde_json::from_str(raw).map_err(|e| {
-            format!("Invalid inputs_json (expected JSON array of float arrays): {e}")
+            FfiError::invalid_argument(format!(
+                "Invalid inputs_json (expected JSON array of float arrays): {e}"
+            ))
         })?,
-        None => generate_synthetic_inputs(&module, Some(fn_id)).map_err(|e| e.to_string())?,
+        None => generate_synthetic_inputs(&module, Some(fn_id))
+            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?,
     };
-    let outputs = evaluate_function(&module, fn_id, &inputs).map_err(|e| e.to_string())?;
+    let outputs = evaluate_function(&module, fn_id, &inputs)
+        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?;
     let payload = serde_json::json!({
         "function": resolved_name,
         "inputs": inputs,
         "outputs": outputs,
     });
-    let json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&payload).map_err(|e| FfiError::runtime(e.to_string()))?;
     unsafe { write_c_string(out_result_json, &json) };
     Ok(())
 }
 
-fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
+fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, FfiError> {
     if cfg_str.is_empty() {
         return Ok(TargetConfig::default());
     }
-    let req: CompileConfigOverrides =
-        serde_json::from_str(cfg_str).map_err(|e| format!("Invalid config_json: {e}"))?;
+    let req: CompileConfigOverrides = serde_json::from_str(cfg_str)
+        .map_err(|e| FfiError::invalid_argument(format!("Invalid config_json: {e}")))?;
     let mut cfg = match req.arch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(arch) => TargetConfig::try_for_arch(arch).map_err(|e| e.to_string())?,
+        Some(arch) => TargetConfig::try_for_arch(arch)
+            .map_err(|e| FfiError::invalid_argument(e.to_string()))?,
         None => TargetConfig::default(),
     };
 
@@ -1024,10 +1450,12 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.tile_k = v;
     }
     if let Some(v) = req.wgsl_workgroup_size {
-        cfg.wgsl_workgroup_size = validate_workgroup_size(v).map_err(|e| e.to_string())?;
+        cfg.wgsl_workgroup_size =
+            validate_workgroup_size(v).map_err(|e| FfiError::invalid_argument(e.to_string()))?;
     }
     if let Some(ref order) = req.loop_order {
-        cfg.loop_order = GemmLoopOrder::try_parse(order).map_err(|e| e.to_string())?;
+        cfg.loop_order = GemmLoopOrder::try_parse(order)
+            .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
     }
     if let Some(v) = req.unroll_factor {
         cfg.unroll_factor = v.max(1);
@@ -1049,12 +1477,13 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.parallel_explicit = v;
     }
     if let Some(v) = req.intra_op_num_threads {
-        let valid = validate_thread_count(v).map_err(|e| e.to_string())?;
+        let valid =
+            validate_thread_count(v).map_err(|e| FfiError::invalid_argument(e.to_string()))?;
         if req.parallel == Some(false) && valid > 1 {
-            return Err(format!(
+            return Err(FfiError::invalid_argument(format!(
                 "Conflicting config_json options: `parallel: false` cannot be combined with \
                  `intra_op_num_threads: {valid}` (expected 1 or `parallel: true`)"
-            ));
+            )));
         }
         cfg.intra_op_num_threads = Some(valid);
         if valid == 1 {
@@ -1083,7 +1512,8 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
         cfg.double_buffer = v;
     }
     if let Some(ref isa) = req.simd_isa {
-        let parsed = SimdIsa::try_parse(isa).map_err(|e| e.to_string())?;
+        let parsed =
+            SimdIsa::try_parse(isa).map_err(|e| FfiError::invalid_argument(e.to_string()))?;
         cfg.simd_isa = parsed;
         if req.vectorize.is_none() && parsed != SimdIsa::Scalar {
             cfg.vectorize = true;
@@ -1101,13 +1531,16 @@ fn resolve_target_config(cfg_str: &str) -> Result<TargetConfig, String> {
     Ok(cfg)
 }
 
-fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<(OpId, String), String> {
+fn resolve_target_func(
+    module: &Module,
+    func_name: Option<&str>,
+) -> Result<(OpId, String), FfiError> {
     let fns = module.functions();
     let fn_id = match func_name {
         None => fns
             .first()
             .copied()
-            .ok_or_else(|| "Module contains no `func.func` operations".to_string())?,
+            .ok_or_else(|| FfiError::invalid_model("Module contains no `func.func` operations"))?,
         Some(target) => {
             let clean = target.trim().trim_start_matches('@');
             fns.into_iter()
@@ -1118,7 +1551,9 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<(OpId
                         .and_then(|a| a.as_str())
                         .is_some_and(|s| s == clean)
                 })
-                .ok_or_else(|| format!("Function `@{clean}` not found in module"))?
+                .ok_or_else(|| {
+                    FfiError::not_found(format!("Function `@{clean}` not found in module"))
+                })?
         }
     };
     let name = module.ops[fn_id]
@@ -1130,28 +1565,29 @@ fn resolve_target_func(module: &Module, func_name: Option<&str>) -> Result<(OpId
     Ok((fn_id, name))
 }
 
-unsafe fn read_required_c_str<'a>(ptr: *const c_char, field: &str) -> Result<&'a str, String> {
+unsafe fn read_required_c_str<'a>(ptr: *const c_char, field: &str) -> Result<&'a str, FfiError> {
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
-        .map_err(|e| format!("Invalid UTF-8 in {field}: {e}"))
+        .map_err(|e| FfiError::invalid_argument(format!("Invalid UTF-8 in {field}: {e}")))
 }
 
 unsafe fn read_optional_c_str<'a>(
     ptr: *const c_char,
     field: &str,
-) -> Result<Option<&'a str>, String> {
+) -> Result<Option<&'a str>, FfiError> {
     if ptr.is_null() {
         return Ok(None);
     }
     unsafe { read_required_c_str(ptr, field) }.map(Some)
 }
 
-fn build_pass_manager(spec: &str) -> Result<PassManager, String> {
+fn build_pass_manager(spec: &str) -> Result<PassManager, FfiError> {
     let reg = PassRegistry::with_builtin_passes();
     if spec.is_empty() {
         return Ok(PassManager::new());
     }
-    PassManager::from_pipeline_str(&reg, spec).map_err(|e| e.to_string())
+    PassManager::from_pipeline_str(&reg, spec)
+        .map_err(|e| FfiError::invalid_argument(e.to_string()))
 }
 
 fn has_aliasing_out_ptrs(ptrs: &[*const ()]) -> bool {
@@ -1846,7 +2282,7 @@ mod tests {
         assert!(imported.contains("module "));
         let _ = std::fs::remove_file(&st_path);
 
-        // Unknown .bin extension returns CASTFORGE_ERR (1) with actionable message
+        // Unknown .bin extension returns CASTFORGE_ERR_UNSUPPORTED (6) with actionable message
         let bin_path = temp_path("unknown.bin");
         let bin_c = CString::new(bin_path.to_string_lossy().as_ref()).expect("bin path");
 
@@ -1862,7 +2298,11 @@ mod tests {
                 &raw mut bad_imp_err,
             )
         };
-        assert_eq!(rc_bad_imp, 1);
+        assert_eq!(rc_bad_imp, CastForgeStatus::Unsupported.as_i32());
+        assert_eq!(
+            castforge_last_error_code(),
+            CastForgeStatus::Unsupported.as_i32()
+        );
         assert!(bad_imp_mlir.is_null());
         let imp_msg = take_c_string(bad_imp_err);
         assert!(imp_msg.contains("Unrecognized import file extension"));
@@ -1879,7 +2319,11 @@ mod tests {
                 &raw mut bad_exp_err,
             )
         };
-        assert_eq!(rc_bad_exp, 1);
+        assert_eq!(rc_bad_exp, CastForgeStatus::Unsupported.as_i32());
+        assert_eq!(
+            castforge_last_error_code(),
+            CastForgeStatus::Unsupported.as_i32()
+        );
         let exp_msg = take_c_string(bad_exp_err);
         assert!(exp_msg.contains("Unrecognized export file extension"));
         assert!(exp_msg.contains(".safetensors"));
@@ -1911,30 +2355,39 @@ mod tests {
 
         let bad_order =
             resolve_target_config(r#"{"loop_order":"mkk"}"#).expect_err("bad loop_order");
-        assert!(bad_order.contains("Unknown loop order `mkk`"));
-        assert!(bad_order.contains("Did you mean"));
+        assert_eq!(bad_order.status, CastForgeStatus::InvalidArgument);
+        assert!(bad_order.message.contains("Unknown loop order `mkk`"));
+        assert!(bad_order.message.contains("Did you mean"));
 
         let bad_isa = resolve_target_config(r#"{"simd_isa":"avx22"}"#).expect_err("bad simd_isa");
-        assert!(bad_isa.contains("Unknown SIMD ISA `avx22`"));
-        assert!(bad_isa.contains("Did you mean `avx2`?"));
+        assert_eq!(bad_isa.status, CastForgeStatus::InvalidArgument);
+        assert!(bad_isa.message.contains("Unknown SIMD ISA `avx22`"));
+        assert!(bad_isa.message.contains("Did you mean `avx2`?"));
 
         let bad_arch = resolve_target_config(r#"{"arch":"webgp"}"#).expect_err("bad arch");
-        assert!(bad_arch.contains("Unknown hardware architecture profile `webgp`"));
-        assert!(bad_arch.contains("Did you mean `webgpu`?"));
+        assert_eq!(bad_arch.status, CastForgeStatus::InvalidArgument);
+        assert!(
+            bad_arch
+                .message
+                .contains("Unknown hardware architecture profile `webgp`")
+        );
+        assert!(bad_arch.message.contains("Did you mean `webgpu`?"));
     }
 
     #[test]
     fn test_ffi_workgroup_size_validation() {
         let err_zero = resolve_target_config(r#"{"wgsl_workgroup_size": 0}"#)
             .expect_err("FFI must reject wgsl_workgroup_size=0");
+        assert_eq!(err_zero.status, CastForgeStatus::InvalidArgument);
         assert!(
-            err_zero.contains("Invalid workgroup size 0"),
+            err_zero.message.contains("Invalid workgroup size 0"),
             "unexpected FFI error: {err_zero}"
         );
         let err_high = resolve_target_config(r#"{"wgsl_workgroup_size": 2048}"#)
             .expect_err("FFI must reject wgsl_workgroup_size=2048");
+        assert_eq!(err_high.status, CastForgeStatus::InvalidArgument);
         assert!(
-            err_high.contains("1..=1024"),
+            err_high.message.contains("1..=1024"),
             "unexpected FFI error: {err_high}"
         );
         let ok = resolve_target_config(r#"{"wgsl_workgroup_size": 32}"#)
@@ -1946,16 +2399,20 @@ mod tests {
     fn test_ffi_intra_op_num_threads_validation_and_codegen() {
         let err_zero = resolve_target_config(r#"{"intra_op_num_threads": 0}"#)
             .expect_err("FFI must reject intra_op_num_threads=0");
+        assert_eq!(err_zero.status, CastForgeStatus::InvalidArgument);
         assert!(
-            err_zero.contains("Invalid intra-op thread count 0"),
+            err_zero.message.contains("Invalid intra-op thread count 0"),
             "unexpected FFI error: {err_zero}"
         );
 
         let err_conflict =
             resolve_target_config(r#"{"parallel": false, "intra_op_num_threads": 4}"#)
                 .expect_err("FFI must reject parallel=false with intra_op_num_threads=4");
+        assert_eq!(err_conflict.status, CastForgeStatus::InvalidArgument);
         assert!(
-            err_conflict.contains("Conflicting config_json options"),
+            err_conflict
+                .message
+                .contains("Conflicting config_json options"),
             "unexpected conflict error: {err_conflict}"
         );
 
@@ -2197,6 +2654,22 @@ mod tests {
                 r#"{"gguf_type":"q4_k","pure":true,"output_tensor_type":"f16"}"#,
                 "pure",
             ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"token_embedding_type":"q6_k"}"#,
+                "pure",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"tensor_type_overrides":[".*w.*=f16"]}"#,
+                "pure",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","tensor_type_overrides":["[bad=f16"]}"#,
+                "Invalid regex",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","tensor_type_overrides":["a{10000}=f16"]}"#,
+                "size limit",
+            ),
             (r#"{"pure":true}"#, "requires"),
             (r#"{"leave_output_tensor":true}"#, "requires"),
         ] {
@@ -2220,6 +2693,64 @@ mod tests {
                 "expected `{expected}` for {json_str}, got: {err_msg}"
             );
         }
+
+        // Exceeding MAX_GGUF_TENSOR_TYPE_OVERRIDES via FFI JSON fails before regex compilation.
+        let excessive_rules: Vec<String> = (0..=MAX_GGUF_TENSOR_TYPE_OVERRIDES)
+            .map(|i| format!(r#""blk\\.{i}\\.attn_q=f16""#))
+            .collect();
+        let excessive_json = format!(
+            r#"{{"gguf_type":"q4_k","tensor_type_overrides":[{}]}}"#,
+            excessive_rules.join(",")
+        );
+        let excessive_c = CString::new(excessive_json).expect("excessive json");
+        let mut excess_err: *mut c_char = std::ptr::null_mut();
+        let rc_excess = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_q4km_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                excessive_c.as_ptr(),
+                &raw mut excess_err,
+            )
+        };
+        assert_ne!(rc_excess, 0, "expected FFI error for excessive rules");
+        let excess_msg = take_c_string(excess_err);
+        assert!(
+            excess_msg.contains("Too many GGUF tensor type overrides"),
+            "unexpected FFI error for excessive rules: {excess_msg}"
+        );
+
+        // Valid token_embedding_type and tensor_type_overrides succeed via FFI.
+        let out_overrides = tmp_dir.join("overrides.gguf");
+        let out_overrides_c =
+            CString::new(out_overrides.to_str().expect("utf8 path")).expect("cstr");
+        let opts_overrides = CString::new(concat!(
+            r#"{"gguf_type":"q4_k_m","token_embedding_type":"q6_k","#,
+            r#""tensor_type_overrides":[".*attn.*=f16","#,
+            r#"{"pattern":".*router.*","target_type":"f32"}]}"#,
+        ))
+        .expect("overrides json");
+        let mut ov_err: *mut c_char = std::ptr::null_mut();
+        let rc_ov = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_overrides_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opts_overrides.as_ptr(),
+                &raw mut ov_err,
+            )
+        };
+        assert_eq!(
+            rc_ov,
+            0,
+            "FFI export with overrides failed: {}",
+            take_c_string(ov_err)
+        );
+        assert!(out_overrides.exists());
 
         // Non-GGUF format rejects GGUF quantization options.
         let out_onnx = tmp_dir.join("mismatch.onnx");
@@ -2245,5 +2776,149 @@ mod tests {
         assert!(!out_onnx.exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ffi_status_names_and_unknown_code() {
+        let cases: &[(i32, &str)] = &[
+            (0, "CASTFORGE_OK"),
+            (1, "CASTFORGE_ERR"),
+            (2, "CASTFORGE_ERR_PANIC"),
+            (3, "CASTFORGE_ERR_INVALID_ARGUMENT"),
+            (4, "CASTFORGE_ERR_NOT_FOUND"),
+            (5, "CASTFORGE_ERR_INVALID_MODEL"),
+            (6, "CASTFORGE_ERR_UNSUPPORTED"),
+            (7, "CASTFORGE_ERR_IO"),
+            (8, "CASTFORGE_ERR_COMPILE"),
+            (9, "CASTFORGE_ERR_RUNTIME"),
+            (10, "CASTFORGE_ERR_DEVICE"),
+            (11, "CASTFORGE_ERR_INVALID_STATE"),
+            (-1, "CASTFORGE_ERR_UNKNOWN"),
+            (999, "CASTFORGE_ERR_UNKNOWN"),
+        ];
+        for &(code, expected) in cases {
+            let ptr = castforge_status_name(code);
+            assert!(!ptr.is_null(), "status_name({code}) must not be null");
+            let name = unsafe { CStr::from_ptr(ptr) }
+                .to_str()
+                .expect("status name must be ASCII");
+            assert_eq!(name, expected, "unexpected status_name({code})");
+        }
+    }
+
+    #[test]
+    fn test_ffi_typed_status_codes_last_error_code_and_thread_isolation() {
+        let mut out: *mut c_char = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+
+        // 1. Invalid argument (null input pointer)
+        let rc_null = unsafe {
+            castforge_optimize_mlir(
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut out,
+                std::ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_null, CastForgeStatus::InvalidArgument.as_i32());
+        assert_eq!(castforge_last_error_code(), rc_null);
+        let _ = take_c_string(err);
+
+        // 2. Invalid model (parse error)
+        let bad_mlir = CString::new("not valid mlir {{{").expect("cstr");
+        let empty_spec = CString::new("").expect("cstr");
+        let rc_parse = unsafe {
+            castforge_optimize_mlir(
+                bad_mlir.as_ptr(),
+                empty_spec.as_ptr(),
+                &raw mut out,
+                std::ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_parse, CastForgeStatus::InvalidModel.as_i32());
+        assert_eq!(castforge_last_error_code(), rc_parse);
+        let _ = take_c_string(err);
+
+        // 3. Not found (missing model file)
+        let missing =
+            CString::new("/tmp/castforge_definitely_does_not_exist_12345.onnx").expect("cstr");
+        let rc_not_found = unsafe {
+            castforge_import_model(
+                missing.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &raw mut out,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_not_found, CastForgeStatus::NotFound.as_i32());
+        assert_eq!(castforge_last_error_code(), rc_not_found);
+        let _ = take_c_string(err);
+
+        // 4. Thread isolation: another thread's failure must not alter this thread's status
+        let handle = std::thread::spawn(|| {
+            assert_eq!(castforge_last_error_code(), CastForgeStatus::Ok.as_i32());
+            let mut t_out: *mut c_char = std::ptr::null_mut();
+            let mut t_err: *mut c_char = std::ptr::null_mut();
+            let bad_fmt = CString::new("unknown_fmt").expect("cstr");
+            let p = CString::new("/tmp/any.onnx").expect("cstr");
+            let rc = unsafe {
+                castforge_import_model(
+                    p.as_ptr(),
+                    bad_fmt.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &raw mut t_out,
+                    &raw mut t_err,
+                )
+            };
+            assert_eq!(rc, CastForgeStatus::Unsupported.as_i32());
+            assert_eq!(castforge_last_error_code(), rc);
+            let _ = take_c_string(t_err);
+        });
+        handle.join().expect("worker thread panicked");
+        assert_eq!(
+            castforge_last_error_code(),
+            CastForgeStatus::NotFound.as_i32(),
+            "main thread last_error_code must remain unaffected by worker thread"
+        );
+
+        // 5. Success clears thread-local last_error_code back to CASTFORGE_OK (0)
+        let good_mlir = CString::new(
+            "module {\n  func.func @id(%x: tensor<2xf32>) -> tensor<2xf32> {\n    \
+             return %x : tensor<2xf32>\n  }\n}\n",
+        )
+        .expect("cstr");
+        let rc_ok = unsafe {
+            castforge_optimize_mlir(
+                good_mlir.as_ptr(),
+                empty_spec.as_ptr(),
+                &raw mut out,
+                std::ptr::null_mut(),
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc_ok, CastForgeStatus::Ok.as_i32());
+        assert_eq!(castforge_last_error_code(), CastForgeStatus::Ok.as_i32());
+        assert!(err.is_null());
+        let _ = take_c_string(out);
+    }
+
+    #[test]
+    fn test_ffi_panic_returns_panic_status_and_sets_last_error_code() {
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = run_ffi_guarded(&raw mut err, || -> Result<(), FfiError> {
+            panic!("synthetic ffi panic");
+        });
+        assert_eq!(rc, CastForgeStatus::Panic.as_i32());
+        assert_eq!(castforge_last_error_code(), CastForgeStatus::Panic.as_i32());
+        let msg = take_c_string(err);
+        assert!(
+            msg.contains("panic caught across FFI boundary"),
+            "expected panic message, got: {msg}"
+        );
     }
 }

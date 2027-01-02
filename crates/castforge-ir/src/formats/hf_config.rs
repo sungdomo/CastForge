@@ -90,13 +90,12 @@ fn emit_hf_weight(
         if !allow_synthetic_weights {
             if has_weights {
                 bail!("Missing required HuggingFace weight tensor `{key}`");
-            } else {
-                bail!(
-                    "Missing required HuggingFace weight tensor `{key}` \
-                     (no SafeTensors weights provided; pass `--synthetic-weights` to opt in \
-                     to deterministic synthetic weights)"
-                );
             }
+            bail!(
+                "Missing required HuggingFace weight tensor `{key}` \
+                 (no SafeTensors weights provided; pass `--synthetic-weights` to opt in \
+                 to deterministic synthetic weights)"
+            );
         }
         let num = rows
             .max(1)

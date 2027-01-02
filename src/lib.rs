@@ -4,6 +4,7 @@
 #[cfg(feature = "cli")]
 pub mod cli;
 pub mod codegen;
+pub mod diagnostics;
 pub mod ffi;
 pub mod ir;
 pub mod passes;

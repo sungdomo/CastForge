@@ -15,7 +15,9 @@ use crate::cli::chain::{
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::config::{
-    LoadedConfig, ProjectConfig, load_cli_config, resolve_config_cache_dir, resolve_config_device,
+    ConfigSource, LoadedConfig, ProjectConfig, load_cli_config, resolve_config_cache_dir,
+    resolve_config_codegen_threads, resolve_config_device, resolve_config_passes,
+    resolve_config_verify_shapes, resolve_config_weights,
 };
 use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
@@ -37,28 +39,28 @@ use crate::codegen::{
     apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
     autotune_module_with_search_space, build_memory_plan, compare_intermediate_tensors,
     compare_output_tensors_with_metrics, compare_output_tensors_with_tol,
-    compile_native_artifact_detailed, compute_workload_hash, emit_c_header, evaluate_function,
-    evaluate_function_profiled, evaluate_function_with_trace, evaluate_module, format_byte_size,
-    format_op_profile_table, format_tensor_type_label, generate_code_with_config,
+    compile_native_artifact_detailed, compute_workload_hash, emit_c_header_with_config,
+    evaluate_function, evaluate_function_profiled, evaluate_function_with_trace, evaluate_module,
+    format_byte_size, format_op_profile_table, format_tensor_type_label, generate_code_with_config,
     generate_synthetic_inputs, is_cache_disabled_by_env, jit_execute_and_benchmark_with_options,
     parse_byte_size, plan_native_compile, resolve_cache_dir, resolve_cache_max_bytes, tensor_len,
     trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
-    SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
-    render_module, render_shared_timeline_html,
+    SharedTimelineFrame, TimelineSnapshot, VizDirection, VizFormat, build_graph_json, diff_modules,
+    render_module_with_direction, render_shared_timeline_html_with_direction,
 };
 use crate::ir::{
     BytecodeWriteOptions, ColorChoice, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
     DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, ExportTensorView, GgmlType, GgufExportOptions,
-    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
-    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
-    SafetensorsShardOptions, TensorStore, TensorType, detect_export_format, detect_import_format,
-    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file,
-    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
-    load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
+    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, GgufTensorTypeOverride,
+    LoadedTypedTensor, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason,
+    OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport,
+    SafetensorsSaveReport, SafetensorsShardOptions, TensorStore, TensorType, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_report,
+    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    is_mlir_bytecode, load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
     parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
     verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
@@ -148,6 +150,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             return Err(err);
         }
     };
+    let loaded_project = loaded_config.loaded_project();
     let project_cfg: Option<&ProjectConfig> = loaded_config.project();
 
     match cli.command {
@@ -198,6 +201,9 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 inputs: raw_inputs,
                 input_files,
                 calibration_data,
+                quantize_exclude_nodes,
+                quantize_include_nodes,
+                quantize_op_types,
                 verify_diagnostics,
                 split_input:
                     SplitInputArgs {
@@ -217,27 +223,29 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                      when loading a legacy pipeline configuration"
                 );
             }
-            let (passes, weights, verify_shapes, tolerance) = if let Some(cfg) = project_cfg {
-                let passes =
-                    passes.or_else(|| cfg.opt.passes.clone().or_else(|| cfg.passes.clone()));
-                let weights =
-                    weights.or_else(|| cfg.opt.weights.clone().or_else(|| cfg.weights.clone()));
-                let verify_shapes = if is_explicit_cli_arg(sub_matches, "verify_shapes") {
-                    verify_shapes
-                } else {
-                    cfg.opt
-                        .verify_shapes
-                        .or(cfg.verify_shapes)
-                        .unwrap_or(verify_shapes)
-                };
-                let tolerance = tolerance.or_else(|| {
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.opt.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.opt.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
+            let verify_shapes = resolve_config_verify_shapes(
+                verify_shapes,
+                project_cfg.and_then(|cfg| cfg.opt.verify_shapes),
+                project_cfg.and_then(|cfg| cfg.verify_shapes),
+            );
+            let tolerance = if let Some(cfg) = project_cfg {
+                tolerance.or_else(|| {
                     (verify_numerics || bisect)
                         .then(|| cfg.opt.tolerance.or(cfg.tolerance))
                         .flatten()
-                });
-                (passes, weights, verify_shapes, tolerance)
+                })
             } else {
-                (passes, weights, verify_shapes, tolerance)
+                tolerance
             };
             let show_stats = stats && !cli.quiet;
             verbose_eprintln!(
@@ -373,9 +381,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             };
 
             pm.set_quiet(crate::cli::output::is_quiet());
-            if !calibration_data.is_empty() {
-                crate::passes::expand_calibration_paths(&calibration_data)?;
-                pm.set_calibration_data(&calibration_data);
+            apply_cli_calibration_data(&mut pm, &calibration_data)?;
+            let quantize_filter = crate::passes::QuantizeFilter::from_cli_args(
+                &quantize_exclude_nodes,
+                &quantize_include_nodes,
+                &quantize_op_types,
+            );
+            if !quantize_filter.is_empty() {
+                pm.set_quantize_filter(&quantize_filter);
             }
 
             if let Some(verify) = verify_each {
@@ -682,48 +695,52 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         output_split_marker,
                     },
             } = *args;
-            let (passes, weights, target, device, tolerance, threads) =
+            let (passes, weights, target, device, tolerance, threads) = if artifact.is_some() {
+                let threads = if let Some(cfg) = project_cfg {
+                    threads.or(cfg.run.threads).or(cfg.threads)
+                } else {
+                    threads
+                };
+                (passes, weights, target, device, tolerance, threads)
+            } else {
+                let passes = resolve_config_passes(
+                    passes,
+                    project_cfg.and_then(|cfg| cfg.run.passes.as_ref()),
+                    project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+                );
+                let weights = resolve_config_weights(
+                    weights,
+                    project_cfg.and_then(|cfg| cfg.run.weights.as_ref()),
+                    project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+                );
                 if let Some(cfg) = project_cfg {
-                    let threads = threads.or_else(|| {
-                        artifact
-                            .is_some()
-                            .then(|| cfg.run.threads.or(cfg.threads))
+                    let target = target.or_else(|| {
+                        cfg.run.target.clone().or_else(|| {
+                            cfg.target
+                                .as_ref()
+                                .filter(|t| t.trim().eq_ignore_ascii_case("wgsl"))
+                                .cloned()
+                        })
+                    });
+                    let is_wgsl = target
+                        .as_deref()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("wgsl"));
+                    let device = resolve_config_device(
+                        device,
+                        is_wgsl,
+                        cfg.run.device.as_ref(),
+                        cfg.device.as_ref(),
+                    );
+                    let tolerance = tolerance.or_else(|| {
+                        (passes.is_some() || bisect)
+                            .then(|| cfg.run.tolerance.or(cfg.tolerance))
                             .flatten()
                     });
-                    if artifact.is_some() {
-                        (passes, weights, target, device, tolerance, threads)
-                    } else {
-                        let passes = passes
-                            .or_else(|| cfg.run.passes.clone().or_else(|| cfg.passes.clone()));
-                        let weights = weights
-                            .or_else(|| cfg.run.weights.clone().or_else(|| cfg.weights.clone()));
-                        let target = target.or_else(|| {
-                            cfg.run.target.clone().or_else(|| {
-                                cfg.target
-                                    .as_ref()
-                                    .filter(|t| t.trim().eq_ignore_ascii_case("wgsl"))
-                                    .cloned()
-                            })
-                        });
-                        let is_wgsl = target
-                            .as_deref()
-                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("wgsl"));
-                        let device = resolve_config_device(
-                            device,
-                            is_wgsl,
-                            cfg.run.device.as_ref(),
-                            cfg.device.as_ref(),
-                        );
-                        let tolerance = tolerance.or_else(|| {
-                            (passes.is_some() || bisect)
-                                .then(|| cfg.run.tolerance.or(cfg.tolerance))
-                                .flatten()
-                        });
-                        (passes, weights, target, device, tolerance, threads)
-                    }
+                    (passes, weights, target, device, tolerance, threads)
                 } else {
                     (passes, weights, target, device, tolerance, threads)
-                };
+                }
+            };
             let validated_threads = threads.map(validate_thread_count).transpose()?;
             if artifact.is_none()
                 && let Some(valid) = validated_threads
@@ -930,16 +947,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     output_split_marker,
                 },
         } => {
-            let verify_shapes = if let Some(cfg) = project_cfg
-                && !is_explicit_cli_arg(sub_matches, "verify_shapes")
-            {
-                cfg.parse
-                    .verify_shapes
-                    .or(cfg.verify_shapes)
-                    .unwrap_or(verify_shapes)
-            } else {
-                verify_shapes
-            };
+            let verify_shapes = resolve_config_verify_shapes(
+                verify_shapes,
+                project_cfg.and_then(|cfg| cfg.parse.verify_shapes),
+                project_cfg.and_then(|cfg| cfg.verify_shapes),
+            );
             let inferred_mlirbc = !emit_bytecode && output_path_is_mlirbc(output.as_ref());
             let emit_bytecode = emit_bytecode || inferred_mlirbc;
             validate_emit_bytecode_flags(
@@ -1053,23 +1065,27 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             passes,
             weights,
             output,
+            direction,
         } => {
-            let (passes, weights) = if let Some(cfg) = project_cfg {
-                (
-                    passes.or_else(|| cfg.viz.passes.clone().or_else(|| cfg.passes.clone())),
-                    weights.or_else(|| cfg.viz.weights.clone().or_else(|| cfg.weights.clone())),
-                )
-            } else {
-                (passes, weights)
-            };
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.viz.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.viz.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
             let fmt = parse_viz_format_strict(&format)?;
+            let viz_direction = direction.map(VizDirection::from);
             let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
             let rendered = if fmt == VizFormat::Html {
                 let trace_steps = if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run_with_trace(&mut module)?
                 } else {
                     let mut pm = PassManager::new();
@@ -1107,14 +1123,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         snapshot,
                     });
                 }
-                render_shared_timeline_html(&frames)
+                render_shared_timeline_html_with_direction(&frames, viz_direction)
             } else {
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run(&mut module)?;
                 }
-                render_module(&module, fmt)
+                render_module_with_direction(&module, fmt, viz_direction.unwrap_or_default())
             };
 
             write_text_output(output.as_ref(), &rendered)?;
@@ -1169,7 +1185,26 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 free_dim_override,
                 strict_rewrites,
             } = *args;
-            let (target, passes, weights, arch, threads) = if let Some(cfg) = project_cfg {
+            let cli_threads_explicit = is_explicit_cli_arg(sub_matches, "threads")
+                || (sub_matches.is_none() && threads.is_some());
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.codegen.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.codegen.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
+            let threads = resolve_config_codegen_threads(
+                threads,
+                cli_threads_explicit,
+                parallel,
+                project_cfg.and_then(|cfg| cfg.codegen.threads),
+                project_cfg.and_then(|cfg| cfg.threads),
+            );
+            let (target, arch) = if let Some(cfg) = project_cfg {
                 let target = if is_explicit_cli_arg(sub_matches, "target") {
                     target
                 } else {
@@ -1179,27 +1214,23 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         .or_else(|| cfg.target.clone())
                         .unwrap_or(target)
                 };
-                let passes =
-                    passes.or_else(|| cfg.codegen.passes.clone().or_else(|| cfg.passes.clone()));
-                let weights =
-                    weights.or_else(|| cfg.codegen.weights.clone().or_else(|| cfg.weights.clone()));
                 let arch = arch.or_else(|| cfg.codegen.arch.clone().or_else(|| cfg.arch.clone()));
-                let threads = threads.or(cfg.codegen.threads).or(cfg.threads);
-                (target, passes, weights, arch, threads)
+                (target, arch)
             } else {
-                (target, passes, weights, arch, threads)
+                (target, arch)
             };
             let target_lower = target.trim().to_ascii_lowercase();
             let is_lib_target =
                 matches!(target_lower.as_str(), "lib" | "shared-lib" | "so" | "dylib");
-            let cache_dir = if let Some(cfg) = project_cfg
+            let cache_dir = if let Some(loaded) = loaded_project
                 && is_lib_target
             {
                 resolve_config_cache_dir(
                     cache_dir,
                     no_cache,
-                    cfg.codegen.cache_dir.as_ref(),
-                    cfg.cache_dir.as_ref(),
+                    loaded.source,
+                    loaded.config.codegen.cache_dir.as_ref(),
+                    loaded.config.cache_dir.as_ref(),
                 )
             } else {
                 cache_dir
@@ -1286,7 +1317,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 if strict_rewrites {
                     validate_strict_rewrites(&registry, &pm, Some(&spec))?;
                 }
@@ -1393,7 +1424,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             }
 
             if let Some(hdr_path) = emit_header {
-                let hdr = emit_c_header(&module)?;
+                let hdr = emit_c_header_with_config(&module, &cfg)?;
                 fs::write(&hdr_path, hdr)
                     .with_context(|| format!("Failed to write header {}", hdr_path.display()))?;
             }
@@ -1401,7 +1432,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let plan = build_memory_plan(&module);
             match target_lower.as_str() {
                 "header" | "c-header" => {
-                    let hdr = emit_c_header(&module)?;
+                    let hdr = emit_c_header_with_config(&module, &cfg)?;
                     write_text_output(output.as_ref(), &hdr)?;
                 }
                 "loop-ir" | "loops" => {
@@ -1442,10 +1473,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         && let Some(out_path) = output.as_ref()
                     {
                         let sidecar_path = crate::codegen::sidecar_path_for_lib(out_path);
-                        let meta = crate::ffi::build_artifact_metadata(
+                        let meta = crate::ffi::build_artifact_metadata_with_config(
                             &module,
                             None,
                             compile_plan.target_triple.as_deref(),
+                            &cfg,
                         )
                         .map_err(|err| {
                             anyhow::anyhow!(
@@ -1544,7 +1576,34 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 compare_metric,
                 max_regression,
             } = *args;
-            let (target, passes, weights, arch, threads, tolerance, cache_dir, device) =
+            let (target, passes, weights, arch, threads, tolerance, cache_dir, device) = if artifact
+                .is_some()
+            {
+                let (tolerance, threads) = if let Some(cfg) = project_cfg {
+                    let tolerance = if is_explicit_cli_arg(sub_matches, "tolerance") {
+                        tolerance
+                    } else {
+                        cfg.bench.tolerance.or(cfg.tolerance).unwrap_or(tolerance)
+                    };
+                    let threads = threads.or(cfg.bench.threads).or(cfg.threads);
+                    (tolerance, threads)
+                } else {
+                    (tolerance, threads)
+                };
+                (
+                    target, passes, weights, arch, threads, tolerance, cache_dir, device,
+                )
+            } else {
+                let passes = resolve_config_passes(
+                    passes,
+                    project_cfg.and_then(|cfg| cfg.bench.passes.as_ref()),
+                    project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+                );
+                let weights = resolve_config_weights(
+                    weights,
+                    project_cfg.and_then(|cfg| cfg.bench.weights.as_ref()),
+                    project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+                );
                 if let Some(cfg) = project_cfg {
                     let tolerance = if is_explicit_cli_arg(sub_matches, "tolerance") {
                         tolerance
@@ -1552,49 +1611,40 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         cfg.bench.tolerance.or(cfg.tolerance).unwrap_or(tolerance)
                     };
                     let threads = threads.or(cfg.bench.threads).or(cfg.threads);
-                    if artifact.is_some() {
-                        (
-                            target, passes, weights, arch, threads, tolerance, cache_dir, device,
-                        )
-                    } else {
-                        let target = target.or_else(|| {
-                            cfg.bench.target.clone().or_else(|| {
-                                cfg.target
-                                    .as_ref()
-                                    .filter(|t| is_jit_bench_target(t))
-                                    .cloned()
-                            })
-                        });
-                        let passes = passes
-                            .or_else(|| cfg.bench.passes.clone().or_else(|| cfg.passes.clone()));
-                        let weights = weights
-                            .or_else(|| cfg.bench.weights.clone().or_else(|| cfg.weights.clone()));
-                        let arch =
-                            arch.or_else(|| cfg.bench.arch.clone().or_else(|| cfg.arch.clone()));
-                        let cache_dir = resolve_config_cache_dir(
-                            cache_dir,
-                            no_cache,
-                            cfg.bench.cache_dir.as_ref(),
-                            cfg.cache_dir.as_ref(),
-                        );
-                        let is_wgsl = target
-                            .as_deref()
-                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("wgsl"));
-                        let device = resolve_config_device(
-                            device,
-                            is_wgsl,
-                            cfg.bench.device.as_ref(),
-                            cfg.device.as_ref(),
-                        );
-                        (
-                            target, passes, weights, arch, threads, tolerance, cache_dir, device,
-                        )
-                    }
+                    let target = target.or_else(|| {
+                        cfg.bench.target.clone().or_else(|| {
+                            cfg.target
+                                .as_ref()
+                                .filter(|t| is_jit_bench_target(t))
+                                .cloned()
+                        })
+                    });
+                    let arch = arch.or_else(|| cfg.bench.arch.clone().or_else(|| cfg.arch.clone()));
+                    let cache_dir = resolve_config_cache_dir(
+                        cache_dir,
+                        no_cache,
+                        loaded_config.source().unwrap_or(ConfigSource::Discovered),
+                        cfg.bench.cache_dir.as_ref(),
+                        cfg.cache_dir.as_ref(),
+                    );
+                    let is_wgsl = target
+                        .as_deref()
+                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("wgsl"));
+                    let device = resolve_config_device(
+                        device,
+                        is_wgsl,
+                        cfg.bench.device.as_ref(),
+                        cfg.device.as_ref(),
+                    );
+                    (
+                        target, passes, weights, arch, threads, tolerance, cache_dir, device,
+                    )
                 } else {
                     (
                         target, passes, weights, arch, threads, tolerance, cache_dir, device,
                     )
-                };
+                }
+            };
             if json && csv {
                 anyhow::bail!("Conflicting flags: specify either --json or --csv, not both");
             }
@@ -1741,7 +1791,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let passes_spec = passes.clone();
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let fn_id = resolve_target_func(&module, func.as_deref())?;
@@ -1930,14 +1980,20 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             json,
             output,
         } => {
-            let (passes, weights, arch) = if let Some(cfg) = project_cfg {
-                (
-                    passes.or_else(|| cfg.profile.passes.clone().or_else(|| cfg.passes.clone())),
-                    weights.or_else(|| cfg.profile.weights.clone().or_else(|| cfg.weights.clone())),
-                    arch.or_else(|| cfg.profile.arch.clone().or_else(|| cfg.arch.clone())),
-                )
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.profile.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.profile.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
+            let arch = if let Some(cfg) = project_cfg {
+                arch.or_else(|| cfg.profile.arch.clone().or_else(|| cfg.arch.clone()))
             } else {
-                (passes, weights, arch)
+                arch
             };
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let mut module = load_any_module(input.as_ref())?;
@@ -1945,7 +2001,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let before = analyze_module_cost_with_roofline(&module, &roofline);
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
                 let after = analyze_module_cost_with_roofline(&module, &roofline);
                 if json {
@@ -2002,12 +2058,17 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 cache_dir,
                 no_cache,
             } = *args;
-            let (passes, weights, arch, target, cache_dir, device) = if let Some(cfg) = project_cfg
-            {
-                let passes =
-                    passes.or_else(|| cfg.autotune.passes.clone().or_else(|| cfg.passes.clone()));
-                let weights = weights
-                    .or_else(|| cfg.autotune.weights.clone().or_else(|| cfg.weights.clone()));
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.autotune.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.autotune.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
+            let (arch, target, cache_dir, device) = if let Some(cfg) = project_cfg {
                 let arch = arch.or_else(|| cfg.autotune.arch.clone().or_else(|| cfg.arch.clone()));
                 if bench_jit {
                     let target = target.or_else(|| {
@@ -2021,6 +2082,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     let cache_dir = resolve_config_cache_dir(
                         cache_dir,
                         no_cache,
+                        loaded_config.source().unwrap_or(ConfigSource::Discovered),
                         cfg.autotune.cache_dir.as_ref(),
                         cfg.cache_dir.as_ref(),
                     );
@@ -2033,12 +2095,12 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         cfg.autotune.device.as_ref(),
                         cfg.device.as_ref(),
                     );
-                    (passes, weights, arch, target, cache_dir, device)
+                    (arch, target, cache_dir, device)
                 } else {
-                    (passes, weights, arch, target, cache_dir, device)
+                    (arch, target, cache_dir, device)
                 }
             } else {
-                (passes, weights, arch, target, cache_dir, device)
+                (arch, target, cache_dir, device)
             };
             let roofline = build_roofline(arch.as_deref(), peak_gflops, peak_bw_gbps)?;
             let worker_jobs = match jobs {
@@ -2078,7 +2140,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
@@ -2150,17 +2212,20 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 max_tensors,
                 output,
             } = *args;
-            let (passes, weights) = if let Some(cfg) = project_cfg {
-                let passes = if second.is_none() {
-                    passes.or_else(|| cfg.passes.clone())
-                } else {
-                    passes
-                };
-                let weights = weights.or_else(|| cfg.weights.clone());
-                (passes, weights)
+            let passes = if second.is_none() {
+                resolve_config_passes(
+                    passes,
+                    project_cfg.and_then(|cfg| cfg.diff.passes.as_ref()),
+                    project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+                )
             } else {
-                (passes, weights)
+                passes
             };
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.diff.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
             let mut mod_a = load_any_module(input.as_ref())?;
             load_optional_weights(&mut mod_a, weights.as_ref(), false)?;
             let mod_b = if let Some(sec_path) = second {
@@ -2172,7 +2237,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 let mut cloned = mod_a.clone();
                 let spec = passes.as_deref().unwrap_or("canonicalize");
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
                 pm.run(&mut cloned)?;
                 cloned
             };
@@ -2246,16 +2311,25 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             json,
             output,
         } => {
-            let (weights, passes) = if let Some(cfg) = project_cfg
-                && !inspect_input_disallows_ir_flags(input.as_ref())
-            {
-                (
-                    weights.or_else(|| cfg.weights.clone()),
-                    passes.or_else(|| cfg.passes.clone()),
-                )
-            } else {
-                (weights, passes)
-            };
+            let allow_ir_cfg = !inspect_input_disallows_ir_flags(input.as_ref());
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg
+                    .filter(|_| allow_ir_cfg)
+                    .and_then(|cfg| cfg.inspect.weights.as_ref()),
+                project_cfg
+                    .filter(|_| allow_ir_cfg)
+                    .and_then(|cfg| cfg.weights.as_ref()),
+            );
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg
+                    .filter(|_| allow_ir_cfg)
+                    .and_then(|cfg| cfg.inspect.passes.as_ref()),
+                project_cfg
+                    .filter(|_| allow_ir_cfg)
+                    .and_then(|cfg| cfg.passes.as_ref()),
+            );
             run_inspect(
                 input.as_ref(),
                 weights.as_ref(),
@@ -2283,11 +2357,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     max_inline_resource_bytes,
                 },
         } => {
-            let passes = if let Some(cfg) = project_cfg {
-                passes.or_else(|| cfg.passes.clone())
-            } else {
-                passes
-            };
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.import.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
             let fmt = match format {
                 Some(f) => f,
                 None => detect_import_format(&input)?.to_string(),
@@ -2321,7 +2395,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             };
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2366,16 +2440,21 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 gguf_pure,
                 gguf_leave_output_tensor,
                 gguf_output_tensor_type,
+                imatrix,
+                gguf_token_embedding_type,
+                gguf_tensor_type,
                 max_shard_size,
             } = *args;
-            let (passes, weights) = if let Some(cfg) = project_cfg {
-                (
-                    passes.or_else(|| cfg.passes.clone()),
-                    weights.or_else(|| cfg.weights.clone()),
-                )
-            } else {
-                (passes, weights)
-            };
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.export.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.export.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
             let fmt = match format {
                 Some(f) => f,
                 None => detect_export_format(&output)?.to_string(),
@@ -2401,11 +2480,15 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let has_gguf_opts = gguf_type.is_some()
                 || gguf_pure
                 || gguf_leave_output_tensor
-                || gguf_output_tensor_type.is_some();
+                || gguf_output_tensor_type.is_some()
+                || imatrix.is_some()
+                || gguf_token_embedding_type.is_some()
+                || !gguf_tensor_type.is_empty();
             if normalized_fmt != "gguf" && has_gguf_opts {
                 anyhow::bail!(
                     "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
-                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
+                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`, `--imatrix`, \
+                     `--gguf-token-embedding-type`, `--gguf-tensor-type`) are only \
                      supported when exporting to `gguf` format \
                      (resolved format: `{normalized_fmt}`)"
                 );
@@ -2432,12 +2515,23 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     .as_deref()
                     .map(GgmlType::parse_export_target)
                     .transpose()?;
+                let parsed_token_embd_ty = gguf_token_embedding_type
+                    .as_deref()
+                    .map(GgmlType::parse_export_target)
+                    .transpose()?;
+                let parsed_tensor_overrides = gguf_tensor_type
+                    .iter()
+                    .map(|spec| GgufTensorTypeOverride::parse(spec))
+                    .collect::<Result<Vec<_>>>()?;
                 let opts = GgufExportOptions {
                     target_type: None,
                     preset: parsed_preset,
                     pure: gguf_pure,
                     leave_output_tensor: gguf_leave_output_tensor,
                     output_tensor_type: parsed_output_ty,
+                    token_embedding_type: parsed_token_embd_ty,
+                    tensor_type_overrides: parsed_tensor_overrides,
+                    imatrix,
                 };
                 opts.validate()?;
                 Some(opts)
@@ -2448,7 +2542,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2520,11 +2614,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             weights,
             output,
         } => {
-            let weights = if let Some(cfg) = project_cfg {
-                weights.or_else(|| cfg.weights.clone())
-            } else {
-                weights
-            };
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.chain.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
             let registry = PassRegistry::with_builtin_passes();
             let (mut chain, first_in, last_out) = build_translator_chain_with_input(
                 &registry,
@@ -2603,14 +2697,16 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     bytecode_version,
                 },
         } => {
-            let (passes, weights) = if let Some(cfg) = project_cfg {
-                (
-                    passes.or_else(|| cfg.passes.clone()),
-                    weights.or_else(|| cfg.weights.clone()),
-                )
-            } else {
-                (passes, weights)
-            };
+            let passes = resolve_config_passes(
+                passes,
+                project_cfg.and_then(|cfg| cfg.link.passes.as_ref()),
+                project_cfg.and_then(|cfg| cfg.passes.as_ref()),
+            );
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.link.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
             let mut base = load_mlir_module(inputs.first())?;
             for path in inputs.iter().skip(1) {
                 let other = load_mlir_module(Some(path))?;
@@ -2649,7 +2745,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             }
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut base)?;
             }
             let mut seen_syms = std::collections::HashSet::new();
@@ -2832,9 +2928,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
         }
 
         Commands::Cache(mut args) => {
-            if let Some(cfg) = project_cfg {
-                args.cache_dir =
-                    resolve_config_cache_dir(args.cache_dir, false, None, cfg.cache_dir.as_ref());
+            if let Some(loaded) = loaded_project {
+                args.cache_dir = resolve_config_cache_dir(
+                    args.cache_dir,
+                    false,
+                    loaded.source,
+                    None,
+                    loaded.config.cache_dir.as_ref(),
+                );
             }
             run_cache_command(args)?;
         }
@@ -2889,17 +2990,16 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         bytecode_version,
                     },
             } = *args;
-            let (weights, verify_shapes) = if let Some(cfg) = project_cfg {
-                let weights = weights.or_else(|| cfg.weights.clone());
-                let verify_shapes = if is_explicit_cli_arg(sub_matches, "verify_shapes") {
-                    verify_shapes
-                } else {
-                    cfg.verify_shapes.unwrap_or(verify_shapes)
-                };
-                (weights, verify_shapes)
-            } else {
-                (weights, verify_shapes)
-            };
+            let weights = resolve_config_weights(
+                weights,
+                project_cfg.and_then(|cfg| cfg.reduce.weights.as_ref()),
+                project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+            );
+            let verify_shapes = resolve_config_verify_shapes(
+                verify_shapes,
+                project_cfg.and_then(|cfg| cfg.reduce.verify_shapes),
+                project_cfg.and_then(|cfg| cfg.verify_shapes),
+            );
             let module = load_mlir_module(input.as_ref())?;
             if let Some(ref weights_path) = weights {
                 if !weights_path.exists() {
@@ -2921,7 +3021,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let cfg = ReduceConfig {
                 max_steps,
                 verify_shapes,
-                log_progress: true,
+                log_progress: !crate::cli::output::is_quiet(),
             };
             let (reduced, _report) =
                 ddmin_reduce_module_with_diagnostics(&module, &cfg, |cand, is_baseline| {
@@ -2978,12 +3078,32 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
+                let log_format = match args.log_format {
+                    crate::cli::args::LogFormatArg::Text => {
+                        castforge_serving::AccessLogFormat::Text
+                    }
+                    crate::cli::args::LogFormatArg::Json => {
+                        castforge_serving::AccessLogFormat::Json
+                    }
+                };
+                let model_version_policy = match args.model_version_policy {
+                    crate::cli::args::ModelVersionPolicyArg::Latest { num_versions } => {
+                        castforge_serving::ModelVersionPolicy::Latest { num_versions }
+                    }
+                    crate::cli::args::ModelVersionPolicyArg::All => {
+                        castforge_serving::ModelVersionPolicy::All
+                    }
+                    crate::cli::args::ModelVersionPolicyArg::Specific(versions) => {
+                        castforge_serving::ModelVersionPolicy::Specific(versions)
+                    }
+                };
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
                     model: args.model.as_deref(),
                     model_repository: args.model_repository.as_deref(),
                     metadata: args.metadata.as_deref(),
                     model_control_mode,
                     repository_poll_secs: args.repository_poll_secs,
+                    model_version_policy,
                     exit_on_error: args.exit_on_error,
                     host: &args.host,
                     port: args.port,
@@ -2995,9 +3115,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     api_keys: &args.api_keys,
                     api_key_file: args.api_key_file.as_deref(),
                     metrics_enabled: args.metrics,
+                    metrics_port: args.metrics_port,
+                    metrics_address: args.metrics_address.as_deref(),
                     max_batch_size: args.max_batch_size,
                     max_batch_delay_us: args.max_batch_delay_us,
                     preferred_batch_sizes: &args.preferred_batch_sizes,
+                    access_log: args.access_log,
+                    log_format,
+                    access_log_health: args.access_log_health,
                 })?;
             }
             #[cfg(not(feature = "serving"))]
@@ -3187,6 +3312,10 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(
         out,
+        "      --calibration-data <PATH>  Calibration dataset file or directory (repeatable)"
+    );
+    let _ = writeln!(
+        out,
         "      --generic              Emit canonical MLIR Generic Form"
     );
     let _ = writeln!(
@@ -3204,7 +3333,7 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(
         out,
-        "      --verify-shapes        Verify StableHLO shape & type inference rules"
+        "      --verify-shapes[=BOOL] Verify StableHLO shape & type inference rules"
     );
     let _ = writeln!(
         out,
@@ -3236,6 +3365,23 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(out, "  -h, --help                 Print help for this pass");
     write_text_output(None, &out)
+}
+
+fn apply_cli_calibration_data(pm: &mut PassManager, calibration_data: &[PathBuf]) -> Result<()> {
+    if calibration_data.is_empty() {
+        return Ok(());
+    }
+    if pm.set_calibration_data(calibration_data) == 0 {
+        let scheduled = pm.canonical_pipeline_spec();
+        anyhow::bail!(
+            "`--calibration-data` was supplied, but no scheduled pass in `{scheduled}` \
+             consumes calibration data. Use `calibrate-quantize`, `smooth-quantize`, or \
+             `quantize` with a calibrating scheme (`w8a8`, `calibrate`, `static`, \
+             `smoothquant`, or `smooth`)."
+        );
+    }
+    crate::passes::expand_calibration_paths(calibration_data)?;
+    Ok(())
 }
 
 fn parse_direct_pass_color_arg(raw: &str) -> Result<ColorChoice> {
@@ -3322,7 +3468,6 @@ fn run_direct_pass(
 
     let mut explicit_config: Option<PathBuf> = cli_config.map(Path::to_path_buf);
     let mut no_config = cli_no_config;
-    let mut explicit_verify_shapes = false;
     let mut explicit_tolerance = false;
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
@@ -3339,7 +3484,7 @@ fn run_direct_pass(
     let mut quiet = initial_output.verbosity.is_quiet();
     let mut verbose = initial_output.verbosity.is_verbose();
     let mut stats_enabled = true;
-    let mut verify_shapes = false;
+    let mut verify_shapes: Option<bool> = None;
     let mut verify_numerics = false;
     let mut bisect = false;
     let mut bisect_cmd: Option<String> = None;
@@ -3348,6 +3493,7 @@ fn run_direct_pass(
     let mut rtol: Option<f32> = None;
     let mut raw_inputs: Option<String> = None;
     let mut input_files: Vec<PathBuf> = Vec::new();
+    let mut calibration_data: Vec<PathBuf> = Vec::new();
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -3410,6 +3556,20 @@ fn run_direct_pass(
                     anyhow::bail!("Missing file path after `--save-weights=`");
                 }
                 save_weights_path = Some(PathBuf::from(val));
+            }
+            "--calibration-data" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing file or directory path after `--calibration-data`")
+                })?;
+                calibration_data.push(PathBuf::from(val));
+            }
+            arg if arg.starts_with("--calibration-data=") => {
+                let val = arg.strip_prefix("--calibration-data=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing file or directory path after `--calibration-data=`");
+                }
+                calibration_data.push(PathBuf::from(val));
             }
             "--tolerance" => {
                 idx += 1;
@@ -3535,9 +3695,17 @@ fn run_direct_pass(
                     .parse::<usize>()
                     .with_context(|| format!("Invalid `--max-inline-resource-bytes` `{val}`"))?;
             }
-            "--verify-shapes" => {
-                verify_shapes = true;
-                explicit_verify_shapes = true;
+            "--verify-shapes" | "--verify-shapes=true" => {
+                verify_shapes = Some(true);
+            }
+            "--verify-shapes=false" => {
+                verify_shapes = Some(false);
+            }
+            arg if arg.starts_with("--verify-shapes=") => {
+                let val = arg.strip_prefix("--verify-shapes=").unwrap_or("");
+                anyhow::bail!(
+                    "Invalid value `{val}` for `--verify-shapes` (expected `true` or `false`)"
+                );
             }
             "--color" => {
                 idx += 1;
@@ -3598,19 +3766,22 @@ fn run_direct_pass(
     let show_stats = stats_enabled && !quiet;
 
     let loaded_config = load_cli_config(explicit_config.as_deref(), no_config, cwd, false)?;
-    if let Some(cfg) = loaded_config.project() {
-        weights_path =
-            weights_path.or_else(|| cfg.opt.weights.clone().or_else(|| cfg.weights.clone()));
-        if !explicit_verify_shapes {
-            verify_shapes = cfg
-                .opt
-                .verify_shapes
-                .or(cfg.verify_shapes)
-                .unwrap_or(verify_shapes);
-        }
-        if !explicit_tolerance && (verify_numerics || bisect) {
-            tolerance = cfg.opt.tolerance.or(cfg.tolerance).unwrap_or(tolerance);
-        }
+    let project_cfg = loaded_config.project();
+    weights_path = resolve_config_weights(
+        weights_path,
+        project_cfg.and_then(|cfg| cfg.opt.weights.as_ref()),
+        project_cfg.and_then(|cfg| cfg.weights.as_ref()),
+    );
+    let verify_shapes = resolve_config_verify_shapes(
+        verify_shapes,
+        project_cfg.and_then(|cfg| cfg.opt.verify_shapes),
+        project_cfg.and_then(|cfg| cfg.verify_shapes),
+    );
+    if let Some(cfg) = project_cfg
+        && !explicit_tolerance
+        && (verify_numerics || bisect)
+    {
+        tolerance = cfg.opt.tolerance.or(cfg.tolerance).unwrap_or(tolerance);
     }
 
     let (atol_val, rtol_val) = resolve_tolerances(Some(tolerance), atol, rtol)?;
@@ -3670,6 +3841,7 @@ fn run_direct_pass(
 
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     pm.set_quiet(quiet);
+    apply_cli_calibration_data(&mut pm, &calibration_data)?;
     if bisect {
         let numeric_baseline = baseline_eval
             .as_ref()
@@ -6124,13 +6296,18 @@ fn run_cache_command(args: CacheArgs) -> Result<()> {
             };
             write_text_output(None, &text)
         }
-        CacheCommand::Prune { max_age, max_bytes } => {
+        CacheCommand::Prune {
+            max_age,
+            max_bytes,
+            verify,
+        } => {
             let Some(dir) = resolved else {
                 return Err(cache_unavailable_error());
             };
             let parsed_age = max_age.as_deref().map(parse_duration_arg).transpose()?;
             let parsed_bytes = max_bytes.as_deref().map(parse_byte_size_arg).transpose()?;
-            let cleaned = DiskArtifactCache::new(&dir).prune(parsed_age, parsed_bytes)?;
+            let cleaned =
+                DiskArtifactCache::new(&dir).prune_with_verify(parsed_age, parsed_bytes, verify)?;
             let text = if args.json {
                 format!("{}\n", serde_json::to_string_pretty(&cleaned)?)
             } else {
@@ -6298,7 +6475,7 @@ fn warn_omitted_resources(
 const MAX_REPORTED_GGUF_FALLBACKS: usize = 10;
 
 fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
-    if !report.has_fallbacks_or_skipped() {
+    if !report.has_fallbacks_or_skipped() && report.imatrix_entries == 0 {
         return None;
     }
 
@@ -6337,6 +6514,36 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
             "left unquantized: [{}]",
             left_unquantized.join(", ")
         ));
+    }
+
+    if report.imatrix_entries > 0 {
+        let total_k = report.imatrix_matched_tensors + report.imatrix_fallback_tensors;
+        if report.imatrix_fallback_tensors > 0 {
+            let count = report.imatrix_fallbacks.len();
+            let preview: Vec<String> = report
+                .imatrix_fallbacks
+                .iter()
+                .take(MAX_REPORTED_GGUF_FALLBACKS)
+                .map(|fb| format!("{} ({})", fb.name, fb.reason))
+                .collect();
+            let suffix = if count > MAX_REPORTED_GGUF_FALLBACKS {
+                format!(", +{} more", count - MAX_REPORTED_GGUF_FALLBACKS)
+            } else {
+                String::new()
+            };
+            sections.push(format!(
+                "imatrix matched {}/{total_k} K-quant tensor(s), {} unweighted fallback(s): \
+                 [{}{suffix}]",
+                report.imatrix_matched_tensors,
+                report.imatrix_fallback_tensors,
+                preview.join(", ")
+            ));
+        } else {
+            sections.push(format!(
+                "imatrix matched {}/{total_k} K-quant tensor(s) ({} loaded)",
+                report.imatrix_matched_tensors, report.imatrix_entries
+            ));
+        }
     }
 
     Some(format!(
@@ -6518,7 +6725,7 @@ fn run_module_pass_pipeline(
     baseline: NumericBaseline<'_>,
 ) -> Result<()> {
     let registry = PassRegistry::with_builtin_passes();
-    let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
     if cfg.bisect {
         run_pipeline_with_bisect_func(
             &registry,
@@ -6653,7 +6860,9 @@ fn execute_run_module(
         let baseline = evaluate_function(module, fn_id, &inputs)?;
         run_module_pass_pipeline(module, spec, cfg, (&inputs, &baseline))?;
         let opt_fn_id = resolve_target_func(module, cfg.func)?;
-        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let mut profiler = cfg
+            .enable_profile
+            .then(|| OpProfiler::with_span_collection(cfg.trace_out.is_some()));
         let optimized_out = if let Some(prof) = profiler.as_mut() {
             evaluate_function_profiled(module, opt_fn_id, &inputs, prof)?
         } else {
@@ -6707,7 +6916,9 @@ fn execute_run_module(
         };
         Ok((chunk_out, failure))
     } else {
-        let mut profiler = cfg.enable_profile.then(OpProfiler::new);
+        let mut profiler = cfg
+            .enable_profile
+            .then(|| OpProfiler::with_span_collection(cfg.trace_out.is_some()));
         let baseline = if let Some(prof) = profiler.as_mut() {
             evaluate_function_profiled(module, fn_id, &inputs, prof)?
         } else {
@@ -7828,13 +8039,43 @@ mod tests {
                 assert!(args.json);
                 assert_eq!(args.cache_dir, Some(PathBuf::from("/tmp/cache")));
                 match args.command {
-                    CacheCommand::Prune { max_age, max_bytes } => {
+                    CacheCommand::Prune {
+                        max_age,
+                        max_bytes,
+                        verify,
+                    } => {
                         assert_eq!(max_age.as_deref(), Some("24h"));
                         assert_eq!(max_bytes.as_deref(), Some("128M"));
+                        assert!(!verify);
                     }
                     _ => panic!("expected CacheCommand::Prune"),
                 }
             }
+            _ => panic!("expected Commands::Cache"),
+        }
+
+        let parsed_prune_verify = Cli::try_parse_from([
+            "castforge",
+            "cache",
+            "prune",
+            "--verify",
+            "--cache-dir",
+            "/tmp/cache",
+        ])
+        .expect("cache prune --verify");
+        match parsed_prune_verify.command {
+            Commands::Cache(args) => match args.command {
+                CacheCommand::Prune {
+                    max_age,
+                    max_bytes,
+                    verify,
+                } => {
+                    assert!(max_age.is_none());
+                    assert!(max_bytes.is_none());
+                    assert!(verify);
+                }
+                _ => panic!("expected CacheCommand::Prune"),
+            },
             _ => panic!("expected Commands::Cache"),
         }
     }
@@ -7855,6 +8096,7 @@ mod tests {
                 name: "output.weight".to_string(),
                 actual_type: GgmlType::Q6_K,
             }],
+            ..GgufExportReport::default()
         };
         assert_eq!(format_gguf_export_summary(&clean), None);
 
@@ -7885,6 +8127,7 @@ mod tests {
                 name: "output.weight".to_string(),
                 actual_type: GgmlType::F32,
             }],
+            ..GgufExportReport::default()
         };
         let msg = format_gguf_export_summary(&capped).expect("expected fallback summary");
         assert!(msg.contains("quantized 6/20 GGUF tensor(s)"));
@@ -7899,6 +8142,36 @@ mod tests {
         assert!(!msg.contains("blk.10.norm.weight"));
         assert!(msg.contains("+3 more"));
         assert!(msg.contains("left unquantized: [output.weight (F32)]"));
+
+        let imatrix_report = GgufExportReport {
+            total_tensors: 4,
+            quantized_tensors: 3,
+            imatrix_entries: 2,
+            imatrix_matched_tensors: 1,
+            imatrix_fallback_tensors: 2,
+            imatrix_fallbacks: vec![
+                crate::ir::GgufImatrixFallback {
+                    name: "blk.0.attn_k.weight".to_string(),
+                    reason: crate::ir::GgufImatrixFallbackReason::MissingEntry,
+                },
+                crate::ir::GgufImatrixFallback {
+                    name: "blk.0.attn_v.weight".to_string(),
+                    reason: crate::ir::GgufImatrixFallbackReason::DimensionMismatch {
+                        entry_len: 128,
+                        inner_dim: 300,
+                    },
+                },
+            ],
+            ..GgufExportReport::default()
+        };
+        let im_msg = format_gguf_export_summary(&imatrix_report).expect("imatrix summary");
+        assert!(im_msg.contains("imatrix matched 1/3 K-quant tensor(s)"));
+        assert!(im_msg.contains("2 unweighted fallback(s)"));
+        assert!(im_msg.contains("blk.0.attn_k.weight (missing imatrix entry)"));
+        assert!(
+            im_msg
+                .contains("blk.0.attn_v.weight (imatrix length 128 does not divide inner dim 300)")
+        );
     }
 
     #[test]

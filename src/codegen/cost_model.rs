@@ -230,7 +230,7 @@ fn is_private_func(module: &Module, func_id: OpId) -> bool {
 
 fn func_sym_name(module: &Module, func_id: OpId) -> &str {
     match module.ops[func_id].attributes.get("sym_name") {
-        Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => s.trim_start_matches('@'),
+        Some(Attribute::SymbolRef(s) | Attribute::String(s)) => s.trim_start_matches('@'),
         _ => "",
     }
 }
@@ -465,7 +465,7 @@ fn profile_single_op_with_visited(
         }
     } else if op.is_op("func", "call") {
         let callee = match op.attributes.get("callee") {
-            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
+            Some(Attribute::SymbolRef(s) | Attribute::String(s)) => {
                 s.trim_start_matches('@').to_string()
             }
             _ => "callee".to_string(),
@@ -521,9 +521,7 @@ fn profile_single_op_with_visited(
     let flops = match short {
         "call" => {
             let callee_sym = match op.attributes.get("callee") {
-                Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
-                    s.trim_start_matches('@')
-                }
+                Some(Attribute::SymbolRef(s) | Attribute::String(s)) => s.trim_start_matches('@'),
                 _ => "",
             };
             let mut callee_flops = 0u64;

@@ -8,6 +8,7 @@ description = "Core MLIR/StableHLO SSA IR, LoopIR, TensorStore, parser/printer, 
 
 [dependencies]
 memchr = "2.8"
+regex = "1.11"
 slotmap = { version = "1.0", features = ["serde"] }
 indexmap.workspace = true
 smallvec = { workspace = true, features = ["serde"] }
