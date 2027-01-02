@@ -2975,12 +2975,24 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
+                let model_version_policy = match args.model_version_policy {
+                    crate::cli::args::ModelVersionPolicyArg::Latest { num_versions } => {
+                        castforge_serving::ModelVersionPolicy::Latest { num_versions }
+                    }
+                    crate::cli::args::ModelVersionPolicyArg::All => {
+                        castforge_serving::ModelVersionPolicy::All
+                    }
+                    crate::cli::args::ModelVersionPolicyArg::Specific(versions) => {
+                        castforge_serving::ModelVersionPolicy::Specific(versions)
+                    }
+                };
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
                     model: args.model.as_deref(),
                     model_repository: args.model_repository.as_deref(),
                     metadata: args.metadata.as_deref(),
                     model_control_mode,
                     repository_poll_secs: args.repository_poll_secs,
+                    model_version_policy,
                     exit_on_error: args.exit_on_error,
                     host: &args.host,
                     port: args.port,
