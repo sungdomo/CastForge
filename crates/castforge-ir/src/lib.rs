@@ -58,8 +58,9 @@ pub use hash::{
 };
 pub use kv_layout::{EngineKvFormat, checked_lcm_u64};
 pub use loops::{
-    BinaryLoopOp, CmpLoopOp, ConstFillValues, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel,
-    LoopModule, LoopStmt, UnaryLoopOp,
+    BinaryLoopOp, CmpLoopOp, ConstFillValues, GemmEpilogue, GemmEpilogueAct, GemmRhsDequant,
+    GemmTileOrder, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel, LoopModule, LoopStmt,
+    TiledGemmStmt, UnaryLoopOp,
 };
 pub use mlir::{
     Attribute, Block, BlockId, BlockPositionIndex, BlockRewriter, DType, Dim, Location, Module,
