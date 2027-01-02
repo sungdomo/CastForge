@@ -886,15 +886,19 @@ module @dense_const_compact {
         "found unguarded copy loop in OpenCL:\n{ocl}"
     );
 
-    // WGSL: compact array constructor + u32 copy loop, no unrolled scalar assignments
+    // WGSL: hoisted read-only cf_consts storage buffer, zero in-shader array copies
     let wgsl = generate_code(&module, CodegenTarget::Wgsl).expect("emit wgsl");
     assert!(
-        wgsl.contains("var _cf_data: array<f32, 8> = array<f32, 8>(1.25, -2.5"),
-        "missing compact WGSL array:\n{wgsl}"
+        wgsl.contains("var<storage, read> cf_consts: array<u32>;"),
+        "missing hoisted cf_consts storage binding in WGSL:\n{wgsl}"
     );
     assert!(
-        wgsl.contains("for (var _ci: u32 = 0u; _ci < 8u; _ci = _ci + 1u)"),
-        "missing compact WGSL copy loop:\n{wgsl}"
+        wgsl.contains("bitcast<f32>(cf_consts[idx])"),
+        "missing hoisted cf_consts load in WGSL:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains("var _cf_data:") && !wgsl.contains("for (var _ci"),
+        "found redundant in-shader WGSL const copy:\n{wgsl}"
     );
     assert!(
         !wgsl.contains("[0u] = 1.25;") && !wgsl.contains("[1u] = -2.5;"),
@@ -1142,6 +1146,12 @@ module @dense_hex_roundtrip {{
             assert!(
                 code.contains("f32::from_bits") && !code.contains("unsafe"),
                 "Rust fast dense emission must use safe f32::from_bits"
+            );
+        } else if *target == CodegenTarget::Wgsl {
+            assert!(
+                code.contains("var<storage, read> cf_consts: array<u32>;")
+                    && !code.contains("var _cf_data"),
+                "WGSL must hoist internal dense constants to cf_consts storage buffer"
             );
         } else {
             assert!(
