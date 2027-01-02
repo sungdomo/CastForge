@@ -145,6 +145,7 @@ pub struct MlirPrinter<'a> {
     opts: PrintOptions,
     value_names: HashMap<ValueId, String>,
     used_names: HashSet<String>,
+    next_suffix: HashMap<&'a str, usize>,
     next_anon_id: usize,
 }
 
@@ -155,6 +156,7 @@ impl<'a> MlirPrinter<'a> {
             opts,
             value_names: HashMap::new(),
             used_names: HashSet::new(),
+            next_suffix: HashMap::new(),
             next_anon_id: 0,
         }
     }
@@ -293,19 +295,20 @@ impl<'a> MlirPrinter<'a> {
         if let Some(existing) = self.value_names.get(&val_id) {
             return existing.clone();
         }
-        let val = &self.module.values[val_id];
-        let name = if let Some(ssa) = &val.ssa_name {
+        let ssa_name = self.module.values[val_id].ssa_name.as_deref();
+        let name = if let Some(ssa) = ssa_name {
             let base = format!("%{ssa}");
             if !self.used_names.contains(&base) {
                 base
             } else {
-                let mut suffix = 1usize;
+                let next = self.next_suffix.entry(ssa).or_insert(1);
                 loop {
+                    let suffix = *next;
+                    *next += 1;
                     let candidate = format!("%{ssa}_{suffix}");
                     if !self.used_names.contains(&candidate) {
                         break candidate;
                     }
-                    suffix += 1;
                 }
             }
         } else {
@@ -635,6 +638,7 @@ impl<'a> MlirPrinter<'a> {
     fn print_func_op(&mut self, out: &mut String, op_id: OpId, indent: usize) -> fmt::Result {
         self.value_names.clear();
         self.used_names.clear();
+        self.next_suffix.clear();
         self.next_anon_id = 0;
 
         let pad = "  ".repeat(indent);
@@ -1487,5 +1491,184 @@ mod tests {
                 "emitted hex length should match serialized_resource_byte_len for {dtype}"
             );
         }
+    }
+
+    fn add_negate_chain_func(module: &mut Module, func_name: &str, result_names: &[Option<&str>]) {
+        let tensor_ty = Type::Tensor(TensorType::static_shape(&[4], DType::F32));
+        let entry = module.create_block(Some("entry".to_string()));
+        let arg = module.add_block_argument(entry, Some("arg0".to_string()), tensor_ty.clone());
+        let mut current = arg;
+        for &name in result_names {
+            let op = module.add_operation(
+                entry,
+                crate::OpDesc {
+                    name: crate::OpName::new("stablehlo", "negate"),
+                    operands: smallvec::smallvec![current],
+                    result_types: vec![(name.map(str::to_string), tensor_ty.clone())],
+                    attributes: IndexMap::new(),
+                    regions: vec![],
+                    custom_syntax: false,
+                    location: crate::Location::Unknown,
+                },
+            );
+            current = module.ops[op].results[0];
+        }
+        module.add_operation(
+            entry,
+            crate::OpDesc {
+                name: crate::OpName::new("func", "return"),
+                operands: smallvec::smallvec![current],
+                result_types: vec![],
+                attributes: IndexMap::new(),
+                regions: vec![],
+                custom_syntax: false,
+                location: crate::Location::Unknown,
+            },
+        );
+        let region = module.create_region(vec![entry]);
+        let mut attrs = IndexMap::new();
+        attrs.insert(
+            "sym_name".to_string(),
+            Attribute::String(func_name.to_string()),
+        );
+        attrs.insert(
+            "function_type".to_string(),
+            Attribute::Type(Type::Function {
+                inputs: vec![tensor_ty.clone()],
+                results: vec![tensor_ty],
+            }),
+        );
+        let body = module.body_block();
+        module.add_operation(
+            body,
+            crate::OpDesc {
+                name: crate::OpName::new("func", "func"),
+                operands: smallvec::smallvec![],
+                result_types: vec![],
+                attributes: attrs,
+                regions: vec![region],
+                custom_syntax: false,
+                location: crate::Location::Unknown,
+            },
+        );
+    }
+
+    fn build_negate_chain_module(func_name: &str, result_names: &[Option<&str>]) -> Module {
+        let mut module = Module::new(Some("ssa_collision_test".to_string()));
+        add_negate_chain_func(&mut module, func_name, result_names);
+        module
+    }
+
+    #[test]
+    fn test_ssa_collision_disambiguation_with_preexisting_suffixes_and_anon_values() {
+        let module = build_negate_chain_module(
+            "main",
+            &[
+                Some("x"),
+                Some("x_2"),
+                Some("x"),
+                Some("x"),
+                None,
+                Some("0"),
+                None,
+                Some("x"),
+            ],
+        );
+        let printed = print_mlir(&module);
+        let expected = concat!(
+            "module @ssa_collision_test {\n",
+            "  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %x = stablehlo.negate %arg0 : tensor<4xf32>\n",
+            "    %x_2 = stablehlo.negate %x : tensor<4xf32>\n",
+            "    %x_1 = stablehlo.negate %x_2 : tensor<4xf32>\n",
+            "    %x_3 = stablehlo.negate %x_1 : tensor<4xf32>\n",
+            "    %0 = stablehlo.negate %x_3 : tensor<4xf32>\n",
+            "    %0_1 = stablehlo.negate %0 : tensor<4xf32>\n",
+            "    %1 = stablehlo.negate %0_1 : tensor<4xf32>\n",
+            "    %x_4 = stablehlo.negate %1 : tensor<4xf32>\n",
+            "    return %x_4 : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        assert_eq!(printed, expected);
+
+        let reparsed = parse_mlir(&printed).expect("reparse colliding SSA names");
+        assert_eq!(print_mlir(&reparsed), expected);
+
+        // Pre-existing explicit `%x_2` appearing before the first `%x` must also be skipped.
+        let pre_module =
+            build_negate_chain_module("main", &[Some("x_2"), Some("x"), Some("x"), Some("x")]);
+        let pre_printed = print_mlir(&pre_module);
+        let pre_expected = concat!(
+            "module @ssa_collision_test {\n",
+            "  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %x_2 = stablehlo.negate %arg0 : tensor<4xf32>\n",
+            "    %x = stablehlo.negate %x_2 : tensor<4xf32>\n",
+            "    %x_1 = stablehlo.negate %x : tensor<4xf32>\n",
+            "    %x_3 = stablehlo.negate %x_1 : tensor<4xf32>\n",
+            "    return %x_3 : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        assert_eq!(pre_printed, pre_expected);
+    }
+
+    #[test]
+    fn test_ssa_collision_suffix_resets_per_function() {
+        let mut module = build_negate_chain_module(
+            "first",
+            &[Some("layout_in"), Some("layout_in"), Some("layout_in")],
+        );
+        add_negate_chain_func(
+            &mut module,
+            "second",
+            &[Some("layout_in"), Some("layout_in"), Some("layout_in")],
+        );
+
+        let printed = print_mlir(&module);
+        let expected = concat!(
+            "module @ssa_collision_test {\n",
+            "  func.func @first(%arg0: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %layout_in = stablehlo.negate %arg0 : tensor<4xf32>\n",
+            "    %layout_in_1 = stablehlo.negate %layout_in : tensor<4xf32>\n",
+            "    %layout_in_2 = stablehlo.negate %layout_in_1 : tensor<4xf32>\n",
+            "    return %layout_in_2 : tensor<4xf32>\n",
+            "  }\n",
+            "  func.func @second(%arg0: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %layout_in = stablehlo.negate %arg0 : tensor<4xf32>\n",
+            "    %layout_in_1 = stablehlo.negate %layout_in : tensor<4xf32>\n",
+            "    %layout_in_2 = stablehlo.negate %layout_in_1 : tensor<4xf32>\n",
+            "    return %layout_in_2 : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        assert_eq!(printed, expected);
+    }
+
+    #[test]
+    fn test_ssa_collision_scaling_thousands_of_duplicate_names() {
+        let count = 5_000usize;
+        let names = vec![Some("layout_in"); count];
+        let module = build_negate_chain_module("main", &names);
+
+        let printed = print_mlir(&module);
+        assert!(printed.contains("    %layout_in = stablehlo.negate %arg0 : tensor<4xf32>\n"));
+        assert!(
+            printed.contains("    %layout_in_1 = stablehlo.negate %layout_in : tensor<4xf32>\n")
+        );
+        assert!(
+            printed.contains(
+                "    %layout_in_2500 = stablehlo.negate %layout_in_2499 : tensor<4xf32>\n"
+            )
+        );
+        assert!(
+            printed.contains(
+                "    %layout_in_4999 = stablehlo.negate %layout_in_4998 : tensor<4xf32>\n"
+            )
+        );
+        assert!(printed.contains("    return %layout_in_4999 : tensor<4xf32>\n"));
+
+        let reparsed = parse_mlir(&printed).expect("reparse large duplicate-name module");
+        assert_eq!(print_mlir(&reparsed), printed);
     }
 }

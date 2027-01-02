@@ -1997,7 +1997,143 @@ impl TensorStore {
     pub fn resolve_f32_attr(&self, attr: &Attribute, expected_len: usize) -> Option<Vec<f32>> {
         self.try_resolve_f32_attr(attr, expected_len).ok().flatten()
     }
+}
 
+const EXTERNAL_SLICE_CHUNK_BYTES: usize = 64 * 1024;
+const DEFAULT_EXTERNAL_HANDLE_CACHE_CAPACITY: usize = 32;
+
+/// Export-scoped cache of open external shard [`std::fs::File`] handles and a single reusable
+/// 64 KiB streaming buffer.
+///
+/// Handles are bounded to `max_handles` with LRU eviction and are dropped automatically when the
+/// reader goes out of scope at the end of an export session.
+pub(crate) struct ExternalSliceReader {
+    handles: IndexMap<PathBuf, std::fs::File>,
+    max_handles: usize,
+    buf: Vec<u8>,
+    open_count: usize,
+}
+
+impl ExternalSliceReader {
+    pub(crate) fn new() -> Self {
+        Self::with_max_handles(DEFAULT_EXTERNAL_HANDLE_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_max_handles(max_handles: usize) -> Self {
+        let max_handles = max_handles.max(1);
+        Self {
+            handles: IndexMap::with_capacity(max_handles),
+            max_handles,
+            buf: Vec::new(),
+            open_count: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        self.open_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_handles(&self) -> usize {
+        self.handles.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_ptr(&self) -> Option<*const u8> {
+        (!self.buf.is_empty()).then_some(self.buf.as_ptr())
+    }
+
+    fn open_or_get_handle<'a>(
+        handles: &'a mut IndexMap<PathBuf, std::fs::File>,
+        max_handles: usize,
+        open_count: &mut usize,
+        path: &std::path::Path,
+    ) -> std::io::Result<&'a mut std::fs::File> {
+        if let Some(idx) = handles.get_index_of(path) {
+            let last = handles.len() - 1;
+            if idx != last {
+                handles.move_index(idx, last);
+            }
+            return handles
+                .get_index_mut(last)
+                .map(|(_, file)| file)
+                .ok_or_else(|| {
+                    std::io::Error::other("internal error: cached external file handle missing")
+                });
+        }
+
+        let file = std::fs::File::open(path)?;
+        *open_count += 1;
+        if handles.len() >= max_handles {
+            handles.shift_remove_index(0);
+        }
+        let (idx, _) = handles.insert_full(path.to_path_buf(), file);
+        handles
+            .get_index_mut(idx)
+            .map(|(_, file)| file)
+            .ok_or_else(|| {
+                std::io::Error::other("internal error: inserted external file handle missing")
+            })
+    }
+
+    pub(crate) fn read_slice(
+        &mut self,
+        path: &std::path::Path,
+        offset: u64,
+        length: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let len = usize::try_from(length).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("external slice length {length} overflows usize"),
+            )
+        })?;
+        let file = Self::open_or_get_handle(
+            &mut self.handles,
+            self.max_handles,
+            &mut self.open_count,
+            path,
+        )?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    pub(crate) fn stream_slice<W: std::io::Write>(
+        &mut self,
+        path: &std::path::Path,
+        offset: u64,
+        length: u64,
+        writer: &mut W,
+    ) -> std::io::Result<u64> {
+        use std::io::{Read, Seek, SeekFrom};
+        let file = Self::open_or_get_handle(
+            &mut self.handles,
+            self.max_handles,
+            &mut self.open_count,
+            path,
+        )?;
+        file.seek(SeekFrom::Start(offset))?;
+        if length > 0 && self.buf.len() < EXTERNAL_SLICE_CHUNK_BYTES {
+            self.buf.resize(EXTERNAL_SLICE_CHUNK_BYTES, 0);
+        }
+        let mut remaining = length;
+        let mut written = 0u64;
+        while remaining > 0 {
+            let to_read = remaining.min(EXTERNAL_SLICE_CHUNK_BYTES as u64) as usize;
+            file.read_exact(&mut self.buf[..to_read])?;
+            writer.write_all(&self.buf[..to_read])?;
+            remaining -= to_read as u64;
+            written += to_read as u64;
+        }
+        Ok(written)
+    }
+}
+
+impl TensorStore {
     pub(crate) fn read_external_slice(
         path: &std::path::Path,
         offset: u64,
@@ -2013,6 +2149,10 @@ impl TensorStore {
 
     /// Streams `[offset .. offset + length)` from an external weight file into `writer` in
     /// fixed-size chunks without allocating a full-tensor buffer.
+    ///
+    /// Retained for isolated one-off callers outside export loops; export loops should reuse an
+    /// [`ExternalSliceReader`] to avoid reopening files and reallocating the 64 KiB buffer.
+    #[allow(dead_code)]
     pub(crate) fn stream_external_slice<W: std::io::Write>(
         path: &std::path::Path,
         offset: u64,
@@ -2020,14 +2160,13 @@ impl TensorStore {
         writer: &mut W,
     ) -> std::io::Result<u64> {
         use std::io::{Read, Seek, SeekFrom};
-        const CHUNK_BYTES: usize = 64 * 1024;
         let mut file = std::fs::File::open(path)?;
         file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; CHUNK_BYTES];
+        let mut buf = vec![0u8; EXTERNAL_SLICE_CHUNK_BYTES];
         let mut remaining = length;
         let mut written = 0u64;
         while remaining > 0 {
-            let to_read = remaining.min(CHUNK_BYTES as u64) as usize;
+            let to_read = remaining.min(EXTERNAL_SLICE_CHUNK_BYTES as u64) as usize;
             file.read_exact(&mut buf[..to_read])?;
             writer.write_all(&buf[..to_read])?;
             remaining -= to_read as u64;
@@ -2471,6 +2610,15 @@ impl TensorStore {
         plan: &SafetensorsLayoutPlan<'_>,
         writer: &mut W,
     ) -> Result<(), std::io::Error> {
+        let mut ext_reader = ExternalSliceReader::new();
+        Self::write_safetensors_plan_with_reader(plan, writer, &mut ext_reader)
+    }
+
+    fn write_safetensors_plan_with_reader<W: std::io::Write>(
+        plan: &SafetensorsLayoutPlan<'_>,
+        writer: &mut W,
+        ext_reader: &mut ExternalSliceReader,
+    ) -> Result<(), std::io::Error> {
         use std::io::{self, Write};
         let header_len = plan.header_json.len() as u64;
         writer.write_all(&header_len.to_le_bytes())?;
@@ -2496,7 +2644,7 @@ impl TensorStore {
                     offset,
                     length,
                 } => {
-                    Self::stream_external_slice(path, *offset, *length, &mut cw)?;
+                    ext_reader.stream_slice(path, *offset, *length, &mut cw)?;
                 }
                 TensorBacking::SplatF32(val) => {
                     let elem_bytes = match item.entry.ty.dtype {
@@ -2522,7 +2670,7 @@ impl TensorStore {
                             offset,
                             length,
                         } => {
-                            raw_owned = Self::read_external_slice(path, *offset, *length)?;
+                            raw_owned = ext_reader.read_slice(path, *offset, *length)?;
                             raw_owned.as_slice()
                         }
                     };
@@ -2819,6 +2967,7 @@ impl TensorStore {
             committed_names.insert(idx_name.to_string());
         }
 
+        let mut ext_reader = ExternalSliceReader::new();
         for (plan, (shard_name, shard_path)) in shard_plans.iter().zip(shard_entries) {
             committed_names.insert(shard_name.clone());
             for item in &plan.tensors {
@@ -2827,7 +2976,7 @@ impl TensorStore {
             let existed_before = shard_path.exists();
             let (tmp_file, guard) = SiblingTempFile::create(&shard_path)?;
             let mut writer = io::BufWriter::with_capacity(64 * 1024, tmp_file);
-            Self::write_safetensors_plan(plan, &mut writer)?;
+            Self::write_safetensors_plan_with_reader(plan, &mut writer, &mut ext_reader)?;
             writer.flush()?;
             let inner_file = writer
                 .into_inner()
@@ -7865,5 +8014,297 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn test_external_slice_reader_reuses_handles_and_buffer() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_ext_reader_reuse_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shard = dir.join("shard_0.bin");
+
+        // 160 KiB file (> 2 * 64 KiB chunks) with deterministic bytes.
+        let total_len = 160 * 1024usize;
+        let data: Vec<u8> = (0..total_len)
+            .map(|i| ((i.wrapping_mul(37) + 13) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&shard, &data).expect("write shard");
+
+        let mut reader = ExternalSliceReader::new();
+        assert_eq!(reader.open_count(), 0);
+        assert_eq!(reader.cached_handles(), 0);
+        assert!(reader.buffer_ptr().is_none());
+
+        // Repeated read_slice calls at different offsets reuse the single open handle.
+        let s1 = reader
+            .read_slice(&shard, 100, 256)
+            .expect("first read_slice");
+        assert_eq!(s1, &data[100..356]);
+        assert_eq!(reader.open_count(), 1);
+        assert_eq!(reader.cached_handles(), 1);
+        assert!(reader.buffer_ptr().is_none());
+
+        let s2 = reader
+            .read_slice(&shard, 4096, 512)
+            .expect("second read_slice");
+        assert_eq!(s2, &data[4096..4608]);
+        assert_eq!(reader.open_count(), 1);
+
+        // Zero-length stream_slice reuses the handle and writes 0 bytes.
+        let mut out0 = Vec::new();
+        let w0 = reader
+            .stream_slice(&shard, 0, 0, &mut out0)
+            .expect("zero-length stream_slice");
+        assert_eq!(w0, 0);
+        assert!(out0.is_empty());
+        assert_eq!(reader.open_count(), 1);
+
+        // Multi-chunk stream_slice allocates the 64 KiB buffer once and reuses it.
+        let mut out1 = Vec::new();
+        let w1 = reader
+            .stream_slice(&shard, 137, (140 * 1024) as u64, &mut out1)
+            .expect("first stream_slice");
+        assert_eq!(w1, (140 * 1024) as u64);
+        assert_eq!(out1, &data[137..137 + 140 * 1024]);
+        assert_eq!(reader.open_count(), 1);
+        let first_buf_ptr = reader.buffer_ptr().expect("buffer allocated after stream");
+
+        let mut out2 = Vec::new();
+        let w2 = reader
+            .stream_slice(&shard, 1024, (70 * 1024) as u64, &mut out2)
+            .expect("second stream_slice");
+        assert_eq!(w2, (70 * 1024) as u64);
+        assert_eq!(out2, &data[1024..1024 + 70 * 1024]);
+        assert_eq!(reader.open_count(), 1);
+        assert_eq!(
+            reader.buffer_ptr(),
+            Some(first_buf_ptr),
+            "reusable 64 KiB streaming buffer must not reallocate across slices"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_external_slice_reader_lru_eviction_and_error_propagation() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_ext_reader_lru_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut shards = Vec::new();
+        for idx in 0..3u8 {
+            let p = dir.join(format!("shard_{idx}.bin"));
+            std::fs::write(&p, [idx; 32]).expect("write shard");
+            shards.push(p);
+        }
+
+        let mut reader = ExternalSliceReader::with_max_handles(2);
+
+        // Open shard 0 and shard 1 -> cache = [0, 1].
+        assert_eq!(
+            reader.read_slice(&shards[0], 0, 4).expect("read shard 0"),
+            vec![0u8; 4]
+        );
+        assert_eq!(
+            reader.read_slice(&shards[1], 0, 4).expect("read shard 1"),
+            vec![1u8; 4]
+        );
+        assert_eq!(reader.open_count(), 2);
+        assert_eq!(reader.cached_handles(), 2);
+
+        // Touch shard 0 so shard 1 becomes LRU -> cache = [1, 0].
+        assert_eq!(
+            reader
+                .read_slice(&shards[0], 4, 4)
+                .expect("re-read shard 0"),
+            vec![0u8; 4]
+        );
+        assert_eq!(reader.open_count(), 2);
+
+        // Open shard 2 -> evicts LRU shard 1, cache = [0, 2].
+        assert_eq!(
+            reader.read_slice(&shards[2], 0, 4).expect("read shard 2"),
+            vec![2u8; 4]
+        );
+        assert_eq!(reader.open_count(), 3);
+        assert_eq!(reader.cached_handles(), 2);
+
+        // Shard 0 must still be cached (no new open).
+        assert_eq!(
+            reader
+                .read_slice(&shards[0], 8, 4)
+                .expect("shard 0 still cached"),
+            vec![0u8; 4]
+        );
+        assert_eq!(reader.open_count(), 3);
+
+        // Missing file returns NotFound without evicting cached handles or bumping open_count.
+        let missing = dir.join("does_not_exist.bin");
+        let missing_err = reader
+            .read_slice(&missing, 0, 4)
+            .expect_err("missing file must error");
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(reader.open_count(), 3);
+        assert_eq!(reader.cached_handles(), 2);
+
+        // Shard 2 and shard 0 must both still be cached after the failed open.
+        assert_eq!(
+            reader
+                .read_slice(&shards[2], 4, 4)
+                .expect("shard 2 still cached"),
+            vec![2u8; 4]
+        );
+        assert_eq!(reader.open_count(), 3);
+
+        // Re-reading evicted shard 1 reopens it -> open_count becomes 4.
+        assert_eq!(
+            reader.read_slice(&shards[1], 0, 4).expect("reopen shard 1"),
+            vec![1u8; 4]
+        );
+        assert_eq!(reader.open_count(), 4);
+        assert_eq!(reader.cached_handles(), 2);
+
+        // Short read propagates UnexpectedEof for both read_slice and stream_slice.
+        let short_read = reader
+            .read_slice(&shards[1], 24, 16)
+            .expect_err("short read_slice must return UnexpectedEof");
+        assert_eq!(short_read.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let mut sink = Vec::new();
+        let short_stream = reader
+            .stream_slice(&shards[1], 24, 16, &mut sink)
+            .expect_err("short stream_slice must return UnexpectedEof");
+        assert_eq!(short_stream.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Capacity 0 clamps cleanly to 1.
+        let mut clamped = ExternalSliceReader::with_max_handles(0);
+        assert_eq!(
+            clamped
+                .read_slice(&shards[0], 0, 4)
+                .expect("clamped read 0"),
+            vec![0u8; 4]
+        );
+        assert_eq!(clamped.cached_handles(), 1);
+        assert_eq!(
+            clamped
+                .read_slice(&shards[1], 0, 4)
+                .expect("clamped read 1"),
+            vec![1u8; 4]
+        );
+        assert_eq!(clamped.cached_handles(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_safetensors_export_reuses_shard_handles_and_matches_uncached() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_st_cache_export_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        const NUM_SHARDS: usize = 4;
+        const TENSORS_PER_SHARD: usize = 250;
+        const ELEMS_PER_TENSOR: usize = 64;
+        const BYTES_PER_TENSOR: usize = ELEMS_PER_TENSOR * 4;
+
+        let mut store = TensorStore::new();
+        let mut shard_paths = Vec::with_capacity(NUM_SHARDS);
+
+        for shard_idx in 0..NUM_SHARDS {
+            let path = dir.join(format!("shard_{shard_idx}.bin"));
+            let mut shard_bytes = Vec::with_capacity(TENSORS_PER_SHARD * BYTES_PER_TENSOR);
+            for t_idx in 0..TENSORS_PER_SHARD {
+                let offset = shard_bytes.len() as u64;
+                for elem in 0..ELEMS_PER_TENSOR {
+                    let val = (shard_idx * 1000 + t_idx * 10 + elem) as f32 * 0.25;
+                    shard_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                store.insert(TensorEntry {
+                    name: format!("layer_{shard_idx:02}_w_{t_idx:03}"),
+                    ty: TensorType::new(vec![Dim::Static(ELEMS_PER_TENSOR as i64)], DType::F32),
+                    backing: TensorBacking::ExternalFile {
+                        path: path.clone(),
+                        offset,
+                        length: BYTES_PER_TENSOR as u64,
+                    },
+                });
+            }
+            std::fs::write(&path, &shard_bytes).expect("write shard file");
+            shard_paths.push(path);
+        }
+
+        let plan = TensorStore::plan_safetensors_layout_from_iter(
+            store.iter(),
+            store.len(),
+            store.max_bytes(),
+        )
+        .expect("plan safetensors");
+
+        // Export with instrumented ExternalSliceReader.
+        let cached_start = std::time::Instant::now();
+        let mut cached_bytes = Vec::new();
+        let mut ext_reader = ExternalSliceReader::new();
+        TensorStore::write_safetensors_plan_with_reader(&plan, &mut cached_bytes, &mut ext_reader)
+            .expect("cached safetensors export");
+        let cached_elapsed = cached_start.elapsed();
+
+        assert_eq!(
+            ext_reader.open_count(),
+            NUM_SHARDS,
+            "1000 external tensors across 4 shards must open only 4 file handles"
+        );
+        assert_eq!(ext_reader.cached_handles(), NUM_SHARDS);
+
+        // Build uncached reference byte-for-byte via stream_external_slice.
+        let uncached_start = std::time::Instant::now();
+        let mut uncached_bytes = Vec::with_capacity(cached_bytes.len());
+        uncached_bytes.extend_from_slice(&(plan.header_json.len() as u64).to_le_bytes());
+        uncached_bytes.extend_from_slice(&plan.header_json);
+        for item in &plan.tensors {
+            if let TensorBacking::ExternalFile {
+                path,
+                offset,
+                length,
+            } = &item.entry.backing
+            {
+                TensorStore::stream_external_slice(path, *offset, *length, &mut uncached_bytes)
+                    .expect("uncached stream");
+            }
+        }
+        let uncached_elapsed = uncached_start.elapsed();
+        println!(
+            "SafeTensors export ({} tensors / {} shards): cached={:?} ({} opens) vs \
+             uncached={:?} ({} opens)",
+            NUM_SHARDS * TENSORS_PER_SHARD,
+            NUM_SHARDS,
+            cached_elapsed,
+            ext_reader.open_count(),
+            uncached_elapsed,
+            NUM_SHARDS * TENSORS_PER_SHARD,
+        );
+        assert_eq!(
+            cached_bytes, uncached_bytes,
+            "cached SafeTensors export must be byte-for-byte identical to uncached export"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

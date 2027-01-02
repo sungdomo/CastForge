@@ -207,7 +207,6 @@ pub(crate) fn fuse_elementwise_and_activations_single_traversal(
     (created, modified, removed)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn flush_horizontal_groups(
     module: &mut Module,
     block_id: BlockId,

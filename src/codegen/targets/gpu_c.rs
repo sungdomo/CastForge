@@ -209,11 +209,15 @@ fn is_zero_splat(values: &ConstFillValues) -> bool {
         }
     }
 }
+#[cfg(test)]
 pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
     split_gpu_stages_with_options(kernel, false)
 }
 
-fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> GpuKernelPlan<'_> {
+pub(crate) fn split_gpu_stages_with_options(
+    kernel: &LoopKernel,
+    hoist_consts: bool,
+) -> GpuKernelPlan<'_> {
     let param_names: HashSet<&str> = kernel.params.iter().map(|(n, _)| n.as_str()).collect();
     let output_names: HashSet<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
     let max_output_len = kernel.outputs.iter().map(|(_, l)| *l).max().unwrap_or(1);

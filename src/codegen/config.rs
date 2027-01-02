@@ -1392,8 +1392,9 @@ mod tests {
         let wgsl_comp = emit_wgsl_module(&comp_mod).expect("emit wgsl comp");
         assert!(wgsl_comp.contains("@compute @workgroup_size("));
         assert!(wgsl_comp.contains("1.0 / sqrt("));
-        assert!(wgsl_comp.contains("attn_scores"));
-        assert!(wgsl_comp.contains("(qi * 2u) + kj"));
+        assert!(!wgsl_comp.contains("attn_scores"));
+        assert!(wgsl_comp.contains("attn_stile"));
+        assert!(wgsl_comp.contains("(kj * 4u) + dv"));
     }
 
     #[test]

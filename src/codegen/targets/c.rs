@@ -11,6 +11,7 @@ use super::c_composites::{
     emit_c_fused_attention, emit_c_fused_loop_chain, emit_c_gated_mlp, emit_c_layernorm,
     emit_c_qmatmul, emit_c_residual_rmsnorm,
 };
+use super::loop_emit::{LoopDialect, emit_round_ties_even_f32_helper};
 use crate::codegen::{
     ConcatenateInput, DotGeneralPlan, GemmLoopOrder, Im2ColParams, MAX_INLINE_CONST_ELEMS,
     MatmulEpilogue, MemoryPlan, ModuleMemoryPlanSummary, ReduceWindowGeneralPlan,
@@ -129,6 +130,29 @@ pub(crate) fn required_function_arena_f32_len(
 /// Portable C99 Code Generator (`CodegenTarget::C`)
 pub fn emit_c_module(module: &Module) -> Result<String> {
     emit_c_module_with_config(module, &TargetConfig::default())
+}
+
+pub(super) fn emit_openmp_thread_helper(out: &mut String) -> Result<()> {
+    writeln!(out, "#ifdef _OPENMP")?;
+    writeln!(out, "#include <omp.h>")?;
+    writeln!(
+        out,
+        "static inline int cf_resolve_num_threads(int32_t requested) {{"
+    )?;
+    writeln!(out, "    if (requested > 0) return (int)requested;")?;
+    writeln!(out, "    int n = omp_get_max_threads();")?;
+    writeln!(out, "    return n > 0 ? n : 1;")?;
+    writeln!(out, "}}")?;
+    writeln!(out, "#else")?;
+    writeln!(
+        out,
+        "static inline int cf_resolve_num_threads(int32_t requested) {{"
+    )?;
+    writeln!(out, "    (void)requested;")?;
+    writeln!(out, "    return 1;")?;
+    writeln!(out, "}}")?;
+    writeln!(out, "#endif")?;
+    Ok(())
 }
 
 pub(super) fn write_omp_parallel_for(
@@ -787,49 +811,13 @@ fn emit_c_module_with_config_verified(module: &Module, base_cfg: &TargetConfig) 
             "#include <stddef.h>\n#include <stdint.h>\n#include <math.h>"
         )?;
     }
-    writeln!(out, "#ifdef _OPENMP")?;
-    writeln!(out, "#include <omp.h>")?;
-    writeln!(
-        out,
-        "static inline int cf_resolve_num_threads(int32_t requested) {{"
-    )?;
-    writeln!(out, "    if (requested > 0) return (int)requested;")?;
-    writeln!(out, "    int n = omp_get_max_threads();")?;
-    writeln!(out, "    return n > 0 ? n : 1;")?;
-    writeln!(out, "}}")?;
-    writeln!(out, "#else")?;
-    writeln!(
-        out,
-        "static inline int cf_resolve_num_threads(int32_t requested) {{"
-    )?;
-    writeln!(out, "    (void)requested;")?;
-    writeln!(out, "    return 1;")?;
-    writeln!(out, "}}")?;
-    writeln!(out, "#endif")?;
+    emit_openmp_thread_helper(&mut out)?;
     let has_round_nearest_even = module
         .live_ops()
         .into_iter()
         .any(|op_id| module.ops[op_id].is_op("stablehlo", "round_nearest_even"));
     if has_round_nearest_even {
-        writeln!(
-            out,
-            "static inline float cf_round_ties_even_f32(float x) {{"
-        )?;
-        writeln!(
-            out,
-            "    if (!(x == x) || fabsf(x) >= 8388608.0f) return x;"
-        )?;
-        writeln!(out, "    float a = fabsf(x);")?;
-        writeln!(out, "    if (a < 0.5f) return copysignf(0.0f, x);")?;
-        writeln!(out, "    float f = floorf(a);")?;
-        writeln!(out, "    float d = a - f;")?;
-        writeln!(
-            out,
-            "    float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f \
-             : ((floorf(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));"
-        )?;
-        writeln!(out, "    return copysignf(r, x);")?;
-        writeln!(out, "}}")?;
+        emit_round_ties_even_f32_helper(&mut out, LoopDialect::C99, false)?;
     }
     let has_profiling = module.live_ops().into_iter().any(|op_id| {
         let op = &module.ops[op_id];

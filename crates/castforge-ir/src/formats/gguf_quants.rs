@@ -418,7 +418,6 @@ pub(crate) fn decode_tq2_0(slice: &[u8], num_elems: usize, out: &mut Vec<f32>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn make_qkx2_quants(
     nmax: i32,
     x: &[f32; 32],
