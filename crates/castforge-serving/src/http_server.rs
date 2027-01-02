@@ -2489,9 +2489,13 @@ fn dispatch_request(
                             version,
                         ));
                     };
+                    let supports_native_batching = registry
+                        .resolve(&model_name, version)
+                        .is_some_and(|(_, backend)| backend.supports_native_batching());
                     let model_config = build_model_config_response(
                         &metadata,
                         batch_submitter.map(BatchSubmitter::config),
+                        supports_native_batching,
                     );
                     DispatchOutcome::Response(HttpResponse::json(200, "OK", &model_config))
                 }
@@ -2509,17 +2513,22 @@ fn dispatch_request(
 fn build_model_config_response(
     metadata: &ModelMetadataResponse,
     batch_config: Option<&BatchCoordinatorConfig>,
+    supports_native_batching: bool,
 ) -> ModelConfigResponse {
     match batch_config {
         Some(cfg) => {
             let max_batch_size = u64::try_from(cfg.max_batch_size).unwrap_or(u64::MAX);
-            let preferred_batch_size = cfg
-                .preferred_batch_sizes
-                .iter()
-                .map(|&n| u64::try_from(n).unwrap_or(u64::MAX))
-                .collect();
-            let max_queue_delay_microseconds =
-                u64::try_from(cfg.max_batch_delay.as_micros()).unwrap_or(u64::MAX);
+            let (preferred_batch_size, max_queue_delay_microseconds) = if supports_native_batching {
+                let preferred = cfg
+                    .preferred_batch_sizes
+                    .iter()
+                    .map(|&n| u64::try_from(n).unwrap_or(u64::MAX))
+                    .collect();
+                let delay_us = u64::try_from(cfg.max_batch_delay.as_micros()).unwrap_or(u64::MAX);
+                (preferred, delay_us)
+            } else {
+                (Vec::new(), 0)
+            };
             ModelConfigResponse::from_metadata(
                 metadata,
                 max_batch_size,
@@ -9906,7 +9915,7 @@ mod tests {
         assert_eq!(st, 200);
         assert_eq!(ver_body, body);
 
-        // Verify Duration::as_micros() clamping to u64::MAX.
+        // Verify Duration::as_micros() clamping to u64::MAX for native backends.
         let clamped = build_model_config_response(
             backend.metadata(),
             Some(&BatchCoordinatorConfig {
@@ -9915,6 +9924,7 @@ mod tests {
                 preferred_batch_sizes: vec![2],
                 max_queue_size: 16,
             }),
+            true,
         );
         assert_eq!(
             clamped
@@ -9922,6 +9932,74 @@ mod tests {
                 .expect("dynamic_batching present")
                 .max_queue_delay_microseconds,
             u64::MAX
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_model_config_and_immediate_dispatch_for_non_native_backend() {
+        let backend = Arc::new(SingleOnlyBatchBackend::new());
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(8),
+            max_batch_delay: Some(Duration::from_millis(200)),
+            preferred_batch_sizes: vec![2, 4, 8],
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::clone(&backend) as Arc<dyn InferenceBackend>)
+            .expect("bind server");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. /config reports effective 0 delay and empty preferred_batch_size.
+        let (st, body) = send_raw_http(
+            addr,
+            b"GET /v2/models/single_fallback/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(
+            body,
+            json!({
+                "name": "single_fallback",
+                "platform": "castforge",
+                "max_batch_size": 8,
+                "input": [
+                    { "name": "x", "data_type": "TYPE_FP32", "dims": [2] }
+                ],
+                "output": [
+                    { "name": "y", "data_type": "TYPE_FP32", "dims": [2] }
+                ],
+                "dynamic_batching": {
+                    "preferred_batch_size": [],
+                    "max_queue_delay_microseconds": 0
+                }
+            })
+        );
+
+        let (st, ver_body) = send_raw_http(
+            addr,
+            b"GET /v2/models/single_fallback/versions/1/config HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        assert_eq!(ver_body, body);
+
+        // 2. Single request under idle load completes immediately without waiting 200ms.
+        let started = Instant::now();
+        let infer_body = r#"{"inputs":[{"name":"x","shape":[1,2],"datatype":"FP32",
+            "data":[1.0,2.0]}]}"#;
+        let (infer_st, _, infer_resp) = post_json_infer(addr, "single_fallback", infer_body);
+        let elapsed = started.elapsed();
+        assert_eq!(infer_st, 200);
+        assert_eq!(infer_resp["outputs"][0]["data"], json!([11.0, 12.0]));
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "single HTTP request to non-native backend should bypass 200ms delay, took {elapsed:?}"
         );
 
         shutdown.store(true, Ordering::Release);
