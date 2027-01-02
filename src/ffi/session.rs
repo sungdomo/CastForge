@@ -1932,7 +1932,7 @@ impl CastForgeSession {
         &self,
         jit: &ShapeJitState,
         shape_key: &[Vec<i64>],
-        validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+        input_shapes: &[&[i64]],
         sym_bindings: &HashMap<&str, i64>,
     ) -> Result<Arc<CompiledShapeEntry>, String> {
         {
@@ -1952,9 +1952,8 @@ impl CastForgeSession {
             }
         }
 
-        let input_shapes: Vec<&[i64]> = validated_inputs.iter().map(|(_, s, _)| *s).collect();
         let (specialized, spec_inputs, spec_outputs) =
-            specialize_module_for_runtime(jit, &input_shapes, sym_bindings)?;
+            specialize_module_for_runtime(jit, input_shapes, sym_bindings)?;
         validate_compiled_specs(&spec_inputs, &spec_outputs)?;
         verify_specialized_outputs(&self.outputs, &spec_outputs, sym_bindings)?;
         let (lib, _) = compile_and_load_native_lib(
@@ -1984,7 +1983,7 @@ impl CastForgeSession {
         &self,
         jit: &ShapeJitState,
         shape_key: &[Vec<i64>],
-        validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+        input_shapes: &[&[i64]],
         sym_bindings: &HashMap<&str, i64>,
     ) -> Result<Arc<WgpuShapeEntry>, String> {
         {
@@ -2004,9 +2003,8 @@ impl CastForgeSession {
             }
         }
 
-        let input_shapes: Vec<&[i64]> = validated_inputs.iter().map(|(_, s, _)| *s).collect();
         let (specialized, spec_inputs, spec_outputs) =
-            specialize_module_for_runtime(jit, &input_shapes, sym_bindings)?;
+            specialize_module_for_runtime(jit, input_shapes, sym_bindings)?;
         validate_wgpu_specs(&spec_inputs, &spec_outputs, self.allow_lossy_narrowing)?;
         verify_specialized_outputs(&self.outputs, &spec_outputs, sym_bindings)?;
         let executor = crate::codegen::WgpuExecutor::compile_with_device(
@@ -2036,6 +2034,101 @@ impl CastForgeSession {
         }
         drop(evicted);
         Ok(entry)
+    }
+
+    fn eval_interpreter_f32<'a, I>(&self, inputs: I) -> Result<Vec<Vec<f32>>, FfiError>
+    where
+        I: IntoIterator<Item = (&'a [u8], CastForgeDType)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let (module, fn_id) = self.interpreter_state.as_ref().ok_or_else(|| {
+            FfiError::invalid_state("Interpreter IR module is not loaded for this session")
+        })?;
+        let iter = inputs.into_iter();
+        let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(iter.len());
+        for (idx, ((bytes, dtype), spec)) in iter.zip(self.inputs.iter()).enumerate() {
+            f32_inputs.push(
+                bytes_to_f32_vec(bytes, dtype, self.allow_lossy_narrowing, idx, &spec.name)
+                    .map_err(classify_tensor_conv_err)?,
+            );
+        }
+        let f32_outputs = if let Some(prof) = self.profiling.as_ref().filter(|p| p.is_active()) {
+            let run_start = Instant::now();
+            let mut op_profiler = OpProfiler::new();
+            let outs = evaluate_function_profiled(module, *fn_id, &f32_inputs, &mut op_profiler)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?;
+            prof.record_spans_at(run_start, op_profiler.trace_spans());
+            outs
+        } else {
+            evaluate_function(module, *fn_id, &f32_inputs)
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?
+        };
+        if f32_outputs.len() != self.outputs.len() {
+            return Err(FfiError::runtime(format!(
+                "Interpreter returned {} output(s), expected {}",
+                f32_outputs.len(),
+                self.outputs.len()
+            )));
+        }
+        Ok(f32_outputs)
+    }
+
+    fn resolve_compiled_target<'a>(
+        &'a self,
+        input_shapes: &[&[i64]],
+        sym_bindings: &HashMap<&str, i64>,
+    ) -> Result<ResolvedCompiledTarget<'a>, FfiError> {
+        if let Some(lib) = self.compiled_lib.as_ref() {
+            return Ok(ResolvedCompiledTarget::Static(lib, &self.outputs));
+        }
+        let jit = self.shape_jit.as_ref().ok_or_else(|| {
+            FfiError::invalid_state("Compiled native library is not loaded for this session")
+        })?;
+        let shape_key: ShapeKey = input_shapes.iter().map(|s| s.to_vec()).collect();
+        let entry = self
+            .get_or_compile_native_entry(jit, &shape_key, input_shapes, sym_bindings)
+            .map_err(FfiError::compile)?;
+        verify_specialized_outputs(&self.outputs, &entry.outputs, sym_bindings)
+            .map_err(FfiError::compile)?;
+        Ok(ResolvedCompiledTarget::Jit(entry))
+    }
+
+    fn invoke_compiled_maybe_profiled<T, F>(
+        &self,
+        lib: &CompiledNativeLib,
+        outputs: &[SessionTensorSpec],
+        f: F,
+    ) -> Result<T, FfiError>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        if let Some(prof) = self.profiling.as_ref().filter(|p| p.is_active()) {
+            lib.invoke_profiled_with(prof, &self.function_name, outputs, f)
+                .map_err(FfiError::runtime)
+        } else {
+            f().map_err(FfiError::runtime)
+        }
+    }
+
+    fn resolve_wgpu_target<'a>(
+        &'a self,
+        input_shapes: &[&[i64]],
+        sym_bindings: &HashMap<&str, i64>,
+    ) -> Result<ResolvedWgpuTarget<'a>, FfiError> {
+        if let Some(executor) = self.wgpu_executor.as_ref() {
+            return Ok(ResolvedWgpuTarget::Static(executor, &self.outputs));
+        }
+        let jit = self
+            .shape_jit
+            .as_ref()
+            .ok_or_else(|| FfiError::invalid_state("Wgpu compute executor is not initialized"))?;
+        let shape_key: ShapeKey = input_shapes.iter().map(|s| s.to_vec()).collect();
+        let entry = self
+            .get_or_compile_wgpu_entry(jit, &shape_key, input_shapes, sym_bindings)
+            .map_err(FfiError::device)?;
+        verify_specialized_outputs(&self.outputs, &entry.outputs, sym_bindings)
+            .map_err(FfiError::device)?;
+        Ok(ResolvedWgpuTarget::Jit(entry))
     }
 
     /// Executes a compiled session on little-endian raw byte buffers ordered to match
@@ -2234,38 +2327,76 @@ fn invoke_compiled_raw_with_lib(
         .collect())
 }
 
-fn invoke_compiled_with_lib(
-    lib: &CompiledNativeLib,
-    outputs: &[SessionTensorSpec],
-    validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
-    intra_op_num_threads: i32,
-) -> Result<Vec<SessionTensorData>, String> {
-    invoke_compiled_raw_with_lib(lib, outputs, validated_inputs, intra_op_num_threads).map(|raws| {
-        raws.into_iter()
-            .zip(outputs.iter())
-            .map(|((dtype, bytes), out_spec)| SessionTensorData {
-                name: out_spec.name.clone(),
-                shape: out_spec.shape.clone(),
-                dtype,
-                bytes,
-            })
-            .collect()
-    })
+enum ResolvedCompiledTarget<'a> {
+    Static(&'a CompiledNativeLib, &'a [SessionTensorSpec]),
+    Jit(Arc<CompiledShapeEntry>),
 }
 
-fn invoke_wgpu_with_executor(
-    executor: &crate::codegen::WgpuExecutor,
-    inputs: &[SessionTensorSpec],
-    outputs: &[SessionTensorSpec],
-    validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+impl ResolvedCompiledTarget<'_> {
+    fn lib(&self) -> &CompiledNativeLib {
+        match self {
+            Self::Static(lib, _) => lib,
+            Self::Jit(entry) => &entry.lib,
+        }
+    }
+
+    fn outputs(&self) -> &[SessionTensorSpec] {
+        match self {
+            Self::Static(_, outputs) => outputs,
+            Self::Jit(entry) => &entry.outputs,
+        }
+    }
+}
+
+enum ResolvedWgpuTarget<'a> {
+    Static(&'a crate::codegen::WgpuExecutor, &'a [SessionTensorSpec]),
+    Jit(Arc<WgpuShapeEntry>),
+}
+
+impl ResolvedWgpuTarget<'_> {
+    fn executor(&self) -> &crate::codegen::WgpuExecutor {
+        match self {
+            Self::Static(executor, _) => executor,
+            Self::Jit(entry) => &entry.executor,
+        }
+    }
+
+    fn outputs(&self) -> &[SessionTensorSpec] {
+        match self {
+            Self::Static(_, outputs) => outputs,
+            Self::Jit(entry) => &entry.outputs,
+        }
+    }
+}
+
+fn prepare_wgpu_inputs<'a, I>(
+    plan: &crate::codegen::WgslKernelDispatchPlan,
+    in_specs: &[SessionTensorSpec],
+    out_specs: &[SessionTensorSpec],
+    inputs: I,
+    caller_outputs: Option<&[RawOutputTensor<'_>]>,
     allow_lossy_narrowing: bool,
-    profiling: Option<&SessionProfilerState>,
-) -> Result<Vec<CastForgeTensor>, String> {
-    if outputs.is_empty() {
+) -> Result<Vec<Cow<'a, [u8]>>, String>
+where
+    I: IntoIterator<Item = (&'a [u8], CastForgeDType, Option<(usize, usize)>)>,
+    I::IntoIter: ExactSizeIterator,
+{
+    if out_specs.is_empty() {
         return Err("Wgpu session has no output specification".to_string());
     }
-    let plan = executor.plan();
-    let mut input_storage_types: Vec<Option<WgslStorageType>> = vec![None; validated_inputs.len()];
+    if let Some(outputs) = caller_outputs {
+        validate_outputs_against_concrete_specs(outputs, out_specs)?;
+    }
+    if plan.outputs.len() != out_specs.len() {
+        return Err(format!(
+            "Wgpu dispatch plan has {} output descriptor(s), expected {}",
+            plan.outputs.len(),
+            out_specs.len()
+        ));
+    }
+
+    let iter = inputs.into_iter();
+    let mut input_storage_types: Vec<Option<WgslStorageType>> = vec![None; iter.len()];
     for binding in &plan.bindings {
         if let WgslBindingKind::Input { param_index } = binding.kind
             && let Some(slot) = input_storage_types.get_mut(param_index)
@@ -2273,8 +2404,9 @@ fn invoke_wgpu_with_executor(
             *slot = Some(binding.storage_type);
         }
     }
-    let mut marshaled_inputs: Vec<Cow<'_, [u8]>> = Vec::with_capacity(validated_inputs.len());
-    for (idx, ((bytes, _, dtype), spec)) in validated_inputs.iter().zip(inputs.iter()).enumerate() {
+
+    let mut marshaled_inputs: Vec<Cow<'a, [u8]>> = Vec::with_capacity(iter.len());
+    for (idx, ((bytes, dtype, in_range), spec)) in iter.zip(in_specs.iter()).enumerate() {
         let storage_type = input_storage_types
             .get(idx)
             .copied()
@@ -2285,15 +2417,54 @@ fn invoke_wgpu_with_executor(
                     spec.name
                 )
             })?;
-        marshaled_inputs.push(marshal_host_bytes_to_wgsl(
+        let marshaled = marshal_host_bytes_to_wgsl(
             bytes,
-            *dtype,
+            dtype,
             storage_type,
             idx,
             &spec.name,
             allow_lossy_narrowing,
-        )?);
+        )?;
+        let overlaps_output = caller_outputs.is_some_and(|outputs| {
+            in_range.is_some_and(|range| {
+                outputs
+                    .iter()
+                    .filter_map(RawOutputTensor::byte_range)
+                    .any(|out_range| byte_ranges_overlap(range, out_range))
+            })
+        });
+        let safe_marshaled = if overlaps_output {
+            match marshaled {
+                Cow::Borrowed(slice) => Cow::Owned(slice.to_vec()),
+                owned @ Cow::Owned(_) => owned,
+            }
+        } else {
+            marshaled
+        };
+        marshaled_inputs.push(safe_marshaled);
     }
+    Ok(marshaled_inputs)
+}
+
+fn invoke_wgpu_with_executor(
+    executor: &crate::codegen::WgpuExecutor,
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+    validated_inputs: &[(&[u8], &[i64], CastForgeDType)],
+    allow_lossy_narrowing: bool,
+    profiling: Option<&SessionProfilerState>,
+) -> Result<Vec<CastForgeTensor>, String> {
+    let plan = executor.plan();
+    let marshaled_inputs = prepare_wgpu_inputs(
+        plan,
+        inputs,
+        outputs,
+        validated_inputs
+            .iter()
+            .map(|(bytes, _, dtype)| (*bytes, *dtype, None)),
+        None,
+        allow_lossy_narrowing,
+    )?;
     let raw_input_slices: Vec<&[u8]> = marshaled_inputs.iter().map(Cow::as_ref).collect();
     let out_raws = if let Some(prof) = profiling.filter(|p| p.is_active()) {
         let run_start = Instant::now();
@@ -2312,13 +2483,6 @@ fn invoke_wgpu_with_executor(
         return Err(format!(
             "Wgpu executor returned {} output(s), expected {}",
             out_raws.len(),
-            outputs.len()
-        ));
-    }
-    if plan.outputs.len() != outputs.len() {
-        return Err(format!(
-            "Wgpu dispatch plan has {} output descriptor(s), expected {}",
-            plan.outputs.len(),
             outputs.len()
         ));
     }
@@ -2802,7 +2966,6 @@ pub unsafe extern "C" fn castforge_session_create(
 /// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
 /// - `out_error` may be null or a valid pointer to `*mut c_char`.
 /// - Non-null output pointers must not alias one another.
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn castforge_session_create_from_file(
     input_path: *const c_char,
     format: *const c_char,
@@ -2848,7 +3011,6 @@ pub unsafe extern "C" fn castforge_session_create_from_file(
 /// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
 /// - `out_error` may be null or a valid pointer to `*mut c_char`.
 /// - Non-null output pointers must not alias one another.
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn castforge_session_create_from_bytes(
     data: *const u8,
     data_len: usize,
@@ -3671,61 +3833,17 @@ unsafe fn session_run_inner(
         validated_inputs.push((bytes, actual_shape, dtype));
     }
 
-    let mut sym_bindings: HashMap<&str, i64> = HashMap::new();
-    for (idx, ((_, actual_shape, _), spec)) in
-        validated_inputs.iter().zip(sess.inputs.iter()).enumerate()
-    {
-        for (dim_idx, (dim, &actual)) in spec.dims.iter().zip(actual_shape.iter()).enumerate() {
-            if let Dim::Symbolic(sym) = dim {
-                if let Some(&prev) = sym_bindings.get(sym.as_str()) {
-                    if prev != actual {
-                        return Err(FfiError::invalid_argument(format!(
-                            "Input {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
-                             mismatch: previously bound to {prev}, got {actual}",
-                            spec.name
-                        )));
-                    }
-                } else {
-                    sym_bindings.insert(sym.as_str(), actual);
-                }
-            }
-        }
-    }
+    let sym_bindings =
+        bind_symbolic_input_dims(validated_inputs.iter().map(|(_, s, _)| *s), &sess.inputs)
+            .map_err(FfiError::invalid_argument)?;
 
     let owned_outputs: Vec<CastForgeTensor> = match sess.execution_mode {
         ExecutionMode::Interpreter => {
-            let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
-                FfiError::invalid_state("Interpreter IR module is not loaded for this session")
-            })?;
-            let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (idx, ((bytes, _, dtype), spec)) in
-                validated_inputs.iter().zip(sess.inputs.iter()).enumerate()
-            {
-                f32_inputs.push(
-                    bytes_to_f32_vec(bytes, *dtype, sess.allow_lossy_narrowing, idx, &spec.name)
-                        .map_err(classify_tensor_conv_err)?,
-                );
-            }
-            let f32_outputs = if let Some(prof) = sess.profiling.as_ref().filter(|p| p.is_active())
-            {
-                let run_start = Instant::now();
-                let mut op_profiler = OpProfiler::new();
-                let outs =
-                    evaluate_function_profiled(module, *fn_id, &f32_inputs, &mut op_profiler)
-                        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?;
-                prof.record_spans_at(run_start, op_profiler.trace_spans());
-                outs
-            } else {
-                evaluate_function(module, *fn_id, &f32_inputs)
-                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?
-            };
-            if f32_outputs.len() != sess.outputs.len() {
-                return Err(FfiError::runtime(format!(
-                    "Interpreter returned {} output(s), expected {}",
-                    f32_outputs.len(),
-                    sess.outputs.len()
-                )));
-            }
+            let f32_outputs = sess.eval_interpreter_f32(
+                validated_inputs
+                    .iter()
+                    .map(|(bytes, _, dtype)| (*bytes, *dtype)),
+            )?;
             let mut staged_outputs = Vec::with_capacity(f32_outputs.len());
             for (idx, (vals, spec)) in f32_outputs.iter().zip(sess.outputs.iter()).enumerate() {
                 let dtype =
@@ -3745,105 +3863,34 @@ unsafe fn session_run_inner(
                 .collect()
         }
         ExecutionMode::Compiled => {
-            if let Some(lib) = sess.compiled_lib.as_ref() {
-                let raws = if let Some(prof) = sess.profiling.as_ref().filter(|p| p.is_active()) {
-                    lib.invoke_profiled_with(prof, &sess.function_name, &sess.outputs, || {
-                        invoke_compiled_raw_with_lib(
-                            lib,
-                            &sess.outputs,
-                            &validated_inputs,
-                            sess.effective_runtime_num_threads_i32(),
-                        )
-                    })
-                    .map_err(FfiError::runtime)?
-                } else {
+            let input_shapes: Vec<&[i64]> = validated_inputs.iter().map(|(_, s, _)| *s).collect();
+            let target = sess.resolve_compiled_target(&input_shapes, &sym_bindings)?;
+            let raws =
+                sess.invoke_compiled_maybe_profiled(target.lib(), target.outputs(), || {
                     invoke_compiled_raw_with_lib(
-                        lib,
-                        &sess.outputs,
+                        target.lib(),
+                        target.outputs(),
                         &validated_inputs,
                         sess.effective_runtime_num_threads_i32(),
-                    )
-                    .map_err(FfiError::runtime)?
-                };
-                raws.into_iter()
-                    .zip(sess.outputs.iter())
-                    .map(|((dtype, bytes), spec)| build_owned_tensor(bytes, &spec.shape, dtype))
-                    .collect()
-            } else {
-                let jit = sess.shape_jit.as_ref().ok_or_else(|| {
-                    FfiError::invalid_state(
-                        "Compiled native library is not loaded for this session",
                     )
                 })?;
-                let shape_key: ShapeKey = validated_inputs
-                    .iter()
-                    .map(|(_, s, _)| s.to_vec())
-                    .collect();
-                let entry = sess
-                    .get_or_compile_native_entry(jit, &shape_key, &validated_inputs, &sym_bindings)
-                    .map_err(FfiError::compile)?;
-                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)
-                    .map_err(FfiError::compile)?;
-                let outs = if let Some(prof) = sess.profiling.as_ref().filter(|p| p.is_active()) {
-                    entry
-                        .lib
-                        .invoke_profiled_with(prof, &sess.function_name, &entry.outputs, || {
-                            invoke_compiled_with_lib(
-                                &entry.lib,
-                                &entry.outputs,
-                                &validated_inputs,
-                                sess.effective_runtime_num_threads_i32(),
-                            )
-                        })
-                        .map_err(FfiError::runtime)?
-                } else {
-                    invoke_compiled_with_lib(
-                        &entry.lib,
-                        &entry.outputs,
-                        &validated_inputs,
-                        sess.effective_runtime_num_threads_i32(),
-                    )
-                    .map_err(FfiError::runtime)?
-                };
-                outs.into_iter()
-                    .map(|out| build_owned_tensor(out.bytes, &out.shape, out.dtype))
-                    .collect()
-            }
+            raws.into_iter()
+                .zip(target.outputs().iter())
+                .map(|((dtype, bytes), spec)| build_owned_tensor(bytes, &spec.shape, dtype))
+                .collect()
         }
         ExecutionMode::Wgpu => {
-            if let Some(executor) = sess.wgpu_executor.as_ref() {
-                invoke_wgpu_with_executor(
-                    executor,
-                    &sess.inputs,
-                    &sess.outputs,
-                    &validated_inputs,
-                    sess.allow_lossy_narrowing,
-                    sess.profiling.as_ref(),
-                )
-                .map_err(FfiError::device)?
-            } else {
-                let jit = sess.shape_jit.as_ref().ok_or_else(|| {
-                    FfiError::invalid_state("Wgpu compute executor is not initialized")
-                })?;
-                let shape_key: ShapeKey = validated_inputs
-                    .iter()
-                    .map(|(_, s, _)| s.to_vec())
-                    .collect();
-                let entry = sess
-                    .get_or_compile_wgpu_entry(jit, &shape_key, &validated_inputs, &sym_bindings)
-                    .map_err(FfiError::device)?;
-                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)
-                    .map_err(FfiError::device)?;
-                invoke_wgpu_with_executor(
-                    &entry.executor,
-                    &sess.inputs,
-                    &entry.outputs,
-                    &validated_inputs,
-                    sess.allow_lossy_narrowing,
-                    sess.profiling.as_ref(),
-                )
-                .map_err(FfiError::device)?
-            }
+            let input_shapes: Vec<&[i64]> = validated_inputs.iter().map(|(_, s, _)| *s).collect();
+            let target = sess.resolve_wgpu_target(&input_shapes, &sym_bindings)?;
+            invoke_wgpu_with_executor(
+                target.executor(),
+                &sess.inputs,
+                target.outputs(),
+                &validated_inputs,
+                sess.allow_lossy_narrowing,
+                sess.profiling.as_ref(),
+            )
+            .map_err(FfiError::device)?
         }
     };
 
@@ -3862,6 +3909,40 @@ unsafe fn session_run_inner(
 
 const FAST_STACK_TENSOR_CAP: usize = 16;
 
+fn ptr_byte_range(data: *const u8, byte_len: usize) -> Option<(usize, usize)> {
+    if byte_len == 0 {
+        None
+    } else {
+        let start = data.addr();
+        Some((start, start.saturating_add(byte_len)))
+    }
+}
+
+fn bind_symbolic_input_dims<'a, 'b>(
+    input_shapes: impl IntoIterator<Item = &'b [i64]>,
+    specs: &'a [SessionTensorSpec],
+) -> Result<HashMap<&'a str, i64>, String> {
+    let mut sym_bindings: HashMap<&'a str, i64> = HashMap::new();
+    for (idx, (actual_shape, spec)) in input_shapes.into_iter().zip(specs.iter()).enumerate() {
+        for (dim_idx, (dim, &actual)) in spec.dims.iter().zip(actual_shape.iter()).enumerate() {
+            if let Dim::Symbolic(sym) = dim {
+                if let Some(&prev) = sym_bindings.get(sym.as_str()) {
+                    if prev != actual {
+                        return Err(format!(
+                            "Input {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
+                             mismatch: previously bound to {prev}, got {actual}",
+                            spec.name
+                        ));
+                    }
+                } else {
+                    sym_bindings.insert(sym.as_str(), actual);
+                }
+            }
+        }
+    }
+    Ok(sym_bindings)
+}
+
 #[derive(Clone, Copy)]
 struct RawInputTensor<'a> {
     data: *const u8,
@@ -3872,12 +3953,7 @@ struct RawInputTensor<'a> {
 
 impl<'a> RawInputTensor<'a> {
     fn byte_range(&self) -> Option<(usize, usize)> {
-        if self.byte_len == 0 {
-            None
-        } else {
-            let start = self.data.addr();
-            Some((start, start.saturating_add(self.byte_len)))
-        }
+        ptr_byte_range(self.data, self.byte_len)
     }
 
     unsafe fn as_bytes(&self) -> &[u8] {
@@ -3903,12 +3979,7 @@ struct RawOutputTensor<'a> {
 
 impl RawOutputTensor<'_> {
     fn byte_range(&self) -> Option<(usize, usize)> {
-        if self.byte_len == 0 {
-            None
-        } else {
-            let start = self.data.addr();
-            Some((start, start.saturating_add(self.byte_len)))
-        }
+        ptr_byte_range(self.data.cast_const(), self.byte_len)
     }
 
     unsafe fn as_bytes_mut(&mut self) -> &mut [u8] {
@@ -3920,104 +3991,25 @@ impl RawOutputTensor<'_> {
     }
 }
 
-unsafe fn validate_input_tensor_raw<'a>(
-    idx: usize,
-    tensor: &'a CastForgeTensor,
-    spec: &SessionTensorSpec,
-) -> Result<RawInputTensor<'a>, String> {
-    let dtype = CastForgeDType::from_raw(tensor.dtype)?;
-    let expected_dtype = CastForgeDType::from_raw(spec.dtype_code)?;
-    if dtype != expected_dtype {
-        return Err(format!(
-            "Input {idx} (`{}`) dtype mismatch: expected `{}` ({}), got `{}` ({})",
-            spec.name,
-            expected_dtype.as_str(),
-            spec.dtype_code,
-            dtype.as_str(),
-            tensor.dtype
-        ));
-    }
-    if tensor.rank != spec.shape.len() {
-        return Err(format!(
-            "Input {idx} (`{}`) rank mismatch: expected rank {} (shape {:?}), got rank {}",
-            spec.name,
-            spec.shape.len(),
-            spec.shape,
-            tensor.rank
-        ));
-    }
-    let actual_shape: &'a [i64] = if tensor.rank == 0 {
-        &[]
-    } else if tensor.shape.is_null() {
-        return Err(format!(
-            "Input {idx} (`{}`) has null shape pointer with rank {}",
-            spec.name, tensor.rank
-        ));
-    } else {
-        unsafe { std::slice::from_raw_parts(tensor.shape, tensor.rank) }
-    };
-
-    let mut actual_elems: usize = 1;
-    for (dim_idx, (&got, &expected)) in actual_shape.iter().zip(spec.shape.iter()).enumerate() {
-        if got < 0 {
-            return Err(format!(
-                "Input {idx} (`{}`) has negative dimension {got} at axis {dim_idx}",
-                spec.name
-            ));
-        }
-        if expected >= 0 && got != expected {
-            return Err(format!(
-                "Input {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
-                spec.name, spec.shape, actual_shape
-            ));
-        }
-        let d = usize::try_from(got)
-            .map_err(|_| format!("Input {idx} dimension {got} overflows usize"))?;
-        actual_elems = actual_elems
-            .checked_mul(d)
-            .ok_or_else(|| format!("Input {idx} (`{}`) element count overflow", spec.name))?;
-    }
-
-    let expected_bytes = actual_elems
-        .checked_mul(dtype.byte_size())
-        .ok_or_else(|| format!("Input {idx} (`{}`) byte length overflow", spec.name))?;
-    if tensor.byte_len != expected_bytes {
-        return Err(format!(
-            "Input {idx} (`{}`) byte length mismatch: expected {expected_bytes} bytes, got {}",
-            spec.name, tensor.byte_len
-        ));
-    }
-    if tensor.byte_len > isize::MAX as usize {
-        return Err(format!(
-            "Input {idx} (`{}`) byte length {} exceeds platform limit",
-            spec.name, tensor.byte_len
-        ));
-    }
-    if tensor.byte_len > 0 && tensor.data.is_null() {
-        return Err(format!(
-            "Input {idx} (`{}`) has null data pointer with byte_len {}",
-            spec.name, tensor.byte_len
-        ));
-    }
-    Ok(RawInputTensor {
-        data: tensor.data.cast_const(),
-        byte_len: tensor.byte_len,
-        shape: actual_shape,
-        dtype,
-    })
+struct ValidatedRawTensor<'a> {
+    data: *mut u8,
+    byte_len: usize,
+    shape: &'a [i64],
+    dtype: CastForgeDType,
 }
 
-unsafe fn validate_output_tensor_raw<'a>(
+unsafe fn validate_tensor_raw<'a>(
+    role: &str,
     idx: usize,
     tensor: &'a CastForgeTensor,
     spec: &SessionTensorSpec,
-    sym_bindings: &HashMap<&str, i64>,
-) -> Result<RawOutputTensor<'a>, String> {
+    sym_bindings: Option<&HashMap<&str, i64>>,
+) -> Result<ValidatedRawTensor<'a>, String> {
     let dtype = CastForgeDType::from_raw(tensor.dtype)?;
     let expected_dtype = CastForgeDType::from_raw(spec.dtype_code)?;
     if dtype != expected_dtype {
         return Err(format!(
-            "Output {idx} (`{}`) dtype mismatch: expected `{}` ({}), got `{}` ({})",
+            "{role} {idx} (`{}`) dtype mismatch: expected `{}` ({}), got `{}` ({})",
             spec.name,
             expected_dtype.as_str(),
             spec.dtype_code,
@@ -4027,7 +4019,7 @@ unsafe fn validate_output_tensor_raw<'a>(
     }
     if tensor.rank != spec.shape.len() {
         return Err(format!(
-            "Output {idx} (`{}`) rank mismatch: expected rank {} (shape {:?}), got rank {}",
+            "{role} {idx} (`{}`) rank mismatch: expected rank {} (shape {:?}), got rank {}",
             spec.name,
             spec.shape.len(),
             spec.shape,
@@ -4038,7 +4030,7 @@ unsafe fn validate_output_tensor_raw<'a>(
         &[]
     } else if tensor.shape.is_null() {
         return Err(format!(
-            "Output {idx} (`{}`) has null shape pointer with rank {}",
+            "{role} {idx} (`{}`) has null shape pointer with rank {}",
             spec.name, tensor.rank
         ));
     } else {
@@ -4049,23 +4041,24 @@ unsafe fn validate_output_tensor_raw<'a>(
     for (dim_idx, (&got, dim)) in actual_shape.iter().zip(spec.dims.iter()).enumerate() {
         if got < 0 {
             return Err(format!(
-                "Output {idx} (`{}`) has negative dimension {got} at axis {dim_idx}",
+                "{role} {idx} (`{}`) has negative dimension {got} at axis {dim_idx}",
                 spec.name
             ));
         }
         match dim {
             Dim::Static(expected) if got != *expected => {
                 return Err(format!(
-                    "Output {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
+                    "{role} {idx} (`{}`) shape mismatch: expected {:?}, got {:?}",
                     spec.name, spec.shape, actual_shape
                 ));
             }
             Dim::Symbolic(sym) => {
-                if let Some(&bound) = sym_bindings.get(sym.as_str())
+                if let Some(bindings) = sym_bindings
+                    && let Some(&bound) = bindings.get(sym.as_str())
                     && got != bound
                 {
                     return Err(format!(
-                        "Output {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
+                        "{role} {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
                          mismatch: expected {bound}, got {got}",
                         spec.name
                     ));
@@ -4074,38 +4067,67 @@ unsafe fn validate_output_tensor_raw<'a>(
             Dim::Static(_) | Dim::Dynamic => {}
         }
         let d = usize::try_from(got)
-            .map_err(|_| format!("Output {idx} dimension {got} overflows usize"))?;
+            .map_err(|_| format!("{role} {idx} dimension {got} overflows usize"))?;
         actual_elems = actual_elems
             .checked_mul(d)
-            .ok_or_else(|| format!("Output {idx} (`{}`) element count overflow", spec.name))?;
+            .ok_or_else(|| format!("{role} {idx} (`{}`) element count overflow", spec.name))?;
     }
 
     let expected_bytes = actual_elems
         .checked_mul(dtype.byte_size())
-        .ok_or_else(|| format!("Output {idx} (`{}`) byte length overflow", spec.name))?;
+        .ok_or_else(|| format!("{role} {idx} (`{}`) byte length overflow", spec.name))?;
     if tensor.byte_len != expected_bytes {
         return Err(format!(
-            "Output {idx} (`{}`) byte length mismatch: expected {expected_bytes} bytes, got {}",
+            "{role} {idx} (`{}`) byte length mismatch: expected {expected_bytes} bytes, got {}",
             spec.name, tensor.byte_len
         ));
     }
     if tensor.byte_len > isize::MAX as usize {
         return Err(format!(
-            "Output {idx} (`{}`) byte length {} exceeds platform limit",
+            "{role} {idx} (`{}`) byte length {} exceeds platform limit",
             spec.name, tensor.byte_len
         ));
     }
     if tensor.byte_len > 0 && tensor.data.is_null() {
         return Err(format!(
-            "Output {idx} (`{}`) has null data pointer with byte_len {}",
+            "{role} {idx} (`{}`) has null data pointer with byte_len {}",
             spec.name, tensor.byte_len
         ));
     }
-    Ok(RawOutputTensor {
+    Ok(ValidatedRawTensor {
         data: tensor.data,
         byte_len: tensor.byte_len,
         shape: actual_shape,
         dtype,
+    })
+}
+
+unsafe fn validate_input_tensor_raw<'a>(
+    idx: usize,
+    tensor: &'a CastForgeTensor,
+    spec: &SessionTensorSpec,
+) -> Result<RawInputTensor<'a>, String> {
+    let raw = unsafe { validate_tensor_raw("Input", idx, tensor, spec, None)? };
+    Ok(RawInputTensor {
+        data: raw.data.cast_const(),
+        byte_len: raw.byte_len,
+        shape: raw.shape,
+        dtype: raw.dtype,
+    })
+}
+
+unsafe fn validate_output_tensor_raw<'a>(
+    idx: usize,
+    tensor: &'a CastForgeTensor,
+    spec: &SessionTensorSpec,
+    sym_bindings: &HashMap<&str, i64>,
+) -> Result<RawOutputTensor<'a>, String> {
+    let raw = unsafe { validate_tensor_raw("Output", idx, tensor, spec, Some(sym_bindings))? };
+    Ok(RawOutputTensor {
+        data: raw.data,
+        byte_len: raw.byte_len,
+        shape: raw.shape,
+        dtype: raw.dtype,
     })
 }
 
@@ -4422,66 +4444,23 @@ fn invoke_wgpu_into_with_executor(
     allow_lossy_narrowing: bool,
     profiling: Option<&SessionProfilerState>,
 ) -> Result<(), String> {
-    if out_specs.is_empty() {
-        return Err("Wgpu session has no output specification".to_string());
-    }
-    validate_outputs_against_concrete_specs(outputs, out_specs)?;
     let plan = executor.plan();
-    if plan.outputs.len() != out_specs.len() {
-        return Err(format!(
-            "Wgpu dispatch plan has {} output descriptor(s), expected {}",
-            plan.outputs.len(),
-            out_specs.len()
-        ));
-    }
-
-    let mut input_storage_types: Vec<Option<WgslStorageType>> = vec![None; inputs.len()];
-    for binding in &plan.bindings {
-        if let WgslBindingKind::Input { param_index } = binding.kind
-            && let Some(slot) = input_storage_types.get_mut(param_index)
-        {
-            *slot = Some(binding.storage_type);
-        }
-    }
-
-    let mut marshaled_inputs: Vec<Cow<'_, [u8]>> = Vec::with_capacity(inputs.len());
-    for (idx, (raw_in, spec)) in inputs.iter().zip(in_specs.iter()).enumerate() {
-        let storage_type = input_storage_types
-            .get(idx)
-            .copied()
-            .flatten()
-            .ok_or_else(|| {
-                format!(
-                    "Wgpu dispatch plan missing input binding at parameter index {idx} (`{}`)",
-                    spec.name
-                )
-            })?;
-        let overlaps_output = raw_in.byte_range().is_some_and(|in_range| {
-            outputs
-                .iter()
-                .filter_map(RawOutputTensor::byte_range)
-                .any(|out_range| byte_ranges_overlap(in_range, out_range))
-        });
-        // SAFETY: No `&mut [u8]` output slices exist yet.
-        let bytes = unsafe { raw_in.as_bytes() };
-        let marshaled = marshal_host_bytes_to_wgsl(
-            bytes,
-            raw_in.dtype,
-            storage_type,
-            idx,
-            &spec.name,
-            allow_lossy_narrowing,
-        )?;
-        let safe_marshaled = if overlaps_output {
-            match marshaled {
-                Cow::Borrowed(slice) => Cow::Owned(slice.to_vec()),
-                owned @ Cow::Owned(_) => owned,
-            }
-        } else {
-            marshaled
-        };
-        marshaled_inputs.push(safe_marshaled);
-    }
+    // SAFETY: No `&mut [u8]` output slices exist yet; any input overlapping `outputs` is copied
+    // into owned storage inside `prepare_wgpu_inputs`.
+    let marshaled_inputs = prepare_wgpu_inputs(
+        plan,
+        in_specs,
+        out_specs,
+        inputs.iter().map(|raw_in| {
+            (
+                unsafe { raw_in.as_bytes() },
+                raw_in.dtype,
+                raw_in.byte_range(),
+            )
+        }),
+        Some(outputs),
+        allow_lossy_narrowing,
+    )?;
 
     let raw_input_slices: Vec<&[u8]> = marshaled_inputs.iter().map(Cow::as_ref).collect();
     let mut written = 0usize;
@@ -4642,24 +4621,8 @@ unsafe fn session_run_into_inner(
         });
     }
 
-    let mut sym_bindings: HashMap<&str, i64> = HashMap::new();
-    for (idx, (raw_in, spec)) in raw_inputs.iter().zip(sess.inputs.iter()).enumerate() {
-        for (dim_idx, (dim, &actual)) in spec.dims.iter().zip(raw_in.shape.iter()).enumerate() {
-            if let Dim::Symbolic(sym) = dim {
-                if let Some(&prev) = sym_bindings.get(sym.as_str()) {
-                    if prev != actual {
-                        return Err(FfiError::invalid_argument(format!(
-                            "Input {idx} (`{}`) symbolic dimension `{sym}` at axis {dim_idx} \
-                             mismatch: previously bound to {prev}, got {actual}",
-                            spec.name
-                        )));
-                    }
-                } else {
-                    sym_bindings.insert(sym.as_str(), actual);
-                }
-            }
-        }
-    }
+    let sym_bindings = bind_symbolic_input_dims(raw_inputs.iter().map(|i| i.shape), &sess.inputs)
+        .map_err(FfiError::invalid_argument)?;
 
     let mut raw_outputs: Vec<RawOutputTensor<'_>> = Vec::with_capacity(num_outputs);
     for (idx, (tensor, spec)) in output_slice.iter().zip(sess.outputs.iter()).enumerate() {
@@ -4680,44 +4643,13 @@ unsafe fn session_run_into_inner(
 
     match sess.execution_mode {
         ExecutionMode::Interpreter => {
-            let (module, fn_id) = sess.interpreter_state.as_ref().ok_or_else(|| {
-                FfiError::invalid_state("Interpreter IR module is not loaded for this session")
-            })?;
-            let mut f32_inputs: Vec<Vec<f32>> = Vec::with_capacity(num_inputs);
-            for (idx, (raw_in, spec)) in raw_inputs.iter().zip(sess.inputs.iter()).enumerate() {
-                // SAFETY: No `&mut [u8]` output slices exist yet.
-                let bytes = unsafe { raw_in.as_bytes() };
-                f32_inputs.push(
-                    bytes_to_f32_vec(
-                        bytes,
-                        raw_in.dtype,
-                        sess.allow_lossy_narrowing,
-                        idx,
-                        &spec.name,
-                    )
-                    .map_err(classify_tensor_conv_err)?,
-                );
-            }
-            let f32_outputs = if let Some(prof) = sess.profiling.as_ref().filter(|p| p.is_active())
-            {
-                let run_start = Instant::now();
-                let mut op_profiler = OpProfiler::new();
-                let outs =
-                    evaluate_function_profiled(module, *fn_id, &f32_inputs, &mut op_profiler)
-                        .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?;
-                prof.record_spans_at(run_start, op_profiler.trace_spans());
-                outs
-            } else {
-                evaluate_function(module, *fn_id, &f32_inputs)
-                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Runtime))?
-            };
-            if f32_outputs.len() != sess.outputs.len() {
-                return Err(FfiError::runtime(format!(
-                    "Interpreter returned {} output(s), expected {}",
-                    f32_outputs.len(),
-                    sess.outputs.len()
-                )));
-            }
+            // SAFETY: No `&mut [u8]` output slices exist yet; borrowed input slices do not
+            // outlive `eval_interpreter_f32`.
+            let f32_outputs = sess.eval_interpreter_f32(
+                raw_inputs
+                    .iter()
+                    .map(|raw_in| (unsafe { raw_in.as_bytes() }, raw_in.dtype)),
+            )?;
             for (idx, ((vals, spec), raw_out)) in f32_outputs
                 .iter()
                 .zip(sess.outputs.iter())
@@ -4780,108 +4712,31 @@ unsafe fn session_run_into_inner(
             Ok(())
         }
         ExecutionMode::Compiled => {
-            if let Some(lib) = sess.compiled_lib.as_ref() {
-                if let Some(prof) = sess.profiling.as_ref().filter(|p| p.is_active()) {
-                    lib.invoke_profiled_with(prof, &sess.function_name, &sess.outputs, || {
-                        invoke_compiled_into_with_lib(
-                            lib,
-                            &sess.outputs,
-                            &raw_inputs,
-                            &mut raw_outputs,
-                            sess.effective_runtime_num_threads_i32(),
-                        )
-                    })
-                    .map_err(FfiError::runtime)
-                } else {
-                    invoke_compiled_into_with_lib(
-                        lib,
-                        &sess.outputs,
-                        &raw_inputs,
-                        &mut raw_outputs,
-                        sess.effective_runtime_num_threads_i32(),
-                    )
-                    .map_err(FfiError::runtime)
-                }
-            } else {
-                let jit = sess.shape_jit.as_ref().ok_or_else(|| {
-                    FfiError::invalid_state(
-                        "Compiled native library is not loaded for this session",
-                    )
-                })?;
-                let shape_key: ShapeKey = raw_inputs.iter().map(|i| i.shape.to_vec()).collect();
-                let validated_for_jit: Vec<(&[u8], &[i64], CastForgeDType)> = raw_inputs
-                    .iter()
-                    .map(|i| (unsafe { i.as_bytes() }, i.shape, i.dtype))
-                    .collect();
-                let entry = sess
-                    .get_or_compile_native_entry(jit, &shape_key, &validated_for_jit, &sym_bindings)
-                    .map_err(FfiError::compile)?;
-                drop(validated_for_jit);
-                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)
-                    .map_err(FfiError::compile)?;
-                if let Some(prof) = sess.profiling.as_ref().filter(|p| p.is_active()) {
-                    entry
-                        .lib
-                        .invoke_profiled_with(prof, &sess.function_name, &entry.outputs, || {
-                            invoke_compiled_into_with_lib(
-                                &entry.lib,
-                                &entry.outputs,
-                                &raw_inputs,
-                                &mut raw_outputs,
-                                sess.effective_runtime_num_threads_i32(),
-                            )
-                        })
-                        .map_err(FfiError::runtime)
-                } else {
-                    invoke_compiled_into_with_lib(
-                        &entry.lib,
-                        &entry.outputs,
-                        &raw_inputs,
-                        &mut raw_outputs,
-                        sess.effective_runtime_num_threads_i32(),
-                    )
-                    .map_err(FfiError::runtime)
-                }
-            }
+            let input_shapes: Vec<&[i64]> = raw_inputs.iter().map(|i| i.shape).collect();
+            let target = sess.resolve_compiled_target(&input_shapes, &sym_bindings)?;
+            sess.invoke_compiled_maybe_profiled(target.lib(), target.outputs(), || {
+                invoke_compiled_into_with_lib(
+                    target.lib(),
+                    target.outputs(),
+                    &raw_inputs,
+                    &mut raw_outputs,
+                    sess.effective_runtime_num_threads_i32(),
+                )
+            })
         }
         ExecutionMode::Wgpu => {
-            if let Some(executor) = sess.wgpu_executor.as_ref() {
-                invoke_wgpu_into_with_executor(
-                    executor,
-                    &sess.inputs,
-                    &sess.outputs,
-                    &raw_inputs,
-                    &mut raw_outputs,
-                    sess.allow_lossy_narrowing,
-                    sess.profiling.as_ref(),
-                )
-                .map_err(FfiError::device)
-            } else {
-                let jit = sess.shape_jit.as_ref().ok_or_else(|| {
-                    FfiError::invalid_state("Wgpu compute executor is not initialized")
-                })?;
-                let shape_key: ShapeKey = raw_inputs.iter().map(|i| i.shape.to_vec()).collect();
-                let validated_for_jit: Vec<(&[u8], &[i64], CastForgeDType)> = raw_inputs
-                    .iter()
-                    .map(|i| (unsafe { i.as_bytes() }, i.shape, i.dtype))
-                    .collect();
-                let entry = sess
-                    .get_or_compile_wgpu_entry(jit, &shape_key, &validated_for_jit, &sym_bindings)
-                    .map_err(FfiError::device)?;
-                drop(validated_for_jit);
-                verify_specialized_outputs(&sess.outputs, &entry.outputs, &sym_bindings)
-                    .map_err(FfiError::device)?;
-                invoke_wgpu_into_with_executor(
-                    &entry.executor,
-                    &sess.inputs,
-                    &entry.outputs,
-                    &raw_inputs,
-                    &mut raw_outputs,
-                    sess.allow_lossy_narrowing,
-                    sess.profiling.as_ref(),
-                )
-                .map_err(FfiError::device)
-            }
+            let input_shapes: Vec<&[i64]> = raw_inputs.iter().map(|i| i.shape).collect();
+            let target = sess.resolve_wgpu_target(&input_shapes, &sym_bindings)?;
+            invoke_wgpu_into_with_executor(
+                target.executor(),
+                &sess.inputs,
+                target.outputs(),
+                &raw_inputs,
+                &mut raw_outputs,
+                sess.allow_lossy_narrowing,
+                sess.profiling.as_ref(),
+            )
+            .map_err(FfiError::device)
         }
     }
 }
@@ -10987,6 +10842,7 @@ mod tests {
             ],
             arena_elems: 0,
             non_arena_workspaces: vec![],
+            const_buffer_data: vec![],
             outputs: vec![],
             stages: vec![],
         };
@@ -12429,5 +12285,118 @@ mod tests {
         assert_eq!(from_art_json["shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["symbolic_shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["dim_params"], serde_json::json!([null, null]));
+    }
+
+    #[test]
+    fn test_prepare_wgpu_inputs_validates_output_count_before_marshaling_and_copies_overlap() {
+        use crate::codegen::{WgslBindingDesc, WgslKernelDispatchPlan, WgslOutputDesc};
+
+        let in_spec = SessionTensorSpec {
+            name: "%x".to_string(),
+            shape: vec![2],
+            dims: vec![Dim::Static(2)],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 2,
+            byte_len: 8,
+        };
+        let out_spec = SessionTensorSpec {
+            name: "output_0".to_string(),
+            shape: vec![2],
+            dims: vec![Dim::Static(2)],
+            dtype: "f32".to_string(),
+            dtype_code: CastForgeDType::F32 as i32,
+            num_elements: 2,
+            byte_len: 8,
+        };
+
+        // Plan has 0 output descriptors (mismatched with 1 expected) AND missing input binding:
+        // output-descriptor count mismatch must fire before input binding lookup / marshaling.
+        let mismatched_plan = WgslKernelDispatchPlan {
+            kernel_name: "main".to_string(),
+            group: 0,
+            workgroup_size: 64,
+            bindings: Vec::new(),
+            arena_elems: 0,
+            non_arena_workspaces: Vec::new(),
+            const_buffer_data: Vec::new(),
+            outputs: Vec::new(),
+            stages: Vec::new(),
+        };
+        let input_bytes = [0u8; 8];
+        let err = prepare_wgpu_inputs(
+            &mismatched_plan,
+            std::slice::from_ref(&in_spec),
+            std::slice::from_ref(&out_spec),
+            std::iter::once((input_bytes.as_slice(), CastForgeDType::F32, None)),
+            None,
+            false,
+        )
+        .expect_err("plan output count mismatch must fail before input marshaling");
+        assert!(
+            err.contains("Wgpu dispatch plan has 0 output descriptor(s), expected 1"),
+            "unexpected error: {err}"
+        );
+
+        // Matching plan with overlapping vs disjoint caller output buffers:
+        let matching_plan = WgslKernelDispatchPlan {
+            kernel_name: "main".to_string(),
+            group: 0,
+            workgroup_size: 64,
+            bindings: vec![WgslBindingDesc {
+                group: 0,
+                binding: 0,
+                name: "x".to_string(),
+                kind: WgslBindingKind::Input { param_index: 0 },
+                storage_type: WgslStorageType::F32,
+                elem_count: 2,
+                byte_size: 8,
+                read_only: true,
+                needs_zero_init: false,
+            }],
+            arena_elems: 0,
+            non_arena_workspaces: Vec::new(),
+            const_buffer_data: Vec::new(),
+            outputs: vec![WgslOutputDesc {
+                name: "y".to_string(),
+                elem_count: 2,
+                storage_type: WgslStorageType::F32,
+                byte_size: 8,
+            }],
+            stages: Vec::new(),
+        };
+        let mut shared_buf = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let shape = [2i64];
+        let raw_out = RawOutputTensor {
+            data: shared_buf.as_mut_ptr(),
+            byte_len: shared_buf.len(),
+            shape: &shape,
+            dtype: CastForgeDType::F32,
+        };
+        let overlap_range = ptr_byte_range(shared_buf.as_ptr(), shared_buf.len());
+        let overlapped = prepare_wgpu_inputs(
+            &matching_plan,
+            std::slice::from_ref(&in_spec),
+            std::slice::from_ref(&out_spec),
+            std::iter::once((shared_buf.as_slice(), CastForgeDType::F32, overlap_range)),
+            Some(std::slice::from_ref(&raw_out)),
+            false,
+        )
+        .expect("overlapping input should copy into owned buffer");
+        assert!(matches!(overlapped[0], Cow::Owned(_)));
+        assert_eq!(overlapped[0].as_ref(), shared_buf.as_slice());
+
+        let disjoint_in = [9u8; 8];
+        let disjoint_range = ptr_byte_range(disjoint_in.as_ptr(), disjoint_in.len());
+        let disjoint = prepare_wgpu_inputs(
+            &matching_plan,
+            std::slice::from_ref(&in_spec),
+            std::slice::from_ref(&out_spec),
+            std::iter::once((disjoint_in.as_slice(), CastForgeDType::F32, disjoint_range)),
+            Some(std::slice::from_ref(&raw_out)),
+            false,
+        )
+        .expect("disjoint input should stay borrowed");
+        assert!(matches!(disjoint[0], Cow::Borrowed(_)));
     }
 }

@@ -7,6 +7,8 @@ use crate::protocol::{
 use crate::{ServingError, ServingResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -29,6 +31,162 @@ impl ModelControlMode {
             Self::None => "none",
             Self::Explicit => "explicit",
             Self::Poll => "poll",
+        }
+    }
+}
+
+/// Controls which on-disk numeric model versions a repository [`ModelLoader`] selects for loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelVersionPolicy {
+    /// Load only the highest `num_versions` numeric version directories (default: `1`).
+    Latest {
+        /// Number of highest versions to keep loaded (must be `>= 1`).
+        num_versions: usize,
+    },
+    /// Load every numeric version directory present on disk.
+    All,
+    /// Load only the listed positive integer version numbers.
+    Specific(Vec<u64>),
+}
+
+impl Default for ModelVersionPolicy {
+    fn default() -> Self {
+        Self::Latest { num_versions: 1 }
+    }
+}
+
+impl fmt::Display for ModelVersionPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Latest { num_versions } => write!(f, "latest:{num_versions}"),
+            Self::All => f.write_str("all"),
+            Self::Specific(versions) => {
+                f.write_str("specific:")?;
+                for (idx, ver) in versions.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{ver}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl FromStr for ModelVersionPolicy {
+    type Err = ServingError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw == "all" {
+            return Ok(Self::All);
+        }
+        if raw == "latest" {
+            return Ok(Self::Latest { num_versions: 1 });
+        }
+        if let Some(rest) = raw.strip_prefix("latest:") {
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ServingError::invalid_arg(format!(
+                    "invalid model version policy `{raw}`: expected `latest:<N>` \
+                     with integer N >= 1"
+                )));
+            }
+            let num_versions = rest.parse::<usize>().map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "invalid model version policy `{raw}`: expected `latest:<N>` \
+                     with integer N >= 1"
+                ))
+            })?;
+            let policy = Self::Latest { num_versions };
+            policy.validate()?;
+            return Ok(policy);
+        }
+        if let Some(rest) = raw.strip_prefix("specific:") {
+            if rest.is_empty() {
+                return Err(ServingError::invalid_arg(format!(
+                    "invalid model version policy `{raw}`: expected `specific:<v1,v2,...>` \
+                     with positive integer version numbers"
+                )));
+            }
+            let mut versions = Vec::new();
+            for part in rest.split(',') {
+                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ServingError::invalid_arg(format!(
+                        "invalid model version policy `{raw}`: `{part}` is not a positive integer \
+                         version"
+                    )));
+                }
+                let ver = part.parse::<u64>().map_err(|_| {
+                    ServingError::invalid_arg(format!(
+                        "invalid model version policy `{raw}`: `{part}` is not a valid positive \
+                         integer version"
+                    ))
+                })?;
+                if ver == 0 {
+                    return Err(ServingError::invalid_arg(format!(
+                        "invalid model version policy `{raw}`: version numbers must be >= 1"
+                    )));
+                }
+                versions.push(ver);
+            }
+            versions.sort_unstable();
+            versions.dedup();
+            let policy = Self::Specific(versions);
+            policy.validate()?;
+            return Ok(policy);
+        }
+        Err(ServingError::invalid_arg(format!(
+            "invalid model version policy `{raw}`: expected `latest`, `latest:<N>`, `all`, \
+             or `specific:<v1,v2,...>`"
+        )))
+    }
+}
+
+impl ModelVersionPolicy {
+    /// Validates that this policy has well-formed parameters (`num_versions >= 1` for `Latest`,
+    /// non-empty positive version numbers for `Specific`).
+    pub fn validate(&self) -> ServingResult<()> {
+        match self {
+            Self::Latest { num_versions: 0 } => Err(ServingError::invalid_arg(
+                "model version policy `latest` requires num_versions >= 1",
+            )),
+            Self::Latest { .. } | Self::All => Ok(()),
+            Self::Specific(versions) if versions.is_empty() => Err(ServingError::invalid_arg(
+                "model version policy `specific` requires at least one version >= 1",
+            )),
+            Self::Specific(versions) if versions.contains(&0) => Err(ServingError::invalid_arg(
+                "model version policy `specific` requires all version numbers to be >= 1",
+            )),
+            Self::Specific(_) => Ok(()),
+        }
+    }
+
+    /// Filters a list of versioned items sorted in ascending numeric version order, keeping only
+    /// entries selected by this policy in ascending order.
+    pub fn select_versions<T>(
+        &self,
+        mut sorted_versions: Vec<T>,
+        version_of: impl Fn(&T) -> Option<u64>,
+    ) -> Vec<T> {
+        match self {
+            Self::All => sorted_versions,
+            Self::Latest { num_versions } => {
+                if *num_versions == 0 {
+                    return Vec::new();
+                }
+                if sorted_versions.len() <= *num_versions {
+                    return sorted_versions;
+                }
+                let start = sorted_versions.len() - *num_versions;
+                sorted_versions.split_off(start)
+            }
+            Self::Specific(wanted) => {
+                let allowed: HashSet<u64> = wanted.iter().copied().collect();
+                sorted_versions
+                    .into_iter()
+                    .filter(|item| version_of(item).is_some_and(|v| allowed.contains(&v)))
+                    .collect()
+            }
         }
     }
 }
@@ -1392,5 +1550,270 @@ mod tests {
         let e2 = explicit_registry.reconcile_repository().expect("e2");
         assert_eq!(e2.loaded, vec!["alpha"]);
         assert!(e2.unchanged.is_empty());
+    }
+
+    #[test]
+    fn test_model_version_policy_parsing_display_validation_and_selection() {
+        assert_eq!(
+            ModelVersionPolicy::default(),
+            ModelVersionPolicy::Latest { num_versions: 1 }
+        );
+        assert_eq!(ModelVersionPolicy::default().to_string(), "latest:1");
+        assert_eq!(ModelVersionPolicy::All.to_string(), "all");
+        assert_eq!(
+            ModelVersionPolicy::Specific(vec![1, 3]).to_string(),
+            "specific:1,3"
+        );
+
+        assert_eq!(
+            "latest"
+                .parse::<ModelVersionPolicy>()
+                .expect("parse latest"),
+            ModelVersionPolicy::Latest { num_versions: 1 }
+        );
+        assert_eq!(
+            "latest:3"
+                .parse::<ModelVersionPolicy>()
+                .expect("parse latest:3"),
+            ModelVersionPolicy::Latest { num_versions: 3 }
+        );
+        assert_eq!(
+            "all".parse::<ModelVersionPolicy>().expect("parse all"),
+            ModelVersionPolicy::All
+        );
+        assert_eq!(
+            "specific:3,1,3"
+                .parse::<ModelVersionPolicy>()
+                .expect("parse specific"),
+            ModelVersionPolicy::Specific(vec![1, 3])
+        );
+
+        for invalid in [
+            "",
+            "none",
+            "latest:",
+            "latest:0",
+            "latest:-1",
+            "latest:+2",
+            "latest:abc",
+            "specific:",
+            "specific:0",
+            "specific:1,0",
+            "specific:1,",
+            "specific:,1",
+            "specific:1,,2",
+            "specific:+1",
+            "specific:abc",
+        ] {
+            assert!(
+                invalid.parse::<ModelVersionPolicy>().is_err(),
+                "expected `{invalid}` to fail parsing"
+            );
+        }
+
+        assert!(
+            ModelVersionPolicy::Latest { num_versions: 0 }
+                .validate()
+                .is_err()
+        );
+        assert!(ModelVersionPolicy::Specific(vec![]).validate().is_err());
+        assert!(ModelVersionPolicy::Specific(vec![1, 0]).validate().is_err());
+        assert!(
+            ModelVersionPolicy::Latest { num_versions: 2 }
+                .validate()
+                .is_ok()
+        );
+        assert!(ModelVersionPolicy::All.validate().is_ok());
+        assert!(ModelVersionPolicy::Specific(vec![2, 4]).validate().is_ok());
+
+        let available = vec![1u64, 2, 3, 5];
+        assert_eq!(
+            ModelVersionPolicy::Latest { num_versions: 1 }
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![5]
+        );
+        assert_eq!(
+            ModelVersionPolicy::Latest { num_versions: 2 }
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![3, 5]
+        );
+        // latest:<N> larger than available returns all available without error.
+        assert_eq!(
+            ModelVersionPolicy::Latest { num_versions: 10 }
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(
+            ModelVersionPolicy::All.select_versions(available.clone(), |&v| Some(v)),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(
+            ModelVersionPolicy::Specific(vec![2, 5, 99])
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![2, 5]
+        );
+        assert!(
+            ModelVersionPolicy::Specific(vec![99])
+                .select_versions(available, |&v| Some(v))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_reconcile_repository_unloads_superseded_versions_under_latest_policy() {
+        struct PolicyMockLoader {
+            policy: ModelVersionPolicy,
+            on_disk: Mutex<HashMap<String, Vec<(String, f32)>>>,
+            load_calls: AtomicUsize,
+        }
+
+        impl PolicyMockLoader {
+            fn new(policy: ModelVersionPolicy) -> Self {
+                Self {
+                    policy,
+                    on_disk: Mutex::new(HashMap::new()),
+                    load_calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn set_versions(&self, name: &str, mut versions: Vec<(String, f32)>) {
+                versions.sort_by(|(a, _), (b, _)| cmp_version_str(a, b));
+                self.on_disk
+                    .lock()
+                    .expect("lock on_disk")
+                    .insert(name.to_string(), versions);
+            }
+        }
+
+        impl ModelLoader for PolicyMockLoader {
+            fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+                let guard = self.on_disk.lock().expect("lock on_disk");
+                let mut out = Vec::new();
+                for (name, versions) in guard.iter() {
+                    for (ver, _) in versions {
+                        out.push((name.clone(), ver.clone()));
+                    }
+                }
+                Ok(out)
+            }
+
+            fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+                self.load_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                let guard = self.on_disk.lock().expect("lock on_disk");
+                let Some(versions) = guard.get(model_name) else {
+                    return Err(ServingError::not_found(format!(
+                        "model `{model_name}` not found"
+                    )));
+                };
+                let selected = self
+                    .policy
+                    .select_versions(versions.clone(), |(ver, _)| ver.parse::<u64>().ok());
+                if selected.is_empty() {
+                    return Err(ServingError::invalid_arg(format!(
+                        "no matching versions for `{model_name}`"
+                    )));
+                }
+                Ok(selected
+                    .into_iter()
+                    .map(|(ver, tag)| LoadedModelVersion {
+                        version: ver.clone(),
+                        backend: Arc::new(DummyBackend::new(model_name, &ver, tag)),
+                    })
+                    .collect())
+            }
+
+            fn discover_model_fingerprints(
+                &self,
+            ) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+                let guard = self.on_disk.lock().expect("lock on_disk");
+                let mut out = BTreeMap::new();
+                for (name, versions) in guard.iter() {
+                    let selected = self
+                        .policy
+                        .select_versions(versions.clone(), |(ver, _)| ver.parse::<u64>().ok());
+                    let fps = selected
+                        .into_iter()
+                        .map(|(ver, tag)| VersionFingerprint {
+                            version: ver,
+                            artifact_name: format!("lib{name}.so"),
+                            artifact_len: Some(tag.to_bits().into()),
+                            artifact_modified: None,
+                            sidecar_len: Some(64),
+                            sidecar_modified: None,
+                        })
+                        .collect();
+                    out.insert(name.clone(), ModelFingerprint { versions: fps });
+                }
+                Ok(out)
+            }
+        }
+
+        let loader = Arc::new(PolicyMockLoader::new(ModelVersionPolicy::default()));
+        loader.set_versions("alpha", vec![("1".to_string(), 1.0)]);
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+
+        let r1 = registry.reconcile_repository().expect("r1");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert!(registry.resolve("alpha", Some("1")).is_some());
+
+        // Adding v2 while v1 stays on disk swaps to v2 and drops v1 from the registry.
+        loader.set_versions(
+            "alpha",
+            vec![("1".to_string(), 1.0), ("2".to_string(), 2.0)],
+        );
+        let r2 = registry.reconcile_repository().expect("r2");
+        assert_eq!(r2.loaded, vec!["alpha"]);
+        assert!(registry.resolve("alpha", Some("1")).is_none());
+        let (ver, backend) = registry.resolve("alpha", None).expect("v2 loaded");
+        assert_eq!(ver, "2");
+        assert_eq!(backend.infer(&[]).expect("infer")[0], 2.0f32.to_le_bytes());
+
+        // Modifying unselected v1 on disk leaves fingerprint unchanged and skips reload.
+        loader.set_versions(
+            "alpha",
+            vec![("1".to_string(), 99.0), ("2".to_string(), 2.0)],
+        );
+        let calls_before = loader.load_calls.load(AtomicOrdering::SeqCst);
+        let r3 = registry.reconcile_repository().expect("r3");
+        assert_eq!(r3.unchanged, vec!["alpha"]);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), calls_before);
+
+        // repository_index(false) lists v1 as UNAVAILABLE and v2 as READY.
+        let index = registry.repository_index(false).expect("index");
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[0].version.as_deref(), Some("1"));
+        assert_eq!(index[0].state, MODEL_STATE_UNAVAILABLE);
+        assert_eq!(index[1].version.as_deref(), Some("2"));
+        assert_eq!(index[1].state, MODEL_STATE_READY);
+
+        // Under specific policy, if the selected version disappears while other versions remain,
+        // load_model fails and reconcile_repository preserves the previously loaded version map.
+        let specific_loader =
+            Arc::new(PolicyMockLoader::new(ModelVersionPolicy::Specific(vec![2])));
+        specific_loader.set_versions("beta", vec![("1".to_string(), 1.0), ("2".to_string(), 2.0)]);
+        let specific_registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&specific_loader) as Arc<dyn ModelLoader>,
+        );
+        let s1 = specific_registry.reconcile_repository().expect("s1");
+        assert_eq!(s1.loaded, vec!["beta"]);
+        assert!(specific_registry.resolve("beta", Some("2")).is_some());
+        assert!(specific_registry.resolve("beta", Some("1")).is_none());
+
+        // Remove v2 while v1 stays on disk: specific:2 matches nothing -> failure, v2 preserved.
+        specific_loader.set_versions("beta", vec![("1".to_string(), 1.0)]);
+        let s2 = specific_registry.reconcile_repository().expect("s2");
+        assert_eq!(s2.failed.len(), 1);
+        assert_eq!(s2.failed[0].0, "beta");
+        assert!(s2.unloaded.is_empty());
+        let (ver, backend) = specific_registry
+            .resolve("beta", None)
+            .expect("v2 preserved");
+        assert_eq!(ver, "2");
+        assert_eq!(backend.infer(&[]).expect("infer")[0], 2.0f32.to_le_bytes());
     }
 }
