@@ -1909,7 +1909,7 @@ fn compile_native_artifact_uncached(
                 format_openmp_explicit_error(&cc_desc, out.status, &omp_stderr)
             );
         }
-        eprintln!(
+        crate::diagnostics::warn_eprintln!(
             "{}",
             format_openmp_fallback_warning(&cc_desc, out.status, &omp_stderr)
         );
@@ -1996,7 +1996,7 @@ pub fn compile_native_artifact_detailed(
             }
         }
         if existed_before {
-            eprintln!(
+            crate::diagnostics::warn_eprintln!(
                 "warning: cached native artifact `{}` failed integrity verification; \
                  evicted entry and recompiling from source",
                 candidate_path.display()
@@ -2150,7 +2150,7 @@ fn compile_shared_lib_cached_inner(
                 }
             }
             if existed_before {
-                eprintln!(
+                crate::diagnostics::warn_eprintln!(
                     "warning: cached shared library `{}` failed integrity verification; \
                      evicted entry and recompiling from source",
                     candidate_path.display()

@@ -2921,7 +2921,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let cfg = ReduceConfig {
                 max_steps,
                 verify_shapes,
-                log_progress: true,
+                log_progress: !crate::cli::output::is_quiet(),
             };
             let (reduced, _report) =
                 ddmin_reduce_module_with_diagnostics(&module, &cfg, |cand, is_baseline| {

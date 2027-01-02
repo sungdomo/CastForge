@@ -1,59 +1,9 @@
 //! Shared CLI output configuration for global color and verbosity flags.
 
+pub use crate::diagnostics::Verbosity;
 use crate::ir::ColorChoice;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
-
-/// Global CLI stderr verbosity level controlled by `-q`/`--quiet` and `-v`/`--verbose`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Verbosity {
-    /// Suppress non-fatal informational status and warning output on stderr.
-    Quiet,
-    /// Emit standard informational status output on stderr (default).
-    #[default]
-    Normal,
-    /// Emit standard status output plus additional verbose execution details on stderr.
-    Verbose,
-}
-
-impl Verbosity {
-    /// Resolves a [`Verbosity`] level from mutually exclusive `quiet` and `verbose` flags.
-    pub const fn from_flags(quiet: bool, verbose: bool) -> Self {
-        if quiet {
-            Self::Quiet
-        } else if verbose {
-            Self::Verbose
-        } else {
-            Self::Normal
-        }
-    }
-
-    /// Returns `true` when non-fatal status output should be suppressed.
-    pub const fn is_quiet(self) -> bool {
-        matches!(self, Self::Quiet)
-    }
-
-    /// Returns `true` when additional verbose execution details should be emitted.
-    pub const fn is_verbose(self) -> bool {
-        matches!(self, Self::Verbose)
-    }
-
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::Quiet => 0,
-            Self::Normal => 1,
-            Self::Verbose => 2,
-        }
-    }
-
-    const fn from_u8(raw: u8) -> Self {
-        match raw {
-            0 => Self::Quiet,
-            2 => Self::Verbose,
-            _ => Self::Normal,
-        }
-    }
-}
 
 /// Process-wide CLI output configuration initialized from top-level global flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -95,12 +45,11 @@ const fn color_from_u8(raw: u8) -> ColorChoice {
 }
 
 static GLOBAL_COLOR_CHOICE: AtomicU8 = AtomicU8::new(COLOR_AUTO);
-static GLOBAL_VERBOSITY: AtomicU8 = AtomicU8::new(1);
 
 /// Updates the active CLI output configuration for the current process.
 pub fn set_output_config(config: CliOutputConfig) {
     GLOBAL_COLOR_CHOICE.store(color_to_u8(config.color), Ordering::Relaxed);
-    GLOBAL_VERBOSITY.store(config.verbosity.to_u8(), Ordering::Relaxed);
+    crate::diagnostics::set_verbosity(config.verbosity);
 }
 
 /// Returns the active CLI output configuration.
@@ -118,31 +67,27 @@ pub fn color_choice() -> ColorChoice {
 
 /// Returns the active CLI [`Verbosity`].
 pub fn verbosity() -> Verbosity {
-    Verbosity::from_u8(GLOBAL_VERBOSITY.load(Ordering::Relaxed))
+    crate::diagnostics::verbosity()
 }
 
 /// Returns `true` when global `--quiet` mode is active.
 pub fn is_quiet() -> bool {
-    verbosity().is_quiet()
+    crate::diagnostics::is_quiet()
 }
 
 /// Returns `true` when global `--verbose` mode is active.
 pub fn is_verbose() -> bool {
-    verbosity().is_verbose()
+    crate::diagnostics::is_verbose()
 }
 
 /// Writes an informational status line to stderr unless `--quiet` is active.
 pub(crate) fn eprintln_status(args: fmt::Arguments<'_>) {
-    if !is_quiet() {
-        eprintln!("{args}");
-    }
+    crate::diagnostics::eprintln_status(args);
 }
 
 /// Writes a verbose diagnostic line to stderr only when `--verbose` is active.
 pub(crate) fn eprintln_verbose(args: fmt::Arguments<'_>) {
-    if is_verbose() {
-        eprintln!("{args}");
-    }
+    crate::diagnostics::eprintln_verbose(args);
 }
 
 /// Emits a non-fatal status or warning line to stderr unless `--quiet` is active.
@@ -165,24 +110,28 @@ pub(crate) use verbose_eprintln;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::test_support::ScopedVerbosityGuard;
 
     #[test]
-    fn test_verbosity_from_flags_and_roundtrip() {
-        assert_eq!(Verbosity::from_flags(false, false), Verbosity::Normal);
-        assert!(!Verbosity::Normal.is_quiet());
-        assert!(!Verbosity::Normal.is_verbose());
+    fn test_output_config_delegates_verbosity_to_core_diagnostics() {
+        let _guard = ScopedVerbosityGuard::set(Verbosity::Normal);
+        let prev_color = color_choice();
 
-        assert_eq!(Verbosity::from_flags(true, false), Verbosity::Quiet);
-        assert!(Verbosity::Quiet.is_quiet());
-        assert!(!Verbosity::Quiet.is_verbose());
+        set_output_config(CliOutputConfig::new(ColorChoice::Never, true, false));
+        assert!(is_quiet());
+        assert!(crate::diagnostics::is_quiet());
+        assert_eq!(verbosity(), Verbosity::Quiet);
+        assert_eq!(crate::diagnostics::verbosity(), Verbosity::Quiet);
 
-        assert_eq!(Verbosity::from_flags(false, true), Verbosity::Verbose);
-        assert!(!Verbosity::Verbose.is_quiet());
-        assert!(Verbosity::Verbose.is_verbose());
+        set_output_config(CliOutputConfig::new(prev_color, false, true));
+        assert!(is_verbose());
+        assert!(crate::diagnostics::is_verbose());
+        assert_eq!(verbosity(), Verbosity::Verbose);
+        assert_eq!(crate::diagnostics::verbosity(), Verbosity::Verbose);
 
-        for v in [Verbosity::Quiet, Verbosity::Normal, Verbosity::Verbose] {
-            assert_eq!(Verbosity::from_u8(v.to_u8()), v);
-        }
+        set_output_config(CliOutputConfig::new(prev_color, false, false));
+        assert!(!is_quiet());
+        assert!(!is_verbose());
     }
 
     #[test]
