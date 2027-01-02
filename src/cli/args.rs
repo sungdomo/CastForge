@@ -336,8 +336,14 @@ pub struct OptArgs {
     pub mlir_print: MlirPrintArgs,
 
     /// Verify StableHLO shape & type inference rules after passes
-    #[arg(long = "verify-shapes")]
-    pub verify_shapes: bool,
+    /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+    #[arg(
+        long = "verify-shapes",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub verify_shapes: Option<bool>,
 
     /// Print pass execution statistics to stderr (--stats=false or -q to suppress)
     #[arg(
@@ -1278,8 +1284,14 @@ pub struct ReduceArgs {
     pub max_steps: usize,
 
     /// Verify StableHLO shape & type inference rules on every candidate
-    #[arg(long = "verify-shapes")]
-    pub verify_shapes: bool,
+    /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+    #[arg(
+        long = "verify-shapes",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub verify_shapes: Option<bool>,
 
     #[command(flatten)]
     pub resources: ResourceEmitArgs,
@@ -1356,8 +1368,14 @@ pub enum Commands {
         mlir_print: MlirPrintArgs,
 
         /// Verify StableHLO shape & type inference rules in addition to SSA dominance
-        #[arg(long = "verify-shapes")]
-        verify_shapes: bool,
+        /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+        #[arg(
+            long = "verify-shapes",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        verify_shapes: Option<bool>,
 
         /// Verify emitted diagnostics against inline `expected-*` comments
         /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
