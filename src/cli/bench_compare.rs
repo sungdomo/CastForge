@@ -80,7 +80,7 @@ pub(crate) struct BenchComparisonSummary {
 
 /// Structured JSON payload emitted by `castforge bench --json` in comparison mode.
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct BenchComparisonJsonOutput<'a> {
+struct BenchComparisonJsonOutput<'a> {
     /// Reference baseline result.
     pub baseline: &'a JitBenchmarkResult,
     /// Candidate benchmark result.
@@ -162,7 +162,7 @@ pub(crate) fn load_bench_baseline(path: &Path) -> Result<JitBenchmarkResult> {
 }
 
 /// Collects human-readable warnings when baseline and candidate execution metadata differ.
-pub(crate) fn collect_bench_metadata_warnings(
+fn collect_bench_metadata_warnings(
     baseline: &JitBenchmarkResult,
     candidate: &JitBenchmarkResult,
 ) -> Vec<String> {

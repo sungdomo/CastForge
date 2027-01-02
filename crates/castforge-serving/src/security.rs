@@ -33,7 +33,7 @@ pub const MIN_MASTER_KEY_BYTES: usize = 16;
 /// Maximum number of derived per-tenant DEKs retained in the provider cache.
 pub const MAX_CACHED_TENANTS: usize = 4096;
 
-pub(crate) fn zeroize_slice(buf: &mut [u8]) {
+fn zeroize_slice(buf: &mut [u8]) {
     buf.zeroize();
 }
 
@@ -66,7 +66,7 @@ fn build_frame_aad(
 
 // Always stored behind `Arc<AesCipher>`, so keeping variants inline avoids double indirection.
 #[allow(clippy::large_enum_variant)]
-pub(crate) enum AesCipher {
+enum AesCipher {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
 }
@@ -237,7 +237,7 @@ impl HkdfTenantKeyProvider {
     }
 
     /// Derives and caches the pre-initialized AES-GCM cipher for a non-empty `cache_salt`.
-    pub(crate) fn get_cipher(&mut self, cache_salt: &str) -> ServingResult<Arc<AesCipher>> {
+    fn get_cipher(&mut self, cache_salt: &str) -> ServingResult<Arc<AesCipher>> {
         if cache_salt.is_empty() {
             return Err(ServingError::invalid_arg("cache_salt must be non-empty"));
         }

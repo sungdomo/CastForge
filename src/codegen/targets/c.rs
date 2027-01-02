@@ -710,10 +710,7 @@ pub fn emit_c_module_with_config(module: &Module, base_cfg: &TargetConfig) -> Re
 }
 
 /// Internal C99 code generator entry point for callers that have already run `verify_strict()`.
-pub(crate) fn emit_c_module_with_config_verified(
-    module: &Module,
-    base_cfg: &TargetConfig,
-) -> Result<String> {
+fn emit_c_module_with_config_verified(module: &Module, base_cfg: &TargetConfig) -> Result<String> {
     crate::codegen::ensure_static_tensor_shapes(module, "C99")?;
     let mod_cfg = base_cfg.with_module_attributes(module);
     let config = &mod_cfg;

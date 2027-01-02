@@ -348,7 +348,7 @@ pub(crate) fn module_has_native_non_f32_signature(module: &Module) -> bool {
     false
 }
 
-pub(crate) fn is_codegen_reserved_word(s: &str) -> bool {
+fn is_codegen_reserved_word(s: &str) -> bool {
     matches!(
         s,
         "arena"
