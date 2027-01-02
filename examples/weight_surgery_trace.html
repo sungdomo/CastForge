@@ -2113,6 +2113,107 @@
     margin-top: 2px;
     font-size: 11.5px;
   }
+  .inspector-copy-btn:not(.copied) {
+    border-color: var(--accent-border, rgba(56, 189, 248, 0.5));
+    color: var(--accent);
+  }
+  .inspector-copy-btn:not(.copied):hover:not(:disabled) {
+    background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));
+    border-color: var(--accent);
+    color: var(--accent-text-strong, var(--text));
+  }
+  .inspector-section-title {
+    margin: 10px 0 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .inspector-initializers {
+    margin-bottom: 8px;
+  }
+  .inspector-init-card {
+    background: var(--surface-subtle, var(--bg));
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+  }
+  .inspector-init-head {
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--node-head-border, rgba(148, 163, 184, 0.18));
+  }
+  .inspector-init-key {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-all;
+  }
+  .inspector-init-shape {
+    margin-top: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .inspector-init-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 10px;
+    font-size: 11px;
+  }
+  .inspector-init-kv {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .inspector-init-k {
+    font-size: 10px;
+    color: var(--muted);
+  }
+  .inspector-init-v {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .inspector-init-v.accent {
+    color: var(--accent);
+  }
+  .inspector-init-preview {
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--node-head-border, rgba(148, 163, 184, 0.18));
+  }
+  .inspector-init-preview > summary {
+    cursor: pointer;
+    font-size: 10.5px;
+    color: var(--muted);
+    user-select: none;
+  }
+  .inspector-init-preview > summary:hover {
+    color: var(--text);
+  }
+  .inspector-init-values {
+    margin-top: 5px;
+    padding: 5px 7px;
+    border-radius: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+    line-height: 1.45;
+  }
   .inspector-edge-header {
     display: flex;
     align-items: center;
@@ -3205,17 +3306,26 @@
         <div id="arenaPanel" class="arena-panel"></div>
         <div class="pane-header">
           <h2 class="pane-header-title">Selected Operation Inspector</h2>
-          <button
-            id="clearSelectionBtn"
-            type="button"
-            class="mini-btn inspector-clear-btn"
-            title="Clear selection (Esc)"
-            aria-keyshortcuts="Escape"
-            hidden
-          >
-            <span>Clear</span>
-            <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-          </button>
+          <div class="pane-header-actions">
+            <button
+              id="copyNodeJsonBtn"
+              type="button"
+              class="mini-btn inspector-copy-btn"
+              title="Copy selected node metadata and initializers as JSON"
+              hidden
+            >Copy JSON</button>
+            <button
+              id="clearSelectionBtn"
+              type="button"
+              class="mini-btn inspector-clear-btn"
+              title="Clear selection (Esc)"
+              aria-keyshortcuts="Escape"
+              hidden
+            >
+              <span>Clear</span>
+              <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+            </button>
+          </div>
         </div>
         <div class="inspector" id="inspector" aria-live="polite">
           Click any node or edge in the graph to inspect its tensor types and attributes.
@@ -3305,7 +3415,7 @@ function setupThemeSwitcher() {
 
 applyTheme(readStoredTheme(), false);
 
-const TIMELINE_DATA = {"snapshots":[{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_expert_a = stablehlo.constant dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_expert_b = stablehlo.constant dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_expert_a = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_a"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_expert_b = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_b"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n4","label":"%w_merged = stablehlo.custom_call (castforge.merge)","op_name":"stablehlo.custom_call","category":"compute","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":"castforge.merge","attributes":{"call_target_name":"\"castforge.merge\""},"function_name":"forward"},{"id":"n5","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n6","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n4","ssa_name":"w_expert_a","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_expert_b","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n1","to":"n5","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n5","to":"n6","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":96,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.005021... (152 bytes total)\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n4","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n1","to":"n3","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":48,"total_activation_bytes":56,"naive_activation_bytes":56,"reusable_slot_count":1,"arena_workspace_bytes":32,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n    %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_merged_deq = stablehlo.uniform_dequantize","op_name":"stablehlo.uniform_dequantize","category":"quant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged_deq"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n4","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n5","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},{"from":"n1","to":"n4","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_merged_deq","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":12,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}}],"frames":[{"step_index":0,"pass_name":"Initial IR","changed":false,"ops_removed":0,"ops_modified":0,"ops_created":0,"snapshot_index":0,"mlir_diff":null},{"step_index":1,"pass_name":"merge-weights","changed":true,"ops_removed":2,"ops_modified":1,"ops_created":0,"snapshot_index":1,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n@@ -1,16 +1,6 @@\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_expert_a = stablehlo.constant dense\u003c[\n-       [1.0, 0.05, 2.0, -0.02],\n-       [0.8, -0.01, 1.5, 0.03],\n-       [1.2, 0.02, 2.5, -0.01]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_expert_b = stablehlo.constant dense\u003c[\n-       [1.4, -0.03, 1.8, 0.01],\n-       [1.0, 0.02, 1.7, -0.02],\n-       [0.9, 0.01, 2.1, 0.04]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n      %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n// Summary: -11 removed / +1 added lines\n"},{"step_index":2,"pass_name":"quantize","changed":true,"ops_removed":0,"ops_modified":1,"ops_created":1,"snapshot_index":2,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n@@ -1,7 +1,8 @@\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n-     %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n+     %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n  }\n// Summary: -2 removed / +3 added lines\n"}]};
+const TIMELINE_DATA = {"snapshots":[{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_expert_a = stablehlo.constant dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_expert_b = stablehlo.constant dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e\n    %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_expert_a = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_a"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.0, 0.05, 2.0, -0.02],\n      [0.8, -0.01, 1.5, 0.03],\n      [1.2, 0.02, 2.5, -0.01]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_expert_b = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_expert_b"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[\n      [1.4, -0.03, 1.8, 0.01],\n      [1.0, 0.02, 1.7, -0.02],\n      [0.9, 0.01, 2.1, 0.04]\n    ]\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n4","label":"%w_merged = stablehlo.custom_call (castforge.merge)","op_name":"stablehlo.custom_call","category":"compute","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":"castforge.merge","attributes":{"call_target_name":"\"castforge.merge\""},"function_name":"forward"},{"id":"n5","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n6","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n4","ssa_name":"w_expert_a","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_expert_b","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n1","to":"n5","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n5","to":"n6","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":96,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.005021... (12 elems, 152 bytes total)\u003e : tensor\u003c3x4xf32\u003e"},"function_name":"forward"},{"id":"n3","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n4","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n1","to":"n3","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":48,"total_activation_bytes":56,"naive_activation_bytes":56,"reusable_slot_count":1,"arena_workspace_bytes":32,"inplace_reuse_count":0}},{"mlir_text":"module @weight_surgery_demo {\n  func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n    %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n    %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n    %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n    return %out : tensor\u003c2x4xf32\u003e\n  }\n}\n","graph":{"module_name":"weight_surgery_demo","nodes":[{"id":"n1","label":"%x","op_name":"input_arg","category":"arg","result_type":"tensor\u003c2x3xf32\u003e","result_names":["%x"],"result_types":["tensor\u003c2x3xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n2","label":"%w_merged = stablehlo.constant","op_name":"stablehlo.constant","category":"constant","result_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e","result_names":["%w_merged"],"result_types":["tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"],"target_name":null,"attributes":{"value":"dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},"function_name":"forward"},{"id":"n3","label":"%w_merged_deq = stablehlo.uniform_dequantize","op_name":"stablehlo.uniform_dequantize","category":"quant","result_type":"tensor\u003c3x4xf32\u003e","result_names":["%w_merged_deq"],"result_types":["tensor\u003c3x4xf32\u003e"],"target_name":null,"attributes":{},"function_name":"forward"},{"id":"n4","label":"%out = stablehlo.dot_general","op_name":"stablehlo.dot_general","category":"compute","result_type":"tensor\u003c2x4xf32\u003e","result_names":["%out"],"result_types":["tensor\u003c2x4xf32\u003e"],"target_name":null,"attributes":{"lhs_contracting_dimensions":"array\u003ci64: 1\u003e","rhs_contracting_dimensions":"array\u003ci64: 0\u003e"},"function_name":"forward"},{"id":"n5","label":"func.return","op_name":"func.return","category":"return","result_type":"()","result_names":[],"result_types":[],"target_name":null,"attributes":{},"function_name":"forward"}],"edges":[{"from":"n2","to":"n3","ssa_name":"w_merged","tensor_type":"tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e"},{"from":"n1","to":"n4","ssa_name":"x","tensor_type":"tensor\u003c2x3xf32\u003e"},{"from":"n3","to":"n4","ssa_name":"w_merged_deq","tensor_type":"tensor\u003c3x4xf32\u003e"},{"from":"n4","to":"n5","ssa_name":"out","tensor_type":"tensor\u003c2x4xf32\u003e"}]},"memory_plan":{"total_constant_bytes":12,"total_activation_bytes":104,"naive_activation_bytes":104,"reusable_slot_count":2,"arena_workspace_bytes":80,"inplace_reuse_count":0}}],"frames":[{"step_index":0,"pass_name":"Initial IR","changed":false,"ops_removed":0,"ops_modified":0,"ops_created":0,"snapshot_index":0,"mlir_diff":null},{"step_index":1,"pass_name":"merge-weights","changed":true,"ops_removed":2,"ops_modified":1,"ops_created":0,"snapshot_index":1,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n@@ -1,16 +1,6 @@\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_expert_a = stablehlo.constant dense\u003c[\n-       [1.0, 0.05, 2.0, -0.02],\n-       [0.8, -0.01, 1.5, 0.03],\n-       [1.2, 0.02, 2.5, -0.01]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_expert_b = stablehlo.constant dense\u003c[\n-       [1.4, -0.03, 1.8, 0.01],\n-       [1.0, 0.02, 1.7, -0.02],\n-       [0.9, 0.01, 2.1, 0.04]\n-     ]\u003e : tensor\u003c3x4xf32\u003e\n-     %w_merged = stablehlo.custom_call %w_expert_a, %w_expert_b {call_target_name = \"castforge.merge\"} : (tensor\u003c3x4xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n      %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n// Summary: -11 removed / +1 added lines\n"},{"step_index":2,"pass_name":"quantize","changed":true,"ops_removed":0,"ops_modified":1,"ops_created":1,"snapshot_index":2,"mlir_diff":"--- a/module.mlir\n+++ b/module.mlir\n@@ -1,7 +1,8 @@\n  module @weight_surgery_demo {\n    func.func @forward(%x: tensor\u003c2x3xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e {\n-     %w_merged = stablehlo.constant dense\u003c[[1.2052188, 0.010043491, 1.9082631, -0.005021745], [0.9039141, 0.005021745, 1.6069584, 0.0050217444], [1.0545664, 0.015065234, 2.3100026, 0.015065234]]\u003e : tensor\u003c3x4xf32\u003e\n-     %out = stablehlo.dot_general %x, %w_merged {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n+     %w_merged = stablehlo.constant dense\u003c[[66, 1, 105, 0], [50, 0, 88, 0], [58, 1, 127, 1]]\u003e : tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e\n+     %w_merged_deq = stablehlo.uniform_dequantize %w_merged : (tensor\u003c3x4x!quant.uniform\u003ci8:f32,0.018189:0\u003e\u003e) -\u003e tensor\u003c3x4xf32\u003e\n+     %out = stablehlo.dot_general %x, %w_merged_deq {lhs_contracting_dimensions = array\u003ci64: 1\u003e, rhs_contracting_dimensions = array\u003ci64: 0\u003e} : (tensor\u003c2x3xf32\u003e, tensor\u003c3x4xf32\u003e) -\u003e tensor\u003c2x4xf32\u003e\n      return %out : tensor\u003c2x4xf32\u003e\n    }\n  }\n// Summary: -2 removed / +3 added lines\n"}]};
 const SNAPSHOTS = TIMELINE_DATA.snapshots || [];
 const FRAMES = (TIMELINE_DATA.frames || []).map(f => {
   const snap = SNAPSHOTS[f.snapshot_index] || {};
@@ -3373,6 +3483,7 @@ let diffChangeEls = [];
 let currentChangeIdx = -1;
 let matchCountTimer = null;
 let copyFeedbackTimer = null;
+let copyNodeJsonFeedbackTimer = null;
 let activeCompactPane = 'graph';
 let compactTimelineOpen = false;
 let zoomScale = 1;
@@ -3729,9 +3840,15 @@ function setClearBtnVisible(visible) {
   if (clearBtn) clearBtn.hidden = !visible;
 }
 
+function setInspectorCopyBtnVisible(visible) {
+  const copyBtn = document.getElementById('copyNodeJsonBtn');
+  if (copyBtn) copyBtn.hidden = !visible;
+}
+
 function resetInspector() {
   document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
   setClearBtnVisible(false);
+  setInspectorCopyBtnVisible(false);
   updateInspectorTabBadge('');
 }
 
@@ -4159,6 +4276,61 @@ function copyActiveMlir() {
   }
 }
 
+function buildSelectedNodeJsonPayload(node) {
+  const payload = {
+    id: node.id,
+    label: node.label,
+    op_name: node.op_name,
+    category: node.category,
+    function_name: node.function_name || 'main',
+    result_type: node.result_type || '()',
+    result_names: Array.isArray(node.result_names) ? node.result_names : [],
+    result_types: Array.isArray(node.result_types) ? node.result_types : [],
+    attributes: (node.attributes && typeof node.attributes === 'object') ? node.attributes : {}
+  };
+  if (node.target_name) payload.target_name = node.target_name;
+  if (Array.isArray(node.initializers) && node.initializers.length > 0) {
+    payload.initializers = node.initializers;
+  }
+  return payload;
+}
+
+function showNodeJsonCopyFeedback(ok) {
+  const btn = document.getElementById('copyNodeJsonBtn');
+  if (copyNodeJsonFeedbackTimer !== null) {
+    clearTimeout(copyNodeJsonFeedbackTimer);
+    copyNodeJsonFeedbackTimer = null;
+  }
+  if (btn) {
+    btn.textContent = ok ? 'Copied!' : 'Copy failed';
+    btn.classList.toggle('copied', ok);
+  }
+  announceStatus(ok ? 'Copied node JSON to clipboard' : 'Failed to copy node JSON');
+  copyNodeJsonFeedbackTimer = setTimeout(() => {
+    copyNodeJsonFeedbackTimer = null;
+    if (btn) {
+      btn.textContent = 'Copy JSON';
+      btn.classList.remove('copied');
+    }
+  }, COPY_FEEDBACK_MS);
+}
+
+function copySelectedNodeJson() {
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const node = selectedNodeId ? nodes.find(n => n.id === selectedNodeId) : null;
+  if (!node) return;
+  const text = JSON.stringify(buildSelectedNodeJsonPayload(node), null, 2);
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(text).then(
+      () => showNodeJsonCopyFeedback(true),
+      () => showNodeJsonCopyFeedback(fallbackCopyText(text))
+    );
+  } else {
+    showNodeJsonCopyFeedback(fallbackCopyText(text));
+  }
+}
+
 function renderMlirPane(f, autoScrollDiff) {
   const codeEl = document.getElementById('mlirCode');
   const titleEl = document.getElementById('mlirHeaderTitle');
@@ -4419,6 +4591,7 @@ function clearSelection() {
     });
   }
   const clearBtn = document.getElementById('clearSelectionBtn');
+  const copyJsonBtn = document.getElementById('copyNodeJsonBtn');
   const jumpBtn = document.getElementById('mlirJumpBtn');
   const inspector = document.getElementById('inspector');
   const prevCard = findRenderedCardById(prevId);
@@ -4428,11 +4601,13 @@ function clearSelection() {
     : null;
   const focusTarget = (active && clearBtn && active === clearBtn)
     ? clearBtn
-    : (active && jumpBtn && active === jumpBtn)
-      ? jumpBtn
-      : (active && inspector && inspector.contains(active))
-        ? active
-        : prevEdgeLabel;
+    : (active && copyJsonBtn && active === copyJsonBtn)
+      ? copyJsonBtn
+      : (active && jumpBtn && active === jumpBtn)
+        ? jumpBtn
+        : (active && inspector && inspector.contains(active))
+          ? active
+          : prevEdgeLabel;
   if (focusTarget) {
     withFocusHandoff(
       focusTarget,
@@ -4535,6 +4710,93 @@ function renderNodeRelItemsHtml(relNodes, relClass, emptyText, edges, node, edge
     }).join('');
     return `<span class="inspector-rel-item">${jumpBtn}${edgeBtns}</span>`;
   }).join('');
+}
+
+function formatExternalSourceLabel(init) {
+  if (!init || !init.external_path) return null;
+  const rawPath = String(init.external_path);
+  const parts = rawPath.split(/[\\/]/);
+  const fileName = parts[parts.length - 1] || rawPath;
+  const offset = Number(init.external_offset);
+  const length = Number(init.external_length);
+  const offsetHex = Number.isFinite(offset) ? '0x' + offset.toString(16) : '';
+  const shortText = offsetHex ? `${fileName} (offset ${offsetHex})` : fileName;
+  const lenText = Number.isFinite(length) ? `, ${formatBytes(length)}` : '';
+  const fullTitle = offsetHex
+    ? `${rawPath} (offset ${offsetHex}${lenText})`
+    : rawPath;
+  return { shortText, fullTitle };
+}
+
+function renderInitializersHtml(initializers) {
+  if (!Array.isArray(initializers) || initializers.length === 0) return '';
+  const cards = initializers.map(init => {
+    const shapeList = Array.isArray(init.shape) ? init.shape : [];
+    const shapeStr = shapeList.length > 0 ? shapeList.join(' x ') : 'scalar';
+    const hasElems = typeof init.num_elements === 'number' && Number.isFinite(init.num_elements);
+    const elemsStr = hasElems ? ` (${init.num_elements.toLocaleString()} elems)` : '';
+    const bytesNum = Number(init.storage_bytes);
+    const byteLabel = formatBytes(bytesNum);
+    const byteTitle = Number.isFinite(bytesNum)
+      ? `${bytesNum.toLocaleString()} bytes`
+      : byteLabel;
+    const rows = [
+      { k: 'Storage Dtype', v: init.storage_dtype || 'unknown' },
+      { k: 'Byte Size', v: byteLabel, title: byteTitle },
+      { k: 'Backing', v: init.backing || 'unknown' }
+    ];
+    if (init.ggml_type) {
+      rows.push({ k: 'GGML Type', v: init.ggml_type });
+    }
+    if (init.scale !== undefined && init.scale !== null && init.scale !== '') {
+      rows.push({ k: 'Scale', v: String(init.scale) });
+    }
+    if (init.zero_point !== undefined && init.zero_point !== null) {
+      rows.push({ k: 'Zero Point', v: String(init.zero_point) });
+    }
+    if (hasElems && init.num_elements > 0 && Number.isFinite(bytesNum) && bytesNum > 0) {
+      const f32Bytes = init.num_elements * 4;
+      if (f32Bytes > bytesNum) {
+        const ratio = (f32Bytes / bytesNum).toFixed(1);
+        rows.push({ k: 'Compression', v: `${ratio}x vs f32`, accent: true });
+      }
+    }
+    const src = formatExternalSourceLabel(init);
+    if (src) {
+      rows.push({ k: 'Source', v: src.shortText, title: src.fullTitle });
+    }
+    const gridHtml = rows.map(r => {
+      const cls = r.accent ? 'inspector-init-v accent' : 'inspector-init-v';
+      const titleAttr = r.title ? ` title="${esc(r.title)}"` : '';
+      return `<div class="inspector-init-kv">`
+        + `<span class="inspector-init-k">${esc(r.k)}</span>`
+        + `<span class="${cls}"${titleAttr}>${esc(r.v)}</span>`
+        + `</div>`;
+    }).join('');
+    const samples = Array.isArray(init.sample_values) ? init.sample_values : [];
+    const previewHtml = samples.length > 0
+      ? `<details class="inspector-init-preview" open>`
+        + `<summary>Sample Values (first ${samples.length})</summary>`
+        + `<div class="inspector-init-values">[${esc(samples.join(', '))}]</div>`
+        + `</details>`
+      : '';
+    return `
+      <div class="inspector-init-card">
+        <div class="inspector-init-head">
+          <div class="inspector-init-key">${esc(init.key || '')}</div>
+          <div class="inspector-init-shape">${esc(shapeStr + elemsStr)}</div>
+        </div>
+        <div class="inspector-init-grid">${gridHtml}</div>
+        ${previewHtml}
+      </div>
+    `;
+  }).join('');
+  return `
+    <div class="inspector-initializers">
+      <div class="inspector-section-title">Initializers (${initializers.length})</div>
+      ${cards}
+    </div>
+  `;
 }
 
 function selectNode(node, cardEl, shouldScroll) {
@@ -4658,6 +4920,7 @@ function selectNode(node, cardEl, shouldScroll) {
         >Show in graph</button>
       </div>
     `;
+  const initializersHtml = renderInitializersHtml(node.initializers);
   const inspector = document.getElementById('inspector');
   inspector.innerHTML = `
     ${hiddenNoticeHtml}
@@ -4677,6 +4940,7 @@ function selectNode(node, cardEl, shouldScroll) {
       <span class="inspector-rel-label">Consumers (${consumerNodes.length})</span>
       ${consumerPills}
     </div>
+    ${initializersHtml}
     <div class="inspector-attrs">${attrs || fallback}</div>
   `;
   const showBtn = document.getElementById('showHiddenNodeBtn');
@@ -4704,6 +4968,7 @@ function selectNode(node, cardEl, shouldScroll) {
     };
   });
   setClearBtnVisible(true);
+  setInspectorCopyBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
   updateMlirActionBar();
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
@@ -4925,6 +5190,7 @@ function selectEdge(edge, shouldScroll) {
     btn.onclick = () => jumpToNodeById(btn.dataset.targetId);
   });
   setClearBtnVisible(true);
+  setInspectorCopyBtnVisible(false);
   highlightMlirForNode(prodNode, edges, shouldScroll !== false);
   updateMlirActionBar();
   updateInspectorTabBadge(ssa || 'Edge');
@@ -5207,7 +5473,8 @@ function nodeMatchesSearch(n, q, edges) {
     n.label,
     n.category,
     n.result_type,
-    n.function_name
+    n.function_name,
+    n.target_name
   ];
   if (Array.isArray(n.result_names)) {
     n.result_names.forEach(r => {
@@ -5217,9 +5484,27 @@ function nodeMatchesSearch(n, q, edges) {
       }
     });
   }
+  if (n.attributes && typeof n.attributes === 'object') {
+    Object.entries(n.attributes).forEach(([k, v]) => {
+      hay.push(k, v);
+    });
+  }
+  if (Array.isArray(n.initializers)) {
+    n.initializers.forEach(init => {
+      if (!init) return;
+      hay.push(
+        init.key,
+        init.storage_dtype,
+        init.backing,
+        init.ggml_type,
+        init.external_path
+      );
+    });
+  }
   edges.forEach(e => {
     if (e.from === n.id || e.to === n.id) {
       if (e.ssa_name) hay.push('%' + e.ssa_name, e.ssa_name);
+      if (e.tensor_type) hay.push(e.tensor_type);
     }
   });
   return hay.some(v => String(v || '').toLowerCase().includes(q));
@@ -7680,6 +7965,7 @@ function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {
         </div>
       `;
       setClearBtnVisible(true);
+      setInspectorCopyBtnVisible(false);
     }
     return;
   }
@@ -7707,6 +7993,7 @@ function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {
       </div>
     `;
     setClearBtnVisible(true);
+    setInspectorCopyBtnVisible(false);
   }
 }
 
@@ -8265,6 +8552,7 @@ if (mlirCodeEl) {
     activateMlirLine(lineEl);
   });
 }
+document.getElementById('copyNodeJsonBtn').onclick = () => copySelectedNodeJson();
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 const edgeLabelsToggleBtn = document.getElementById('edgeLabelsToggleBtn');
 if (edgeLabelsToggleBtn) {
