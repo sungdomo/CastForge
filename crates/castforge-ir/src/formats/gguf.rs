@@ -1,6 +1,10 @@
 //! Binary GGUF v2/v3 importer and exporter with native K-quant storage, lazy `TensorStore`
 //! indexing, on-demand block dequantization, and lossless typed metadata round-trip.
 
+use super::gguf_imatrix::{
+    GgufImatrixFallback, GgufImatrixFallbackReason, ImatrixLookup, ImportanceMatrix,
+    load_imatrix_file,
+};
 use super::{ExportTensorView, sanitize_name};
 use crate::tensor_store::ExternalSliceReader;
 use crate::{
@@ -19,7 +23,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+pub(crate) const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const GGUF_DEFAULT_ALIGNMENT: usize = 32;
 const MAX_GGUF_ALIGNMENT: usize = 1 << 20;
 const MAX_GGUF_HEADER_COUNTS: u64 = 65_536;
@@ -203,6 +207,9 @@ pub struct GgufExportOptions {
     pub leave_output_tensor: bool,
     /// Optional explicit GGML target override for the model output/head tensor.
     pub output_tensor_type: Option<GgmlType>,
+    /// Optional path to a `llama.cpp` `.gguf`, legacy `.dat`, or JSON importance-matrix file
+    /// used to weight `Q4_K`, `Q5_K`, and `Q6_K` least-squares quantization.
+    pub imatrix: Option<PathBuf>,
     /// Optional explicit GGML target override for token embedding tensors (`token_embd.weight`,
     /// `embed_tokens.weight`, etc.).
     pub token_embedding_type: Option<GgmlType>,
@@ -383,13 +390,23 @@ pub struct GgufExportReport {
     pub fallbacks: Vec<GgufFallbackTensor>,
     /// Disposition recorded for each output/head tensor present in the exported model.
     pub output_tensors: Vec<GgufOutputTensorDisposition>,
+    /// Number of entries loaded from the supplied importance matrix (`0` when omitted).
+    pub imatrix_entries: usize,
+    /// Number of K-quantized tensors that matched an importance-matrix entry.
+    pub imatrix_matched_tensors: usize,
+    /// Number of K-quantized tensors that fell back to unweighted heuristics because no compatible
+    /// importance-matrix entry was available.
+    pub imatrix_fallback_tensors: usize,
+    /// Diagnostic details for K-quantized tensors that fell back from importance-matrix weighting.
+    pub imatrix_fallbacks: Vec<GgufImatrixFallback>,
 }
 
 impl GgufExportReport {
-    /// Returns `true` if any tensor fell back from requested block quantization or an output
-    /// tensor was explicitly left unquantized.
+    /// Returns `true` if any tensor fell back from requested block quantization, fell back from
+    /// importance-matrix weighting, or an output tensor was explicitly left unquantized.
     pub fn has_fallbacks_or_skipped(&self) -> bool {
         !self.fallbacks.is_empty()
+            || !self.imatrix_fallbacks.is_empty()
             || self
                 .output_tensors
                 .iter()
@@ -677,19 +694,19 @@ struct GgufSplitInfo {
 }
 
 #[derive(Debug, Clone)]
-struct GgufTensorInfo {
-    name: String,
-    shape: Vec<i64>,
-    num_elems: usize,
-    ggml_type: GgmlType,
-    abs_offset: u64,
-    byte_len: usize,
+pub(crate) struct GgufTensorInfo {
+    pub(crate) name: String,
+    pub(crate) shape: Vec<i64>,
+    pub(crate) num_elems: usize,
+    pub(crate) ggml_type: GgmlType,
+    pub(crate) abs_offset: u64,
+    pub(crate) byte_len: usize,
 }
 
-struct ParsedGgufHeader {
-    model_name: String,
-    metadata: IndexMap<String, GgufMetadataValue>,
-    tensors: Vec<GgufTensorInfo>,
+pub(crate) struct ParsedGgufHeader {
+    pub(crate) model_name: String,
+    pub(crate) metadata: IndexMap<String, GgufMetadataValue>,
+    pub(crate) tensors: Vec<GgufTensorInfo>,
     split: GgufSplitInfo,
 }
 
@@ -809,7 +826,7 @@ fn read_gguf_value<R: Read>(
     }
 }
 
-fn parse_gguf_header<R: Read>(
+pub(crate) fn parse_gguf_header<R: Read>(
     inner: R,
     total_len: u64,
     max_total_elements: Option<usize>,
@@ -1207,7 +1224,7 @@ fn resolve_gguf_shard_path(canonical_base: &Path, shard_name: &str) -> Result<Pa
     Ok(canonical_shard)
 }
 
-fn parse_gguf_file_header(path: &Path) -> Result<ParsedGgufHeader> {
+pub(crate) fn parse_gguf_file_header(path: &Path) -> Result<ParsedGgufHeader> {
     let file =
         File::open(path).with_context(|| format!("Failed to open GGUF file {}", path.display()))?;
     let file_len = file
@@ -1914,12 +1931,14 @@ struct GgufTensorPlan<'a> {
     byte_len: usize,
     padding: usize,
     mode: GgufWriteMode<'a>,
+    use_imatrix: bool,
 }
 
 struct GgufExportPlan<'a> {
     header_bytes: Vec<u8>,
     total_bytes: usize,
     tensors: Vec<GgufTensorPlan<'a>>,
+    imatrix: Option<ImportanceMatrix>,
     report: GgufExportReport,
 }
 
@@ -1946,6 +1965,7 @@ fn write_f32_as_ggml<W: Write>(
     vals: &[f32],
     target: GgmlType,
     name: &str,
+    imatrix: Option<&[f32]>,
     writer: &mut W,
 ) -> Result<()> {
     const BUF_BYTES: usize = 4096;
@@ -1987,7 +2007,7 @@ fn write_f32_as_ggml<W: Write>(
             Ok(())
         }
         _ => {
-            let encoded = encode_ggml_blocks(vals, target)
+            let encoded = encode_ggml_blocks_with_imatrix(vals, target, imatrix)
                 .with_context(|| format!("Failed to encode GGUF tensor `{name}` as {target:?}"))?;
             writer.write_all(&encoded)?;
             Ok(())
@@ -2096,6 +2116,11 @@ fn plan_gguf_export<'a>(
     options: &GgufExportOptions,
 ) -> Result<GgufExportPlan<'a>> {
     let compiled_overrides = options.validate_and_compile_overrides()?;
+    let loaded_imatrix = options
+        .imatrix
+        .as_deref()
+        .map(load_imatrix_file)
+        .transpose()?;
     let effective_preset = options.effective_preset();
 
     let layout = GgufModelLayout::from_view(view);
@@ -2167,6 +2192,7 @@ fn plan_gguf_export<'a>(
     let mut current_offset = 0usize;
     let mut report = GgufExportReport {
         total_tensors: view.len(),
+        imatrix_entries: loaded_imatrix.as_ref().map_or(0, ImportanceMatrix::len),
         ..GgufExportReport::default()
     };
 
@@ -2440,6 +2466,49 @@ fn plan_gguf_export<'a>(
             .checked_add(padded_len)
             .ok_or_else(|| anyhow!("GGUF data section offset overflow at tensor `{name}`"))?;
 
+        let encodes_k_quant = matches!(ggml_ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
+            && !matches!(
+                mode,
+                GgufWriteMode::InMemorySlice(_) | GgufWriteMode::ExternalStream { .. }
+            );
+        let use_imatrix = if encodes_k_quant {
+            if let Some(im) = loaded_imatrix.as_ref() {
+                let inner_dim = static_dims.last().copied().unwrap_or(1) as usize;
+                match im.resolve_for_tensor(name, inner_dim) {
+                    ImatrixLookup::Matched(_) => {
+                        report.imatrix_matched_tensors += 1;
+                        true
+                    }
+                    ImatrixLookup::Missing => {
+                        report.imatrix_fallback_tensors += 1;
+                        report.imatrix_fallbacks.push(GgufImatrixFallback {
+                            name: name.clone(),
+                            reason: GgufImatrixFallbackReason::MissingEntry,
+                        });
+                        false
+                    }
+                    ImatrixLookup::DimensionMismatch {
+                        entry_len,
+                        inner_dim,
+                    } => {
+                        report.imatrix_fallback_tensors += 1;
+                        report.imatrix_fallbacks.push(GgufImatrixFallback {
+                            name: name.clone(),
+                            reason: GgufImatrixFallbackReason::DimensionMismatch {
+                                entry_len,
+                                inner_dim,
+                            },
+                        });
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         tensors.push(GgufTensorPlan {
             name: name.as_str(),
             tensor,
@@ -2447,6 +2516,7 @@ fn plan_gguf_export<'a>(
             byte_len,
             padding,
             mode,
+            use_imatrix,
         });
     }
 
@@ -2466,6 +2536,7 @@ fn plan_gguf_export<'a>(
         header_bytes,
         total_bytes,
         tensors,
+        imatrix: loaded_imatrix,
         report,
     })
 }
@@ -2493,6 +2564,11 @@ fn write_gguf_plan_with_reader<W: Write>(
         let mut cw = GgufCountingWriter {
             inner: writer,
             written: 0,
+        };
+        let item_imatrix = if item.use_imatrix {
+            plan.imatrix.as_ref().and_then(|im| im.get(item.name))
+        } else {
+            None
         };
         match item.mode {
             GgufWriteMode::InMemorySlice(slice) => {
@@ -2549,7 +2625,7 @@ fn write_gguf_plan_with_reader<W: Write>(
                             item.name
                         )
                     })?;
-                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(&f32_vals, target, item.name, item_imatrix, &mut cw)?;
             }
             GgufWriteMode::QuantizedI8ToQ8_0 { data, scale } => {
                 write_q8_0_from_i8(data, scale, &mut cw).with_context(|| {
@@ -2565,10 +2641,10 @@ fn write_gguf_plan_with_reader<W: Write>(
                 let zp = zero_point as f32;
                 let f32_vals: Vec<f32> =
                     data.iter().map(|&q| (f32::from(q) - zp) * scale).collect();
-                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(&f32_vals, target, item.name, item_imatrix, &mut cw)?;
             }
             GgufWriteMode::F32Slice { vals, target } => {
-                write_f32_as_ggml(vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(vals, target, item.name, item_imatrix, &mut cw)?;
             }
             GgufWriteMode::SplatF32 { val, target } => {
                 write_splat_as_ggml(val, item.expected_len, target, item.name, &mut cw)?;
@@ -2584,7 +2660,7 @@ fn write_gguf_plan_with_reader<W: Write>(
                     .ok_or_else(|| {
                         anyhow!("Failed to resolve float tensor `{}` for GGUF", item.name)
                     })?;
-                write_f32_as_ggml(&f32_vals, target, item.name, &mut cw)?;
+                write_f32_as_ggml(&f32_vals, target, item.name, item_imatrix, &mut cw)?;
             }
         }
 
@@ -3166,6 +3242,31 @@ pub fn decode_ggml_blocks(raw: &[u8], num_elems: usize, ggml_type: GgmlType) -> 
 /// Encodes `f32` tensor values into raw GGML block bytes for `F32`, `F16`, `BF16`, `Q4_0`,
 /// `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, or `Q8_K`.
 pub fn encode_ggml_blocks(vals: &[f32], ggml_type: GgmlType) -> Result<Vec<u8>> {
+    encode_ggml_blocks_with_imatrix(vals, ggml_type, None)
+}
+
+/// Encodes `f32` tensor values into raw GGML block bytes, optionally applying per-column
+/// importance-matrix weights for `Q4_K`, `Q5_K`, and `Q6_K`.
+pub fn encode_ggml_blocks_with_imatrix(
+    vals: &[f32],
+    ggml_type: GgmlType,
+    imatrix: Option<&[f32]>,
+) -> Result<Vec<u8>> {
+    if let Some(im) = imatrix {
+        if im.is_empty() {
+            bail!("Importance matrix slice must not be empty");
+        }
+        if let Some((idx, &w)) = im
+            .iter()
+            .enumerate()
+            .find(|(_, w)| !w.is_finite() || **w < 0.0)
+        {
+            bail!(
+                "Importance matrix weight at index {idx} is invalid ({w}): \
+                 must be finite and non-negative"
+            );
+        }
+    }
     match ggml_type {
         GgmlType::F32 => {
             let mut b = Vec::with_capacity(vals.len() * 4);
@@ -3266,9 +3367,9 @@ pub fn encode_ggml_blocks(vals: &[f32], ggml_type: GgmlType) -> Result<Vec<u8>> 
             }
             Ok(b)
         }
-        GgmlType::Q4_K => Ok(super::gguf_quants::encode_q4_k(vals)),
-        GgmlType::Q5_K => Ok(super::gguf_quants::encode_q5_k(vals)),
-        GgmlType::Q6_K => Ok(super::gguf_quants::encode_q6_k(vals)),
+        GgmlType::Q4_K => Ok(super::gguf_quants::encode_q4_k(vals, imatrix)),
+        GgmlType::Q5_K => Ok(super::gguf_quants::encode_q5_k(vals, imatrix)),
+        GgmlType::Q6_K => Ok(super::gguf_quants::encode_q6_k(vals, imatrix)),
         other => bail!("Direct f32 encoding to {other:?} is not supported"),
     }
 }
@@ -5171,6 +5272,168 @@ mod tests {
                 actual_type: GgmlType::F16,
             }]
         );
+    }
+
+    #[test]
+    fn export_gguf_with_imatrix_weights_k_quants_and_reports_fallbacks() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("castforge_gguf_imatrix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+        let mut w_vals = vec![0.0f32; 512];
+        let mut im_weights = vec![1.0f32; 256];
+        for r in 0..2 {
+            for (c, im_w) in im_weights.iter_mut().enumerate() {
+                let idx = r * 256 + c;
+                let phase = ((idx as f32) * 0.37).sin();
+                if c % 16 == 0 {
+                    w_vals[idx] = if (c / 16) % 2 == 0 { 12.5 } else { -11.75 };
+                    *im_w = 0.01;
+                } else if c % 16 < 4 {
+                    w_vals[idx] = 0.85 * phase + 0.31;
+                    *im_w = 500.0;
+                } else {
+                    w_vals[idx] = 1.4 * phase - 0.2;
+                    *im_w = 1.0;
+                }
+            }
+        }
+
+        let mut module = Module::new(Some("imatrix_test".to_string()));
+        for name in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "output.weight",
+        ] {
+            module.tensor_store.insert(TensorEntry::from_f32(
+                name.to_string(),
+                TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+                w_vals.clone(),
+            ));
+        }
+
+        // Write a partial + mismatched JSON imatrix:
+        // - blk.0.attn_q.weight: exact match (len 256)
+        // - blk.0.attn_k.weight: dimension mismatch (len 100 does not divide 256)
+        // - output.weight: missing
+        let im_json = serde_json::json!({
+            "entries": {
+                "blk.0.attn_q.weight": {
+                    "values": im_weights.iter().map(|&v| v * 4.0).collect::<Vec<f32>>(),
+                    "ncall": 4
+                },
+                "blk.0.attn_k.weight": {
+                    "values": vec![2.0f32; 100],
+                    "ncall": 2
+                }
+            }
+        });
+        let im_path = tmp_dir.join("partial.imatrix.json");
+        fs::write(
+            &im_path,
+            serde_json::to_vec(&im_json).expect("serialize imatrix json"),
+        )
+        .expect("write imatrix json");
+
+        let unweighted_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            ..GgufExportOptions::default()
+        };
+        let (unw_bytes, unw_report) =
+            export_gguf_bytes_with_report(&module, &unweighted_opts).expect("unweighted export");
+        assert_eq!(unw_report.imatrix_entries, 0);
+        assert_eq!(unw_report.imatrix_matched_tensors, 0);
+        assert_eq!(unw_report.imatrix_fallback_tensors, 0);
+
+        let weighted_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            imatrix: Some(im_path),
+            ..GgufExportOptions::default()
+        };
+        let (w_bytes, w_report) =
+            export_gguf_bytes_with_report(&module, &weighted_opts).expect("weighted export");
+        assert_eq!(w_report.imatrix_entries, 2);
+        assert_eq!(w_report.imatrix_matched_tensors, 1);
+        assert_eq!(w_report.imatrix_fallback_tensors, 2);
+        assert!(w_report.has_fallbacks_or_skipped());
+        assert_eq!(
+            w_report.imatrix_fallbacks,
+            vec![
+                GgufImatrixFallback {
+                    name: "blk.0.attn_k.weight".to_string(),
+                    reason: GgufImatrixFallbackReason::DimensionMismatch {
+                        entry_len: 100,
+                        inner_dim: 256,
+                    },
+                },
+                GgufImatrixFallback {
+                    name: "output.weight".to_string(),
+                    reason: GgufImatrixFallbackReason::MissingEntry,
+                },
+            ]
+        );
+
+        let imp_unw = import_gguf_bytes(&unw_bytes).expect("import unweighted");
+        let imp_w = import_gguf_bytes(&w_bytes).expect("import weighted");
+
+        // Matched tensor blk.0.attn_q.weight must achieve strictly lower weighted MSE.
+        let q_attr = Attribute::TensorRef {
+            key: "blk.0.attn_q.weight".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        };
+        let q_unw = imp_unw
+            .tensor_store
+            .resolve_f32_attr(&q_attr, 512)
+            .expect("resolve unw q");
+        let q_w = imp_w
+            .tensor_store
+            .resolve_f32_attr(&q_attr, 512)
+            .expect("resolve w q");
+        let wmse = |dec: &[f32]| -> f64 {
+            w_vals
+                .iter()
+                .zip(dec.iter())
+                .enumerate()
+                .map(|(i, (&orig, &d))| {
+                    let diff = f64::from(orig) - f64::from(d);
+                    f64::from(im_weights[i % 256]) * diff * diff
+                })
+                .sum()
+        };
+        assert!(
+            wmse(&q_w) < wmse(&q_unw),
+            "expected lower weighted MSE for matched tensor: {} vs {}",
+            wmse(&q_w),
+            wmse(&q_unw)
+        );
+
+        // Fallback tensors (missing and dimension-mismatched) must match unweighted bytes exactly.
+        for fallback_name in ["blk.0.attn_k.weight", "output.weight"] {
+            let t_unw = imp_unw.tensor_store.get(fallback_name).expect("unw");
+            let t_w = imp_w.tensor_store.get(fallback_name).expect("w");
+            assert_eq!(
+                t_unw.backing, t_w.backing,
+                "fallback tensor `{fallback_name}` must be bit-identical to unweighted export"
+            );
+        }
+
+        // Invalid/truncated imatrix fails fast before creating output file on disk.
+        let bad_im_path = tmp_dir.join("bad.dat");
+        fs::write(&bad_im_path, [1u8, 0, 0, 0, 5, 0, 0, 0, b'a']).expect("write bad dat");
+        let out_path = tmp_dir.join("should_not_exist.gguf");
+        let bad_opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            imatrix: Some(bad_im_path),
+            ..GgufExportOptions::default()
+        };
+        assert!(export_gguf_file_with_report(&module, &out_path, &bad_opts).is_err());
+        assert!(
+            !out_path.exists(),
+            "output file must not be created when imatrix loading fails"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

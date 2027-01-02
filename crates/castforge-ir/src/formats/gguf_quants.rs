@@ -499,7 +499,107 @@ fn make_qkx2_quants(
     (scale, -min)
 }
 
-fn make_qx_quants(nmax: i32, x: &[f32; 16], l_out: &mut [u8]) -> f32 {
+fn make_qkx2_quants_f64(
+    nmax: i32,
+    x: &[f32; 32],
+    weights: &[f64; 32],
+    l_out: &mut [u8],
+    rmin: f32,
+    rdelta: f32,
+    nstep: i32,
+) -> (f32, f32) {
+    let mut min = f64::from(x[0]);
+    let mut max = f64::from(x[0]);
+    let mut sum_w = weights[0];
+    let mut sum_x = sum_w * f64::from(x[0]);
+    for i in 1..32 {
+        let xi = f64::from(x[i]);
+        if xi < min {
+            min = xi;
+        }
+        if xi > max {
+            max = xi;
+        }
+        let w = weights[i];
+        sum_w += w;
+        sum_x += w * xi;
+    }
+    if min > 0.0 {
+        min = 0.0;
+    }
+    if max == min {
+        for slot in l_out.iter_mut().take(32) {
+            *slot = 0;
+        }
+        return (0.0, -(min as f32));
+    }
+    let init_iscale = f64::from(nmax) / (max - min);
+    let init_scale = 1.0 / init_iscale;
+    let init_min = min;
+    let mut scale = init_scale;
+    let mut best_error = 0.0f64;
+    for i in 0..32 {
+        let l = nearest_int((init_iscale * (f64::from(x[i]) - min)) as f32).clamp(0, nmax);
+        l_out[i] = l as u8;
+        let diff = scale * f64::from(l) + min - f64::from(x[i]);
+        best_error += weights[i] * diff * diff;
+    }
+    let mut l_aux = [0u8; 32];
+    for step in 0..=nstep {
+        let iscale =
+            (f64::from(rmin) + f64::from(rdelta) * f64::from(step) + f64::from(nmax)) / (max - min);
+        let mut sum_l = 0.0f64;
+        let mut sum_l2 = 0.0f64;
+        let mut sum_xl = 0.0f64;
+        for i in 0..32 {
+            let xi = f64::from(x[i]);
+            let l = nearest_int((iscale * (xi - min)) as f32).clamp(0, nmax);
+            l_aux[i] = l as u8;
+            let w = weights[i];
+            let lf = f64::from(l);
+            sum_l += w * lf;
+            sum_l2 += w * lf * lf;
+            sum_xl += w * lf * xi;
+        }
+        let det = sum_w * sum_l2 - sum_l * sum_l;
+        if det > 0.0 && det.is_finite() {
+            let mut this_scale = (sum_w * sum_xl - sum_x * sum_l) / det;
+            let mut this_min = (sum_l2 * sum_x - sum_l * sum_xl) / det;
+            if this_min > 0.0 {
+                this_min = 0.0;
+                this_scale = if sum_l2 > 0.0 { sum_xl / sum_l2 } else { 0.0 };
+            }
+            if !this_scale.is_finite() || !this_min.is_finite() {
+                continue;
+            }
+            let mut cur_error = 0.0f64;
+            for i in 0..32 {
+                let diff = this_scale * f64::from(l_aux[i]) + this_min - f64::from(x[i]);
+                cur_error += weights[i] * diff * diff;
+            }
+            if cur_error.is_finite() && cur_error < best_error {
+                l_out[..32].copy_from_slice(&l_aux);
+                best_error = cur_error;
+                scale = this_scale;
+                min = this_min;
+            }
+        }
+    }
+    let out_scale = scale as f32;
+    let out_min = -(min as f32);
+    if out_scale.is_finite() && out_min.is_finite() {
+        (out_scale, out_min)
+    } else {
+        (init_scale as f32, -(init_min as f32))
+    }
+}
+
+fn make_qx_quants(
+    nmax: i32,
+    x: &[f32; 16],
+    l_out: &mut [u8],
+    quant_weights: Option<&[f32; 16]>,
+) -> f32 {
     let mut max = 0.0f32;
     let mut amax = 0.0f32;
     for &v in x {
@@ -515,18 +615,86 @@ fn make_qx_quants(nmax: i32, x: &[f32; 16], l_out: &mut [u8]) -> f32 {
         }
         return 0.0;
     }
+
+    // Normalize sub-block imatrix weights by the local max over nonzero x[i],
+    // falling back to unweighted when no nonzero x[i] has positive importance.
+    let norm_qw = quant_weights.and_then(|qw| {
+        let im_max = x
+            .iter()
+            .zip(qw.iter())
+            .filter(|&(&v, _)| v != 0.0)
+            .map(|(_, &w)| w)
+            .fold(0.0f32, f32::max);
+        (im_max > 0.0 && im_max.is_finite()).then(|| {
+            let inv_max = 1.0 / f64::from(im_max);
+            let mut norm = [0.0f64; 16];
+            for i in 0..16 {
+                if x[i] != 0.0 {
+                    norm[i] = f64::from(qw[i]) * inv_max;
+                }
+            }
+            norm
+        })
+    });
+
+    // Preserve bit-exact unweighted arithmetic when no imatrix weights apply.
+    let Some(qw) = norm_qw else {
+        let mut iscale = -(nmax as f32) / max;
+        let mut sumlx = 0.0f32;
+        let mut suml2 = 0.0f32;
+        for i in 0..16 {
+            let l = nearest_int(iscale * x[i]).clamp(-nmax, nmax - 1);
+            l_out[i] = (l + nmax) as u8;
+            let w = x[i] * x[i];
+            let lf = l as f32;
+            sumlx += w * x[i] * lf;
+            suml2 += w * lf * lf;
+        }
+        let mut scale = if suml2 != 0.0 { sumlx / suml2 } else { 0.0 };
+        let mut best = scale * sumlx;
+        for is in -9..=9 {
+            if is == 0 {
+                continue;
+            }
+            iscale = -((nmax as f32) + 0.1 * (is as f32)) / max;
+            sumlx = 0.0;
+            suml2 = 0.0;
+            for &v in x {
+                let l = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
+                let w = v * v;
+                let lf = l as f32;
+                sumlx += w * v * lf;
+                suml2 += w * lf * lf;
+            }
+            if suml2 > 0.0 && sumlx * sumlx > best * suml2 {
+                for i in 0..16 {
+                    let l = nearest_int(iscale * x[i]).clamp(-nmax, nmax - 1);
+                    l_out[i] = (l + nmax) as u8;
+                }
+                scale = sumlx / suml2;
+                best = scale * sumlx;
+            }
+        }
+        return scale;
+    };
+
     let mut iscale = -(nmax as f32) / max;
-    let mut sumlx = 0.0f32;
-    let mut suml2 = 0.0f32;
+    let mut sumlx = 0.0f64;
+    let mut suml2 = 0.0f64;
     for i in 0..16 {
         let l = nearest_int(iscale * x[i]).clamp(-nmax, nmax - 1);
         l_out[i] = (l + nmax) as u8;
-        let w = x[i] * x[i];
-        let lf = l as f32;
-        sumlx += w * x[i] * lf;
+        let xi = f64::from(x[i]);
+        let w = qw[i] * xi * xi;
+        let lf = f64::from(l);
+        sumlx += w * xi * lf;
         suml2 += w * lf * lf;
     }
-    let mut scale = if suml2 != 0.0 { sumlx / suml2 } else { 0.0 };
+    let mut scale = if suml2 > 0.0 && suml2.is_finite() {
+        sumlx / suml2
+    } else {
+        0.0
+    };
     let mut best = scale * sumlx;
     for is in -9..=9 {
         if is == 0 {
@@ -535,23 +703,31 @@ fn make_qx_quants(nmax: i32, x: &[f32; 16], l_out: &mut [u8]) -> f32 {
         iscale = -((nmax as f32) + 0.1 * (is as f32)) / max;
         sumlx = 0.0;
         suml2 = 0.0;
-        for &v in x {
+        for (i, &v) in x.iter().enumerate() {
             let l = nearest_int(iscale * v).clamp(-nmax, nmax - 1);
-            let w = v * v;
-            let lf = l as f32;
-            sumlx += w * v * lf;
+            let xi = f64::from(v);
+            let w = qw[i] * xi * xi;
+            let lf = f64::from(l);
+            sumlx += w * xi * lf;
             suml2 += w * lf * lf;
         }
-        if suml2 > 0.0 && sumlx * sumlx > best * suml2 {
-            for i in 0..16 {
-                let l = nearest_int(iscale * x[i]).clamp(-nmax, nmax - 1);
-                l_out[i] = (l + nmax) as u8;
+        if suml2 > 0.0 && suml2.is_finite() && sumlx.is_finite() && sumlx * sumlx > best * suml2 {
+            let cand_scale = sumlx / suml2;
+            if cand_scale.is_finite() {
+                for i in 0..16 {
+                    let l = nearest_int(iscale * x[i]).clamp(-nmax, nmax - 1);
+                    l_out[i] = (l + nmax) as u8;
+                }
+                scale = cand_scale;
+                best = scale * sumlx;
             }
-            scale = sumlx / suml2;
-            best = scale * sumlx;
         }
     }
-    scale
+    let out_scale = scale as f32;
+    if out_scale == 0.0 || !out_scale.is_finite() {
+        return make_qx_quants(nmax, x, l_out, None);
+    }
+    out_scale
 }
 
 fn pack_k4_scales(scales: &[f32; 8], mins: &[f32; 8], max_scale: f32, max_min: f32) -> [u8; 12] {
@@ -584,8 +760,19 @@ struct K45SuperBlock {
     l_quants: [u8; QK_K],
 }
 
+fn extract_superblock_imatrix(imatrix: Option<&[f32]>, blk_idx: usize) -> Option<[f32; QK_K]> {
+    let im = imatrix.filter(|s| !s.is_empty())?;
+    let mut out = [0.0f32; QK_K];
+    let base = blk_idx * QK_K;
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = im[(base + i) % im.len()];
+    }
+    Some(out)
+}
+
 fn quantize_k45_superblock(
     chunk: &[f32],
+    imatrix: Option<&[f32; QK_K]>,
     nmax: i32,
     rmin: f32,
     rdelta: f32,
@@ -605,19 +792,49 @@ fn quantize_k45_superblock(
         sub.copy_from_slice(&block[j * 32..(j + 1) * 32]);
         let sum_x2: f32 = sub.iter().map(|&v| v * v).sum();
         let av_x = (sum_x2 / 32.0).sqrt();
-        let mut weights = [0.0f32; 32];
-        for l in 0..32 {
-            weights[l] = av_x + sub[l].abs();
-        }
-        let (sc, mn) = make_qkx2_quants(
-            nmax,
-            &sub,
-            &weights,
-            &mut l_quants[j * 32..(j + 1) * 32],
-            rmin,
-            rdelta,
-            nstep,
-        );
+        let norm_im = imatrix.and_then(|im| {
+            let im_sub = &im[j * 32..(j + 1) * 32];
+            let im_max = sub
+                .iter()
+                .zip(im_sub.iter())
+                .filter(|&(&v, _)| v != 0.0)
+                .map(|(_, &w)| w)
+                .fold(0.0f32, f32::max);
+            (im_max > 0.0 && im_max.is_finite()).then(|| {
+                let inv_max = 1.0 / f64::from(im_max);
+                let mut weights = [0.0f64; 32];
+                for l in 0..32 {
+                    let base = f64::from(av_x + sub[l].abs());
+                    weights[l] = base * (f64::from(im_sub[l]) * inv_max);
+                }
+                weights
+            })
+        });
+        let (sc, mn) = if let Some(weights_f64) = norm_im {
+            make_qkx2_quants_f64(
+                nmax,
+                &sub,
+                &weights_f64,
+                &mut l_quants[j * 32..(j + 1) * 32],
+                rmin,
+                rdelta,
+                nstep,
+            )
+        } else {
+            let mut weights = [0.0f32; 32];
+            for l in 0..32 {
+                weights[l] = av_x + sub[l].abs();
+            }
+            make_qkx2_quants(
+                nmax,
+                &sub,
+                &weights,
+                &mut l_quants[j * 32..(j + 1) * 32],
+                rmin,
+                rdelta,
+                nstep,
+            )
+        };
         scales[j] = sc;
         mins[j] = mn;
         if sc > max_scale {
@@ -655,13 +872,15 @@ fn quantize_k45_superblock(
     }
 }
 
-/// Encodes `f32` values into `Q4_K` super-blocks (144 bytes per 256 elements).
-pub(crate) fn encode_q4_k(vals: &[f32]) -> Vec<u8> {
+/// Encodes `f32` values into `Q4_K` super-blocks (144 bytes per 256 elements), optionally weighted
+/// by per-column importance scores.
+pub(crate) fn encode_q4_k(vals: &[f32], imatrix: Option<&[f32]>) -> Vec<u8> {
     let blocks = vals.len().max(1).div_ceil(QK_K);
     let mut out = Vec::with_capacity(blocks * 144);
     for blk_idx in 0..blocks {
         let chunk = vals.get(blk_idx * QK_K..).unwrap_or_default();
-        let sb = quantize_k45_superblock(chunk, 15, -1.0, 0.1, 20);
+        let sb_im = extract_superblock_imatrix(imatrix, blk_idx);
+        let sb = quantize_k45_superblock(chunk, sb_im.as_ref(), 15, -1.0, 0.1, 20);
 
         out.extend_from_slice(&sb.d_bits.to_le_bytes());
         out.extend_from_slice(&sb.dmin_bits.to_le_bytes());
@@ -675,13 +894,15 @@ pub(crate) fn encode_q4_k(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Encodes `f32` values into `Q5_K` super-blocks (176 bytes per 256 elements).
-pub(crate) fn encode_q5_k(vals: &[f32]) -> Vec<u8> {
+/// Encodes `f32` values into `Q5_K` super-blocks (176 bytes per 256 elements), optionally weighted
+/// by per-column importance scores.
+pub(crate) fn encode_q5_k(vals: &[f32], imatrix: Option<&[f32]>) -> Vec<u8> {
     let blocks = vals.len().max(1).div_ceil(QK_K);
     let mut out = Vec::with_capacity(blocks * 176);
     for blk_idx in 0..blocks {
         let chunk = vals.get(blk_idx * QK_K..).unwrap_or_default();
-        let sb = quantize_k45_superblock(chunk, 31, -0.5, 0.1, 15);
+        let sb_im = extract_superblock_imatrix(imatrix, blk_idx);
+        let sb = quantize_k45_superblock(chunk, sb_im.as_ref(), 31, -0.5, 0.1, 15);
 
         let mut qh = [0u8; 32];
         let mut qs = [0u8; 128];
@@ -714,8 +935,9 @@ pub(crate) fn encode_q5_k(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Encodes `f32` values into `Q6_K` super-blocks (210 bytes per 256 elements).
-pub(crate) fn encode_q6_k(vals: &[f32]) -> Vec<u8> {
+/// Encodes `f32` values into `Q6_K` super-blocks (210 bytes per 256 elements), optionally weighted
+/// by per-column importance scores.
+pub(crate) fn encode_q6_k(vals: &[f32], imatrix: Option<&[f32]>) -> Vec<u8> {
     let blocks = vals.len().max(1).div_ceil(QK_K);
     let mut out = Vec::with_capacity(blocks * 210);
     for blk_idx in 0..blocks {
@@ -725,6 +947,7 @@ pub(crate) fn encode_q6_k(vals: &[f32]) -> Vec<u8> {
                 *slot = v;
             }
         }
+        let sb_im = extract_superblock_imatrix(imatrix, blk_idx);
         let mut l_quants = [0u8; QK_K];
         let mut scales = [0.0f32; 16];
         let mut max_scale = 0.0f32;
@@ -732,7 +955,17 @@ pub(crate) fn encode_q6_k(vals: &[f32]) -> Vec<u8> {
         for ib in 0..16 {
             let mut sub = [0.0f32; 16];
             sub.copy_from_slice(&block[ib * 16..(ib + 1) * 16]);
-            let scale = make_qx_quants(32, &sub, &mut l_quants[ib * 16..(ib + 1) * 16]);
+            let sub_im = sb_im.as_ref().map(|im| {
+                let mut arr = [0.0f32; 16];
+                arr.copy_from_slice(&im[ib * 16..(ib + 1) * 16]);
+                arr
+            });
+            let scale = make_qx_quants(
+                32,
+                &sub,
+                &mut l_quants[ib * 16..(ib + 1) * 16],
+                sub_im.as_ref(),
+            );
             scales[ib] = scale;
             let abs_scale = scale.abs();
             if abs_scale > max_abs_scale {
@@ -6984,8 +7217,8 @@ mod tests {
         ];
 
         for &(name, input, expected_blocks, expected_q4_hash, expected_q5_hash) in cases {
-            let q4 = super::encode_q4_k(input);
-            let q5 = super::encode_q5_k(input);
+            let q4 = super::encode_q4_k(input, None);
+            let q5 = super::encode_q5_k(input, None);
             assert_eq!(q4.len(), expected_blocks * 144, "Q4_K len for {name}");
             assert_eq!(q5.len(), expected_blocks * 176, "Q5_K len for {name}");
             assert_eq!(
@@ -7001,31 +7234,255 @@ mod tests {
         }
 
         // Empty and all-zero inputs produce identical zero-filled single super-blocks.
-        assert_eq!(super::encode_q4_k(&[]), vec![0u8; 144]);
-        assert_eq!(super::encode_q4_k(&zeros), vec![0u8; 144]);
-        assert_eq!(super::encode_q5_k(&[]), vec![0u8; 176]);
-        assert_eq!(super::encode_q5_k(&zeros), vec![0u8; 176]);
+        assert_eq!(super::encode_q4_k(&[], None), vec![0u8; 144]);
+        assert_eq!(super::encode_q4_k(&zeros, None), vec![0u8; 144]);
+        assert_eq!(super::encode_q5_k(&[], None), vec![0u8; 176]);
+        assert_eq!(super::encode_q5_k(&zeros, None), vec![0u8; 176]);
 
         // Partial blocks are bit-exact with explicitly zero-padded full super-blocks.
         let mut padded_partial = vec![0.0f32; 256];
         padded_partial[..partial_single.len()].copy_from_slice(&partial_single);
         assert_eq!(
-            super::encode_q4_k(&partial_single),
-            super::encode_q4_k(&padded_partial)
+            super::encode_q4_k(&partial_single, None),
+            super::encode_q4_k(&padded_partial, None)
         );
         assert_eq!(
-            super::encode_q5_k(&partial_single),
-            super::encode_q5_k(&padded_partial)
+            super::encode_q5_k(&partial_single, None),
+            super::encode_q5_k(&padded_partial, None)
         );
 
         // Constant negative input exercises d == 0.0 and decodes back accurately.
         let dec_const_neg_q4 =
-            decode_ggml_blocks(&super::encode_q4_k(&const_neg), 256, GgmlType::Q4_K)
+            decode_ggml_blocks(&super::encode_q4_k(&const_neg, None), 256, GgmlType::Q4_K)
                 .expect("decode Q4_K const_neg");
         let dec_const_neg_q5 =
-            decode_ggml_blocks(&super::encode_q5_k(&const_neg), 256, GgmlType::Q5_K)
+            decode_ggml_blocks(&super::encode_q5_k(&const_neg, None), 256, GgmlType::Q5_K)
                 .expect("decode Q5_K const_neg");
         assert_close(&dec_const_neg_q4, &const_neg, 1e-2, "Q4_K const_neg");
         assert_close(&dec_const_neg_q5, &const_neg, 1e-2, "Q5_K const_neg");
+    }
+
+    #[test]
+    fn imatrix_weighted_k_quants_reduce_error_on_salient_columns() {
+        // Construct a 256-element superblock with a large outlier in low-importance columns
+        // and moderate values in high-importance columns so weighted least-squares shifts
+        // the scale/min fit toward the salient columns.
+        let mut vals = vec![0.0f32; 256];
+        let mut imatrix = vec![1.0f32; 256];
+        for i in 0..256 {
+            let phase = ((i as f32) * 0.37).sin();
+            if i % 16 == 0 {
+                // High-magnitude outlier with low importance.
+                vals[i] = if (i / 16) % 2 == 0 { 12.5 } else { -11.75 };
+                imatrix[i] = 0.01;
+            } else if i % 16 < 4 {
+                // Salient columns with high activation importance.
+                vals[i] = 0.85 * phase + 0.31;
+                imatrix[i] = 500.0;
+            } else {
+                vals[i] = 1.4 * phase - 0.2;
+                imatrix[i] = 1.0;
+            }
+        }
+
+        let weighted_mse = |decoded: &[f32]| -> f64 {
+            vals.iter()
+                .zip(decoded.iter())
+                .zip(imatrix.iter())
+                .map(|((&orig, &dec), &w)| {
+                    let d = f64::from(orig) - f64::from(dec);
+                    f64::from(w) * d * d
+                })
+                .sum::<f64>()
+        };
+
+        // Q4_K
+        let q4_unw = decode_ggml_blocks(&super::encode_q4_k(&vals, None), 256, GgmlType::Q4_K)
+            .expect("decode unweighted Q4_K");
+        let q4_w = decode_ggml_blocks(
+            &super::encode_q4_k(&vals, Some(&imatrix)),
+            256,
+            GgmlType::Q4_K,
+        )
+        .expect("decode weighted Q4_K");
+        assert!(
+            weighted_mse(&q4_w) < weighted_mse(&q4_unw),
+            "Q4_K weighted MSE ({}) should be lower than unweighted ({})",
+            weighted_mse(&q4_w),
+            weighted_mse(&q4_unw)
+        );
+
+        // Q5_K
+        let q5_unw = decode_ggml_blocks(&super::encode_q5_k(&vals, None), 256, GgmlType::Q5_K)
+            .expect("decode unweighted Q5_K");
+        let q5_w = decode_ggml_blocks(
+            &super::encode_q5_k(&vals, Some(&imatrix)),
+            256,
+            GgmlType::Q5_K,
+        )
+        .expect("decode weighted Q5_K");
+        assert!(
+            weighted_mse(&q5_w) < weighted_mse(&q5_unw),
+            "Q5_K weighted MSE ({}) should be lower than unweighted ({})",
+            weighted_mse(&q5_w),
+            weighted_mse(&q5_unw)
+        );
+
+        // Q6_K
+        let q6_unw = decode_ggml_blocks(&super::encode_q6_k(&vals, None), 256, GgmlType::Q6_K)
+            .expect("decode unweighted Q6_K");
+        let q6_w = decode_ggml_blocks(
+            &super::encode_q6_k(&vals, Some(&imatrix)),
+            256,
+            GgmlType::Q6_K,
+        )
+        .expect("decode weighted Q6_K");
+        assert!(
+            weighted_mse(&q6_w) < weighted_mse(&q6_unw),
+            "Q6_K weighted MSE ({}) should be lower than unweighted ({})",
+            weighted_mse(&q6_w),
+            weighted_mse(&q6_unw)
+        );
+
+        // Uniform all-1.0 weights and all-0.0 weights safely match unweighted output.
+        let ones = vec![1.0f32; 256];
+        let zeros = vec![0.0f32; 256];
+        assert_eq!(
+            super::encode_q4_k(&vals, None),
+            super::encode_q4_k(&vals, Some(&ones))
+        );
+        assert_eq!(
+            super::encode_q5_k(&vals, None),
+            super::encode_q5_k(&vals, Some(&ones))
+        );
+        assert_eq!(
+            super::encode_q6_k(&vals, None),
+            super::encode_q6_k(&vals, Some(&ones))
+        );
+        assert_eq!(
+            super::encode_q4_k(&vals, None),
+            super::encode_q4_k(&vals, Some(&zeros))
+        );
+        assert_eq!(
+            super::encode_q5_k(&vals, None),
+            super::encode_q5_k(&vals, Some(&zeros))
+        );
+        assert_eq!(
+            super::encode_q6_k(&vals, None),
+            super::encode_q6_k(&vals, Some(&zeros))
+        );
+    }
+
+    #[test]
+    fn imatrix_handles_partial_zero_and_extreme_weight_scales() {
+        let mut vals = vec![0.0f32; 256];
+        for (i, slot) in vals.iter_mut().enumerate() {
+            if i % 8 == 0 {
+                *slot = 0.0;
+            } else {
+                *slot = ((i as f32) * 0.41).sin() * 2.5 + if i % 3 == 0 { 0.7 } else { -0.4 };
+            }
+        }
+
+        // 1. Partial-zero: positive imatrix weights ONLY where vals[i] == 0.0.
+        // Must fall back to unweighted instead of wiping the sub-block to zero.
+        let zero_only_im: Vec<f32> = vals
+            .iter()
+            .map(|&v| if v == 0.0 { 100.0 } else { 0.0 })
+            .collect();
+        assert_eq!(
+            super::encode_q4_k(&vals, None),
+            super::encode_q4_k(&vals, Some(&zero_only_im)),
+            "Q4_K must fall back to unweighted when positive weights only sit on zero elements"
+        );
+        assert_eq!(
+            super::encode_q5_k(&vals, None),
+            super::encode_q5_k(&vals, Some(&zero_only_im)),
+            "Q5_K must fall back to unweighted when positive weights only sit on zero elements"
+        );
+        assert_eq!(
+            super::encode_q6_k(&vals, None),
+            super::encode_q6_k(&vals, Some(&zero_only_im)),
+            "Q6_K must fall back to unweighted when positive weights only sit on zero elements"
+        );
+
+        // 2. Partial-zero: positive weights on a sparse subset of nonzero elements, including
+        // a tiny nonzero element (to exercise Q6_K scale==0 fallback guard).
+        let mut sparse_vals = vals.clone();
+        sparse_vals[1] = 1e-4;
+        let mut sparse_im = vec![0.0f32; 256];
+        for i in (0..256).step_by(16) {
+            sparse_im[i + 1] = 10.0;
+        }
+        for (ty, encoded) in [
+            (
+                GgmlType::Q4_K,
+                super::encode_q4_k(&sparse_vals, Some(&sparse_im)),
+            ),
+            (
+                GgmlType::Q5_K,
+                super::encode_q5_k(&sparse_vals, Some(&sparse_im)),
+            ),
+            (
+                GgmlType::Q6_K,
+                super::encode_q6_k(&sparse_vals, Some(&sparse_im)),
+            ),
+        ] {
+            let dec = decode_ggml_blocks(&encoded, 256, ty).expect("decode sparse partial-zero");
+            assert!(
+                dec.iter().all(|v| v.is_finite()),
+                "{ty:?} produced non-finite output on sparse partial-zero imatrix"
+            );
+            assert!(
+                dec.iter().any(|v| v.abs() > 0.5),
+                "{ty:?} wiped sub-block on sparse partial-zero imatrix"
+            );
+        }
+
+        // 3. Extreme weight scales: 1e30 (would overflow f32 det/sumlx to NaN) and 1e-25
+        // (would underflow f32 det/sumlx to 0.0).
+        let mut base_im = vec![1.0f32; 256];
+        for (i, w) in base_im.iter_mut().enumerate() {
+            *w = if i % 16 < 4 { 50.0 } else { 1.0 };
+        }
+        let huge_im: Vec<f32> = base_im.iter().map(|&w| w * 1e30).collect();
+        let tiny_im: Vec<f32> = base_im.iter().map(|&w| w * 1e-25).collect();
+
+        for (label, im) in [("1e30", &huge_im), ("1e-25", &tiny_im)] {
+            for (ty, base_enc, scaled_enc) in [
+                (
+                    GgmlType::Q4_K,
+                    super::encode_q4_k(&vals, Some(&base_im)),
+                    super::encode_q4_k(&vals, Some(im)),
+                ),
+                (
+                    GgmlType::Q5_K,
+                    super::encode_q5_k(&vals, Some(&base_im)),
+                    super::encode_q5_k(&vals, Some(im)),
+                ),
+                (
+                    GgmlType::Q6_K,
+                    super::encode_q6_k(&vals, Some(&base_im)),
+                    super::encode_q6_k(&vals, Some(im)),
+                ),
+            ] {
+                let dec = decode_ggml_blocks(&scaled_enc, 256, ty).expect("decode extreme scale");
+                assert!(
+                    dec.iter().all(|v| v.is_finite()),
+                    "{ty:?} produced non-finite values with {label} imatrix weights"
+                );
+                assert!(
+                    dec.iter().any(|v| v.abs() > 0.5),
+                    "{ty:?} collapsed to zero with {label} imatrix weights"
+                );
+                let base_dec = decode_ggml_blocks(&base_enc, 256, ty).expect("decode base scale");
+                assert_close(
+                    &dec,
+                    &base_dec,
+                    1e-2,
+                    &format!("{ty:?} scale-invariance ({label})"),
+                );
+            }
+        }
     }
 }

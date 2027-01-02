@@ -2438,6 +2438,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 gguf_pure,
                 gguf_leave_output_tensor,
                 gguf_output_tensor_type,
+                imatrix,
                 gguf_token_embedding_type,
                 gguf_tensor_type,
                 max_shard_size,
@@ -2478,12 +2479,13 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 || gguf_pure
                 || gguf_leave_output_tensor
                 || gguf_output_tensor_type.is_some()
+                || imatrix.is_some()
                 || gguf_token_embedding_type.is_some()
                 || !gguf_tensor_type.is_empty();
             if normalized_fmt != "gguf" && has_gguf_opts {
                 anyhow::bail!(
                     "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
-                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`, \
+                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`, `--imatrix`, \
                      `--gguf-token-embedding-type`, `--gguf-tensor-type`) are only \
                      supported when exporting to `gguf` format \
                      (resolved format: `{normalized_fmt}`)"
@@ -2527,6 +2529,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     output_tensor_type: parsed_output_ty,
                     token_embedding_type: parsed_token_embd_ty,
                     tensor_type_overrides: parsed_tensor_overrides,
+                    imatrix,
                 };
                 opts.validate()?;
                 Some(opts)
@@ -6468,7 +6471,7 @@ fn warn_omitted_resources(
 const MAX_REPORTED_GGUF_FALLBACKS: usize = 10;
 
 fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
-    if !report.has_fallbacks_or_skipped() {
+    if !report.has_fallbacks_or_skipped() && report.imatrix_entries == 0 {
         return None;
     }
 
@@ -6507,6 +6510,36 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
             "left unquantized: [{}]",
             left_unquantized.join(", ")
         ));
+    }
+
+    if report.imatrix_entries > 0 {
+        let total_k = report.imatrix_matched_tensors + report.imatrix_fallback_tensors;
+        if report.imatrix_fallback_tensors > 0 {
+            let count = report.imatrix_fallbacks.len();
+            let preview: Vec<String> = report
+                .imatrix_fallbacks
+                .iter()
+                .take(MAX_REPORTED_GGUF_FALLBACKS)
+                .map(|fb| format!("{} ({})", fb.name, fb.reason))
+                .collect();
+            let suffix = if count > MAX_REPORTED_GGUF_FALLBACKS {
+                format!(", +{} more", count - MAX_REPORTED_GGUF_FALLBACKS)
+            } else {
+                String::new()
+            };
+            sections.push(format!(
+                "imatrix matched {}/{total_k} K-quant tensor(s), {} unweighted fallback(s): \
+                 [{}{suffix}]",
+                report.imatrix_matched_tensors,
+                report.imatrix_fallback_tensors,
+                preview.join(", ")
+            ));
+        } else {
+            sections.push(format!(
+                "imatrix matched {}/{total_k} K-quant tensor(s) ({} loaded)",
+                report.imatrix_matched_tensors, report.imatrix_entries
+            ));
+        }
     }
 
     Some(format!(
@@ -8059,6 +8092,7 @@ mod tests {
                 name: "output.weight".to_string(),
                 actual_type: GgmlType::Q6_K,
             }],
+            ..GgufExportReport::default()
         };
         assert_eq!(format_gguf_export_summary(&clean), None);
 
@@ -8089,6 +8123,7 @@ mod tests {
                 name: "output.weight".to_string(),
                 actual_type: GgmlType::F32,
             }],
+            ..GgufExportReport::default()
         };
         let msg = format_gguf_export_summary(&capped).expect("expected fallback summary");
         assert!(msg.contains("quantized 6/20 GGUF tensor(s)"));
@@ -8103,6 +8138,36 @@ mod tests {
         assert!(!msg.contains("blk.10.norm.weight"));
         assert!(msg.contains("+3 more"));
         assert!(msg.contains("left unquantized: [output.weight (F32)]"));
+
+        let imatrix_report = GgufExportReport {
+            total_tensors: 4,
+            quantized_tensors: 3,
+            imatrix_entries: 2,
+            imatrix_matched_tensors: 1,
+            imatrix_fallback_tensors: 2,
+            imatrix_fallbacks: vec![
+                crate::ir::GgufImatrixFallback {
+                    name: "blk.0.attn_k.weight".to_string(),
+                    reason: crate::ir::GgufImatrixFallbackReason::MissingEntry,
+                },
+                crate::ir::GgufImatrixFallback {
+                    name: "blk.0.attn_v.weight".to_string(),
+                    reason: crate::ir::GgufImatrixFallbackReason::DimensionMismatch {
+                        entry_len: 128,
+                        inner_dim: 300,
+                    },
+                },
+            ],
+            ..GgufExportReport::default()
+        };
+        let im_msg = format_gguf_export_summary(&imatrix_report).expect("imatrix summary");
+        assert!(im_msg.contains("imatrix matched 1/3 K-quant tensor(s)"));
+        assert!(im_msg.contains("2 unweighted fallback(s)"));
+        assert!(im_msg.contains("blk.0.attn_k.weight (missing imatrix entry)"));
+        assert!(
+            im_msg
+                .contains("blk.0.attn_v.weight (imatrix length 128 does not divide inner dim 300)")
+        );
     }
 
     #[test]

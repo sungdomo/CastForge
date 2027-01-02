@@ -346,6 +346,7 @@ pub fn build_translator_chain_with_input(
                     output_tensor_type,
                     token_embedding_type,
                     tensor_type_overrides,
+                    imatrix: None,
                 };
                 options.validate()?;
                 chain.push(Box::new(GgufExportTranslator { options }));

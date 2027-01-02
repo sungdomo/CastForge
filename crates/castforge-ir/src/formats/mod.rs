@@ -4,6 +4,7 @@
 
 pub mod detect;
 pub mod gguf;
+pub mod gguf_imatrix;
 pub(crate) mod gguf_quants;
 pub mod hf_config;
 pub mod onnx;
@@ -18,10 +19,14 @@ pub use gguf::{
     GgufFallbackReason, GgufFallbackTensor, GgufImportTranslator, GgufMetadataValue,
     GgufOutputTensorDisposition, GgufTensorTypeOverride, GgufValueType,
     MAX_GGUF_TENSOR_TYPE_OVERRIDES, SUPPORTED_GGUF_EXPORT_PRESETS, SUPPORTED_GGUF_EXPORT_TYPES,
-    decode_ggml_blocks, encode_ggml_blocks, export_gguf_bytes, export_gguf_bytes_with_options,
-    export_gguf_bytes_with_report, export_gguf_bytes_with_target, export_gguf_file,
-    export_gguf_file_with_options, export_gguf_file_with_report, export_gguf_file_with_target,
-    export_gguf_writer, import_gguf_bytes, import_gguf_file,
+    decode_ggml_blocks, encode_ggml_blocks, encode_ggml_blocks_with_imatrix, export_gguf_bytes,
+    export_gguf_bytes_with_options, export_gguf_bytes_with_report, export_gguf_bytes_with_target,
+    export_gguf_file, export_gguf_file_with_options, export_gguf_file_with_report,
+    export_gguf_file_with_target, export_gguf_writer, import_gguf_bytes, import_gguf_file,
+};
+pub use gguf_imatrix::{
+    GgufImatrixFallback, GgufImatrixFallbackReason, ImportanceMatrix, load_imatrix_bytes,
+    load_imatrix_file,
 };
 pub use hf_config::{
     HfConfigImportTranslator, HfModelConfig, import_hf_config_json,

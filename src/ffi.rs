@@ -425,6 +425,7 @@ impl ExportOptionsJson {
             output_tensor_type,
             token_embedding_type,
             tensor_type_overrides,
+            imatrix: None,
         };
         opts.validate()
             .map_err(|e| FfiError::invalid_argument(format!("{e:#}")))?;

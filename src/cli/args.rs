@@ -1165,6 +1165,11 @@ pub struct ExportArgs {
     #[arg(long = "gguf-output-tensor-type")]
     pub gguf_output_tensor_type: Option<String>,
 
+    /// Path to a `llama.cpp` `.gguf`, legacy `.dat`, or JSON importance-matrix file for
+    /// importance-weighted GGUF K-quant encoding (`Q4_K`, `Q5_K`, `Q6_K`)
+    #[arg(long = "imatrix", value_name = "PATH")]
+    pub imatrix: Option<PathBuf>,
+
     /// Explicit GGML type override for token embedding tensors (`token_embd.weight` /
     /// `embed_tokens.weight`) when exporting to GGUF
     #[arg(long = "gguf-token-embedding-type", value_name = "TYPE")]
