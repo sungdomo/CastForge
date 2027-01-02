@@ -71,6 +71,21 @@ const IDLE_WAKE_TOKEN: Token = Token(0);
 const IDLE_POLL_EVENTS_CAPACITY: usize = 128;
 const IDLE_PROBE_BUF_BYTES: usize = 4096;
 const SHUTDOWN_ACCEPT_WAIT: Duration = Duration::from_secs(2);
+const METRICS_WORKER_COUNT: usize = 4;
+const METRICS_QUEUE_CAPACITY: usize = 16;
+const METRICS_MAX_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const METRICS_MAX_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const METRICS_MAX_BODY_BYTES: usize = 0;
+
+fn metrics_socket_timeouts(
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> (Duration, Duration) {
+    (
+        read_timeout.min(METRICS_MAX_READ_TIMEOUT),
+        write_timeout.min(METRICS_MAX_WRITE_TIMEOUT),
+    )
+}
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
 const CORS_ALLOW_HEADERS: &str =
     "Content-Type, Content-Encoding, Authorization, X-API-Key, Inference-Header-Content-Length";
@@ -702,6 +717,84 @@ impl HttpServer {
             None => None,
         };
 
+        let metrics_runtime = if let (Some(metrics_listener), Some(metrics_arc)) =
+            (self.metrics_listener.as_ref(), metrics.as_ref())
+        {
+            let (metrics_tx, metrics_rx) = mpsc::sync_channel::<TcpStream>(METRICS_QUEUE_CAPACITY);
+            let shared_metrics_tx = Arc::new(Mutex::new(Some(metrics_tx)));
+            let shared_metrics_rx = Arc::new(Mutex::new(metrics_rx));
+            let (metrics_accept_done_tx, metrics_accept_done_rx) = mpsc::channel::<()>();
+            let metrics_accept_listener = metrics_listener.try_clone().map_err(|e| {
+                ServingError::protocol(format!(
+                    "failed to clone metrics HTTP listener for accept loop: {e}"
+                ))
+            })?;
+            let metrics_accept_stop = Arc::clone(&stop);
+            let metrics_accept_done = Arc::clone(&metrics_accept_exited);
+            let metrics_accept_tx_slot = Arc::clone(&shared_metrics_tx);
+
+            let _metrics_accept_handle = thread::Builder::new()
+                .name("castforge-http-metrics-accept".to_string())
+                .spawn(move || {
+                    loop {
+                        if metrics_accept_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match metrics_accept_listener.accept() {
+                            Ok((stream, _peer)) => {
+                                if metrics_accept_stop.load(Ordering::Acquire) {
+                                    drop(stream);
+                                    break;
+                                }
+                                let sent = {
+                                    let Ok(guard) = metrics_accept_tx_slot.lock() else {
+                                        break;
+                                    };
+                                    let Some(sender) = guard.as_ref() else {
+                                        break;
+                                    };
+                                    sender.try_send(stream)
+                                };
+                                match sent {
+                                    Ok(()) => {}
+                                    Err(TrySendError::Full(rejected)) => {
+                                        let _ = rejected.shutdown(Shutdown::Write);
+                                    }
+                                    Err(TrySendError::Disconnected(_)) => break,
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                if metrics_accept_stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                thread::sleep(ACCEPT_ERROR_BACKOFF);
+                            }
+                        }
+                    }
+                    if let Ok(mut guard) = metrics_accept_tx_slot.lock() {
+                        let _ = guard.take();
+                    }
+                    metrics_accept_done.store(true, Ordering::Release);
+                    let _ = metrics_accept_done_tx.send(());
+                })
+                .map_err(|e| {
+                    ServingError::resource_limit(format!(
+                        "failed to spawn HTTP metrics accept thread: {e}"
+                    ))
+                })?;
+
+            Some((
+                shared_metrics_tx,
+                shared_metrics_rx,
+                metrics_accept_done_rx,
+                Arc::clone(metrics_arc),
+            ))
+        } else {
+            metrics_accept_exited.store(true, Ordering::Release);
+            None
+        };
+
         thread::scope(|scope| {
             struct ScopeShutdownGuard<'a> {
                 ready: &'a AtomicBool,
@@ -709,6 +802,7 @@ impl HttpServer {
                 idle_waker: &'a Waker,
                 shared_tx: &'a Mutex<Option<mpsc::SyncSender<ActiveConnection>>>,
                 shared_overload_tx: &'a Mutex<Option<mpsc::SyncSender<TcpStream>>>,
+                shared_metrics_tx: Option<&'a Mutex<Option<mpsc::SyncSender<TcpStream>>>>,
                 batch_shared: Option<&'a Arc<BatchCoordinatorShared<ParkedBatchRequest>>>,
                 metrics_local_addr: Option<SocketAddr>,
                 metrics_accept_exited: &'a AtomicBool,
@@ -722,6 +816,11 @@ impl HttpServer {
                         guard.take();
                     }
                     if let Ok(mut guard) = self.shared_overload_tx.lock() {
+                        guard.take();
+                    }
+                    if let Some(metrics_tx) = self.shared_metrics_tx
+                        && let Ok(mut guard) = metrics_tx.lock()
+                    {
                         guard.take();
                     }
                     if let Some(batch) = self.batch_shared {
@@ -740,6 +839,7 @@ impl HttpServer {
                 idle_waker: idle_waker.as_ref(),
                 shared_tx: &shared_tx,
                 shared_overload_tx: &shared_overload_tx,
+                shared_metrics_tx: metrics_runtime.as_ref().map(|(tx, ..)| tx.as_ref()),
                 batch_shared: batch_shared.as_ref(),
                 metrics_local_addr: self.metrics_local_addr,
                 metrics_accept_exited: &metrics_accept_exited,
@@ -951,62 +1051,47 @@ impl HttpServer {
                     ))
                 })?;
 
-            if let (Some(metrics_listener), Some(metrics_arc)) =
-                (self.metrics_listener.as_ref(), metrics.as_ref())
-            {
-                let metrics_accept_listener = metrics_listener.try_clone().map_err(|e| {
-                    ServingError::protocol(format!(
-                        "failed to clone metrics HTTP listener for accept loop: {e}"
-                    ))
-                })?;
-                let metrics_stop = Arc::clone(&stop);
-                let metrics_done = Arc::clone(&metrics_accept_exited);
-                let metrics_shared = Arc::clone(metrics_arc);
+            if let Some((_, ref shared_metrics_rx, _, ref metrics_arc)) = metrics_runtime {
                 let max_header_bytes = self.config.max_header_bytes;
-                let max_body_bytes = self.config.max_body_bytes;
-                let read_timeout = self.config.read_timeout;
-                let write_timeout = self.config.write_timeout;
+                let (metrics_read_timeout, metrics_write_timeout) =
+                    metrics_socket_timeouts(self.config.read_timeout, self.config.write_timeout);
 
-                thread::Builder::new()
-                    .name("castforge-http-metrics".to_string())
-                    .spawn_scoped(scope, move || {
-                        loop {
-                            if metrics_stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            match metrics_accept_listener.accept() {
-                                Ok((stream, _peer)) => {
-                                    if metrics_stop.load(Ordering::Acquire) {
-                                        drop(stream);
+                for idx in 0..METRICS_WORKER_COUNT {
+                    let rx_clone = Arc::clone(shared_metrics_rx);
+                    let worker_metrics = Arc::clone(metrics_arc);
+                    let worker_stop = Arc::clone(&stop);
+                    thread::Builder::new()
+                        .name(format!("castforge-http-metrics-{idx}"))
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let stream = {
+                                    let Ok(guard) = rx_clone.lock() else {
                                         break;
+                                    };
+                                    match guard.recv() {
+                                        Ok(s) => s,
+                                        Err(_) => break,
                                     }
-                                    handle_metrics_connection(
-                                        stream,
-                                        metrics_shared.as_ref(),
-                                        max_header_bytes,
-                                        max_body_bytes,
-                                        read_timeout,
-                                        write_timeout,
-                                    );
+                                };
+                                if worker_stop.load(Ordering::Acquire) {
+                                    let _ = stream.shutdown(Shutdown::Write);
+                                    continue;
                                 }
-                                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                                Err(_) => {
-                                    if metrics_stop.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                    thread::sleep(ACCEPT_ERROR_BACKOFF);
-                                }
+                                handle_metrics_connection(
+                                    stream,
+                                    worker_metrics.as_ref(),
+                                    max_header_bytes,
+                                    metrics_read_timeout,
+                                    metrics_write_timeout,
+                                );
                             }
-                        }
-                        metrics_done.store(true, Ordering::Release);
-                    })
-                    .map_err(|e| {
-                        ServingError::resource_limit(format!(
-                            "failed to spawn HTTP metrics listener thread: {e}"
-                        ))
-                    })?;
-            } else {
-                metrics_accept_exited.store(true, Ordering::Release);
+                        })
+                        .map_err(|e| {
+                            ServingError::resource_limit(format!(
+                                "failed to spawn HTTP metrics worker {idx}: {e}"
+                            ))
+                        })?;
+                }
             }
 
             while !should_stop() && !accept_exited.load(Ordering::Acquire) {
@@ -1024,6 +1109,11 @@ impl HttpServer {
             if let Ok(mut guard) = shared_overload_tx.lock() {
                 let _ = guard.take();
             }
+            if let Some((ref shared_metrics_tx, ..)) = metrics_runtime
+                && let Ok(mut guard) = shared_metrics_tx.lock()
+            {
+                let _ = guard.take();
+            }
             if let Some(ref batch) = batch_shared {
                 batch.begin_drain();
             }
@@ -1032,6 +1122,9 @@ impl HttpServer {
                 wake_listener(metrics_addr, &metrics_accept_exited);
             }
             let _ = accept_done_rx.recv_timeout(SHUTDOWN_ACCEPT_WAIT);
+            if let Some((_, _, ref metrics_accept_done_rx, _)) = metrics_runtime {
+                let _ = metrics_accept_done_rx.recv_timeout(SHUTDOWN_ACCEPT_WAIT);
+            }
             Ok(())
         })
     }
@@ -2151,7 +2244,6 @@ fn handle_metrics_connection(
     mut stream: TcpStream,
     metrics: &ServingMetrics,
     max_header_bytes: usize,
-    max_body_bytes: usize,
     read_timeout: Duration,
     write_timeout: Duration,
 ) {
@@ -2167,7 +2259,7 @@ fn handle_metrics_connection(
         None,
         false,
         max_header_bytes,
-        max_body_bytes,
+        METRICS_MAX_BODY_BYTES,
         read_timeout,
         &mut timeout_state,
     ) {
@@ -11641,6 +11733,112 @@ mod tests {
         }
 
         // Clean shutdown must wake and exit both listeners.
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[test]
+    fn test_metrics_socket_timeouts_clamped() {
+        assert_eq!(
+            metrics_socket_timeouts(Duration::from_secs(30), Duration::from_secs(30)),
+            (METRICS_MAX_READ_TIMEOUT, METRICS_MAX_WRITE_TIMEOUT)
+        );
+        assert_eq!(
+            metrics_socket_timeouts(Duration::from_secs(10), Duration::from_secs(60)),
+            (METRICS_MAX_READ_TIMEOUT, METRICS_MAX_WRITE_TIMEOUT)
+        );
+        assert_eq!(
+            metrics_socket_timeouts(Duration::from_millis(250), Duration::from_secs(2)),
+            (Duration::from_millis(250), Duration::from_secs(2))
+        );
+        assert!(METRICS_MAX_READ_TIMEOUT <= Duration::from_secs(5));
+        assert!(METRICS_MAX_WRITE_TIMEOUT <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_dedicated_metrics_listener_resists_slowloris_and_caps_body() {
+        let server = HttpServer::bind(
+            HttpServerConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                workers: 2,
+                read_timeout: Duration::from_secs(30),
+                write_timeout: Duration::from_secs(30),
+                max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+                metrics_enabled: true,
+                metrics_host: Some("127.0.0.1".to_string()),
+                metrics_port: Some(0),
+                ..HttpServerConfig::default()
+            },
+            Arc::new(AddBackend::new()),
+        )
+        .expect("bind server with dedicated metrics listener");
+
+        let metrics_addr = server
+            .metrics_local_addr()
+            .expect("dedicated metrics_local_addr must be Some");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Open a Slowloris connection that stalls mid-header without completing \r\n\r\n.
+        let mut slowloris = TcpStream::connect(metrics_addr).expect("connect slowloris");
+        slowloris
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: loc")
+            .expect("write partial headers");
+        slowloris.flush().expect("flush partial headers");
+
+        // A concurrent scrape must succeed promptly instead of stalling behind the Slowloris peer.
+        let scrape_start = Instant::now();
+        let mut scraper = TcpStream::connect(metrics_addr).expect("connect scraper");
+        scraper
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set scraper timeout");
+        scraper
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .expect("write scrape");
+        let mut scrape_raw = Vec::new();
+        scraper.read_to_end(&mut scrape_raw).expect("read scrape");
+        let scrape_head = std::str::from_utf8(
+            &scrape_raw[..find_header_end(&scrape_raw).expect("scrape header end")],
+        )
+        .expect("utf8 scrape head");
+        assert!(
+            scrape_head.starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK while slowloris is open: {scrape_head}"
+        );
+        assert!(
+            scrape_start.elapsed() < Duration::from_secs(2),
+            "scrape should not stall behind Slowloris connection"
+        );
+
+        // Unauthenticated non-empty bodies on the metrics listener must be rejected with 413
+        // instead of inheriting inference's 16 MiB body cap.
+        for req in [
+            "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\
+             Connection: close\r\n\r\n0123456789abcdef",
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\
+             Connection: close\r\n\r\nx",
+            "POST /metrics HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n4\r\ntest\r\n0\r\n\r\n",
+        ] {
+            let mut client = TcpStream::connect(metrics_addr).expect("connect body-cap client");
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set client timeout");
+            client.write_all(req.as_bytes()).expect("write request");
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).expect("read 413 response");
+            let head = std::str::from_utf8(&raw[..find_header_end(&raw).expect("header end")])
+                .expect("utf8 head");
+            assert!(
+                head.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                "expected 413 for metrics body request, got: {head}"
+            );
+        }
+
+        // Release Slowloris peer and verify clean shutdown.
+        drop(slowloris);
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
     }
