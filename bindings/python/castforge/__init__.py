@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import errno
 import importlib
 import json
 import math
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Any
+from typing import Any, NoReturn
 
 SUPPORTED_ABI_VERSION: int = 1
 
@@ -43,6 +44,39 @@ class CastForgeDType(IntEnum):
     INDEX = 16
     QUANT_UNIFORM = 17
     U4 = 18
+
+
+class CastForgeStatus(IntEnum):
+    """Status codes matching `CastForgeStatus` in `include/castforge.h`."""
+
+    OK = 0
+    ERR = 1
+    ERR_PANIC = 2
+    ERR_INVALID_ARGUMENT = 3
+    ERR_NOT_FOUND = 4
+    ERR_INVALID_MODEL = 5
+    ERR_UNSUPPORTED = 6
+    ERR_IO = 7
+    ERR_COMPILE = 8
+    ERR_RUNTIME = 9
+    ERR_DEVICE = 10
+    ERR_INVALID_STATE = 11
+
+
+_STATUS_NAMES: dict[int, str] = {
+    int(CastForgeStatus.OK): "CASTFORGE_OK",
+    int(CastForgeStatus.ERR): "CASTFORGE_ERR",
+    int(CastForgeStatus.ERR_PANIC): "CASTFORGE_ERR_PANIC",
+    int(CastForgeStatus.ERR_INVALID_ARGUMENT): "CASTFORGE_ERR_INVALID_ARGUMENT",
+    int(CastForgeStatus.ERR_NOT_FOUND): "CASTFORGE_ERR_NOT_FOUND",
+    int(CastForgeStatus.ERR_INVALID_MODEL): "CASTFORGE_ERR_INVALID_MODEL",
+    int(CastForgeStatus.ERR_UNSUPPORTED): "CASTFORGE_ERR_UNSUPPORTED",
+    int(CastForgeStatus.ERR_IO): "CASTFORGE_ERR_IO",
+    int(CastForgeStatus.ERR_COMPILE): "CASTFORGE_ERR_COMPILE",
+    int(CastForgeStatus.ERR_RUNTIME): "CASTFORGE_ERR_RUNTIME",
+    int(CastForgeStatus.ERR_DEVICE): "CASTFORGE_ERR_DEVICE",
+    int(CastForgeStatus.ERR_INVALID_STATE): "CASTFORGE_ERR_INVALID_STATE",
+}
 
 
 @dataclass(frozen=True)
@@ -313,6 +347,112 @@ def _dtype_from_format(
 class CastForgeError(RuntimeError):
     """Raised when loading libcastforge or executing a CastForge FFI call fails."""
 
+    default_code: CastForgeStatus = CastForgeStatus.ERR
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: CastForgeStatus | int | None = None,
+        code_name: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        raw_code = self.default_code if code is None else code
+        try:
+            resolved_code: CastForgeStatus | int = CastForgeStatus(int(raw_code))
+        except ValueError:
+            resolved_code = int(raw_code)
+        self.code: CastForgeStatus | int = resolved_code
+        self.code_name: str = (
+            code_name
+            if code_name is not None
+            else _STATUS_NAMES.get(int(resolved_code), "CASTFORGE_ERR_UNKNOWN")
+        )
+
+
+class CastForgeInvalidArgumentError(CastForgeError):
+    """Raised on invalid arguments, null/aliasing pointers, or malformed configuration."""
+
+    default_code = CastForgeStatus.ERR_INVALID_ARGUMENT
+
+
+class CastForgeNotFoundError(CastForgeError):
+    """Raised when a model, weight, library, or target function cannot be found."""
+
+    default_code = CastForgeStatus.ERR_NOT_FOUND
+
+
+class CastForgeInvalidModelError(CastForgeError):
+    """Raised on MLIR parse/verify errors or invalid/corrupt model payloads."""
+
+    default_code = CastForgeStatus.ERR_INVALID_MODEL
+
+
+class CastForgeUnsupportedError(CastForgeError):
+    """Raised for unsupported formats, dtypes, targets, features, or host environments."""
+
+    default_code = CastForgeStatus.ERR_UNSUPPORTED
+
+
+class CastForgeIOError(CastForgeError):
+    """Raised on non-ENOENT filesystem, permission, or library-loading I/O failures."""
+
+    default_code = CastForgeStatus.ERR_IO
+
+
+class CastForgeCompileError(CastForgeError):
+    """Raised when optimization passes, codegen, or native compilation fails."""
+
+    default_code = CastForgeStatus.ERR_COMPILE
+
+
+class CastForgeRuntimeError(CastForgeError):
+    """Raised on interpreter, native execution, or profiling runtime failures."""
+
+    default_code = CastForgeStatus.ERR_RUNTIME
+
+
+class CastForgeDeviceError(CastForgeError):
+    """Raised on GPU/accelerator adapter discovery or device execution failures."""
+
+    default_code = CastForgeStatus.ERR_DEVICE
+
+
+class CastForgeInvalidStateError(CastForgeError):
+    """Raised when using a closed handle, unbound IOBinding, or invalid lifecycle state."""
+
+    default_code = CastForgeStatus.ERR_INVALID_STATE
+
+
+class CastForgePanicError(CastForgeError):
+    """Raised when an internal panic is caught across the C FFI boundary."""
+
+    default_code = CastForgeStatus.ERR_PANIC
+
+
+_STATUS_TO_ERROR: dict[int, type[CastForgeError]] = {
+    int(CastForgeStatus.ERR_PANIC): CastForgePanicError,
+    int(CastForgeStatus.ERR_INVALID_ARGUMENT): CastForgeInvalidArgumentError,
+    int(CastForgeStatus.ERR_NOT_FOUND): CastForgeNotFoundError,
+    int(CastForgeStatus.ERR_INVALID_MODEL): CastForgeInvalidModelError,
+    int(CastForgeStatus.ERR_UNSUPPORTED): CastForgeUnsupportedError,
+    int(CastForgeStatus.ERR_IO): CastForgeIOError,
+    int(CastForgeStatus.ERR_COMPILE): CastForgeCompileError,
+    int(CastForgeStatus.ERR_RUNTIME): CastForgeRuntimeError,
+    int(CastForgeStatus.ERR_DEVICE): CastForgeDeviceError,
+    int(CastForgeStatus.ERR_INVALID_STATE): CastForgeInvalidStateError,
+}
+
+
+def _make_error(
+    rc: int,
+    message: str,
+    *,
+    code_name: str | None = None,
+) -> CastForgeError:
+    exc_cls = _STATUS_TO_ERROR.get(int(rc), CastForgeError)
+    return exc_cls(message, code=rc, code_name=code_name)
+
 
 def _c_contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
     if not shape:
@@ -370,7 +510,7 @@ class _NativeTensorBatchOwner:
     def acquire(self) -> None:
         with self._lock:
             if self._freed:
-                raise CastForgeError("Native tensor batch has already been freed")
+                raise CastForgeInvalidStateError("Native tensor batch has already been freed")
             self._refcount += 1
 
     def release(self) -> None:
@@ -568,7 +708,7 @@ class CastForgeTensor:
         with self._lock:
             owner = self._owner
         if owner is None:
-            raise CastForgeError("CastForgeTensor is closed")
+            raise CastForgeInvalidStateError("CastForgeTensor is closed")
         return owner
 
     @property
@@ -671,7 +811,7 @@ class CastForgeTensor:
         owner = self._require_open()
         np_mod = _import_numpy()
         if np_mod is None:
-            raise CastForgeError("NumPy is required for CastForgeTensor.to_numpy()")
+            raise CastForgeUnsupportedError("NumPy is required for CastForgeTensor.to_numpy()")
         dtype_code = int(self._dtype)
         np_name = _DTYPE_TO_NP_NAME.get(dtype_code)
         typestr = _DTYPE_TO_ARRAY_TYPESTR.get(dtype_code)
@@ -771,7 +911,9 @@ class TargetConfig:
 def _default_lib_name() -> str:
     sys_name = platform.system().lower()
     if sys_name != "linux":
-        raise CastForgeError(f"Unsupported host `{sys_name}`; CastForge supports Linux only.")
+        raise CastForgeUnsupportedError(
+            f"Unsupported host `{sys_name}`; CastForge supports Linux only."
+        )
     return "libcastforge.so"
 
 
@@ -832,14 +974,22 @@ class CastForge:
         try:
             self._lib = ctypes.CDLL(resolved)
         except OSError as exc:
-            raise CastForgeError(_format_load_error(resolved, searched, exc)) from exc
+            msg = _format_load_error(resolved, searched, exc)
+            lower_exc = str(exc).lower()
+            if (
+                exc.errno == errno.ENOENT
+                or "no such file" in lower_exc
+                or "cannot open shared object file" in lower_exc
+            ):
+                raise CastForgeNotFoundError(msg) from exc
+            raise CastForgeIOError(msg) from exc
 
         self._lib_path = resolved
         self._bind_symbols()
 
         abi = self.abi_version()
         if abi != SUPPORTED_ABI_VERSION:
-            raise CastForgeError(
+            raise CastForgeUnsupportedError(
                 f"Incompatible libcastforge ABI version {abi} at `{resolved}` "
                 f"(expected ABI v{SUPPORTED_ABI_VERSION}). "
                 "Reinstall `castforge` with `pip install --force-reinstall castforge` "
@@ -1039,6 +1189,14 @@ class CastForge:
             ]
             self._lib.castforge_free_tensors.restype = None
 
+            if hasattr(self._lib, "castforge_last_error_code"):
+                self._lib.castforge_last_error_code.argtypes = []
+                self._lib.castforge_last_error_code.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "castforge_status_name"):
+                self._lib.castforge_status_name.argtypes = [ctypes.c_int32]
+                self._lib.castforge_status_name.restype = ctypes.c_char_p
+
             if hasattr(self._lib, "castforge_list_devices"):
                 self._lib.castforge_list_devices.argtypes = [
                     ctypes.POINTER(ctypes.c_void_p),
@@ -1046,7 +1204,7 @@ class CastForge:
                 ]
                 self._lib.castforge_list_devices.restype = ctypes.c_int32
         except AttributeError as exc:
-            raise CastForgeError(
+            raise CastForgeUnsupportedError(
                 f"Loaded native library `{self._lib_path}` is missing required CastForge C ABI "
                 f"symbols ({exc}). Rebuild with `cargo build -p castforge-capi --release` or "
                 "reinstall `castforge`."
@@ -1058,6 +1216,39 @@ class CastForge:
     def version(self) -> str:
         raw = self._lib.castforge_version()
         return raw.decode("utf-8") if raw else "unknown"
+
+    def last_error_code(self) -> CastForgeStatus | int:
+        """Return the last thread-local FFI status code recorded on the current thread."""
+        if not hasattr(self._lib, "castforge_last_error_code"):
+            return CastForgeStatus.OK
+        raw = int(self._lib.castforge_last_error_code())
+        try:
+            return CastForgeStatus(raw)
+        except ValueError:
+            return raw
+
+    def status_name(self, code: CastForgeStatus | int) -> str:
+        """Return the canonical C status name for `code` (e.g. `CASTFORGE_ERR_NOT_FOUND`)."""
+        int_code = int(code)
+        if hasattr(self._lib, "castforge_status_name"):
+            raw: bytes | None = self._lib.castforge_status_name(int_code)
+            if raw:
+                return raw.decode("ascii")
+        return _STATUS_NAMES.get(int_code, "CASTFORGE_ERR_UNKNOWN")
+
+    def _raise_ffi_error(
+        self,
+        rc: int,
+        out_err: ctypes.c_void_p,
+        fn_name: str,
+    ) -> NoReturn:
+        err_msg = self._take_string(out_err)
+        code_name = self.status_name(rc)
+        raise _make_error(
+            rc,
+            err_msg or f"{fn_name} failed ({code_name}, rc={rc})",
+            code_name=code_name,
+        )
 
     @staticmethod
     def _encode_c_str(value: str, field: str) -> bytes:
@@ -1103,8 +1294,7 @@ class CastForge:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_optimize_mlir failed (rc={rc})")
+                self._raise_ffi_error(rc, out_err, "castforge_optimize_mlir")
             opt_text = self._take_string(out_mlir)
             tel_text = self._take_string(out_tel)
             return opt_text, json.loads(tel_text) if tel_text else []
@@ -1139,8 +1329,7 @@ class CastForge:
                     ctypes.byref(out_err),
                 )
                 if rc != 0:
-                    err_msg = self._take_string(out_err)
-                    raise CastForgeError(err_msg or f"castforge_compile_mlir failed (rc={rc})")
+                    self._raise_ffi_error(rc, out_err, "castforge_compile_mlir")
                 return self._take_string(out_code)
             finally:
                 self._free_ptr(out_code)
@@ -1167,10 +1356,7 @@ class CastForge:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._take_string(out_err)
-                raise CastForgeError(
-                    err_msg or f"castforge_compile_mlir_with_config failed (rc={rc})"
-                )
+                self._raise_ffi_error(rc, out_err, "castforge_compile_mlir_with_config")
             return self._take_string(out_code)
         finally:
             self._free_ptr(out_code)
@@ -1200,8 +1386,7 @@ class CastForge:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_import_model failed (rc={rc})")
+                self._raise_ffi_error(rc, out_err, "castforge_import_model")
             return self._take_string(out_mlir)
         finally:
             self._free_ptr(out_mlir)
@@ -1237,13 +1422,13 @@ class CastForge:
                 fn_name = "castforge_export_model"
             else:
                 if not hasattr(self._lib, "castforge_export_model_with_options"):
-                    raise CastForgeError(
+                    raise CastForgeUnsupportedError(
                         "Loaded libcastforge does not export `castforge_export_model_with_options`"
                     )
                 opts: dict[str, Any] = dict(gguf_options) if gguf_options is not None else {}
                 if gguf_type is not None:
                     if any(k in opts for k in ("gguf_type", "target_type", "type")):
-                        raise CastForgeError(
+                        raise CastForgeInvalidArgumentError(
                             "Specify either `gguf_type` or `gguf_type`/`target_type`/`type` "
                             "in `gguf_options`, not both."
                         )
@@ -1260,8 +1445,7 @@ class CastForge:
                 )
                 fn_name = "castforge_export_model_with_options"
             if rc != 0:
-                err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"{fn_name} failed (rc={rc})")
+                self._raise_ffi_error(rc, out_err, fn_name)
         finally:
             self._free_ptr(out_err)
 
@@ -1286,8 +1470,7 @@ class CastForge:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_inspect_mlir failed (rc={rc})")
+                self._raise_ffi_error(rc, out_err, "castforge_inspect_mlir")
             raw_json = self._take_string(out_report)
             return json.loads(raw_json) if raw_json else {}
         finally:
@@ -1324,8 +1507,7 @@ class CastForge:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_run_mlir failed (rc={rc})")
+                self._raise_ffi_error(rc, out_err, "castforge_run_mlir")
             raw_json = self._take_string(out_result)
             return json.loads(raw_json) if raw_json else {}
         finally:
@@ -1335,7 +1517,9 @@ class CastForge:
     def list_devices(self) -> list[dict[str, Any]]:
         """Enumerate live host `wgpu` GPU and software compute adapters."""
         if not hasattr(self._lib, "castforge_list_devices"):
-            raise CastForgeError("Loaded libcastforge does not export `castforge_list_devices`")
+            raise CastForgeUnsupportedError(
+                "Loaded libcastforge does not export `castforge_list_devices`"
+            )
         out_devices = ctypes.c_void_p()
         out_err = ctypes.c_void_p()
         try:
@@ -1344,13 +1528,12 @@ class CastForge:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_list_devices failed (rc={rc})")
+                self._raise_ffi_error(rc, out_err, "castforge_list_devices")
             raw_json = self._take_string(out_devices)
             payload: dict[str, Any] = json.loads(raw_json) if raw_json else {}
             devices = payload.get("devices", [])
             if not isinstance(devices, list) or not all(isinstance(d, dict) for d in devices):
-                raise CastForgeError(
+                raise CastForgeRuntimeError(
                     "Invalid `castforge_list_devices` payload: expected `devices` list of objects"
                 )
             return [dict(d) for d in devices]
@@ -1463,46 +1646,52 @@ class InferenceSession:
             cfg_dict["arch"] = arch
         if intra_op_num_threads is not None:
             if isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int):
-                raise CastForgeError("Invalid intra_op_num_threads: expected an integer >= 1")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid intra_op_num_threads: expected an integer >= 1"
+                )
             cfg_dict["intra_op_num_threads"] = intra_op_num_threads
         if cache_dir is not None:
             cfg_dict["cache_dir"] = os.fspath(cache_dir)
         if no_cache is not None:
             if not isinstance(no_cache, bool):
-                raise CastForgeError("Invalid no_cache: expected a boolean")
+                raise CastForgeInvalidArgumentError("Invalid no_cache: expected a boolean")
             cfg_dict["no_cache"] = no_cache
         if cfg_dict.get("no_cache") is True:
             raw_cache_dir = cfg_dict.get("cache_dir")
             if isinstance(raw_cache_dir, str) and raw_cache_dir.strip():
-                raise CastForgeError(
+                raise CastForgeInvalidArgumentError(
                     "Invalid session config: `no_cache` and `cache_dir` cannot both be set"
                 )
         if device is not None:
             if not isinstance(device, str):
-                raise CastForgeError("Invalid device: expected a string")
+                raise CastForgeInvalidArgumentError("Invalid device: expected a string")
             cfg_dict["device"] = device
         if allow_cpu_fallback is not None:
             if not isinstance(allow_cpu_fallback, bool):
-                raise CastForgeError("Invalid allow_cpu_fallback: expected a boolean")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid allow_cpu_fallback: expected a boolean"
+                )
             cfg_dict["allow_cpu_fallback"] = allow_cpu_fallback
         if allow_lossy_narrowing is not None:
             if not isinstance(allow_lossy_narrowing, bool):
-                raise CastForgeError("Invalid allow_lossy_narrowing: expected a boolean")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid allow_lossy_narrowing: expected a boolean"
+                )
             cfg_dict["allow_lossy_narrowing"] = allow_lossy_narrowing
         if free_dim_overrides is not None:
             if not isinstance(free_dim_overrides, Mapping):
-                raise CastForgeError(
+                raise CastForgeInvalidArgumentError(
                     "Invalid free_dim_overrides: expected mapping of dimension names to "
                     "positive integers"
                 )
             overrides_dict: dict[str, int] = {}
             for dim_name, dim_val in free_dim_overrides.items():
                 if not isinstance(dim_name, str) or not dim_name.strip():
-                    raise CastForgeError(
+                    raise CastForgeInvalidArgumentError(
                         "Invalid free_dim_overrides: dimension names must be non-empty strings"
                     )
                 if isinstance(dim_val, bool) or not isinstance(dim_val, int) or dim_val <= 0:
-                    raise CastForgeError(
+                    raise CastForgeInvalidArgumentError(
                         f"Invalid free_dim_overrides for dimension `{dim_name}`: "
                         f"expected positive integer (> 0), got {dim_val!r}"
                     )
@@ -1515,20 +1704,28 @@ class InferenceSession:
                 or shape_cache_size < 1
                 or shape_cache_size > 256
             ):
-                raise CastForgeError("Invalid shape_cache_size: expected an integer in 1..=256")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid shape_cache_size: expected an integer in 1..=256"
+                )
             cfg_dict["shape_cache_size"] = shape_cache_size
         if not isinstance(enable_profiling, bool):
-            raise CastForgeError("Invalid enable_profiling: expected a boolean")
+            raise CastForgeInvalidArgumentError("Invalid enable_profiling: expected a boolean")
         if enable_profiling:
             cfg_dict["enable_profiling"] = True
         if profile_file_prefix is not None:
             if not isinstance(profile_file_prefix, (str, os.PathLike)):
-                raise CastForgeError("Invalid profile_file_prefix: expected a string or PathLike")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid profile_file_prefix: expected a string or PathLike"
+                )
             prefix_str = os.fspath(profile_file_prefix)
             if "\x00" in prefix_str:
-                raise CastForgeError("Invalid profile_file_prefix: must not contain NUL bytes")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid profile_file_prefix: must not contain NUL bytes"
+                )
             if not prefix_str.strip():
-                raise CastForgeError("Invalid profile_file_prefix: must not be empty")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid profile_file_prefix: must not be empty"
+                )
             cfg_dict["profile_file_prefix"] = prefix_str
         cfg_dict["execution_mode"] = execution_mode
         return cfg_dict
@@ -1562,8 +1759,7 @@ class InferenceSession:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_session_create failed (rc={rc})")
+                self._client._raise_ffi_error(rc, out_err, "castforge_session_create")
             self._handle = out_sess
         finally:
             self._client._free_ptr(out_err)
@@ -1582,7 +1778,7 @@ class InferenceSession:
         cfg_dict: dict[str, Any],
     ) -> None:
         if not hasattr(self._client._lib, "castforge_session_create_from_file"):
-            raise CastForgeError(
+            raise CastForgeUnsupportedError(
                 "Loaded libcastforge does not export `castforge_session_create_from_file`"
             )
         path_bytes = self._client._encode_c_str(os.fspath(path), "path")
@@ -1606,10 +1802,7 @@ class InferenceSession:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(
-                    err_msg or f"castforge_session_create_from_file failed (rc={rc})"
-                )
+                self._client._raise_ffi_error(rc, out_err, "castforge_session_create_from_file")
             self._handle = out_sess
         finally:
             self._client._free_ptr(out_err)
@@ -1628,7 +1821,7 @@ class InferenceSession:
         cfg_dict: dict[str, Any],
     ) -> None:
         if not hasattr(self._client._lib, "castforge_session_create_from_bytes"):
-            raise CastForgeError(
+            raise CastForgeUnsupportedError(
                 "Loaded libcastforge does not export `castforge_session_create_from_bytes`"
             )
         fmt_bytes = self._client._encode_optional_c_str(format, "format")
@@ -1652,10 +1845,7 @@ class InferenceSession:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(
-                    err_msg or f"castforge_session_create_from_bytes failed (rc={rc})"
-                )
+                self._client._raise_ffi_error(rc, out_err, "castforge_session_create_from_bytes")
             self._handle = out_sess
         finally:
             self._client._free_ptr(out_err)
@@ -1758,7 +1948,7 @@ class InferenceSession:
 
         norm_fmt = format.strip().lower() if format is not None else ""
         if (norm_fmt and norm_fmt not in ("mlir", "mlir-text")) or _looks_like_model_path(model):
-            raise CastForgeError(
+            raise CastForgeNotFoundError(
                 f"Model file not found: `{model}`. Pass an existing path, use "
                 "`InferenceSession.from_bytes(...)` for in-memory buffers, or pass inline "
                 "MLIR text."
@@ -1901,9 +2091,11 @@ class InferenceSession:
         if intra_op_num_threads is not None and (
             isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int)
         ):
-            raise CastForgeError("Invalid intra_op_num_threads: expected an integer >= 1")
+            raise CastForgeInvalidArgumentError(
+                "Invalid intra_op_num_threads: expected an integer >= 1"
+            )
         if not isinstance(enable_profiling, bool):
-            raise CastForgeError("Invalid enable_profiling: expected a boolean")
+            raise CastForgeInvalidArgumentError("Invalid enable_profiling: expected a boolean")
         lib_cfg: dict[str, Any] = {}
         if intra_op_num_threads is not None:
             lib_cfg["intra_op_num_threads"] = intra_op_num_threads
@@ -1911,12 +2103,18 @@ class InferenceSession:
             lib_cfg["enable_profiling"] = True
         if profile_file_prefix is not None:
             if not isinstance(profile_file_prefix, (str, os.PathLike)):
-                raise CastForgeError("Invalid profile_file_prefix: expected a string or PathLike")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid profile_file_prefix: expected a string or PathLike"
+                )
             prefix_str = os.fspath(profile_file_prefix)
             if "\x00" in prefix_str:
-                raise CastForgeError("Invalid profile_file_prefix: must not contain NUL bytes")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid profile_file_prefix: must not contain NUL bytes"
+                )
             if not prefix_str.strip():
-                raise CastForgeError("Invalid profile_file_prefix: must not be empty")
+                raise CastForgeInvalidArgumentError(
+                    "Invalid profile_file_prefix: must not be empty"
+                )
             lib_cfg["profile_file_prefix"] = prefix_str
 
         self = cls.__new__(cls)
@@ -1930,7 +2128,7 @@ class InferenceSession:
         try:
             if lib_cfg:
                 if not hasattr(self._client._lib, "castforge_session_create_from_lib_with_config"):
-                    raise CastForgeError(
+                    raise CastForgeUnsupportedError(
                         "Loaded libcastforge does not export "
                         "`castforge_session_create_from_lib_with_config`"
                     )
@@ -1948,7 +2146,7 @@ class InferenceSession:
                 fn_label = "castforge_session_create_from_lib_with_config"
             else:
                 if not hasattr(self._client._lib, "castforge_session_create_from_lib"):
-                    raise CastForgeError(
+                    raise CastForgeUnsupportedError(
                         "Loaded libcastforge does not export `castforge_session_create_from_lib`"
                     )
                 rc = self._client._lib.castforge_session_create_from_lib(
@@ -1959,8 +2157,7 @@ class InferenceSession:
                 )
                 fn_label = "castforge_session_create_from_lib"
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(err_msg or f"{fn_label} failed (rc={rc})")
+                self._client._raise_ffi_error(rc, out_err, fn_label)
             self._handle = out_sess
         finally:
             self._client._free_ptr(out_err)
@@ -2005,7 +2202,7 @@ class InferenceSession:
                 if entry is None or isinstance(entry, str):
                     params_list.append(entry)
                 else:
-                    raise CastForgeError(
+                    raise CastForgeRuntimeError(
                         f"Invalid dim_params entry `{entry!r}` in session metadata"
                     )
             parsed_dim_params = tuple(params_list)
@@ -2019,7 +2216,7 @@ class InferenceSession:
                 elif isinstance(entry, int) and not isinstance(entry, bool):
                     sym_list.append(entry)
                 else:
-                    raise CastForgeError(
+                    raise CastForgeRuntimeError(
                         f"Invalid symbolic_shape entry `{entry!r}` in session metadata"
                     )
             symbolic_shape: tuple[int | str | None, ...] = tuple(sym_list)
@@ -2056,8 +2253,7 @@ class InferenceSession:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_session_metadata failed (rc={rc})")
+                self._client._raise_ffi_error(rc, out_err, "castforge_session_metadata")
             raw_json = self._client._take_string(out_meta)
             parsed: dict[str, Any] = json.loads(raw_json) if raw_json else {}
             return parsed
@@ -2112,7 +2308,7 @@ class InferenceSession:
 
     def __enter__(self) -> InferenceSession:
         if not self._handle.value:
-            raise CastForgeError("InferenceSession is closed")
+            raise CastForgeInvalidStateError("InferenceSession is closed")
         return self
 
     def __exit__(
@@ -2574,7 +2770,7 @@ class InferenceSession:
     ) -> list[Any]:
         """Run inference on DLPack tensors, N-D NumPy arrays, or buffer-protocol inputs."""
         if not self._handle.value:
-            raise CastForgeError("InferenceSession is closed")
+            raise CastForgeInvalidStateError("InferenceSession is closed")
 
         resolved_format = "dlpack" if return_tensors else output_format
         if resolved_format not in ("auto", "numpy", "dlpack", "tensor"):
@@ -2585,12 +2781,12 @@ class InferenceSession:
 
         np_mod = self._np_mod
         if resolved_format == "numpy" and np_mod is None:
-            raise CastForgeError("output_format='numpy' requires NumPy to be installed")
+            raise CastForgeUnsupportedError("output_format='numpy' requires NumPy to be installed")
 
         selected_indices = self._resolve_output_indices(output_names)
         ordered_inputs = self._resolve_input_sequence(inputs)
         if len(ordered_inputs) != len(self._inputs):
-            raise CastForgeError(
+            raise CastForgeInvalidArgumentError(
                 f"Expected {len(self._inputs)} input tensor(s) for `@{self._function_name}` "
                 f"but got {len(ordered_inputs)}"
             )
@@ -2621,15 +2817,14 @@ class InferenceSession:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_session_run failed (rc={rc})")
+                self._client._raise_ffi_error(rc, out_err, "castforge_session_run")
 
             count = int(out_count.value)
             if selected_indices is not None and not selected_indices:
                 return []
             if count == 0 or not out_ptr:
                 if selected_indices:
-                    raise CastForgeError(
+                    raise CastForgeInvalidArgumentError(
                         f"Selected output index {selected_indices[0]} out of range for 0 returned "
                         f"output tensor(s) from `@{self._function_name}`"
                     )
@@ -2640,7 +2835,7 @@ class InferenceSession:
             else:
                 for idx in selected_indices:
                     if idx < 0 or idx >= count:
-                        raise CastForgeError(
+                        raise CastForgeInvalidArgumentError(
                             f"Selected output index {idx} out of range for {count} returned "
                             f"output tensor(s) from `@{self._function_name}`"
                         )
@@ -2666,9 +2861,9 @@ class InferenceSession:
     def end_profiling(self) -> str:
         """Finalize profiling, write Chrome Trace JSON to disk, and return its file path."""
         if not self._handle.value:
-            raise CastForgeError("InferenceSession is closed")
+            raise CastForgeInvalidStateError("InferenceSession is closed")
         if not hasattr(self._client._lib, "castforge_session_end_profiling"):
-            raise CastForgeError(
+            raise CastForgeUnsupportedError(
                 "Loaded libcastforge does not export `castforge_session_end_profiling`"
             )
         out_path = ctypes.c_void_p()
@@ -2680,11 +2875,12 @@ class InferenceSession:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_session_end_profiling failed (rc={rc})")
+                self._client._raise_ffi_error(rc, out_err, "castforge_session_end_profiling")
             path_str = self._client._take_string(out_path)
             if not path_str:
-                raise CastForgeError("castforge_session_end_profiling returned an empty path")
+                raise CastForgeRuntimeError(
+                    "castforge_session_end_profiling returned an empty path"
+                )
             return path_str
         finally:
             self._client._free_ptr(out_path)
@@ -2862,13 +3058,13 @@ class InferenceSession:
     def io_binding(self) -> IOBinding:
         """Create a reusable ONNX Runtime-style `IOBinding` for preallocated inference runs."""
         if not self._handle.value:
-            raise CastForgeError("InferenceSession is closed")
+            raise CastForgeInvalidStateError("InferenceSession is closed")
         return IOBinding(self)
 
     def run_with_iobinding(self, io_binding: IOBinding) -> None:
         """Execute this session using caller-preallocated buffers bound on `io_binding`."""
         if not self._handle.value:
-            raise CastForgeError("InferenceSession is closed")
+            raise CastForgeInvalidStateError("InferenceSession is closed")
         if not isinstance(io_binding, IOBinding):
             raise TypeError(
                 f"io_binding must be an IOBinding instance, got {type(io_binding).__name__}"
@@ -2876,9 +3072,9 @@ class InferenceSession:
         if io_binding._session is not self:
             raise ValueError("IOBinding belongs to a different InferenceSession")
         if io_binding._closed:
-            raise CastForgeError("IOBinding is closed")
+            raise CastForgeInvalidStateError("IOBinding is closed")
         if not hasattr(self._client._lib, "castforge_session_run_into"):
-            raise CastForgeError(
+            raise CastForgeUnsupportedError(
                 f"Loaded native library `{self._client._lib_path}` does not export "
                 "`castforge_session_run_into`. Rebuild with "
                 "`cargo build -p castforge-capi --release` or reinstall `castforge`."
@@ -2887,14 +3083,14 @@ class InferenceSession:
         if io_binding._bound_inputs != len(self._inputs):
             for spec, slot in zip(self._inputs, io_binding._input_slots, strict=True):
                 if slot is None:
-                    raise CastForgeError(
+                    raise CastForgeInvalidStateError(
                         f"Input `{spec.name}` is not bound on IOBinding for "
                         f"`@{self._function_name}`"
                     )
         if io_binding._bound_outputs != len(self._outputs):
             for spec, slot in zip(self._outputs, io_binding._output_slots, strict=True):
                 if slot is None:
-                    raise CastForgeError(
+                    raise CastForgeInvalidStateError(
                         f"Output `{spec.name}` is not bound on IOBinding for "
                         f"`@{self._function_name}`"
                     )
@@ -2910,8 +3106,7 @@ class InferenceSession:
                 ctypes.byref(out_err),
             )
             if rc != 0:
-                err_msg = self._client._take_string(out_err)
-                raise CastForgeError(err_msg or f"castforge_session_run_into failed (rc={rc})")
+                self._client._raise_ffi_error(rc, out_err, "castforge_session_run_into")
         finally:
             self._client._free_ptr(out_err)
 
@@ -3037,7 +3232,7 @@ class IOBinding:
     def bind_cpu_input(self, name: str, value: Any) -> None:
         """Bind a CPU input tensor by name (NumPy ndarray, buffer-protocol object, or DLPack)."""
         if self._closed:
-            raise CastForgeError("IOBinding is closed")
+            raise CastForgeInvalidStateError("IOBinding is closed")
         idx = self._resolve_input_index(name)
         spec = self._session._inputs[idx]
         keepalive: list[Any] = [value]
@@ -3068,7 +3263,7 @@ class IOBinding:
     def bind_output(self, name: str, buffer: Any) -> None:
         """Bind a writable preallocated CPU output buffer by name."""
         if self._closed:
-            raise CastForgeError("IOBinding is closed")
+            raise CastForgeInvalidStateError("IOBinding is closed")
         idx = self._resolve_output_index(name)
         spec = self._session._outputs[idx]
         keepalive: list[Any] = []
@@ -3107,11 +3302,11 @@ class IOBinding:
     def get_outputs(self) -> list[Any]:
         """Return the bound output buffer objects in session output order."""
         if self._closed:
-            raise CastForgeError("IOBinding is closed")
+            raise CastForgeInvalidStateError("IOBinding is closed")
         out: list[Any] = []
         for spec, slot in zip(self._session._outputs, self._output_slots, strict=True):
             if slot is None:
-                raise CastForgeError(
+                raise CastForgeInvalidStateError(
                     f"Output `{spec.name}` is not bound on IOBinding for "
                     f"`@{self._session._function_name}`"
                 )
@@ -3128,7 +3323,7 @@ class IOBinding:
 
     def __enter__(self) -> IOBinding:
         if self._closed:
-            raise CastForgeError("IOBinding is closed")
+            raise CastForgeInvalidStateError("IOBinding is closed")
         return self
 
     def __exit__(
@@ -3153,9 +3348,20 @@ def list_devices(lib_path: str | os.PathLike[str] | None = None) -> list[dict[st
 
 __all__ = [
     "CastForge",
+    "CastForgeCompileError",
     "CastForgeDType",
+    "CastForgeDeviceError",
     "CastForgeError",
+    "CastForgeIOError",
+    "CastForgeInvalidArgumentError",
+    "CastForgeInvalidModelError",
+    "CastForgeInvalidStateError",
+    "CastForgeNotFoundError",
+    "CastForgePanicError",
+    "CastForgeRuntimeError",
+    "CastForgeStatus",
     "CastForgeTensor",
+    "CastForgeUnsupportedError",
     "IOBinding",
     "InferenceSession",
     "SUPPORTED_ABI_VERSION",

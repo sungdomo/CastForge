@@ -15,6 +15,18 @@ pub extern "C" fn castforge_version() -> *const c_char {
     castforge::ffi::castforge_version()
 }
 
+/// Returns the thread-local `CastForgeStatus` code from the latest FFI call on this thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn castforge_last_error_code() -> i32 {
+    castforge::ffi::castforge_last_error_code()
+}
+
+/// Returns a static NUL-terminated ASCII name for any `CastForgeStatus` code.
+#[unsafe(no_mangle)]
+pub extern "C" fn castforge_status_name(status_code: i32) -> *const c_char {
+    castforge::ffi::castforge_status_name(status_code)
+}
+
 /// Frees a NUL-terminated string returned by CastForge FFI functions.
 ///
 /// # Safety

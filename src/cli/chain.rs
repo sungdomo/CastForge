@@ -998,7 +998,10 @@ mod tests {
                 &raw mut aliased,
             )
         };
-        assert_eq!(alias_rc, 1);
+        assert_eq!(
+            alias_rc,
+            crate::ffi::CastForgeStatus::InvalidArgument.as_i32()
+        );
         assert!(!aliased.is_null());
         unsafe {
             castforge_free_string(aliased);
