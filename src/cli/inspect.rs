@@ -785,6 +785,7 @@ mod tests {
             openmp_enabled: false,
             intra_op_num_threads: Some(1),
             arena_f32_len: 0,
+            op_profile_meta: Vec::new(),
         }
     }
 
