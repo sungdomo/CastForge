@@ -506,14 +506,13 @@ fn schedule_move_after(
     move_id: OpId,
     anchor_id: OpId,
 ) {
-    if rewriter.contains_op(move_id) {
-        rewriter.move_after(move_id, anchor_id);
-    } else {
-        if let Some(owner) = module.parent_block(move_id) {
-            module.retain_block_ops(owner, |id| id != move_id);
-        }
-        rewriter.insert_after(anchor_id, move_id);
+    if !rewriter.contains_op(move_id)
+        && let Some(owner) = module.parent_block(move_id)
+        && owner != rewriter.block()
+    {
+        module.retain_block_ops(owner, |id| id != move_id);
     }
+    rewriter.move_after(move_id, anchor_id);
 }
 
 fn schedule_erase_op(module: &mut Module, rewriter: &mut BlockRewriter, op_id: OpId) {

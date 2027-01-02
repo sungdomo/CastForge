@@ -993,3 +993,124 @@ fn test_hot_worklist_and_batch_rewrite_passes_scale_linearly_and_verify_strict()
         "lower-conv-to-gemm scaling regressed: 250={t_s:.4}s, 1000={t_l:.4}s"
     );
 }
+
+#[test]
+fn test_sink_transposes_cross_block_chained_preserves_dominance() {
+    use castforge::ir::{Attribute, DType, Dim, Module, OpDesc, OpName, TensorType, Type};
+    use smallvec::smallvec;
+
+    let mut m = Module::new(Some("cross_block_chained_transpose".into()));
+    let ty_2x3 = Type::Tensor(TensorType::new(
+        vec![Dim::Static(2), Dim::Static(3)],
+        DType::F32,
+    ));
+    let ty_3x2 = Type::Tensor(TensorType::new(
+        vec![Dim::Static(3), Dim::Static(2)],
+        DType::F32,
+    ));
+    let ty_i1 = Type::Tensor(TensorType::new(vec![], DType::I1));
+
+    let fn_blk = m.create_block(None);
+    let arg_x = m.add_block_argument(fn_blk, Some("x".into()), ty_2x3.clone());
+    let arg_cond = m.add_block_argument(fn_blk, Some("cond".into()), ty_i1);
+    let fn_reg = m.create_region(vec![fn_blk]);
+    let root = m.body_block();
+    m.add_operation(
+        root,
+        OpDesc {
+            attributes: [("sym_name".into(), Attribute::String("f".into()))]
+                .into_iter()
+                .collect(),
+            regions: vec![fn_reg],
+            ..OpDesc::new(OpName::new("func", "func"))
+        },
+    );
+
+    // Chained transposes defined in the outer block.
+    let t1_op = m.add_operation(
+        fn_blk,
+        OpDesc {
+            operands: smallvec![arg_x],
+            result_types: vec![(Some("t1".into()), ty_3x2)],
+            attributes: [("permutation".into(), Attribute::DenseIntArray(vec![1, 0]))]
+                .into_iter()
+                .collect(),
+            ..OpDesc::new(OpName::new("stablehlo", "transpose"))
+        },
+    );
+    let t1_val = m.ops[t1_op].results[0];
+    let t2_op = m.add_operation(
+        fn_blk,
+        OpDesc {
+            operands: smallvec![t1_val],
+            result_types: vec![(Some("t2".into()), ty_2x3.clone())],
+            attributes: [("permutation".into(), Attribute::DenseIntArray(vec![1, 0]))]
+                .into_iter()
+                .collect(),
+            ..OpDesc::new(OpName::new("stablehlo", "transpose"))
+        },
+    );
+    let t2_val = m.ops[t2_op].results[0];
+
+    // Nested `then` block consumes `%t2` via a unary elementwise op `%u`.
+    let then_blk = m.create_block(None);
+    let then_reg = m.create_region(vec![then_blk]);
+    let u_op = m.add_operation(
+        then_blk,
+        OpDesc {
+            operands: smallvec![t2_val],
+            result_types: vec![(Some("u".into()), ty_2x3.clone())],
+            ..OpDesc::new(OpName::new("stablehlo", "tanh"))
+        },
+    );
+    let u_val = m.ops[u_op].results[0];
+    let then_yield = m.add_operation(
+        then_blk,
+        OpDesc {
+            operands: smallvec![u_val],
+            ..OpDesc::new(OpName::new("scf", "yield"))
+        },
+    );
+
+    let else_blk = m.create_block(None);
+    let else_reg = m.create_region(vec![else_blk]);
+    m.add_operation(
+        else_blk,
+        OpDesc {
+            operands: smallvec![arg_x],
+            ..OpDesc::new(OpName::new("scf", "yield"))
+        },
+    );
+
+    let if_op = m.add_operation(
+        fn_blk,
+        OpDesc {
+            operands: smallvec![arg_cond],
+            result_types: vec![(Some("res".into()), ty_2x3)],
+            regions: vec![then_reg, else_reg],
+            ..OpDesc::new(OpName::new("scf", "if"))
+        },
+    );
+    let if_val = m.ops[if_op].results[0];
+    m.add_operation(
+        fn_blk,
+        OpDesc {
+            operands: smallvec![if_val],
+            ..OpDesc::new(OpName::new("func", "return"))
+        },
+    );
+    m.verify_strict().expect("initial nested IR must verify");
+
+    let res = SinkTransposesPass
+        .run(&mut m)
+        .expect("sink cross-block chained transposes");
+    assert_eq!(res.ops_modified, 2);
+    assert_eq!(m.audit_orphans(), (0, 0));
+    m.verify_strict()
+        .expect("cross-block chained transpose sink must verify_strict");
+    assert_eq!(m.block_ops(then_blk), vec![u_op, t1_op, t2_op, then_yield]);
+    assert_eq!(m.parent_block(t1_op), Some(then_blk));
+    assert_eq!(m.parent_block(t2_op), Some(then_blk));
+    assert!(!m.block_ops(fn_blk).contains(&t1_op));
+    assert!(!m.block_ops(fn_blk).contains(&t2_op));
+}
