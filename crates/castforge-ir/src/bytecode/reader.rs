@@ -130,14 +130,39 @@ impl ExpansionCost {
     }
 }
 
-struct CachedAttr {
-    value: ResolvedAttr,
+struct CachedEntry<T> {
+    value: T,
     cost: ExpansionCost,
 }
 
-struct CachedType {
-    value: Type,
-    cost: ExpansionCost,
+type FallbackDecoder<'a, T> =
+    fn(&mut MlirBytecodeReader<'a>, &str, usize) -> Result<(T, ExpansionCost), BytecodeError>;
+type CustomDecoder<'a, T> = fn(
+    &mut MlirBytecodeReader<'a>,
+    usize,
+    &'a [u8],
+    usize,
+    usize,
+) -> Result<(T, ExpansionCost), BytecodeError>;
+
+struct ResolveEntryConfig<'a, T> {
+    kind: &'static str,
+    utf8_context: &'static str,
+    metas: for<'b> fn(&'b MlirBytecodeReader<'a>) -> &'b [AttrTypeEntryMeta],
+    resolved: for<'b> fn(&'b MlirBytecodeReader<'a>) -> &'b [Option<CachedEntry<T>>],
+    resolved_mut: for<'b> fn(&'b mut MlirBytecodeReader<'a>) -> &'b mut [Option<CachedEntry<T>>],
+    resolving: for<'b> fn(&'b MlirBytecodeReader<'a>) -> &'b [bool],
+    resolving_mut: for<'b> fn(&'b mut MlirBytecodeReader<'a>) -> &'b mut [bool],
+    decode_fallback: FallbackDecoder<'a, T>,
+    decode_custom: CustomDecoder<'a, T>,
+}
+
+struct IndexedDimNumbersKeys {
+    window_dims: &'static str,
+    collapsed_dims: &'static str,
+    operand_batching_dims: &'static str,
+    indices_batching_dims: &'static str,
+    dims_to_operand_map: &'static str,
 }
 
 struct Cursor<'a> {
@@ -337,8 +362,8 @@ pub struct MlirBytecodeReader<'a> {
     attr_type_section: SectionSlice<'a>,
     attr_metas: Vec<AttrTypeEntryMeta>,
     type_metas: Vec<AttrTypeEntryMeta>,
-    resolved_attrs: Vec<Option<CachedAttr>>,
-    resolved_types: Vec<Option<CachedType>>,
+    resolved_attrs: Vec<Option<CachedEntry<ResolvedAttr>>>,
+    resolved_types: Vec<Option<CachedEntry<Type>>>,
     resolving_attrs: Vec<bool>,
     resolving_types: Vec<bool>,
     expanded_nodes: usize,
@@ -533,24 +558,39 @@ impl<'a> MlirBytecodeReader<'a> {
         Ok(())
     }
 
-    fn get_string(&self, idx: u64, offset: usize) -> Result<&str, BytecodeError> {
-        let i = usize::try_from(idx).map_err(|_| BytecodeError::IndexOutOfBounds {
-            offset,
-            version: self.version,
-            kind: "string",
-            index: idx,
-            count: self.strings.len(),
-        })?;
-        self.strings
-            .get(i)
-            .map(String::as_str)
+    fn checked_index(
+        &self,
+        index: u64,
+        len: usize,
+        kind: &'static str,
+        offset: usize,
+    ) -> Result<usize, BytecodeError> {
+        usize::try_from(index)
+            .ok()
+            .filter(|&i| i < len)
             .ok_or(BytecodeError::IndexOutOfBounds {
                 offset,
                 version: self.version,
-                kind: "string",
-                index: idx,
-                count: self.strings.len(),
+                kind,
+                index,
+                count: len,
             })
+    }
+
+    fn checked_get<'b, T>(
+        &self,
+        slice: &'b [T],
+        index: u64,
+        kind: &'static str,
+        offset: usize,
+    ) -> Result<&'b T, BytecodeError> {
+        let idx = self.checked_index(index, slice.len(), kind, offset)?;
+        Ok(&slice[idx])
+    }
+
+    fn get_string(&self, idx: u64, offset: usize) -> Result<&str, BytecodeError> {
+        self.checked_get(&self.strings, idx, "string", offset)
+            .map(String::as_str)
     }
 
     fn parse_dialect_section(&mut self, sec: SectionSlice<'a>) -> Result<(), BytecodeError> {
@@ -607,24 +647,8 @@ impl<'a> MlirBytecodeReader<'a> {
         while !cur.is_eof() {
             let grp_off = cur.abs_offset();
             let dialect_idx_u64 = cur.read_varint("op group dialect index")?;
-            let dialect_idx =
-                usize::try_from(dialect_idx_u64).map_err(|_| BytecodeError::IndexOutOfBounds {
-                    offset: grp_off,
-                    version: self.version,
-                    kind: "dialect",
-                    index: dialect_idx_u64,
-                    count: self.dialects.len(),
-                })?;
             let dialect_name = self
-                .dialects
-                .get(dialect_idx)
-                .ok_or(BytecodeError::IndexOutOfBounds {
-                    offset: grp_off,
-                    version: self.version,
-                    kind: "dialect",
-                    index: dialect_idx_u64,
-                    count: self.dialects.len(),
-                })?
+                .checked_get(&self.dialects, dialect_idx_u64, "dialect", grp_off)?
                 .name
                 .clone();
             let num_ops_u64 = cur.read_varint("op group count")?;
@@ -684,23 +708,8 @@ impl<'a> MlirBytecodeReader<'a> {
         while !off_cur.is_eof() {
             let grp_off = off_cur.abs_offset();
             let dialect_idx_u64 = off_cur.read_varint("dialect resource group index")?;
-            let dialect_idx =
-                usize::try_from(dialect_idx_u64).map_err(|_| BytecodeError::IndexOutOfBounds {
-                    offset: grp_off,
-                    version: self.version,
-                    kind: "dialect",
-                    index: dialect_idx_u64,
-                    count: self.dialects.len(),
-                })?;
-            if dialect_idx >= self.dialects.len() {
-                return Err(BytecodeError::IndexOutOfBounds {
-                    offset: grp_off,
-                    version: self.version,
-                    kind: "dialect",
-                    index: dialect_idx_u64,
-                    count: self.dialects.len(),
-                });
-            }
+            let _dialect_idx =
+                self.checked_index(dialect_idx_u64, self.dialects.len(), "dialect", grp_off)?;
             self.parse_resource_group(&mut off_cur, &mut data_cur, true)?;
         }
         Ok(())
@@ -817,22 +826,7 @@ impl<'a> MlirBytecodeReader<'a> {
             let grp_off = cur.abs_offset();
             let dialect_idx_u64 = cur.read_varint("attr/type group dialect index")?;
             let dialect_idx =
-                usize::try_from(dialect_idx_u64).map_err(|_| BytecodeError::IndexOutOfBounds {
-                    offset: grp_off,
-                    version: self.version,
-                    kind: "dialect",
-                    index: dialect_idx_u64,
-                    count: self.dialects.len(),
-                })?;
-            if dialect_idx >= self.dialects.len() {
-                return Err(BytecodeError::IndexOutOfBounds {
-                    offset: grp_off,
-                    version: self.version,
-                    kind: "dialect",
-                    index: dialect_idx_u64,
-                    count: self.dialects.len(),
-                });
-            }
+                self.checked_index(dialect_idx_u64, self.dialects.len(), "dialect", grp_off)?;
             let num_entries_u64 = cur.read_varint("attr/type group entry count")?;
             let num_entries =
                 usize::try_from(num_entries_u64).map_err(|_| BytecodeError::InvalidSection {
@@ -995,12 +989,13 @@ impl<'a> MlirBytecodeReader<'a> {
             .map(|(ty, _)| ty)
     }
 
-    fn resolve_type_with_cost(
+    fn resolve_entry_with_cost<T: Clone>(
         &mut self,
         idx_u64: u64,
         ref_offset: usize,
         depth: usize,
-    ) -> Result<(Type, ExpansionCost), BytecodeError> {
+        cfg: &ResolveEntryConfig<'a, T>,
+    ) -> Result<(T, ExpansionCost), BytecodeError> {
         if depth > MAX_TYPE_ATTR_DEPTH {
             return Err(BytecodeError::NestingDepthExceeded {
                 offset: ref_offset,
@@ -1008,61 +1003,74 @@ impl<'a> MlirBytecodeReader<'a> {
                 max_depth: MAX_TYPE_ATTR_DEPTH,
             });
         }
-        let idx = usize::try_from(idx_u64).map_err(|_| BytecodeError::IndexOutOfBounds {
-            offset: ref_offset,
-            version: self.version,
-            kind: "type",
-            index: idx_u64,
-            count: self.type_metas.len(),
-        })?;
-        if idx >= self.type_metas.len() {
-            return Err(BytecodeError::IndexOutOfBounds {
-                offset: ref_offset,
-                version: self.version,
-                kind: "type",
-                index: idx_u64,
-                count: self.type_metas.len(),
-            });
-        }
-        if let Some(cost) = self.resolved_types[idx].as_ref().map(|c| c.cost) {
+        let len = (cfg.metas)(self).len();
+        let idx = self.checked_index(idx_u64, len, cfg.kind, ref_offset)?;
+        if let Some(cost) = (cfg.resolved)(self)[idx].as_ref().map(|c| c.cost) {
             self.charge_expansion(cost.nodes, cost.bytes, ref_offset)?;
-            if let Some(cached) = &self.resolved_types[idx] {
+            if let Some(cached) = &(cfg.resolved)(self)[idx] {
                 return Ok((cached.value.clone(), cost));
             }
         }
-        if self.resolving_types[idx] {
+        if (cfg.resolving)(self)[idx] {
+            let kind = cfg.kind;
             return Err(BytecodeError::InvalidIr {
                 offset: ref_offset,
                 version: self.version,
-                message: format!("cyclic type reference at type index {idx}"),
+                message: format!("cyclic {kind} reference at {kind} index {idx}"),
             });
         }
-        self.resolving_types[idx] = true;
-        let meta = self.type_metas[idx];
+        (cfg.resolving_mut)(self)[idx] = true;
+        let meta = (cfg.metas)(self)[idx];
         let slice = &self.attr_type_section.data[meta.offset..meta.offset + meta.size];
         let base_off = self.attr_type_section.base_offset + meta.offset;
         let result = if !meta.has_custom_encoding {
             let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
-            let text = std::str::from_utf8(trimmed).map_err(|_| BytecodeError::InvalidUtf8 {
-                offset: base_off,
-                version: self.version,
-                context: "assembly type fallback",
-            })?;
-            let ty = parse_type(text, 1).unwrap_or_else(|_| Type::Opaque(text.to_string()));
-            let cost = estimate_type_cost(&ty, base_off, self.version)?;
-            self.charge_expansion(cost.nodes, cost.bytes, base_off)?;
-            Ok((ty, cost))
+            match std::str::from_utf8(trimmed) {
+                Ok(text) => (cfg.decode_fallback)(self, text, base_off),
+                Err(_) => Err(BytecodeError::InvalidUtf8 {
+                    offset: base_off,
+                    version: self.version,
+                    context: cfg.utf8_context,
+                }),
+            }
         } else {
-            let dialect = self.dialects[meta.dialect_idx].name.clone();
-            self.decode_custom_type(&dialect, slice, base_off, depth)
+            (cfg.decode_custom)(self, meta.dialect_idx, slice, base_off, depth)
         };
-        self.resolving_types[idx] = false;
-        let (ty, cost) = result?;
-        self.resolved_types[idx] = Some(CachedType {
-            value: ty.clone(),
+        (cfg.resolving_mut)(self)[idx] = false;
+        let (value, cost) = result?;
+        (cfg.resolved_mut)(self)[idx] = Some(CachedEntry {
+            value: value.clone(),
             cost,
         });
-        Ok((ty, cost))
+        Ok((value, cost))
+    }
+
+    fn resolve_type_with_cost(
+        &mut self,
+        idx_u64: u64,
+        ref_offset: usize,
+        depth: usize,
+    ) -> Result<(Type, ExpansionCost), BytecodeError> {
+        let cfg = ResolveEntryConfig {
+            kind: "type",
+            utf8_context: "assembly type fallback",
+            metas: |r| &r.type_metas,
+            resolved: |r| &r.resolved_types,
+            resolved_mut: |r| &mut r.resolved_types,
+            resolving: |r| &r.resolving_types,
+            resolving_mut: |r| &mut r.resolving_types,
+            decode_fallback: |reader, text, base_off| {
+                let ty = parse_type(text, 1).unwrap_or_else(|_| Type::Opaque(text.to_string()));
+                let cost = estimate_type_cost(&ty, base_off, reader.version)?;
+                reader.charge_expansion(cost.nodes, cost.bytes, base_off)?;
+                Ok((ty, cost))
+            },
+            decode_custom: |reader, dialect_idx, slice, base_off, depth| {
+                let dialect = reader.dialects[dialect_idx].name.clone();
+                reader.decode_custom_type(&dialect, slice, base_off, depth)
+            },
+        };
+        self.resolve_entry_with_cost(idx_u64, ref_offset, depth, &cfg)
     }
 
     fn decode_custom_type(
@@ -1430,70 +1438,29 @@ impl<'a> MlirBytecodeReader<'a> {
         ref_offset: usize,
         depth: usize,
     ) -> Result<(ResolvedAttr, ExpansionCost), BytecodeError> {
-        if depth > MAX_TYPE_ATTR_DEPTH {
-            return Err(BytecodeError::NestingDepthExceeded {
-                offset: ref_offset,
-                version: self.version,
-                max_depth: MAX_TYPE_ATTR_DEPTH,
-            });
-        }
-        let idx = usize::try_from(idx_u64).map_err(|_| BytecodeError::IndexOutOfBounds {
-            offset: ref_offset,
-            version: self.version,
+        let cfg = ResolveEntryConfig {
             kind: "attribute",
-            index: idx_u64,
-            count: self.attr_metas.len(),
-        })?;
-        if idx >= self.attr_metas.len() {
-            return Err(BytecodeError::IndexOutOfBounds {
-                offset: ref_offset,
-                version: self.version,
-                kind: "attribute",
-                index: idx_u64,
-                count: self.attr_metas.len(),
-            });
-        }
-        if let Some(cost) = self.resolved_attrs[idx].as_ref().map(|c| c.cost) {
-            self.charge_expansion(cost.nodes, cost.bytes, ref_offset)?;
-            if let Some(cached) = &self.resolved_attrs[idx] {
-                return Ok((cached.value.clone(), cost));
-            }
-        }
-        if self.resolving_attrs[idx] {
-            return Err(BytecodeError::InvalidIr {
-                offset: ref_offset,
-                version: self.version,
-                message: format!("cyclic attribute reference at attribute index {idx}"),
-            });
-        }
-        self.resolving_attrs[idx] = true;
-        let meta = self.attr_metas[idx];
-        let slice = &self.attr_type_section.data[meta.offset..meta.offset + meta.size];
-        let base_off = self.attr_type_section.base_offset + meta.offset;
-        let result = if !meta.has_custom_encoding {
-            let trimmed = slice.strip_suffix(&[0]).unwrap_or(slice);
-            let text = std::str::from_utf8(trimmed).map_err(|_| BytecodeError::InvalidUtf8 {
-                offset: base_off,
-                version: self.version,
-                context: "assembly attribute fallback",
-            })?;
-            let resolved = ResolvedAttr::Attr(parse_attribute_value(text));
-            let decode_cost = estimate_resolved_attr_cost(&resolved, base_off, self.version)?;
-            self.charge_expansion(decode_cost.nodes, decode_cost.bytes, base_off)?;
-            let clone_cost = estimate_resolved_attr_clone_cost(&resolved, base_off, self.version)?;
-            Ok((resolved, clone_cost))
-        } else {
-            let dialect = self.dialects[meta.dialect_idx].name.clone();
-            let shlo_ver = self.dialects[meta.dialect_idx].stablehlo_version;
-            self.decode_custom_attr(&dialect, shlo_ver, slice, base_off, depth)
+            utf8_context: "assembly attribute fallback",
+            metas: |r| &r.attr_metas,
+            resolved: |r| &r.resolved_attrs,
+            resolved_mut: |r| &mut r.resolved_attrs,
+            resolving: |r| &r.resolving_attrs,
+            resolving_mut: |r| &mut r.resolving_attrs,
+            decode_fallback: |reader, text, base_off| {
+                let resolved = ResolvedAttr::Attr(parse_attribute_value(text));
+                let decode_cost = estimate_resolved_attr_cost(&resolved, base_off, reader.version)?;
+                reader.charge_expansion(decode_cost.nodes, decode_cost.bytes, base_off)?;
+                let clone_cost =
+                    estimate_resolved_attr_clone_cost(&resolved, base_off, reader.version)?;
+                Ok((resolved, clone_cost))
+            },
+            decode_custom: |reader, dialect_idx, slice, base_off, depth| {
+                let dialect = reader.dialects[dialect_idx].name.clone();
+                let shlo_ver = reader.dialects[dialect_idx].stablehlo_version;
+                reader.decode_custom_attr(&dialect, shlo_ver, slice, base_off, depth)
+            },
         };
-        self.resolving_attrs[idx] = false;
-        let (resolved, cost) = result?;
-        self.resolved_attrs[idx] = Some(CachedAttr {
-            value: resolved.clone(),
-            cost,
-        });
-        Ok((resolved, cost))
+        self.resolve_entry_with_cost(idx_u64, ref_offset, depth, &cfg)
     }
 
     fn resolve_attr_value(
@@ -1895,24 +1862,12 @@ impl<'a> MlirBytecodeReader<'a> {
                 self.validate_tensor_element_limit(&tensor_ty, toff)?;
                 let hoff = cur.abs_offset();
                 let handle_u64 = cur.read_varint("dense resource handle")?;
-                let handle =
-                    usize::try_from(handle_u64).map_err(|_| BytecodeError::IndexOutOfBounds {
-                        offset: hoff,
-                        version: self.version,
-                        kind: "dialect resource",
-                        index: handle_u64,
-                        count: self.dialect_resources.len(),
-                    })?;
-                let res =
-                    self.dialect_resources
-                        .get(handle)
-                        .ok_or(BytecodeError::IndexOutOfBounds {
-                            offset: hoff,
-                            version: self.version,
-                            kind: "dialect resource",
-                            index: handle_u64,
-                            count: self.dialect_resources.len(),
-                        })?;
+                let res = self.checked_get(
+                    &self.dialect_resources,
+                    handle_u64,
+                    "dialect resource",
+                    hoff,
+                )?;
                 let key = res.key.clone();
                 if let Some(blob) = res.blob
                     && !self.loaded_resource_blobs.contains_key(&key)
@@ -2132,88 +2087,28 @@ impl<'a> MlirBytecodeReader<'a> {
                 );
                 Ok(ResolvedAttr::Attr(Attribute::Dictionary(map)))
             }
-            stablehlo_attr::SCATTER_DIMENSION_NUMBERS => {
-                let update_win = read_signed_varint_vec(cur, "update_window_dims")?;
-                let inserted_win = read_signed_varint_vec(cur, "inserted_window_dims")?;
-                let (in_batch, idx_batch) = if has_batching_dims {
-                    (
-                        read_signed_varint_vec(cur, "input_batching_dims")?,
-                        read_signed_varint_vec(cur, "scatter_indices_batching_dims")?,
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let dims_to_op = read_signed_varint_vec(cur, "scatter_dims_to_operand_dims")?;
-                let idx_vec_dim = cur.read_signed_varint("index_vector_dim")?;
-                let mut map = IndexMap::new();
-                map.insert(
-                    "update_window_dims".to_string(),
-                    Attribute::DenseIntArray(update_win),
-                );
-                map.insert(
-                    "inserted_window_dims".to_string(),
-                    Attribute::DenseIntArray(inserted_win),
-                );
-                if !in_batch.is_empty() {
-                    map.insert(
-                        "input_batching_dims".to_string(),
-                        Attribute::DenseIntArray(in_batch),
-                    );
-                }
-                if !idx_batch.is_empty() {
-                    map.insert(
-                        "scatter_indices_batching_dims".to_string(),
-                        Attribute::DenseIntArray(idx_batch),
-                    );
-                }
-                map.insert(
-                    "scatter_dims_to_operand_dims".to_string(),
-                    Attribute::DenseIntArray(dims_to_op),
-                );
-                map.insert("index_vector_dim".to_string(), Attribute::Int(idx_vec_dim));
-                Ok(ResolvedAttr::Attr(Attribute::Dictionary(map)))
-            }
-            stablehlo_attr::GATHER_DIMENSION_NUMBERS => {
-                let offset_dims = read_signed_varint_vec(cur, "offset_dims")?;
-                let collapsed = read_signed_varint_vec(cur, "collapsed_slice_dims")?;
-                let (op_batch, start_batch) = if has_batching_dims {
-                    (
-                        read_signed_varint_vec(cur, "operand_batching_dims")?,
-                        read_signed_varint_vec(cur, "start_indices_batching_dims")?,
-                    )
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                let start_map = read_signed_varint_vec(cur, "start_index_map")?;
-                let idx_vec_dim = cur.read_signed_varint("index_vector_dim")?;
-                let mut map = IndexMap::new();
-                map.insert(
-                    "offset_dims".to_string(),
-                    Attribute::DenseIntArray(offset_dims),
-                );
-                map.insert(
-                    "collapsed_slice_dims".to_string(),
-                    Attribute::DenseIntArray(collapsed),
-                );
-                if !op_batch.is_empty() {
-                    map.insert(
-                        "operand_batching_dims".to_string(),
-                        Attribute::DenseIntArray(op_batch),
-                    );
-                }
-                if !start_batch.is_empty() {
-                    map.insert(
-                        "start_indices_batching_dims".to_string(),
-                        Attribute::DenseIntArray(start_batch),
-                    );
-                }
-                map.insert(
-                    "start_index_map".to_string(),
-                    Attribute::DenseIntArray(start_map),
-                );
-                map.insert("index_vector_dim".to_string(), Attribute::Int(idx_vec_dim));
-                Ok(ResolvedAttr::Attr(Attribute::Dictionary(map)))
-            }
+            stablehlo_attr::SCATTER_DIMENSION_NUMBERS => decode_indexed_dimension_numbers(
+                cur,
+                has_batching_dims,
+                IndexedDimNumbersKeys {
+                    window_dims: "update_window_dims",
+                    collapsed_dims: "inserted_window_dims",
+                    operand_batching_dims: "input_batching_dims",
+                    indices_batching_dims: "scatter_indices_batching_dims",
+                    dims_to_operand_map: "scatter_dims_to_operand_dims",
+                },
+            ),
+            stablehlo_attr::GATHER_DIMENSION_NUMBERS => decode_indexed_dimension_numbers(
+                cur,
+                has_batching_dims,
+                IndexedDimNumbersKeys {
+                    window_dims: "offset_dims",
+                    collapsed_dims: "collapsed_slice_dims",
+                    operand_batching_dims: "operand_batching_dims",
+                    indices_batching_dims: "start_indices_batching_dims",
+                    dims_to_operand_map: "start_index_map",
+                },
+            ),
             stablehlo_attr::COMPARISON_DIRECTION => {
                 let val = cur.read_varint("comparison_direction")?;
                 let s = match val {
@@ -2692,21 +2587,7 @@ impl<'a> MlirBytecodeReader<'a> {
             for _ in 0..num_ops {
                 let voff = cur.abs_offset();
                 let vid_u64 = cur.read_varint("op operand value id")?;
-                let vid =
-                    usize::try_from(vid_u64).map_err(|_| BytecodeError::IndexOutOfBounds {
-                        offset: voff,
-                        version: self.version,
-                        kind: "SSA value",
-                        index: vid_u64,
-                        count: values.len(),
-                    })?;
-                let val_id = *values.get(vid).ok_or(BytecodeError::IndexOutOfBounds {
-                    offset: voff,
-                    version: self.version,
-                    kind: "SSA value",
-                    index: vid_u64,
-                    count: values.len(),
-                })?;
+                let val_id = *self.checked_get(values, vid_u64, "SSA value", voff)?;
                 operands.push(val_id);
             }
         }
@@ -2786,26 +2667,11 @@ impl<'a> MlirBytecodeReader<'a> {
     }
 
     fn get_op_name(&self, idx: u64, offset: usize) -> Result<OpNameEntry, BytecodeError> {
-        let i = usize::try_from(idx).map_err(|_| BytecodeError::IndexOutOfBounds {
-            offset,
-            version: self.version,
-            kind: "operation name",
-            index: idx,
-            count: self.op_names.len(),
-        })?;
-        self.op_names
-            .get(i)
-            .map(|e| OpNameEntry {
-                dialect: e.dialect.clone(),
-                name: e.name.clone(),
-            })
-            .ok_or(BytecodeError::IndexOutOfBounds {
-                offset,
-                version: self.version,
-                kind: "operation name",
-                index: idx,
-                count: self.op_names.len(),
-            })
+        let entry = self.checked_get(&self.op_names, idx, "operation name", offset)?;
+        Ok(OpNameEntry {
+            dialect: entry.dialect.clone(),
+            name: entry.name.clone(),
+        })
     }
 
     fn merge_properties(
@@ -2814,23 +2680,7 @@ impl<'a> MlirBytecodeReader<'a> {
         offset: usize,
         attrs: &mut IndexMap<String, Attribute>,
     ) -> Result<(), BytecodeError> {
-        let idx = usize::try_from(prop_id).map_err(|_| BytecodeError::IndexOutOfBounds {
-            offset,
-            version: self.version,
-            kind: "properties",
-            index: prop_id,
-            count: self.properties_blobs.len(),
-        })?;
-        let slice = *self
-            .properties_blobs
-            .get(idx)
-            .ok_or(BytecodeError::IndexOutOfBounds {
-                offset,
-                version: self.version,
-                kind: "properties",
-                index: prop_id,
-                count: self.properties_blobs.len(),
-            })?;
+        let slice = *self.checked_get(&self.properties_blobs, prop_id, "properties", offset)?;
         if slice.data.is_empty() {
             return Ok(());
         }
@@ -2848,6 +2698,52 @@ impl<'a> MlirBytecodeReader<'a> {
         }
         Ok(())
     }
+}
+
+fn decode_indexed_dimension_numbers(
+    cur: &mut Cursor<'_>,
+    has_batching_dims: bool,
+    keys: IndexedDimNumbersKeys,
+) -> Result<ResolvedAttr, BytecodeError> {
+    let window_dims = read_signed_varint_vec(cur, keys.window_dims)?;
+    let collapsed_dims = read_signed_varint_vec(cur, keys.collapsed_dims)?;
+    let (operand_batch, indices_batch) = if has_batching_dims {
+        (
+            read_signed_varint_vec(cur, keys.operand_batching_dims)?,
+            read_signed_varint_vec(cur, keys.indices_batching_dims)?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let dims_map = read_signed_varint_vec(cur, keys.dims_to_operand_map)?;
+    let idx_vec_dim = cur.read_signed_varint("index_vector_dim")?;
+    let mut map = IndexMap::new();
+    map.insert(
+        keys.window_dims.to_string(),
+        Attribute::DenseIntArray(window_dims),
+    );
+    map.insert(
+        keys.collapsed_dims.to_string(),
+        Attribute::DenseIntArray(collapsed_dims),
+    );
+    if !operand_batch.is_empty() {
+        map.insert(
+            keys.operand_batching_dims.to_string(),
+            Attribute::DenseIntArray(operand_batch),
+        );
+    }
+    if !indices_batch.is_empty() {
+        map.insert(
+            keys.indices_batching_dims.to_string(),
+            Attribute::DenseIntArray(indices_batch),
+        );
+    }
+    map.insert(
+        keys.dims_to_operand_map.to_string(),
+        Attribute::DenseIntArray(dims_map),
+    );
+    map.insert("index_vector_dim".to_string(), Attribute::Int(idx_vec_dim));
+    Ok(ResolvedAttr::Attr(Attribute::Dictionary(map)))
 }
 
 fn skip_use_list_orders(cur: &mut Cursor<'_>) -> Result<(), BytecodeError> {
@@ -3963,7 +3859,7 @@ mod expansion_budget_tests {
         let _module = reader
             .parse()
             .expect("shared DenseElements reuse should parse cleanly");
-        let Some(CachedAttr {
+        let Some(CachedEntry {
             value: ResolvedAttr::Attr(Attribute::DenseElements { raw_literal, .. }),
             cost: clone_cost,
         }) = reader.resolved_attrs.get(1).and_then(|o| o.as_ref())
@@ -4028,14 +3924,14 @@ mod expansion_budget_tests {
         let resolved_e5m2 = reader.resolved_attrs.get(2).and_then(|o| o.as_ref());
         assert!(matches!(
             resolved_e4m3,
-            Some(CachedAttr {
+            Some(CachedEntry {
                 value: ResolvedAttr::Attr(Attribute::Float(v)),
                 ..
             }) if *v == -1.5
         ));
         assert!(matches!(
             resolved_e5m2,
-            Some(CachedAttr {
+            Some(CachedEntry {
                 value: ResolvedAttr::Attr(Attribute::Float(v)),
                 ..
             }) if *v == -1.5

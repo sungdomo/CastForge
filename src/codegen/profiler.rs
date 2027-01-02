@@ -7,6 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
 use std::path::Path;
 use std::time::Instant;
 
@@ -94,7 +96,7 @@ pub struct TraceSpan {
 ///
 /// Skips `func.return`, `stablehlo.return`, and `stablehlo.constant`. Also skips `func.call`
 /// wrappers targeting an internal function in `module` to avoid double-counting callee ops.
-pub(crate) fn is_profiled_op(module: &Module, op: &Operation) -> bool {
+fn is_profiled_op(module: &Module, op: &Operation) -> bool {
     if op.is_op("func", "return")
         || op.is_op("stablehlo", "return")
         || op.is_op("stablehlo", "constant")
@@ -126,7 +128,7 @@ pub(crate) fn is_profiled_codegen_op(module: &Module, op: &Operation) -> bool {
 }
 
 /// Extracts formatted [`OpProfileMeta`] for `op_id` at sequential index `op_index`.
-pub(crate) fn op_profile_metadata(module: &Module, op_id: OpId, op_index: usize) -> OpProfileMeta {
+fn op_profile_metadata(module: &Module, op_id: OpId, op_index: usize) -> OpProfileMeta {
     let op = &module.ops[op_id];
     let (op_name, dialect) = if op.name.name == "composite" {
         if let Some(Attribute::String(comp_name)) = op.attributes.get("name") {
@@ -234,12 +236,21 @@ struct OpAccum {
     total_ns: f64,
 }
 
+/// Compact raw span recorded per profiled operation execution.
+#[derive(Clone, Copy)]
+struct RawSpan {
+    slot: usize,
+    ts_us: f64,
+    dur_us: f64,
+}
+
 /// Opt-in per-operator runtime profiler for the reference IR interpreter (`eval.rs`).
 pub struct OpProfiler {
     origin: Instant,
     op_to_slot: HashMap<OpId, usize>,
     accums: Vec<OpAccum>,
-    spans: Vec<(OpId, TraceSpan)>,
+    spans: Vec<RawSpan>,
+    collect_spans: bool,
 }
 
 impl Default for OpProfiler {
@@ -249,13 +260,21 @@ impl Default for OpProfiler {
 }
 
 impl OpProfiler {
-    /// Creates a new [`OpProfiler`] anchored at the current monotonic timestamp.
+    /// Creates a new [`OpProfiler`] anchored at the current monotonic timestamp with
+    /// per-execution trace span collection enabled.
     pub fn new() -> Self {
+        Self::with_span_collection(true)
+    }
+
+    /// Creates a new [`OpProfiler`] anchored at the current monotonic timestamp with
+    /// configurable per-execution trace span collection.
+    pub fn with_span_collection(collect_spans: bool) -> Self {
         Self {
             origin: Instant::now(),
             op_to_slot: HashMap::new(),
             accums: Vec::new(),
             spans: Vec::new(),
+            collect_spans,
         }
     }
 
@@ -284,22 +303,17 @@ impl OpProfiler {
             acc.min_ns = dur_ns;
         }
 
-        let ts_us = op_start
-            .saturating_duration_since(self.origin)
-            .as_secs_f64()
-            * 1e6;
-        let span = TraceSpan {
-            name: acc.meta.op_name.clone(),
-            cat: acc.meta.dialect.clone(),
-            ts_us,
-            dur_us: dur_ns / 1e3,
-            result_name: acc.meta.result_name.clone(),
-            shape: acc.meta.shape.clone(),
-            dtype: acc.meta.dtype.clone(),
-            calls: 1,
-            timing_source: None,
-        };
-        self.spans.push((op_id, span));
+        if self.collect_spans {
+            let ts_us = op_start
+                .saturating_duration_since(self.origin)
+                .as_secs_f64()
+                * 1e6;
+            self.spans.push(RawSpan {
+                slot,
+                ts_us,
+                dur_us: dur_ns / 1e3,
+            });
+        }
     }
 
     /// Builds aggregated [`OpProfileRecord`] entries sorted by `total_ns` descending.
@@ -340,12 +354,19 @@ impl OpProfiler {
     pub fn trace_spans(&self) -> Vec<TraceSpan> {
         self.spans
             .iter()
-            .map(|(op_id, span)| {
-                let mut s = span.clone();
-                if let Some(&slot) = self.op_to_slot.get(op_id) {
-                    s.calls = self.accums[slot].calls;
+            .map(|raw| {
+                let acc = &self.accums[raw.slot];
+                TraceSpan {
+                    name: acc.meta.op_name.clone(),
+                    cat: acc.meta.dialect.clone(),
+                    ts_us: raw.ts_us,
+                    dur_us: raw.dur_us,
+                    result_name: acc.meta.result_name.clone(),
+                    shape: acc.meta.shape.clone(),
+                    dtype: acc.meta.dtype.clone(),
+                    calls: acc.calls,
+                    timing_source: None,
                 }
-                s
             })
             .collect()
     }
@@ -482,49 +503,91 @@ pub fn format_op_profile_table(
     out
 }
 
-/// Serializes `spans` into Perfetto / `chrome://tracing` Chrome Trace Event Format JSON.
-pub fn serialize_chrome_trace_json(spans: &[TraceSpan], target: &str) -> Result<String> {
-    let events: Vec<serde_json::Value> = spans
+#[derive(Serialize)]
+struct ChromeTraceDoc<'a> {
+    #[serde(rename = "traceEvents")]
+    trace_events: Vec<ChromeTraceEvent<'a>>,
+    #[serde(rename = "displayTimeUnit")]
+    display_time_unit: &'static str,
+}
+
+#[derive(Serialize)]
+struct ChromeTraceEvent<'a> {
+    name: &'a str,
+    cat: &'a str,
+    ph: &'static str,
+    ts: f64,
+    dur: f64,
+    pid: u32,
+    tid: u32,
+    args: ChromeTraceArgs<'a>,
+}
+
+#[derive(Serialize)]
+struct ChromeTraceArgs<'a> {
+    result: &'a str,
+    shape: &'a str,
+    dtype: &'a str,
+    calls: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing_source: Option<&'a str>,
+}
+
+fn build_chrome_trace_doc<'a>(spans: &'a [TraceSpan], target: &'a str) -> ChromeTraceDoc<'a> {
+    let trace_events = spans
         .iter()
-        .map(|s| {
-            let cat = if s.cat.is_empty() {
-                target.to_string()
+        .map(|s| ChromeTraceEvent {
+            name: s.name.as_str(),
+            cat: if s.cat.is_empty() {
+                target
             } else {
-                s.cat.clone()
-            };
-            let mut args = serde_json::json!({
-                "result": s.result_name,
-                "shape": s.shape,
-                "dtype": s.dtype,
-                "calls": s.calls,
-            });
-            if let (Some(src), Some(obj)) = (s.timing_source.as_deref(), args.as_object_mut()) {
-                obj.insert("timing_source".to_string(), serde_json::json!(src));
-            }
-            serde_json::json!({
-                "name": s.name,
-                "cat": cat,
-                "ph": "X",
-                "ts": s.ts_us,
-                "dur": s.dur_us,
-                "pid": 1,
-                "tid": 1,
-                "args": args,
-            })
+                s.cat.as_str()
+            },
+            ph: "X",
+            ts: s.ts_us,
+            dur: s.dur_us,
+            pid: 1,
+            tid: 1,
+            args: ChromeTraceArgs {
+                result: s.result_name.as_str(),
+                shape: s.shape.as_str(),
+                dtype: s.dtype.as_str(),
+                calls: s.calls,
+                timing_source: s.timing_source.as_deref(),
+            },
         })
         .collect();
-    let doc = serde_json::json!({
-        "traceEvents": events,
-        "displayTimeUnit": "ns",
-    });
+    ChromeTraceDoc {
+        trace_events,
+        display_time_unit: "ns",
+    }
+}
+
+/// Serializes `spans` into Perfetto / `chrome://tracing` Chrome Trace Event Format JSON.
+pub fn serialize_chrome_trace_json(spans: &[TraceSpan], target: &str) -> Result<String> {
+    let doc = build_chrome_trace_doc(spans, target);
     serde_json::to_string_pretty(&doc).context("Failed to serialize Chrome Trace JSON")
 }
 
 /// Writes Chrome Trace Event Format JSON for `spans` to `path`.
 pub fn write_chrome_trace(path: &Path, spans: &[TraceSpan], target: &str) -> Result<()> {
-    let json = serialize_chrome_trace_json(spans, target)?;
-    std::fs::write(path, format!("{json}\n"))
-        .with_context(|| format!("Failed to write Chrome Trace JSON to {}", path.display()))
+    let doc = build_chrome_trace_doc(spans, target);
+    let file = File::create(path)
+        .with_context(|| format!("Failed to create Chrome Trace JSON file {}", path.display()))?;
+    let mut writer = BufWriter::new(file);
+    serde_json::to_writer_pretty(&mut writer, &doc).with_context(|| {
+        format!(
+            "Failed to serialize Chrome Trace JSON to {}",
+            path.display()
+        )
+    })?;
+    writer
+        .write_all(b"\n")
+        .with_context(|| format!("Failed to write Chrome Trace JSON to {}", path.display()))?;
+    writer
+        .flush()
+        .with_context(|| format!("Failed to flush Chrome Trace JSON to {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -642,5 +705,126 @@ mod tests {
             fb_json["traceEvents"][0]["args"]["timing_source"],
             TIMING_SOURCE_HOST_SYNC_FALLBACK
         );
+    }
+
+    #[test]
+    fn test_op_profiler_span_collection_opt_in_and_compact_spans() {
+        let mlir = concat!(
+            "module @prof_unit {\n",
+            "  func.func @forward(%a: tensor<2x2xf32>, %b: tensor<2x2xf32>) -> tensor<2x2xf32> {\n",
+            "    %mm = stablehlo.dot_general %a, %b\n",
+            "      : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>\n",
+            "    %out = stablehlo.add %mm, %a : tensor<2x2xf32>\n",
+            "    func.return %out : tensor<2x2xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::ir::parse_mlir(mlir).expect("parse prof_unit");
+        let fn_id = module.functions()[0];
+        let reg_id = module.ops[fn_id].regions[0];
+        let blk_id = module.regions[reg_id].blocks[0];
+        let profiled_ops: Vec<OpId> = module.blocks[blk_id]
+            .ops
+            .iter()
+            .copied()
+            .filter(|&op_id| is_profiled_op(&module, &module.ops[op_id]))
+            .collect();
+        assert_eq!(profiled_ops.len(), 2);
+
+        // Disabled span collection: aggregates records, records zero spans.
+        let mut no_spans = OpProfiler::with_span_collection(false);
+        let t0 = Instant::now();
+        for iter in 0..3u32 {
+            no_spans.record(&module, profiled_ops[0], t0, 1_000.0 + f64::from(iter));
+            no_spans.record(&module, profiled_ops[1], t0, 2_000.0 + f64::from(iter));
+        }
+        assert!(no_spans.spans.is_empty());
+        assert!(no_spans.trace_spans().is_empty());
+        let no_span_recs = no_spans.build_records();
+        assert_eq!(no_span_recs.len(), 2);
+        assert!(no_span_recs.iter().all(|r| r.calls == 3));
+
+        // Enabled span collection (default): stores compact RawSpan and materializes TraceSpans.
+        let mut with_spans = OpProfiler::new();
+        let t1 = Instant::now();
+        for iter in 0..3u32 {
+            with_spans.record(&module, profiled_ops[0], t1, 1_500.0 + f64::from(iter));
+            with_spans.record(&module, profiled_ops[1], t1, 500.0 + f64::from(iter));
+        }
+        assert_eq!(with_spans.spans.len(), 6);
+        let spans = with_spans.trace_spans();
+        assert_eq!(spans.len(), 6);
+        assert_eq!(spans[0].name, "stablehlo.dot_general");
+        assert_eq!(spans[0].cat, "stablehlo");
+        assert_eq!(spans[0].shape, "2x2");
+        assert_eq!(spans[0].dtype, "f32");
+        assert_eq!(spans[0].calls, 3);
+        assert!((spans[0].dur_us - 1.5).abs() < 1e-9);
+        assert_eq!(spans[0].timing_source, None);
+        assert_eq!(spans[1].name, "stablehlo.add");
+        assert_eq!(spans[1].calls, 3);
+        assert!((spans[1].dur_us - 0.5).abs() < 1e-9);
+        assert_eq!(spans[4].name, "stablehlo.dot_general");
+        assert!((spans[4].dur_us - 1.502).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_write_chrome_trace_streams_matching_json_and_newline() {
+        let spans = vec![
+            TraceSpan {
+                name: "stablehlo.add".to_string(),
+                cat: String::new(),
+                ts_us: 1.25,
+                dur_us: 0.75,
+                result_name: "%0".to_string(),
+                shape: "4x4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 2,
+                timing_source: None,
+            },
+            TraceSpan {
+                name: "stablehlo.dot_general".to_string(),
+                cat: "stablehlo,eval".to_string(),
+                ts_us: 2.0,
+                dur_us: 3.5,
+                result_name: "%1".to_string(),
+                shape: "4x4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 2,
+                timing_source: Some(TIMING_SOURCE_GPU_TIMESTAMP.to_string()),
+            },
+        ];
+
+        let expected = serialize_chrome_trace_json(&spans, "eval").expect("serialize trace");
+        let trace_path = std::env::temp_dir().join(format!(
+            "castforge_stream_chrome_trace_{}.json",
+            std::process::id()
+        ));
+        write_chrome_trace(&trace_path, &spans, "eval").expect("write chrome trace");
+        let written = std::fs::read_to_string(&trace_path).expect("read chrome trace");
+        let _ = std::fs::remove_file(&trace_path);
+
+        assert!(written.ends_with('\n'));
+        assert_eq!(written, format!("{expected}\n"));
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&written).expect("parse streamed chrome trace");
+        assert_eq!(parsed["displayTimeUnit"], "ns");
+        let events = parsed["traceEvents"].as_array().expect("traceEvents array");
+        assert_eq!(events.len(), 2);
+        // Empty cat falls back to target.
+        assert_eq!(events[0]["cat"], "eval");
+        assert!(events[0]["args"].get("timing_source").is_none());
+        assert_eq!(events[1]["cat"], "stablehlo,eval");
+        assert_eq!(
+            events[1]["args"]["timing_source"],
+            TIMING_SOURCE_GPU_TIMESTAMP
+        );
+
+        // Non-existent parent directory returns a contextual error.
+        let bad_path = std::env::temp_dir()
+            .join("castforge_nonexistent_dir_for_trace_test")
+            .join("trace.json");
+        assert!(write_chrome_trace(&bad_path, &spans, "eval").is_err());
     }
 }

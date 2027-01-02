@@ -1120,164 +1120,210 @@ fn lower_expand(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum NormMode {
+    MeanCentered,
+    Rms,
+}
+
+struct NormResult {
+    norm: String,
+    mean: Option<String>,
+    inv_std: String,
+    reduced_ty: TensorType,
+}
+
+fn checked_norm_elems(shape: &[Dim], start_axis: usize, op: &str, idx: usize) -> Result<i64> {
+    let (size_label, axis_label) = match op {
+        "InstanceNormalization" => ("spatial", "spatial"),
+        "GroupNormalization" => ("group", "normalized"),
+        _ => ("axis", "normalized"),
+    };
+    let mut norm_elems: i64 = 1;
+    for a in start_axis..shape.len() {
+        match shape.get(a) {
+            Some(Dim::Static(d)) if *d > 0 => {
+                norm_elems = norm_elems
+                    .checked_mul(*d)
+                    .ok_or_else(|| anyhow!("ONNX {op} node {idx} {size_label} size overflow"))?;
+            }
+            other => bail!(
+                "ONNX {op} node {idx} requires static positive {axis_label} axis {a}, got {other:?}"
+            ),
+        }
+    }
+    Ok(norm_elems)
+}
+
+impl LowerCtx {
+    fn emit_norm_pipeline(
+        &mut self,
+        x_ssa: &str,
+        x_ty: &TensorType,
+        axis: usize,
+        norm_elems: i64,
+        eps: f64,
+        mode: NormMode,
+    ) -> Result<NormResult> {
+        let dtype = &x_ty.dtype;
+        let reduced_shape = x_ty.shape[..axis].to_vec();
+        let r_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
+        let s_ty = TensorType::new(Vec::new(), dtype.clone());
+        let join =
+            |r: std::ops::Range<usize>| r.map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
+        let (axes, keep) = (join(axis..x_ty.shape.len()), join(0..axis));
+
+        let zero = self.emit_scalar_const(0.0, dtype, &[])?;
+        let inv_n =
+            self.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), dtype, &reduced_shape)?;
+        let eps_c = self.emit_scalar_const(eps, dtype, &reduced_shape)?;
+
+        let mut op = |tag: &str, rhs: std::fmt::Arguments<'_>| -> Result<String> {
+            let s = self.fresh_tmp(tag);
+            writeln!(self.mlir, "    %{s} = stablehlo.{rhs}")?;
+            Ok(s)
+        };
+
+        let (centered, mean) = match mode {
+            NormMode::MeanCentered => {
+                let sum = op(
+                    "norm_sum",
+                    format_args!(
+                        "reduce %{x_ssa}, %{zero} \
+                         {{dimensions = [{axes}], reducer = \"stablehlo.add\"}} \
+                         : ({x_ty}, {s_ty}) -> {r_ty}"
+                    ),
+                )?;
+                let mean = op(
+                    "norm_mean",
+                    format_args!("multiply %{sum}, %{inv_n} : {r_ty}"),
+                )?;
+                let mean_bc = op(
+                    "norm_mean_bc",
+                    format_args!("broadcast_in_dim %{mean}, dims = [{keep}] : ({r_ty}) -> {x_ty}"),
+                )?;
+                let diff = op(
+                    "norm_diff",
+                    format_args!("subtract %{x_ssa}, %{mean_bc} : {x_ty}"),
+                )?;
+                (diff, Some(mean))
+            }
+            NormMode::Rms => (x_ssa.to_string(), None),
+        };
+
+        let sq = op(
+            "norm_sq",
+            format_args!("multiply %{centered}, %{centered} : {x_ty}"),
+        )?;
+        let vsum = op(
+            "norm_vsum",
+            format_args!(
+                "reduce %{sq}, %{zero} \
+                 {{dimensions = [{axes}], reducer = \"stablehlo.add\"}} \
+                 : ({x_ty}, {s_ty}) -> {r_ty}"
+            ),
+        )?;
+        let var = op(
+            "norm_var",
+            format_args!("multiply %{vsum}, %{inv_n} : {r_ty}"),
+        )?;
+        let veps = op("norm_veps", format_args!("add %{var}, %{eps_c} : {r_ty}"))?;
+        let inv_std = op("norm_rstd", format_args!("rsqrt %{veps} : {r_ty}"))?;
+        let rstd_bc = op(
+            "norm_rstd_bc",
+            format_args!("broadcast_in_dim %{inv_std}, dims = [{keep}] : ({r_ty}) -> {x_ty}"),
+        )?;
+        let norm = op(
+            "norm_out",
+            format_args!("multiply %{centered}, %{rstd_bc} : {x_ty}"),
+        )?;
+        Ok(NormResult {
+            norm,
+            mean,
+            inv_std,
+            reduced_ty: r_ty,
+        })
+    }
+
+    fn emit_norm_affine(
+        &mut self,
+        norm: &str,
+        scale_bc: &str,
+        bias_bc: Option<&str>,
+        ty: &TensorType,
+        out: &str,
+    ) -> Result<()> {
+        if let Some(bias_bc) = bias_bc {
+            let sc = self.fresh_tmp("norm_scaled");
+            writeln!(
+                self.mlir,
+                "    %{sc} = stablehlo.multiply %{norm}, %{scale_bc} : {ty}"
+            )?;
+            writeln!(
+                self.mlir,
+                "    %{out} = stablehlo.add %{sc}, %{bias_bc} : {ty}"
+            )?;
+        } else {
+            writeln!(
+                self.mlir,
+                "    %{out} = stablehlo.multiply %{norm}, %{scale_bc} : {ty}"
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn lower_layer_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
-    let x_name = input_at(node, 0, "X")?;
-    let scale_name = input_at(node, 1, "Scale")?;
+    let (x_name, scale_name) = (input_at(node, 0, "X")?, input_at(node, 1, "Scale")?);
     let bias_opt = optional_input(node, 2);
 
-    let x_ssa = ctx.ssa_of(x_name)?;
-    let x_ty = ctx.type_of(x_name)?;
-    let scale_ssa = ctx.ssa_of(scale_name)?;
-    let scale_ty = ctx.type_of(scale_name)?;
-    let dtype = x_ty.dtype.clone();
-    let rank = x_ty.shape.len();
+    let (x_ssa, x_ty) = (ctx.ssa_of(x_name)?, ctx.type_of(x_name)?);
+    let (scale_ssa, scale_ty) = (ctx.ssa_of(scale_name)?, ctx.type_of(scale_name)?);
     let axis = checked_axis(
         attr_i64(node, "axis").unwrap_or(-1),
-        rank,
+        x_ty.shape.len(),
         "LayerNormalization",
         idx,
     )?;
     let eps = f64::from(attr_f32(node, "epsilon").unwrap_or(1e-5));
+    let n = checked_norm_elems(&x_ty.shape, axis, "LayerNormalization", idx)?;
+    let res = ctx.emit_norm_pipeline(&x_ssa, &x_ty, axis, n, eps, NormMode::MeanCentered)?;
 
-    let norm_axes: Vec<usize> = (axis..rank).collect();
-    let mut norm_elems: i64 = 1;
-    for &a in &norm_axes {
-        match x_ty.shape.get(a) {
-            Some(Dim::Static(d)) if *d > 0 => {
-                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
-                    anyhow!("ONNX LayerNormalization node {idx} axis size overflow")
-                })?;
-            }
-            other => bail!(
-                "ONNX LayerNormalization node {idx} requires static positive normalized axis {a}, \
-                 got {other:?}"
-            ),
-        }
-    }
-    let reduced_shape: Vec<Dim> = x_ty.shape[..axis].to_vec();
-    let reduced_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
-    let keep_shape: Vec<Dim> = x_ty
+    let scale_bc = ctx.emit_broadcast(&scale_ssa, &scale_ty, &x_ty.shape)?;
+    let bias_bc = bias_opt
+        .map(|b| ctx.emit_broadcast(&ctx.ssa_of(b)?, &ctx.type_of(b)?, &x_ty.shape))
+        .transpose()?;
+    ctx.emit_norm_affine(&res.norm, &scale_bc, bias_bc.as_deref(), &x_ty, &out_ssa)?;
+
+    let keep_shape = x_ty
         .shape
         .iter()
         .enumerate()
         .map(|(i, d)| if i >= axis { Dim::Static(1) } else { d.clone() })
         .collect();
-    let keep_ty = TensorType::new(keep_shape, dtype.clone());
-    let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
-    let axes_str = norm_axes
-        .iter()
-        .map(|a| a.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let zero = ctx.emit_scalar_const(0.0, &dtype, &[])?;
-    let inv_n = ctx.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), &dtype, &reduced_shape)?;
-    let eps_c = ctx.emit_scalar_const(eps, &dtype, &reduced_shape)?;
-
-    let sum_ssa = ctx.fresh_tmp("ln_sum");
-    writeln!(
-        ctx.mlir,
-        "    %{sum_ssa} = stablehlo.reduce %{x_ssa}, %{zero} \
-         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
-         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    let mean_ssa = ctx.fresh_tmp("ln_mean");
-    writeln!(
-        ctx.mlir,
-        "    %{mean_ssa} = stablehlo.multiply %{sum_ssa}, %{inv_n} : {reduced_ty}"
-    )?;
-    let keep_dims: String = (0..axis)
-        .map(|d| d.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mean_bc = ctx.fresh_tmp("ln_mean_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{mean_bc} = stablehlo.broadcast_in_dim %{mean_ssa}, dims = [{keep_dims}] \
-         : ({reduced_ty}) -> {x_ty}"
-    )?;
-    let diff = ctx.fresh_tmp("ln_diff");
-    writeln!(
-        ctx.mlir,
-        "    %{diff} = stablehlo.subtract %{x_ssa}, %{mean_bc} : {x_ty}"
-    )?;
-    let sq = ctx.fresh_tmp("ln_sq");
-    writeln!(
-        ctx.mlir,
-        "    %{sq} = stablehlo.multiply %{diff}, %{diff} : {x_ty}"
-    )?;
-    let var_sum = ctx.fresh_tmp("ln_vsum");
-    writeln!(
-        ctx.mlir,
-        "    %{var_sum} = stablehlo.reduce %{sq}, %{zero} \
-         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
-         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    let var = ctx.fresh_tmp("ln_var");
-    writeln!(
-        ctx.mlir,
-        "    %{var} = stablehlo.multiply %{var_sum}, %{inv_n} : {reduced_ty}"
-    )?;
-    let var_eps = ctx.fresh_tmp("ln_veps");
-    writeln!(
-        ctx.mlir,
-        "    %{var_eps} = stablehlo.add %{var}, %{eps_c} : {reduced_ty}"
-    )?;
-    let inv_std = ctx.fresh_tmp("ln_rstd");
-    writeln!(
-        ctx.mlir,
-        "    %{inv_std} = stablehlo.rsqrt %{var_eps} : {reduced_ty}"
-    )?;
-    let inv_std_bc = ctx.fresh_tmp("ln_rstd_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{inv_std_bc} = stablehlo.broadcast_in_dim %{inv_std}, dims = [{keep_dims}] \
-         : ({reduced_ty}) -> {x_ty}"
-    )?;
-    let norm = ctx.fresh_tmp("ln_norm");
-    writeln!(
-        ctx.mlir,
-        "    %{norm} = stablehlo.multiply %{diff}, %{inv_std_bc} : {x_ty}"
-    )?;
-
-    let scale_bc = ctx.emit_broadcast(&scale_ssa, &scale_ty, &x_ty.shape)?;
-    if let Some(bias_name) = bias_opt {
-        let bias_ssa = ctx.ssa_of(bias_name)?;
-        let bias_ty = ctx.type_of(bias_name)?;
-        let bias_bc = ctx.emit_broadcast(&bias_ssa, &bias_ty, &x_ty.shape)?;
-        let scaled = ctx.fresh_tmp("ln_scaled");
-        writeln!(
-            ctx.mlir,
-            "    %{scaled} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
-        )?;
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
-        )?;
-    } else {
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
-        )?;
-    }
+    let keep_ty = TensorType::new(keep_shape, x_ty.dtype.clone());
     ctx.types.insert(out_orig.to_string(), x_ty);
 
     // Optional outputs: Mean (index 1) and InvStdDev (index 2)
-    if let Some(mean_out) = node.output.get(1).filter(|s| !s.is_empty()) {
+    let r_ty = &res.reduced_ty;
+    if let Some(mean_out) = node.output.get(1).filter(|s| !s.is_empty())
+        && let Some(mean_ssa) = &res.mean
+    {
         let ssa = ctx.bind_ssa(mean_out);
         writeln!(
             ctx.mlir,
-            "    %{ssa} = stablehlo.reshape %{mean_ssa} : ({reduced_ty}) -> {keep_ty}"
+            "    %{ssa} = stablehlo.reshape %{mean_ssa} : ({r_ty}) -> {keep_ty}"
         )?;
         ctx.types.insert(mean_out.clone(), keep_ty.clone());
     }
     if let Some(rstd_out) = node.output.get(2).filter(|s| !s.is_empty()) {
         let ssa = ctx.bind_ssa(rstd_out);
+        let inv_std = &res.inv_std;
         writeln!(
             ctx.mlir,
-            "    %{ssa} = stablehlo.reshape %{inv_std} : ({reduced_ty}) -> {keep_ty}"
+            "    %{ssa} = stablehlo.reshape %{inv_std} : ({r_ty}) -> {keep_ty}"
         )?;
         ctx.types.insert(rstd_out.clone(), keep_ty);
     }
@@ -1287,15 +1333,11 @@ fn lower_layer_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
 fn lower_rms_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Result<()> {
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
-    let x_name = input_at(node, 0, "X")?;
-    let scale_name = input_at(node, 1, "scale")?;
+    let (x_name, scale_name) = (input_at(node, 0, "X")?, input_at(node, 1, "scale")?);
     let bias_opt = optional_input(node, 2);
 
-    let x_ssa = ctx.ssa_of(x_name)?;
-    let x_ty = ctx.type_of(x_name)?;
-    let scale_ssa = ctx.ssa_of(scale_name)?;
-    let scale_ty = ctx.type_of(scale_name)?;
-    let dtype = x_ty.dtype.clone();
+    let (x_ssa, x_ty) = (ctx.ssa_of(x_name)?, ctx.type_of(x_name)?);
+    let (scale_ssa, scale_ty) = (ctx.ssa_of(scale_name)?, ctx.type_of(scale_name)?);
     let rank = x_ty.shape.len();
     if rank == 0 {
         bail!("ONNX RMSNormalization node {idx} requires rank >= 1");
@@ -1307,97 +1349,14 @@ fn lower_rms_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Resul
         idx,
     )?;
     let eps = f64::from(attr_f32(node, "epsilon").unwrap_or(1e-5));
+    let n = checked_norm_elems(&x_ty.shape, axis, "RMSNormalization", idx)?;
+    let res = ctx.emit_norm_pipeline(&x_ssa, &x_ty, axis, n, eps, NormMode::Rms)?;
 
-    let norm_axes: Vec<usize> = (axis..rank).collect();
-    let mut norm_elems: i64 = 1;
-    for &a in &norm_axes {
-        match x_ty.shape.get(a) {
-            Some(Dim::Static(d)) if *d > 0 => {
-                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
-                    anyhow!("ONNX RMSNormalization node {idx} axis size overflow")
-                })?;
-            }
-            other => bail!(
-                "ONNX RMSNormalization node {idx} requires static positive normalized axis {a}, \
-                 got {other:?}"
-            ),
-        }
-    }
-    let reduced_shape: Vec<Dim> = x_ty.shape[..axis].to_vec();
-    let reduced_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
-    let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
-    let axes_str = norm_axes
-        .iter()
-        .map(|a| a.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let keep_dims: String = (0..axis)
-        .map(|d| d.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let zero = ctx.emit_scalar_const(0.0, &dtype, &[])?;
-    let inv_n = ctx.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), &dtype, &reduced_shape)?;
-    let eps_c = ctx.emit_scalar_const(eps, &dtype, &reduced_shape)?;
-
-    let sq = ctx.fresh_tmp("rms_sq");
-    writeln!(
-        ctx.mlir,
-        "    %{sq} = stablehlo.multiply %{x_ssa}, %{x_ssa} : {x_ty}"
-    )?;
-    let sum_sq = ctx.fresh_tmp("rms_sum");
-    writeln!(
-        ctx.mlir,
-        "    %{sum_sq} = stablehlo.reduce %{sq}, %{zero} \
-         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
-         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    let mean_sq = ctx.fresh_tmp("rms_msq");
-    writeln!(
-        ctx.mlir,
-        "    %{mean_sq} = stablehlo.multiply %{sum_sq}, %{inv_n} : {reduced_ty}"
-    )?;
-    let msq_eps = ctx.fresh_tmp("rms_eps");
-    writeln!(
-        ctx.mlir,
-        "    %{msq_eps} = stablehlo.add %{mean_sq}, %{eps_c} : {reduced_ty}"
-    )?;
-    let rstd = ctx.fresh_tmp("rms_rstd");
-    writeln!(
-        ctx.mlir,
-        "    %{rstd} = stablehlo.rsqrt %{msq_eps} : {reduced_ty}"
-    )?;
-    let rstd_bc = ctx.fresh_tmp("rms_rstd_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{rstd_bc} = stablehlo.broadcast_in_dim %{rstd}, dims = [{keep_dims}] \
-         : ({reduced_ty}) -> {x_ty}"
-    )?;
-    let norm = ctx.fresh_tmp("rms_norm");
-    writeln!(
-        ctx.mlir,
-        "    %{norm} = stablehlo.multiply %{x_ssa}, %{rstd_bc} : {x_ty}"
-    )?;
     let scale_bc = ctx.emit_broadcast(&scale_ssa, &scale_ty, &x_ty.shape)?;
-    if let Some(bias_name) = bias_opt {
-        let bias_ssa = ctx.ssa_of(bias_name)?;
-        let bias_ty = ctx.type_of(bias_name)?;
-        let bias_bc = ctx.emit_broadcast(&bias_ssa, &bias_ty, &x_ty.shape)?;
-        let scaled = ctx.fresh_tmp("rms_scaled");
-        writeln!(
-            ctx.mlir,
-            "    %{scaled} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
-        )?;
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
-        )?;
-    } else {
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
-        )?;
-    }
+    let bias_bc = bias_opt
+        .map(|b| ctx.emit_broadcast(&ctx.ssa_of(b)?, &ctx.type_of(b)?, &x_ty.shape))
+        .transpose()?;
+    ctx.emit_norm_affine(&res.norm, &scale_bc, bias_bc.as_deref(), &x_ty, &out_ssa)?;
     ctx.types.insert(out_orig.to_string(), x_ty);
     Ok(())
 }
@@ -1406,16 +1365,11 @@ fn lower_instance_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> 
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
     let x_name = input_at(node, 0, "input")?;
-    let scale_name = input_at(node, 1, "scale")?;
-    let bias_name = input_at(node, 2, "B")?;
+    let (scale_name, bias_name) = (input_at(node, 1, "scale")?, input_at(node, 2, "B")?);
 
-    let x_ssa = ctx.ssa_of(x_name)?;
-    let x_ty = ctx.type_of(x_name)?;
-    let scale_ssa = ctx.ssa_of(scale_name)?;
-    let scale_ty = ctx.type_of(scale_name)?;
-    let bias_ssa = ctx.ssa_of(bias_name)?;
-    let bias_ty = ctx.type_of(bias_name)?;
-    let dtype = x_ty.dtype.clone();
+    let (x_ssa, x_ty) = (ctx.ssa_of(x_name)?, ctx.type_of(x_name)?);
+    let (scale_ssa, scale_ty) = (ctx.ssa_of(scale_name)?, ctx.type_of(scale_name)?);
+    let (bias_ssa, bias_ty) = (ctx.ssa_of(bias_name)?, ctx.type_of(bias_name)?);
     let rank = x_ty.shape.len();
     if rank < 2 {
         bail!("ONNX InstanceNormalization node {idx} requires rank >= 2, got {rank}");
@@ -1426,118 +1380,15 @@ fn lower_instance_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> 
 
     if rank == 2 {
         // No spatial dimensions: x - mean == 0, so output is bias broadcast to [N, C].
-        let zero = ctx.emit_scalar_const(0.0, &dtype, &x_ty.shape)?;
-        let scaled = ctx.fresh_tmp("in_scaled");
-        writeln!(
-            ctx.mlir,
-            "    %{scaled} = stablehlo.multiply %{zero}, %{scale_bc} : {x_ty}"
-        )?;
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
-        )?;
+        let zero = ctx.emit_scalar_const(0.0, &x_ty.dtype, &x_ty.shape)?;
+        ctx.emit_norm_affine(&zero, &scale_bc, Some(&bias_bc), &x_ty, &out_ssa)?;
         ctx.types.insert(out_orig.to_string(), x_ty);
         return Ok(());
     }
 
-    let norm_axes: Vec<usize> = (2..rank).collect();
-    let mut norm_elems: i64 = 1;
-    for &a in &norm_axes {
-        match x_ty.shape.get(a) {
-            Some(Dim::Static(d)) if *d > 0 => {
-                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
-                    anyhow!("ONNX InstanceNormalization node {idx} spatial size overflow")
-                })?;
-            }
-            other => bail!(
-                "ONNX InstanceNormalization node {idx} requires static positive spatial axis {a}, \
-                 got {other:?}"
-            ),
-        }
-    }
-    let reduced_shape: Vec<Dim> = x_ty.shape[..2].to_vec();
-    let reduced_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
-    let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
-    let axes_str = norm_axes
-        .iter()
-        .map(|a| a.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let zero = ctx.emit_scalar_const(0.0, &dtype, &[])?;
-    let inv_n = ctx.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), &dtype, &reduced_shape)?;
-    let eps_c = ctx.emit_scalar_const(eps, &dtype, &reduced_shape)?;
-
-    let sum_ssa = ctx.fresh_tmp("in_sum");
-    writeln!(
-        ctx.mlir,
-        "    %{sum_ssa} = stablehlo.reduce %{x_ssa}, %{zero} \
-         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
-         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    let mean_ssa = ctx.fresh_tmp("in_mean");
-    writeln!(
-        ctx.mlir,
-        "    %{mean_ssa} = stablehlo.multiply %{sum_ssa}, %{inv_n} : {reduced_ty}"
-    )?;
-    let mean_bc = ctx.fresh_tmp("in_mean_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{mean_bc} = stablehlo.broadcast_in_dim %{mean_ssa}, dims = [0, 1] \
-         : ({reduced_ty}) -> {x_ty}"
-    )?;
-    let diff = ctx.fresh_tmp("in_diff");
-    writeln!(
-        ctx.mlir,
-        "    %{diff} = stablehlo.subtract %{x_ssa}, %{mean_bc} : {x_ty}"
-    )?;
-    let sq = ctx.fresh_tmp("in_sq");
-    writeln!(
-        ctx.mlir,
-        "    %{sq} = stablehlo.multiply %{diff}, %{diff} : {x_ty}"
-    )?;
-    let var_sum = ctx.fresh_tmp("in_vsum");
-    writeln!(
-        ctx.mlir,
-        "    %{var_sum} = stablehlo.reduce %{sq}, %{zero} \
-         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
-         : ({x_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    let var = ctx.fresh_tmp("in_var");
-    writeln!(
-        ctx.mlir,
-        "    %{var} = stablehlo.multiply %{var_sum}, %{inv_n} : {reduced_ty}"
-    )?;
-    let var_eps = ctx.fresh_tmp("in_veps");
-    writeln!(
-        ctx.mlir,
-        "    %{var_eps} = stablehlo.add %{var}, %{eps_c} : {reduced_ty}"
-    )?;
-    let rstd = ctx.fresh_tmp("in_rstd");
-    writeln!(
-        ctx.mlir,
-        "    %{rstd} = stablehlo.rsqrt %{var_eps} : {reduced_ty}"
-    )?;
-    let rstd_bc = ctx.fresh_tmp("in_rstd_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{rstd_bc} = stablehlo.broadcast_in_dim %{rstd}, dims = [0, 1] \
-         : ({reduced_ty}) -> {x_ty}"
-    )?;
-    let norm = ctx.fresh_tmp("in_norm");
-    writeln!(
-        ctx.mlir,
-        "    %{norm} = stablehlo.multiply %{diff}, %{rstd_bc} : {x_ty}"
-    )?;
-    let scaled = ctx.fresh_tmp("in_scaled");
-    writeln!(
-        ctx.mlir,
-        "    %{scaled} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
-    )?;
-    writeln!(
-        ctx.mlir,
-        "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
-    )?;
+    let n = checked_norm_elems(&x_ty.shape, 2, "InstanceNormalization", idx)?;
+    let res = ctx.emit_norm_pipeline(&x_ssa, &x_ty, 2, n, eps, NormMode::MeanCentered)?;
+    ctx.emit_norm_affine(&res.norm, &scale_bc, Some(&bias_bc), &x_ty, &out_ssa)?;
     ctx.types.insert(out_orig.to_string(), x_ty);
     Ok(())
 }
@@ -1546,16 +1397,11 @@ fn lower_group_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
     let out_orig = first_output(node, idx)?;
     let out_ssa = ctx.bind_ssa(out_orig);
     let x_name = input_at(node, 0, "X")?;
-    let scale_name = input_at(node, 1, "scale")?;
-    let bias_name = input_at(node, 2, "bias")?;
+    let (scale_name, bias_name) = (input_at(node, 1, "scale")?, input_at(node, 2, "bias")?);
 
-    let x_ssa = ctx.ssa_of(x_name)?;
-    let x_ty = ctx.type_of(x_name)?;
-    let scale_ssa = ctx.ssa_of(scale_name)?;
-    let scale_ty = ctx.type_of(scale_name)?;
-    let bias_ssa = ctx.ssa_of(bias_name)?;
-    let bias_ty = ctx.type_of(bias_name)?;
-    let dtype = x_ty.dtype.clone();
+    let (x_ssa, x_ty) = (ctx.ssa_of(x_name)?, ctx.type_of(x_name)?);
+    let (scale_ssa, scale_ty) = (ctx.ssa_of(scale_name)?, ctx.type_of(scale_name)?);
+    let (bias_ssa, bias_ty) = (ctx.ssa_of(bias_name)?, ctx.type_of(bias_name)?);
     let rank = x_ty.shape.len();
     if rank < 2 {
         bail!("ONNX GroupNormalization node {idx} requires rank >= 2, got {rank}");
@@ -1574,111 +1420,23 @@ fn lower_group_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
              num_groups {num_groups}"
         );
     }
-    let c_per_group = channels / num_groups;
     let eps = f64::from(attr_f32(node, "epsilon").unwrap_or(1e-5));
 
     // Reshape [N, C, D1, ...] -> [N, G, C/G, D1, ...]
     let mut grouped_shape = Vec::with_capacity(rank + 1);
     grouped_shape.push(x_ty.shape[0].clone());
     grouped_shape.push(Dim::Static(num_groups));
-    grouped_shape.push(Dim::Static(c_per_group));
+    grouped_shape.push(Dim::Static(channels / num_groups));
     grouped_shape.extend_from_slice(&x_ty.shape[2..]);
-    let grouped_ty = TensorType::new(grouped_shape.clone(), dtype.clone());
+    let grouped_ty = TensorType::new(grouped_shape.clone(), x_ty.dtype.clone());
     let x_g = ctx.fresh_tmp("gn_x");
     writeln!(
         ctx.mlir,
         "    %{x_g} = stablehlo.reshape %{x_ssa} : ({x_ty}) -> {grouped_ty}"
     )?;
 
-    let norm_axes: Vec<usize> = (2..grouped_shape.len()).collect();
-    let mut norm_elems: i64 = 1;
-    for &a in &norm_axes {
-        match grouped_shape.get(a) {
-            Some(Dim::Static(d)) if *d > 0 => {
-                norm_elems = norm_elems.checked_mul(*d).ok_or_else(|| {
-                    anyhow!("ONNX GroupNormalization node {idx} group size overflow")
-                })?;
-            }
-            other => bail!(
-                "ONNX GroupNormalization node {idx} requires static positive normalized axis {a}, \
-                 got {other:?}"
-            ),
-        }
-    }
-    let reduced_shape = vec![x_ty.shape[0].clone(), Dim::Static(num_groups)];
-    let reduced_ty = TensorType::new(reduced_shape.clone(), dtype.clone());
-    let scalar_ty = TensorType::new(Vec::new(), dtype.clone());
-    let axes_str = norm_axes
-        .iter()
-        .map(|a| a.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let zero = ctx.emit_scalar_const(0.0, &dtype, &[])?;
-    let inv_n = ctx.emit_scalar_const(1.0 / (norm_elems.max(1) as f64), &dtype, &reduced_shape)?;
-    let eps_c = ctx.emit_scalar_const(eps, &dtype, &reduced_shape)?;
-
-    let sum_ssa = ctx.fresh_tmp("gn_sum");
-    writeln!(
-        ctx.mlir,
-        "    %{sum_ssa} = stablehlo.reduce %{x_g}, %{zero} \
-         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
-         : ({grouped_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    let mean_ssa = ctx.fresh_tmp("gn_mean");
-    writeln!(
-        ctx.mlir,
-        "    %{mean_ssa} = stablehlo.multiply %{sum_ssa}, %{inv_n} : {reduced_ty}"
-    )?;
-    let mean_bc = ctx.fresh_tmp("gn_mean_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{mean_bc} = stablehlo.broadcast_in_dim %{mean_ssa}, dims = [0, 1] \
-         : ({reduced_ty}) -> {grouped_ty}"
-    )?;
-    let diff = ctx.fresh_tmp("gn_diff");
-    writeln!(
-        ctx.mlir,
-        "    %{diff} = stablehlo.subtract %{x_g}, %{mean_bc} : {grouped_ty}"
-    )?;
-    let sq = ctx.fresh_tmp("gn_sq");
-    writeln!(
-        ctx.mlir,
-        "    %{sq} = stablehlo.multiply %{diff}, %{diff} : {grouped_ty}"
-    )?;
-    let var_sum = ctx.fresh_tmp("gn_vsum");
-    writeln!(
-        ctx.mlir,
-        "    %{var_sum} = stablehlo.reduce %{sq}, %{zero} \
-         {{dimensions = [{axes_str}], reducer = \"stablehlo.add\"}} \
-         : ({grouped_ty}, {scalar_ty}) -> {reduced_ty}"
-    )?;
-    let var = ctx.fresh_tmp("gn_var");
-    writeln!(
-        ctx.mlir,
-        "    %{var} = stablehlo.multiply %{var_sum}, %{inv_n} : {reduced_ty}"
-    )?;
-    let var_eps = ctx.fresh_tmp("gn_veps");
-    writeln!(
-        ctx.mlir,
-        "    %{var_eps} = stablehlo.add %{var}, %{eps_c} : {reduced_ty}"
-    )?;
-    let rstd = ctx.fresh_tmp("gn_rstd");
-    writeln!(
-        ctx.mlir,
-        "    %{rstd} = stablehlo.rsqrt %{var_eps} : {reduced_ty}"
-    )?;
-    let rstd_bc = ctx.fresh_tmp("gn_rstd_bc");
-    writeln!(
-        ctx.mlir,
-        "    %{rstd_bc} = stablehlo.broadcast_in_dim %{rstd}, dims = [0, 1] \
-         : ({reduced_ty}) -> {grouped_ty}"
-    )?;
-    let norm_g = ctx.fresh_tmp("gn_norm_g");
-    writeln!(
-        ctx.mlir,
-        "    %{norm_g} = stablehlo.multiply %{diff}, %{rstd_bc} : {grouped_ty}"
-    )?;
+    let n = checked_norm_elems(&grouped_shape, 2, "GroupNormalization", idx)?;
+    let res = ctx.emit_norm_pipeline(&x_g, &grouped_ty, 2, n, eps, NormMode::MeanCentered)?;
 
     // Opset 18 uses scale/bias of shape [num_groups]; opset 21 uses [C].
     let per_group_affine = scale_ty.shape.len() == 1
@@ -1687,37 +1445,22 @@ fn lower_group_norm(ctx: &mut LowerCtx, node: &OnnxNodeProto, idx: usize) -> Res
     if per_group_affine {
         let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &grouped_shape, 1)?;
         let bias_bc = ctx.emit_broadcast_channel(&bias_ssa, &bias_ty, &grouped_shape, 1)?;
-        let scaled = ctx.fresh_tmp("gn_scaled");
         let added = ctx.fresh_tmp("gn_added");
-        writeln!(
-            ctx.mlir,
-            "    %{scaled} = stablehlo.multiply %{norm_g}, %{scale_bc} : {grouped_ty}"
-        )?;
-        writeln!(
-            ctx.mlir,
-            "    %{added} = stablehlo.add %{scaled}, %{bias_bc} : {grouped_ty}"
-        )?;
+        ctx.emit_norm_affine(&res.norm, &scale_bc, Some(&bias_bc), &grouped_ty, &added)?;
         writeln!(
             ctx.mlir,
             "    %{out_ssa} = stablehlo.reshape %{added} : ({grouped_ty}) -> {x_ty}"
         )?;
     } else {
         let norm = ctx.fresh_tmp("gn_norm");
+        let norm_g = &res.norm;
         writeln!(
             ctx.mlir,
             "    %{norm} = stablehlo.reshape %{norm_g} : ({grouped_ty}) -> {x_ty}"
         )?;
         let scale_bc = ctx.emit_broadcast_channel(&scale_ssa, &scale_ty, &x_ty.shape, 1)?;
         let bias_bc = ctx.emit_broadcast_channel(&bias_ssa, &bias_ty, &x_ty.shape, 1)?;
-        let scaled = ctx.fresh_tmp("gn_scaled");
-        writeln!(
-            ctx.mlir,
-            "    %{scaled} = stablehlo.multiply %{norm}, %{scale_bc} : {x_ty}"
-        )?;
-        writeln!(
-            ctx.mlir,
-            "    %{out_ssa} = stablehlo.add %{scaled}, %{bias_bc} : {x_ty}"
-        )?;
+        ctx.emit_norm_affine(&norm, &scale_bc, Some(&bias_bc), &x_ty, &out_ssa)?;
     }
     ctx.types.insert(out_orig.to_string(), x_ty);
     Ok(())
