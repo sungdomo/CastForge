@@ -330,6 +330,7 @@ pub fn build_translator_chain_with_input(
                     pure,
                     leave_output_tensor,
                     output_tensor_type,
+                    imatrix: None,
                 };
                 options.validate()?;
                 chain.push(Box::new(GgufExportTranslator { options }));

@@ -77,6 +77,7 @@ impl ExportOptionsJson {
             pure: self.pure.unwrap_or(false),
             leave_output_tensor: self.leave_output_tensor.unwrap_or(false),
             output_tensor_type,
+            imatrix: None,
         };
         opts.validate().map_err(|e| e.to_string())?;
         Ok(opts)
