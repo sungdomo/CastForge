@@ -430,6 +430,21 @@ impl ModelRegistry {
         Some(meta)
     }
 
+    /// Returns sorted loaded version strings for `model_name`, or `None` when `model_name` has no
+    /// currently loaded versions.
+    ///
+    /// Versions are ordered using the same numeric-first ordering as [`Self::loaded_summary`].
+    pub fn loaded_versions(&self, model_name: &str) -> Option<Vec<String>> {
+        let guard = self.models.read().ok()?;
+        let versions = guard.get(model_name)?;
+        if versions.is_empty() {
+            return None;
+        }
+        let mut vers: Vec<String> = versions.keys().cloned().collect();
+        vers.sort_by(|a, b| cmp_version_str(a, b));
+        Some(vers)
+    }
+
     /// Returns a deterministic summary of all loaded `(model_name, sorted_versions)` pairs.
     pub fn loaded_summary(&self) -> Vec<(String, Vec<String>)> {
         let Ok(guard) = self.models.read() else {
@@ -1392,5 +1407,59 @@ mod tests {
         let e2 = explicit_registry.reconcile_repository().expect("e2");
         assert_eq!(e2.loaded, vec!["alpha"]);
         assert!(e2.unchanged.is_empty());
+    }
+
+    #[test]
+    fn test_loaded_versions_ordering_and_legacy_empty_version() {
+        let registry = ModelRegistry::new();
+        assert_eq!(registry.loaded_versions("missing"), None);
+
+        registry
+            .register(
+                "canary",
+                "10",
+                Arc::new(DummyBackend::new("canary", "10", 10.0)),
+            )
+            .expect("register v10");
+        registry
+            .register(
+                "canary",
+                "2",
+                Arc::new(DummyBackend::new("canary", "2", 2.0)),
+            )
+            .expect("register v2");
+        registry
+            .register(
+                "canary",
+                "1",
+                Arc::new(DummyBackend::new("canary", "1", 1.0)),
+            )
+            .expect("register v1");
+        assert_eq!(
+            registry.loaded_versions("canary"),
+            Some(vec!["1".to_string(), "2".to_string(), "10".to_string()])
+        );
+
+        let empty_ver_backend = Arc::new(DummyBackend::new("legacy_unversioned", "", 1.0));
+        let mut empty_meta = empty_ver_backend.metadata().clone();
+        empty_meta.versions.clear();
+        struct EmptyVersionBackend(ModelMetadataResponse);
+        impl InferenceBackend for EmptyVersionBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                &self.0
+            }
+            fn infer(&self, _inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+                Ok(Vec::new())
+            }
+        }
+        let legacy = ModelRegistry::from_single_backend(Arc::new(EmptyVersionBackend(empty_meta)));
+        assert_eq!(
+            legacy.loaded_versions("legacy_unversioned"),
+            Some(vec![String::new()])
+        );
+        assert_eq!(
+            legacy.loaded_summary(),
+            vec![("legacy_unversioned".to_string(), vec![String::new()])]
+        );
     }
 }
