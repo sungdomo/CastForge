@@ -7,6 +7,8 @@ use crate::protocol::{
 use crate::{ServingError, ServingResult};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -33,12 +35,166 @@ impl ModelControlMode {
     }
 }
 
-/// Lightweight metadata fingerprint for a single discovered model version on disk.
+/// Controls which on-disk numeric model versions a repository [`ModelLoader`] selects for loading.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VersionFingerprint {
-    /// Positive-integer version directory name (e.g. `"1"`, `"2"`).
-    pub version: String,
-    /// File name of the discovered `.so` artifact (empty if missing or ambiguous).
+pub enum ModelVersionPolicy {
+    /// Load only the highest `num_versions` numeric version directories (default: `1`).
+    Latest {
+        /// Number of highest versions to keep loaded (must be `>= 1`).
+        num_versions: usize,
+    },
+    /// Load every numeric version directory present on disk.
+    All,
+    /// Load only the listed positive integer version numbers.
+    Specific(Vec<u64>),
+}
+
+impl Default for ModelVersionPolicy {
+    fn default() -> Self {
+        Self::Latest { num_versions: 1 }
+    }
+}
+
+impl fmt::Display for ModelVersionPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Latest { num_versions } => write!(f, "latest:{num_versions}"),
+            Self::All => f.write_str("all"),
+            Self::Specific(versions) => {
+                f.write_str("specific:")?;
+                for (idx, ver) in versions.iter().enumerate() {
+                    if idx > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{ver}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl FromStr for ModelVersionPolicy {
+    type Err = ServingError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw == "all" {
+            return Ok(Self::All);
+        }
+        if raw == "latest" {
+            return Ok(Self::Latest { num_versions: 1 });
+        }
+        if let Some(rest) = raw.strip_prefix("latest:") {
+            if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ServingError::invalid_arg(format!(
+                    "invalid model version policy `{raw}`: expected `latest:<N>` \
+                     with integer N >= 1"
+                )));
+            }
+            let num_versions = rest.parse::<usize>().map_err(|_| {
+                ServingError::invalid_arg(format!(
+                    "invalid model version policy `{raw}`: expected `latest:<N>` \
+                     with integer N >= 1"
+                ))
+            })?;
+            let policy = Self::Latest { num_versions };
+            policy.validate()?;
+            return Ok(policy);
+        }
+        if let Some(rest) = raw.strip_prefix("specific:") {
+            if rest.is_empty() {
+                return Err(ServingError::invalid_arg(format!(
+                    "invalid model version policy `{raw}`: expected `specific:<v1,v2,...>` \
+                     with positive integer version numbers"
+                )));
+            }
+            let mut versions = Vec::new();
+            for part in rest.split(',') {
+                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ServingError::invalid_arg(format!(
+                        "invalid model version policy `{raw}`: `{part}` is not a positive integer \
+                         version"
+                    )));
+                }
+                let ver = part.parse::<u64>().map_err(|_| {
+                    ServingError::invalid_arg(format!(
+                        "invalid model version policy `{raw}`: `{part}` is not a valid positive \
+                         integer version"
+                    ))
+                })?;
+                if ver == 0 {
+                    return Err(ServingError::invalid_arg(format!(
+                        "invalid model version policy `{raw}`: version numbers must be >= 1"
+                    )));
+                }
+                versions.push(ver);
+            }
+            versions.sort_unstable();
+            versions.dedup();
+            let policy = Self::Specific(versions);
+            policy.validate()?;
+            return Ok(policy);
+        }
+        Err(ServingError::invalid_arg(format!(
+            "invalid model version policy `{raw}`: expected `latest`, `latest:<N>`, `all`, \
+             or `specific:<v1,v2,...>`"
+        )))
+    }
+}
+
+impl ModelVersionPolicy {
+    /// Validates that this policy has well-formed parameters (`num_versions >= 1` for `Latest`,
+    /// non-empty positive version numbers for `Specific`).
+    pub fn validate(&self) -> ServingResult<()> {
+        match self {
+            Self::Latest { num_versions: 0 } => Err(ServingError::invalid_arg(
+                "model version policy `latest` requires num_versions >= 1",
+            )),
+            Self::Latest { .. } | Self::All => Ok(()),
+            Self::Specific(versions) if versions.is_empty() => Err(ServingError::invalid_arg(
+                "model version policy `specific` requires at least one version >= 1",
+            )),
+            Self::Specific(versions) if versions.contains(&0) => Err(ServingError::invalid_arg(
+                "model version policy `specific` requires all version numbers to be >= 1",
+            )),
+            Self::Specific(_) => Ok(()),
+        }
+    }
+
+    /// Filters a list of versioned items sorted in ascending numeric version order, keeping only
+    /// entries selected by this policy in ascending order.
+    pub fn select_versions<T>(
+        &self,
+        mut sorted_versions: Vec<T>,
+        version_of: impl Fn(&T) -> Option<u64>,
+    ) -> Vec<T> {
+        match self {
+            Self::All => sorted_versions,
+            Self::Latest { num_versions } => {
+                if *num_versions == 0 {
+                    return Vec::new();
+                }
+                if sorted_versions.len() <= *num_versions {
+                    return sorted_versions;
+                }
+                let start = sorted_versions.len() - *num_versions;
+                sorted_versions.split_off(start)
+            }
+            Self::Specific(wanted) => {
+                let allowed: HashSet<u64> = wanted.iter().copied().collect();
+                sorted_versions
+                    .into_iter()
+                    .filter(|item| version_of(item).is_some_and(|v| allowed.contains(&v)))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Lightweight metadata fingerprint for a single `.so` artifact and its sidecar on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactFingerprint {
+    /// File name of the discovered `.so` artifact.
     pub artifact_name: String,
     /// Byte length of the `.so` artifact, if stat succeeded.
     pub artifact_len: Option<u64>,
@@ -48,6 +204,25 @@ pub struct VersionFingerprint {
     pub sidecar_len: Option<u64>,
     /// Last-modified timestamp of the `.castforge.json` sidecar, if present.
     pub sidecar_modified: Option<SystemTime>,
+}
+
+/// Lightweight metadata fingerprint for a single discovered model version on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionFingerprint {
+    /// Positive-integer version directory name (e.g. `"1"`, `"2"`).
+    pub version: String,
+    /// File name of the sole discovered `.so` artifact (empty if missing or ambiguous).
+    pub artifact_name: String,
+    /// Byte length of the sole `.so` artifact, if stat succeeded.
+    pub artifact_len: Option<u64>,
+    /// Last-modified timestamp of the sole `.so` artifact, if stat succeeded.
+    pub artifact_modified: Option<SystemTime>,
+    /// Byte length of the sole `.castforge.json` sidecar, if present.
+    pub sidecar_len: Option<u64>,
+    /// Last-modified timestamp of the sole `.castforge.json` sidecar, if present.
+    pub sidecar_modified: Option<SystemTime>,
+    /// Sorted per-artifact fingerprints for every `.so` file in this version directory.
+    pub artifacts: Vec<ArtifactFingerprint>,
 }
 
 /// Lightweight fingerprint of all versions currently discovered for a model in the repository.
@@ -78,6 +253,15 @@ pub struct LoadedModelVersion {
     pub backend: Arc<dyn InferenceBackend>,
 }
 
+/// Outcome of loading all discoverable versions for a single model from a [`ModelLoader`].
+#[derive(Default)]
+pub struct ModelLoadOutcome {
+    /// Successfully loaded model versions.
+    pub loaded: Vec<LoadedModelVersion>,
+    /// Per-version sanitized failure reasons for versions that failed to load.
+    pub failed_versions: BTreeMap<String, String>,
+}
+
 /// Callback interface injected into [`ModelRegistry`] for repository discovery and loading.
 ///
 /// Implementing this trait outside `castforge-serving` keeps `castforge-serving` free of
@@ -88,6 +272,19 @@ pub trait ModelLoader: Send + Sync + 'static {
 
     /// Validates and loads all available versions for `model_name` from the repository.
     fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>>;
+
+    /// Validates and loads each available version for `model_name`, isolating per-version
+    /// failures from healthy sibling versions.
+    ///
+    /// The default implementation delegates to [`Self::load_model`] so existing custom loaders
+    /// remain source-compatible.
+    fn load_model_versions(&self, model_name: &str) -> ServingResult<ModelLoadOutcome> {
+        let loaded = self.load_model(model_name)?;
+        Ok(ModelLoadOutcome {
+            loaded,
+            failed_versions: BTreeMap::new(),
+        })
+    }
 
     /// Discovers repository models with lightweight per-model fingerprints for polling.
     ///
@@ -106,6 +303,7 @@ pub trait ModelLoader: Send + Sync + 'static {
                     artifact_modified: None,
                     sidecar_len: None,
                     sidecar_modified: None,
+                    artifacts: Vec::new(),
                 });
         }
         let mut out = BTreeMap::new();
@@ -235,6 +433,16 @@ fn new_lock_stripes() -> Vec<Mutex<()>> {
 
 type ModelMap = HashMap<String, BTreeMap<String, Arc<dyn InferenceBackend>>>;
 
+fn format_failed_versions_summary(failed_versions: &BTreeMap<String, String>) -> String {
+    let mut entries: Vec<(&String, &String)> = failed_versions.iter().collect();
+    entries.sort_by(|(va, _), (vb, _)| cmp_version_str(va, vb));
+    entries
+        .into_iter()
+        .map(|(_, reason)| reason.as_str())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Thread-safe registry mapping `(model_name, version)` pairs to compiled [`InferenceBackend`]
 /// instances, with striped per-model serialization for dynamic load/unload operations.
 pub struct ModelRegistry {
@@ -242,7 +450,9 @@ pub struct ModelRegistry {
     model_locks: Vec<Mutex<()>>,
     reconcile_lock: Mutex<()>,
     model_reasons: RwLock<HashMap<String, String>>,
+    version_reasons: RwLock<HashMap<(String, String), String>>,
     model_fingerprints: RwLock<HashMap<String, ModelFingerprint>>,
+    failed_fingerprints: RwLock<HashMap<String, ModelFingerprint>>,
     loader: Option<Arc<dyn ModelLoader>>,
     control_mode: ModelControlMode,
     has_repository: bool,
@@ -263,7 +473,9 @@ impl ModelRegistry {
             model_locks: new_lock_stripes(),
             reconcile_lock: Mutex::new(()),
             model_reasons: RwLock::new(HashMap::new()),
+            version_reasons: RwLock::new(HashMap::new()),
             model_fingerprints: RwLock::new(HashMap::new()),
+            failed_fingerprints: RwLock::new(HashMap::new()),
             loader: None,
             control_mode: ModelControlMode::None,
             has_repository: false,
@@ -298,7 +510,9 @@ impl ModelRegistry {
             model_locks: new_lock_stripes(),
             reconcile_lock: Mutex::new(()),
             model_reasons: RwLock::new(HashMap::new()),
+            version_reasons: RwLock::new(HashMap::new()),
             model_fingerprints: RwLock::new(HashMap::new()),
+            failed_fingerprints: RwLock::new(HashMap::new()),
             loader: Some(loader),
             control_mode,
             has_repository: true,
@@ -353,13 +567,19 @@ impl ModelRegistry {
         guard
             .entry(model_name.clone())
             .or_default()
-            .insert(version, backend);
+            .insert(version.clone(), backend);
         drop(guard);
         if let Ok(mut fps) = self.model_fingerprints.write() {
             fps.remove(&model_name);
         }
+        if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+            failed_fps.remove(&model_name);
+        }
         if let Ok(mut reasons) = self.model_reasons.write() {
             reasons.remove(&model_name);
+        }
+        if let Ok(mut ver_reasons) = self.version_reasons.write() {
+            ver_reasons.remove(&(model_name, version));
         }
         Ok(())
     }
@@ -370,6 +590,47 @@ impl ModelRegistry {
         if let Ok(mut reasons) = self.model_reasons.write() {
             reasons.insert(model_name.into(), reason.into());
         }
+    }
+
+    /// Records a human-readable unavailability reason for a specific `(model_name, version)` pair.
+    pub fn record_version_unavailable(
+        &self,
+        model_name: impl Into<String>,
+        version: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
+        if let Ok(mut reasons) = self.version_reasons.write() {
+            reasons.insert((model_name.into(), version.into()), reason.into());
+        }
+    }
+
+    fn clear_version_reasons_for_model(&self, model_name: &str) {
+        if let Ok(mut reasons) = self.version_reasons.write() {
+            reasons.retain(|(name, _), _| name != model_name);
+        }
+    }
+
+    fn set_version_reasons_for_model(
+        &self,
+        model_name: &str,
+        failed_versions: &BTreeMap<String, String>,
+    ) {
+        if let Ok(mut reasons) = self.version_reasons.write() {
+            reasons.retain(|(name, _), _| name != model_name);
+            for (ver, reason) in failed_versions {
+                reasons.insert((model_name.to_string(), ver.clone()), reason.clone());
+            }
+        }
+    }
+
+    fn clear_failure_state_for_model(&self, model_name: &str) {
+        if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+            failed_fps.remove(model_name);
+        }
+        if let Ok(mut reasons) = self.model_reasons.write() {
+            reasons.remove(model_name);
+        }
+        self.clear_version_reasons_for_model(model_name);
     }
 
     /// Resolves `(model_name, version)` under a brief read lock, cloning the `Arc` so callers
@@ -430,6 +691,21 @@ impl ModelRegistry {
         Some(meta)
     }
 
+    /// Returns sorted loaded version strings for `model_name`, or `None` when `model_name` has no
+    /// currently loaded versions.
+    ///
+    /// Versions are ordered using the same numeric-first ordering as [`Self::loaded_summary`].
+    pub fn loaded_versions(&self, model_name: &str) -> Option<Vec<String>> {
+        let guard = self.models.read().ok()?;
+        let versions = guard.get(model_name)?;
+        if versions.is_empty() {
+            return None;
+        }
+        let mut vers: Vec<String> = versions.keys().cloned().collect();
+        vers.sort_by(|a, b| cmp_version_str(a, b));
+        Some(vers)
+    }
+
     /// Returns a deterministic summary of all loaded `(model_name, sorted_versions)` pairs.
     pub fn loaded_summary(&self) -> Vec<(String, Vec<String>)> {
         let Ok(guard) = self.models.read() else {
@@ -481,20 +757,45 @@ impl ModelRegistry {
                 .read()
                 .map_err(|_| ServingError::invalid_state("model reasons lock poisoned"))?
                 .clone();
+            let ver_reasons = self
+                .version_reasons
+                .read()
+                .map_err(|_| ServingError::invalid_state("version reasons lock poisoned"))?
+                .clone();
 
             let mut seen_unavailable_models: HashSet<String> = HashSet::new();
+            let mut seen_unavailable_pairs: HashSet<(String, String)> = HashSet::new();
             if let Some(ref loader) = self.loader {
                 let discovered = loader.list_repository_models()?;
                 for (name, version) in discovered {
-                    if !loaded_pairs.contains(&(name.clone(), version.clone())) {
+                    let key = (name.clone(), version.clone());
+                    if !loaded_pairs.contains(&key) {
                         seen_unavailable_models.insert(name.clone());
+                        seen_unavailable_pairs.insert(key.clone());
+                        let reason = ver_reasons
+                            .get(&key)
+                            .or_else(|| reasons.get(&name))
+                            .cloned();
                         entries.push(RepositoryIndexEntry {
-                            name: name.clone(),
+                            name,
                             version: Some(version),
                             state: MODEL_STATE_UNAVAILABLE.to_string(),
-                            reason: reasons.get(&name).cloned(),
+                            reason,
                         });
                     }
+                }
+            }
+
+            for ((name, version), reason) in ver_reasons {
+                let key = (name.clone(), version.clone());
+                if !loaded_pairs.contains(&key) && !seen_unavailable_pairs.contains(&key) {
+                    seen_unavailable_models.insert(name.clone());
+                    entries.push(RepositoryIndexEntry {
+                        name,
+                        version: Some(version),
+                        state: MODEL_STATE_UNAVAILABLE.to_string(),
+                        reason: Some(reason),
+                    });
                 }
             }
 
@@ -548,31 +849,42 @@ impl ModelRegistry {
             .lock()
             .map_err(|_| ServingError::invalid_state("per-model operation lock poisoned"))?;
 
-        let already_loaded = self
-            .models
-            .read()
-            .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?
-            .contains_key(model_name);
+        if let Ok(mut fps) = self.model_fingerprints.write() {
+            fps.remove(model_name);
+        }
+        if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+            failed_fps.remove(model_name);
+        }
 
-        let loaded = match loader.load_model(model_name) {
-            Ok(versions) if !versions.is_empty() => versions,
-            Ok(_) => {
-                let msg = format!("no valid model versions found for `{model_name}`");
-                if !already_loaded {
-                    self.record_unavailable(model_name, &msg);
-                }
-                return Err(ServingError::invalid_arg(msg));
-            }
+        let outcome = match loader.load_model_versions(model_name) {
+            Ok(outcome) => outcome,
             Err(err) => {
-                if !already_loaded && !matches!(err, ServingError::NotFound(_)) {
+                if !matches!(err, ServingError::NotFound(_)) {
+                    self.clear_version_reasons_for_model(model_name);
                     self.record_unavailable(model_name, err.message());
                 }
                 return Err(err);
             }
         };
 
+        if outcome.loaded.is_empty() {
+            if !outcome.failed_versions.is_empty() {
+                if let Ok(mut reasons) = self.model_reasons.write() {
+                    reasons.remove(model_name);
+                }
+                self.set_version_reasons_for_model(model_name, &outcome.failed_versions);
+                return Err(ServingError::invalid_arg(format_failed_versions_summary(
+                    &outcome.failed_versions,
+                )));
+            }
+            let msg = format!("no valid model versions found for `{model_name}`");
+            self.clear_version_reasons_for_model(model_name);
+            self.record_unavailable(model_name, &msg);
+            return Err(ServingError::invalid_arg(msg));
+        }
+
         let mut version_map = BTreeMap::new();
-        for item in loaded {
+        for item in outcome.loaded {
             version_map.insert(item.version, item.backend);
         }
 
@@ -580,16 +892,32 @@ impl ModelRegistry {
             .models
             .write()
             .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?;
+        if !outcome.failed_versions.is_empty()
+            && let Some(existing) = guard.get(model_name)
+        {
+            for failed_ver in outcome.failed_versions.keys() {
+                if !version_map.contains_key(failed_ver)
+                    && let Some(prev_backend) = existing.get(failed_ver)
+                {
+                    version_map.insert(failed_ver.clone(), Arc::clone(prev_backend));
+                }
+            }
+        }
         guard.insert(model_name.to_string(), version_map);
         drop(guard);
 
-        if let Ok(mut fps) = self.model_fingerprints.write() {
-            fps.remove(model_name);
-        }
         if let Ok(mut reasons) = self.model_reasons.write() {
             reasons.remove(model_name);
         }
-        Ok(())
+        if outcome.failed_versions.is_empty() {
+            self.clear_version_reasons_for_model(model_name);
+            Ok(())
+        } else {
+            self.set_version_reasons_for_model(model_name, &outcome.failed_versions);
+            Err(ServingError::invalid_arg(format_failed_versions_summary(
+                &outcome.failed_versions,
+            )))
+        }
     }
 
     /// Dynamically unloads `raw_model_name` when [`ModelControlMode::Explicit`] is active.
@@ -630,6 +958,10 @@ impl ModelRegistry {
         if let Ok(mut fps) = self.model_fingerprints.write() {
             fps.remove(model_name);
         }
+        if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+            failed_fps.remove(model_name);
+        }
+        self.clear_version_reasons_for_model(model_name);
         self.record_unavailable(model_name, "unloaded");
         Ok(())
     }
@@ -670,7 +1002,7 @@ impl ModelRegistry {
                 .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?
                 .contains_key(model_name);
 
-            let is_unchanged = already_loaded
+            let matches_loaded = already_loaded
                 && self
                     .model_fingerprints
                     .read()
@@ -678,23 +1010,32 @@ impl ModelRegistry {
                     .get(model_name)
                     == Some(fingerprint);
 
-            if is_unchanged {
+            if matches_loaded {
+                self.clear_failure_state_for_model(model_name);
                 report.unchanged.push(model_name.clone());
                 continue;
             }
 
-            let loaded = match loader.load_model(model_name) {
-                Ok(versions) if !versions.is_empty() => versions,
-                Ok(_) => {
-                    let msg = format!("no valid model versions found for `{model_name}`");
-                    if !already_loaded {
-                        self.record_unavailable(model_name, &msg);
-                    }
-                    report.failed.push((model_name.clone(), msg));
-                    continue;
-                }
+            let matches_failed = self
+                .failed_fingerprints
+                .read()
+                .map_err(|_| ServingError::invalid_state("failed fingerprints lock poisoned"))?
+                .get(model_name)
+                == Some(fingerprint);
+
+            if matches_failed {
+                report.unchanged.push(model_name.clone());
+                continue;
+            }
+
+            let outcome = match loader.load_model_versions(model_name) {
+                Ok(outcome) => outcome,
                 Err(err) => {
-                    if !already_loaded && !matches!(err, ServingError::NotFound(_)) {
+                    if !matches!(err, ServingError::NotFound(_)) {
+                        if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+                            failed_fps.insert(model_name.clone(), fingerprint.clone());
+                        }
+                        self.clear_version_reasons_for_model(model_name);
                         self.record_unavailable(model_name, err.message());
                     }
                     report
@@ -704,16 +1045,53 @@ impl ModelRegistry {
                 }
             };
 
+            if outcome.loaded.is_empty() {
+                if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+                    failed_fps.insert(model_name.clone(), fingerprint.clone());
+                }
+                if !outcome.failed_versions.is_empty() {
+                    if let Ok(mut reasons) = self.model_reasons.write() {
+                        reasons.remove(model_name);
+                    }
+                    self.set_version_reasons_for_model(model_name, &outcome.failed_versions);
+                    report.failed.push((
+                        model_name.clone(),
+                        format_failed_versions_summary(&outcome.failed_versions),
+                    ));
+                } else {
+                    let msg = format!("no valid model versions found for `{model_name}`");
+                    self.clear_version_reasons_for_model(model_name);
+                    self.record_unavailable(model_name, &msg);
+                    report.failed.push((model_name.clone(), msg));
+                }
+                continue;
+            }
+
             let mut version_map = BTreeMap::new();
-            for item in loaded {
+            let mut freshly_loaded = HashSet::new();
+            for item in outcome.loaded {
+                freshly_loaded.insert(item.version.clone());
                 version_map.insert(item.version, item.backend);
             }
 
+            let mut preserved_versions = HashSet::new();
             {
                 let mut guard = self
                     .models
                     .write()
                     .map_err(|_| ServingError::invalid_state("model registry lock poisoned"))?;
+                if !outcome.failed_versions.is_empty()
+                    && let Some(existing) = guard.get(model_name)
+                {
+                    for failed_ver in outcome.failed_versions.keys() {
+                        if !version_map.contains_key(failed_ver)
+                            && let Some(prev_backend) = existing.get(failed_ver)
+                        {
+                            version_map.insert(failed_ver.clone(), Arc::clone(prev_backend));
+                            preserved_versions.insert(failed_ver.clone());
+                        }
+                    }
+                }
                 guard.insert(model_name.clone(), version_map);
             }
             {
@@ -721,12 +1099,45 @@ impl ModelRegistry {
                     .model_fingerprints
                     .write()
                     .map_err(|_| ServingError::invalid_state("model fingerprints lock poisoned"))?;
-                fps.insert(model_name.clone(), fingerprint.clone());
+                let loaded_fp = if outcome.failed_versions.is_empty() {
+                    fingerprint.clone()
+                } else {
+                    let mut versions: Vec<VersionFingerprint> = fingerprint
+                        .versions
+                        .iter()
+                        .filter(|v| freshly_loaded.contains(&v.version))
+                        .cloned()
+                        .collect();
+                    if let Some(prev_fp) = fps.get(model_name) {
+                        for prev_ver in &prev_fp.versions {
+                            if preserved_versions.contains(&prev_ver.version) {
+                                versions.push(prev_ver.clone());
+                            }
+                        }
+                    }
+                    versions.sort_by(|a, b| cmp_version_str(&a.version, &b.version));
+                    ModelFingerprint { versions }
+                };
+                fps.insert(model_name.clone(), loaded_fp);
             }
-            if let Ok(mut reasons) = self.model_reasons.write() {
-                reasons.remove(model_name);
+
+            if outcome.failed_versions.is_empty() {
+                self.clear_failure_state_for_model(model_name);
+                report.loaded.push(model_name.clone());
+            } else {
+                if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+                    failed_fps.insert(model_name.clone(), fingerprint.clone());
+                }
+                if let Ok(mut reasons) = self.model_reasons.write() {
+                    reasons.remove(model_name);
+                }
+                self.set_version_reasons_for_model(model_name, &outcome.failed_versions);
+                report.loaded.push(model_name.clone());
+                report.failed.push((
+                    model_name.clone(),
+                    format_failed_versions_summary(&outcome.failed_versions),
+                ));
             }
-            report.loaded.push(model_name.clone());
         }
 
         let mut loaded_names: Vec<String> = self
@@ -756,16 +1167,24 @@ impl ModelRegistry {
             if let Ok(mut fps) = self.model_fingerprints.write() {
                 fps.remove(&model_name);
             }
-            if let Ok(mut reasons) = self.model_reasons.write() {
-                reasons.remove(&model_name);
-            }
+            self.clear_failure_state_for_model(&model_name);
             if removed.is_some() {
                 report.unloaded.push(model_name);
             }
         }
 
+        if let Ok(mut failed_fps) = self.failed_fingerprints.write() {
+            failed_fps.retain(|name, _| discovered.contains_key(name));
+        }
         if let Ok(mut reasons) = self.model_reasons.write() {
             reasons.retain(|name, _| discovered.contains_key(name));
+        }
+        if let Ok(mut ver_reasons) = self.version_reasons.write() {
+            ver_reasons.retain(|(name, ver), _| {
+                discovered
+                    .get(name)
+                    .is_some_and(|fp| fp.versions.iter().any(|v| v.version == *ver))
+            });
         }
 
         Ok(report)
@@ -1106,13 +1525,23 @@ mod tests {
             let fp = ModelFingerprint {
                 versions: versions
                     .iter()
-                    .map(|(ver, _)| VersionFingerprint {
-                        version: ver.clone(),
-                        artifact_name: format!("lib{name}.so"),
-                        artifact_len: Some(artifact_len),
-                        artifact_modified: None,
-                        sidecar_len: Some(128),
-                        sidecar_modified: None,
+                    .map(|(ver, _)| {
+                        let artifact_name = format!("lib{name}.so");
+                        VersionFingerprint {
+                            version: ver.clone(),
+                            artifact_name: artifact_name.clone(),
+                            artifact_len: Some(artifact_len),
+                            artifact_modified: None,
+                            sidecar_len: Some(128),
+                            sidecar_modified: None,
+                            artifacts: vec![ArtifactFingerprint {
+                                artifact_name,
+                                artifact_len: Some(artifact_len),
+                                artifact_modified: None,
+                                sidecar_len: Some(128),
+                                sidecar_modified: None,
+                            }],
+                        }
                     })
                     .collect(),
             };
@@ -1123,14 +1552,22 @@ mod tests {
         }
 
         fn set_err(&self, name: &str, artifact_len: u64, err: &str) {
+            let artifact_name = format!("lib{name}.so");
             let fp = ModelFingerprint {
                 versions: vec![VersionFingerprint {
                     version: "1".to_string(),
-                    artifact_name: format!("lib{name}.so"),
+                    artifact_name: artifact_name.clone(),
                     artifact_len: Some(artifact_len),
                     artifact_modified: None,
                     sidecar_len: None,
                     sidecar_modified: None,
+                    artifacts: vec![ArtifactFingerprint {
+                        artifact_name,
+                        artifact_len: Some(artifact_len),
+                        artifact_modified: None,
+                        sidecar_len: None,
+                        sidecar_modified: None,
+                    }],
                 }],
             };
             self.models
@@ -1321,6 +1758,13 @@ mod tests {
                             artifact_modified: None,
                             sidecar_len: Some(64),
                             sidecar_modified: None,
+                            artifacts: vec![ArtifactFingerprint {
+                                artifact_name: "libalpha.so".to_string(),
+                                artifact_len: Some(100),
+                                artifact_modified: None,
+                                sidecar_len: Some(64),
+                                sidecar_modified: None,
+                            }],
                         }],
                     },
                 );
@@ -1392,5 +1836,838 @@ mod tests {
         let e2 = explicit_registry.reconcile_repository().expect("e2");
         assert_eq!(e2.loaded, vec!["alpha"]);
         assert!(e2.unchanged.is_empty());
+    }
+
+    #[test]
+    fn test_model_version_policy_parsing_display_validation_and_selection() {
+        assert_eq!(
+            ModelVersionPolicy::default(),
+            ModelVersionPolicy::Latest { num_versions: 1 }
+        );
+        assert_eq!(ModelVersionPolicy::default().to_string(), "latest:1");
+        assert_eq!(ModelVersionPolicy::All.to_string(), "all");
+        assert_eq!(
+            ModelVersionPolicy::Specific(vec![1, 3]).to_string(),
+            "specific:1,3"
+        );
+
+        assert_eq!(
+            "latest"
+                .parse::<ModelVersionPolicy>()
+                .expect("parse latest"),
+            ModelVersionPolicy::Latest { num_versions: 1 }
+        );
+        assert_eq!(
+            "latest:3"
+                .parse::<ModelVersionPolicy>()
+                .expect("parse latest:3"),
+            ModelVersionPolicy::Latest { num_versions: 3 }
+        );
+        assert_eq!(
+            "all".parse::<ModelVersionPolicy>().expect("parse all"),
+            ModelVersionPolicy::All
+        );
+        assert_eq!(
+            "specific:3,1,3"
+                .parse::<ModelVersionPolicy>()
+                .expect("parse specific"),
+            ModelVersionPolicy::Specific(vec![1, 3])
+        );
+
+        for invalid in [
+            "",
+            "none",
+            "latest:",
+            "latest:0",
+            "latest:-1",
+            "latest:+2",
+            "latest:abc",
+            "specific:",
+            "specific:0",
+            "specific:1,0",
+            "specific:1,",
+            "specific:,1",
+            "specific:1,,2",
+            "specific:+1",
+            "specific:abc",
+        ] {
+            assert!(
+                invalid.parse::<ModelVersionPolicy>().is_err(),
+                "expected `{invalid}` to fail parsing"
+            );
+        }
+
+        assert!(
+            ModelVersionPolicy::Latest { num_versions: 0 }
+                .validate()
+                .is_err()
+        );
+        assert!(ModelVersionPolicy::Specific(vec![]).validate().is_err());
+        assert!(ModelVersionPolicy::Specific(vec![1, 0]).validate().is_err());
+        assert!(
+            ModelVersionPolicy::Latest { num_versions: 2 }
+                .validate()
+                .is_ok()
+        );
+        assert!(ModelVersionPolicy::All.validate().is_ok());
+        assert!(ModelVersionPolicy::Specific(vec![2, 4]).validate().is_ok());
+
+        let available = vec![1u64, 2, 3, 5];
+        assert_eq!(
+            ModelVersionPolicy::Latest { num_versions: 1 }
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![5]
+        );
+        assert_eq!(
+            ModelVersionPolicy::Latest { num_versions: 2 }
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![3, 5]
+        );
+        // latest:<N> larger than available returns all available without error.
+        assert_eq!(
+            ModelVersionPolicy::Latest { num_versions: 10 }
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(
+            ModelVersionPolicy::All.select_versions(available.clone(), |&v| Some(v)),
+            vec![1, 2, 3, 5]
+        );
+        assert_eq!(
+            ModelVersionPolicy::Specific(vec![2, 5, 99])
+                .select_versions(available.clone(), |&v| Some(v)),
+            vec![2, 5]
+        );
+        assert!(
+            ModelVersionPolicy::Specific(vec![99])
+                .select_versions(available, |&v| Some(v))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_reconcile_repository_unloads_superseded_versions_under_latest_policy() {
+        struct PolicyMockLoader {
+            policy: ModelVersionPolicy,
+            on_disk: Mutex<HashMap<String, Vec<(String, f32)>>>,
+            load_calls: AtomicUsize,
+        }
+
+        impl PolicyMockLoader {
+            fn new(policy: ModelVersionPolicy) -> Self {
+                Self {
+                    policy,
+                    on_disk: Mutex::new(HashMap::new()),
+                    load_calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn set_versions(&self, name: &str, mut versions: Vec<(String, f32)>) {
+                versions.sort_by(|(a, _), (b, _)| cmp_version_str(a, b));
+                self.on_disk
+                    .lock()
+                    .expect("lock on_disk")
+                    .insert(name.to_string(), versions);
+            }
+        }
+
+        impl ModelLoader for PolicyMockLoader {
+            fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+                let guard = self.on_disk.lock().expect("lock on_disk");
+                let mut out = Vec::new();
+                for (name, versions) in guard.iter() {
+                    for (ver, _) in versions {
+                        out.push((name.clone(), ver.clone()));
+                    }
+                }
+                Ok(out)
+            }
+
+            fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+                self.load_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                let guard = self.on_disk.lock().expect("lock on_disk");
+                let Some(versions) = guard.get(model_name) else {
+                    return Err(ServingError::not_found(format!(
+                        "model `{model_name}` not found"
+                    )));
+                };
+                let selected = self
+                    .policy
+                    .select_versions(versions.clone(), |(ver, _)| ver.parse::<u64>().ok());
+                if selected.is_empty() {
+                    return Err(ServingError::invalid_arg(format!(
+                        "no matching versions for `{model_name}`"
+                    )));
+                }
+                Ok(selected
+                    .into_iter()
+                    .map(|(ver, tag)| LoadedModelVersion {
+                        version: ver.clone(),
+                        backend: Arc::new(DummyBackend::new(model_name, &ver, tag)),
+                    })
+                    .collect())
+            }
+
+            fn discover_model_fingerprints(
+                &self,
+            ) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+                let guard = self.on_disk.lock().expect("lock on_disk");
+                let mut out = BTreeMap::new();
+                for (name, versions) in guard.iter() {
+                    let selected = self
+                        .policy
+                        .select_versions(versions.clone(), |(ver, _)| ver.parse::<u64>().ok());
+                    let fps = selected
+                        .into_iter()
+                        .map(|(ver, tag)| {
+                            let artifact_name = format!("lib{name}.so");
+                            let artifact_len = Some(tag.to_bits().into());
+                            VersionFingerprint {
+                                version: ver,
+                                artifact_name: artifact_name.clone(),
+                                artifact_len,
+                                artifact_modified: None,
+                                sidecar_len: Some(64),
+                                sidecar_modified: None,
+                                artifacts: vec![ArtifactFingerprint {
+                                    artifact_name,
+                                    artifact_len,
+                                    artifact_modified: None,
+                                    sidecar_len: Some(64),
+                                    sidecar_modified: None,
+                                }],
+                            }
+                        })
+                        .collect();
+                    out.insert(name.clone(), ModelFingerprint { versions: fps });
+                }
+                Ok(out)
+            }
+        }
+
+        let loader = Arc::new(PolicyMockLoader::new(ModelVersionPolicy::default()));
+        loader.set_versions("alpha", vec![("1".to_string(), 1.0)]);
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+
+        let r1 = registry.reconcile_repository().expect("r1");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert!(registry.resolve("alpha", Some("1")).is_some());
+
+        // Adding v2 while v1 stays on disk swaps to v2 and drops v1 from the registry.
+        loader.set_versions(
+            "alpha",
+            vec![("1".to_string(), 1.0), ("2".to_string(), 2.0)],
+        );
+        let r2 = registry.reconcile_repository().expect("r2");
+        assert_eq!(r2.loaded, vec!["alpha"]);
+        assert!(registry.resolve("alpha", Some("1")).is_none());
+        let (ver, backend) = registry.resolve("alpha", None).expect("v2 loaded");
+        assert_eq!(ver, "2");
+        assert_eq!(backend.infer(&[]).expect("infer")[0], 2.0f32.to_le_bytes());
+
+        // Modifying unselected v1 on disk leaves fingerprint unchanged and skips reload.
+        loader.set_versions(
+            "alpha",
+            vec![("1".to_string(), 99.0), ("2".to_string(), 2.0)],
+        );
+        let calls_before = loader.load_calls.load(AtomicOrdering::SeqCst);
+        let r3 = registry.reconcile_repository().expect("r3");
+        assert_eq!(r3.unchanged, vec!["alpha"]);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), calls_before);
+
+        // repository_index(false) lists v1 as UNAVAILABLE and v2 as READY.
+        let index = registry.repository_index(false).expect("index");
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[0].version.as_deref(), Some("1"));
+        assert_eq!(index[0].state, MODEL_STATE_UNAVAILABLE);
+        assert_eq!(index[1].version.as_deref(), Some("2"));
+        assert_eq!(index[1].state, MODEL_STATE_READY);
+
+        // Under specific policy, if the selected version disappears while other versions remain,
+        // load_model fails and reconcile_repository preserves the previously loaded version map.
+        let specific_loader =
+            Arc::new(PolicyMockLoader::new(ModelVersionPolicy::Specific(vec![2])));
+        specific_loader.set_versions("beta", vec![("1".to_string(), 1.0), ("2".to_string(), 2.0)]);
+        let specific_registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&specific_loader) as Arc<dyn ModelLoader>,
+        );
+        let s1 = specific_registry.reconcile_repository().expect("s1");
+        assert_eq!(s1.loaded, vec!["beta"]);
+        assert!(specific_registry.resolve("beta", Some("2")).is_some());
+        assert!(specific_registry.resolve("beta", Some("1")).is_none());
+
+        // Remove v2 while v1 stays on disk: specific:2 matches nothing -> failure, v2 preserved.
+        specific_loader.set_versions("beta", vec![("1".to_string(), 1.0)]);
+        let s2 = specific_registry.reconcile_repository().expect("s2");
+        assert_eq!(s2.failed.len(), 1);
+        assert_eq!(s2.failed[0].0, "beta");
+        assert!(s2.unloaded.is_empty());
+        let (ver, backend) = specific_registry
+            .resolve("beta", None)
+            .expect("v2 preserved");
+        assert_eq!(ver, "2");
+        assert_eq!(backend.infer(&[]).expect("infer")[0], 2.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn test_loaded_versions_ordering_and_legacy_empty_version() {
+        let registry = ModelRegistry::new();
+        assert_eq!(registry.loaded_versions("missing"), None);
+
+        registry
+            .register(
+                "canary",
+                "10",
+                Arc::new(DummyBackend::new("canary", "10", 10.0)),
+            )
+            .expect("register v10");
+        registry
+            .register(
+                "canary",
+                "2",
+                Arc::new(DummyBackend::new("canary", "2", 2.0)),
+            )
+            .expect("register v2");
+        registry
+            .register(
+                "canary",
+                "1",
+                Arc::new(DummyBackend::new("canary", "1", 1.0)),
+            )
+            .expect("register v1");
+        assert_eq!(
+            registry.loaded_versions("canary"),
+            Some(vec!["1".to_string(), "2".to_string(), "10".to_string()])
+        );
+
+        let empty_ver_backend = Arc::new(DummyBackend::new("legacy_unversioned", "", 1.0));
+        let mut empty_meta = empty_ver_backend.metadata().clone();
+        empty_meta.versions.clear();
+        struct EmptyVersionBackend(ModelMetadataResponse);
+        impl InferenceBackend for EmptyVersionBackend {
+            fn metadata(&self) -> &ModelMetadataResponse {
+                &self.0
+            }
+            fn infer(&self, _inputs: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, String> {
+                Ok(Vec::new())
+            }
+        }
+        let legacy = ModelRegistry::from_single_backend(Arc::new(EmptyVersionBackend(empty_meta)));
+        assert_eq!(
+            legacy.loaded_versions("legacy_unversioned"),
+            Some(vec![String::new()])
+        );
+        assert_eq!(
+            legacy.loaded_summary(),
+            vec![("legacy_unversioned".to_string(), vec![String::new()])]
+        );
+    }
+
+    type PartialVersionSpec = (
+        ModelFingerprint,
+        Result<(Vec<(String, f32)>, BTreeMap<String, String>), String>,
+    );
+
+    struct PartialMockLoader {
+        models: Mutex<HashMap<String, PartialVersionSpec>>,
+        load_calls: AtomicUsize,
+    }
+
+    impl PartialMockLoader {
+        fn new() -> Self {
+            Self {
+                models: Mutex::new(HashMap::new()),
+                load_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn version_fp(version: &str, artifact_name: &str, len: Option<u64>) -> VersionFingerprint {
+            let artifacts = if artifact_name.is_empty() {
+                Vec::new()
+            } else {
+                vec![ArtifactFingerprint {
+                    artifact_name: artifact_name.to_string(),
+                    artifact_len: len,
+                    artifact_modified: None,
+                    sidecar_len: Some(64),
+                    sidecar_modified: None,
+                }]
+            };
+            VersionFingerprint {
+                version: version.to_string(),
+                artifact_name: artifact_name.to_string(),
+                artifact_len: len,
+                artifact_modified: None,
+                sidecar_len: if artifact_name.is_empty() {
+                    None
+                } else {
+                    Some(64)
+                },
+                sidecar_modified: None,
+                artifacts,
+            }
+        }
+
+        fn set_partial(
+            &self,
+            name: &str,
+            fp: ModelFingerprint,
+            loaded: Vec<(String, f32)>,
+            failed: Vec<(&str, &str)>,
+        ) {
+            let failed_map = failed
+                .into_iter()
+                .map(|(ver, msg)| (ver.to_string(), msg.to_string()))
+                .collect();
+            self.models
+                .lock()
+                .expect("lock models")
+                .insert(name.to_string(), (fp, Ok((loaded, failed_map))));
+        }
+    }
+
+    impl ModelLoader for PartialMockLoader {
+        fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+            let guard = self.models.lock().expect("lock models");
+            let mut out = Vec::new();
+            for (name, (fp, _)) in guard.iter() {
+                for v in &fp.versions {
+                    out.push((name.clone(), v.version.clone()));
+                }
+            }
+            Ok(out)
+        }
+
+        fn load_model(&self, model_name: &str) -> ServingResult<Vec<LoadedModelVersion>> {
+            let outcome = self.load_model_versions(model_name)?;
+            if !outcome.failed_versions.is_empty() {
+                return Err(ServingError::invalid_arg(format_failed_versions_summary(
+                    &outcome.failed_versions,
+                )));
+            }
+            Ok(outcome.loaded)
+        }
+
+        fn load_model_versions(&self, model_name: &str) -> ServingResult<ModelLoadOutcome> {
+            self.load_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let guard = self.models.lock().expect("lock models");
+            match guard.get(model_name) {
+                Some((_, Ok((loaded, failed_versions)))) => Ok(ModelLoadOutcome {
+                    loaded: loaded
+                        .iter()
+                        .map(|(ver, tag)| LoadedModelVersion {
+                            version: ver.clone(),
+                            backend: Arc::new(DummyBackend::new(model_name, ver, *tag)),
+                        })
+                        .collect(),
+                    failed_versions: failed_versions.clone(),
+                }),
+                Some((_, Err(msg))) => Err(ServingError::invalid_arg(msg.clone())),
+                None => Err(ServingError::not_found(format!(
+                    "model `{model_name}` not found"
+                ))),
+            }
+        }
+
+        fn discover_model_fingerprints(&self) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+            let guard = self.models.lock().expect("lock models");
+            Ok(guard
+                .iter()
+                .map(|(name, (fp, _))| (name.clone(), fp.clone()))
+                .collect())
+        }
+    }
+
+    #[test]
+    fn test_partial_version_isolation_failed_fingerprint_caching_and_rollback() {
+        let loader = Arc::new(PartialMockLoader::new());
+        let fp_v1 = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libalpha.so", Some(100))],
+        };
+        loader.set_partial("alpha", fp_v1.clone(), vec![("1".to_string(), 1.0)], vec![]);
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+
+        // 1. Initial reconcile loads healthy v1.
+        let r1 = registry.reconcile_repository().expect("r1");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert!(r1.failed.is_empty());
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Stage broken v2 alongside healthy v1.
+        let fp_v1_broken_v2 = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(100)),
+                PartialMockLoader::version_fp("2", "", None),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_v1_broken_v2.clone(),
+            vec![("1".to_string(), 1.0)],
+            vec![("2", "missing_artifact: alpha/2 has no .so")],
+        );
+
+        let r2 = registry.reconcile_repository().expect("r2");
+        assert_eq!(r2.loaded, vec!["alpha"]);
+        assert_eq!(r2.failed.len(), 1);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+
+        let (ver, backend) = registry.resolve("alpha", None).expect("v1 stays ready");
+        assert_eq!(ver, "1");
+        assert_eq!(backend.infer(&[]).expect("infer")[0], 1.0f32.to_le_bytes());
+
+        let idx = registry.repository_index(false).expect("index");
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx[0].version.as_deref(), Some("1"));
+        assert_eq!(idx[0].state, MODEL_STATE_READY);
+        assert_eq!(idx[0].reason, None);
+        assert_eq!(idx[1].version.as_deref(), Some("2"));
+        assert_eq!(idx[1].state, MODEL_STATE_UNAVAILABLE);
+        assert_eq!(
+            idx[1].reason.as_deref(),
+            Some("missing_artifact: alpha/2 has no .so")
+        );
+
+        // 3. Repeated unchanged poll ticks skip reloading and emit no failures.
+        for _ in 0..2 {
+            let r_skip = registry.reconcile_repository().expect("skip broken");
+            assert!(r_skip.loaded.is_empty());
+            assert!(r_skip.failed.is_empty());
+            assert_eq!(r_skip.unchanged, vec!["alpha"]);
+        }
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // 4. Changing broken v2 on disk triggers a fresh load and updates the reason.
+        let fp_v1_bad_sidecar_v2 = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(100)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(150)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_v1_bad_sidecar_v2,
+            vec![("1".to_string(), 1.0)],
+            vec![("2", "missing_sidecar: alpha/2")],
+        );
+        let r3 = registry.reconcile_repository().expect("r3");
+        assert_eq!(r3.failed.len(), 1);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 3);
+        let idx2 = registry.repository_index(false).expect("index2");
+        assert_eq!(idx2[1].reason.as_deref(), Some("missing_sidecar: alpha/2"));
+
+        // 5. Rolling back by deleting broken v2 matches healthy v1 fingerprint without reloading.
+        loader.set_partial("alpha", fp_v1, vec![("1".to_string(), 1.0)], vec![]);
+        let r4 = registry.reconcile_repository().expect("rollback");
+        assert!(r4.loaded.is_empty());
+        assert!(r4.failed.is_empty());
+        assert_eq!(r4.unchanged, vec!["alpha"]);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 3);
+
+        let idx3 = registry.repository_index(false).expect("index3");
+        assert_eq!(idx3.len(), 1);
+        assert_eq!(idx3[0].version.as_deref(), Some("1"));
+        assert_eq!(idx3[0].state, MODEL_STATE_READY);
+        assert_eq!(idx3[0].reason, None);
+
+        // 6. Re-staging broken v2 after rollback triggers a fresh load because failed cache was
+        //    cleared during rollback.
+        loader.set_partial(
+            "alpha",
+            fp_v1_broken_v2,
+            vec![("1".to_string(), 1.0)],
+            vec![("2", "missing_artifact: re-staged")],
+        );
+        let r5 = registry.reconcile_repository().expect("restage");
+        assert_eq!(r5.failed.len(), 1);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[test]
+    fn test_explicit_load_with_broken_version_preserves_healthy_and_records_reason() {
+        let loader = Arc::new(PartialMockLoader::new());
+        let fp_v1 = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libalpha.so", Some(100))],
+        };
+        loader.set_partial("alpha", fp_v1, vec![("1".to_string(), 1.0)], vec![]);
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+        registry.load_model("alpha").expect("initial load");
+
+        // Stage broken v2 alongside healthy v1 and trigger explicit reload.
+        let fp_v1_v2 = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(100)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(120)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_v1_v2,
+            vec![("1".to_string(), 1.0)],
+            vec![("2", "integrity_mismatch on v2")],
+        );
+        let err = registry
+            .load_model("alpha")
+            .expect_err("partial reload must return error");
+        assert!(err.message().contains("integrity_mismatch on v2"));
+
+        // Healthy v1 must remain serving and v2 must expose its reason on /v2/repository/index.
+        let (ver, backend) = registry.resolve("alpha", None).expect("v1 still loaded");
+        assert_eq!(ver, "1");
+        assert_eq!(backend.infer(&[]).expect("infer")[0], 1.0f32.to_le_bytes());
+
+        let idx = registry.repository_index(false).expect("index");
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx[0].state, MODEL_STATE_READY);
+        assert_eq!(idx[0].reason, None);
+        assert_eq!(idx[1].version.as_deref(), Some("2"));
+        assert_eq!(idx[1].state, MODEL_STATE_UNAVAILABLE);
+        assert_eq!(idx[1].reason.as_deref(), Some("integrity_mismatch on v2"));
+
+        // Reload yielding zero valid versions must preserve previously loaded v1.
+        let fp_all_broken = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libalpha.so", Some(999))],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_all_broken,
+            vec![],
+            vec![("1", "corrupt_so on v1")],
+        );
+        let err2 = registry
+            .load_model("alpha")
+            .expect_err("zero-valid reload must fail");
+        assert!(err2.message().contains("corrupt_so on v1"));
+        let (ver_after, backend_after) = registry.resolve("alpha", None).expect("v1 preserved");
+        assert_eq!(ver_after, "1");
+        assert_eq!(
+            backend_after.infer(&[]).expect("infer")[0],
+            1.0f32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn test_default_load_model_fallback_records_reason_and_caches_failed_fingerprint() {
+        let loader = Arc::new(PollMockLoader::new());
+        loader.set_ok("alpha", 100, vec![("1".to_string(), 1.0)]);
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+        let r1 = registry.reconcile_repository().expect("r1");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Stage broken v2 under a loader that only implements `load_model` (default fallback).
+        let fp_v1_v2 = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(100)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(200)),
+            ],
+        };
+        loader.models.lock().expect("lock models").insert(
+            "alpha".to_string(),
+            (fp_v1_v2, Err("corrupt_v2_fallback".to_string())),
+        );
+
+        let r2 = registry.reconcile_repository().expect("r2");
+        assert_eq!(r2.failed.len(), 1);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+
+        let idx = registry.repository_index(false).expect("index");
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx[0].version.as_deref(), Some("1"));
+        assert_eq!(idx[0].state, MODEL_STATE_READY);
+        assert_eq!(idx[0].reason, None);
+        assert_eq!(idx[1].version.as_deref(), Some("2"));
+        assert_eq!(idx[1].state, MODEL_STATE_UNAVAILABLE);
+        assert_eq!(idx[1].reason.as_deref(), Some("corrupt_v2_fallback"));
+
+        // Unchanged broken disk state must not call `load_model` again.
+        let r3 = registry.reconcile_repository().expect("r3");
+        assert_eq!(r3.unchanged, vec!["alpha"]);
+        assert!(r3.failed.is_empty());
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_partial_reload_preserves_healthy_failed_version_and_unloads_removed_in_poll() {
+        let loader = Arc::new(PartialMockLoader::new());
+        let fp_v1_v2_v3 = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(100)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(200)),
+                PartialMockLoader::version_fp("3", "libalpha.so", Some(300)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_v1_v2_v3,
+            vec![
+                ("1".to_string(), 1.0),
+                ("2".to_string(), 2.0),
+                ("3".to_string(), 3.0),
+            ],
+            vec![],
+        );
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+        let r1 = registry.reconcile_repository().expect("r1");
+        assert_eq!(r1.loaded, vec!["alpha"]);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // Update v1, break v2, and remove v3 from disk.
+        let fp_v1_new_v2_broken = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(150)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(250)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_v1_new_v2_broken,
+            vec![("1".to_string(), 1.5)],
+            vec![("2", "corrupt_so on v2")],
+        );
+        let r2 = registry.reconcile_repository().expect("r2");
+        assert_eq!(r2.loaded, vec!["alpha"]);
+        assert_eq!(r2.failed.len(), 1);
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Healthy v2 must be preserved (no 404 or silent downgrade to v1), v1 updated, v3 unloaded.
+        let (default_ver, default_backend) = registry.resolve("alpha", None).expect("default v2");
+        assert_eq!(default_ver, "2");
+        assert_eq!(
+            default_backend.infer(&[]).expect("infer")[0],
+            2.0f32.to_le_bytes()
+        );
+        let (v2_ver, v2_backend) = registry.resolve("alpha", Some("2")).expect("explicit v2");
+        assert_eq!(v2_ver, "2");
+        assert_eq!(
+            v2_backend.infer(&[]).expect("infer")[0],
+            2.0f32.to_le_bytes()
+        );
+        let (v1_ver, v1_backend) = registry.resolve("alpha", Some("1")).expect("updated v1");
+        assert_eq!(v1_ver, "1");
+        assert_eq!(
+            v1_backend.infer(&[]).expect("infer")[0],
+            1.5f32.to_le_bytes()
+        );
+        assert!(registry.resolve("alpha", Some("3")).is_none());
+
+        // Repeated unchanged broken tick skips reload.
+        let r3 = registry.reconcile_repository().expect("r3");
+        assert_eq!(r3.unchanged, vec!["alpha"]);
+        assert!(r3.failed.is_empty());
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Rolling v2 back to its prior healthy fingerprint matches `loaded_fp` without reloading.
+        let fp_v1_new_v2_orig = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(150)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(200)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_v1_new_v2_orig,
+            vec![("1".to_string(), 1.5), ("2".to_string(), 2.0)],
+            vec![],
+        );
+        let r4 = registry.reconcile_repository().expect("r4 rollback");
+        assert_eq!(r4.unchanged, vec!["alpha"]);
+        assert!(r4.failed.is_empty());
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Genuinely removing v2 from disk unloads v2 and falls back to v1.
+        let fp_v1_only = ModelFingerprint {
+            versions: vec![PartialMockLoader::version_fp("1", "libalpha.so", Some(150))],
+        };
+        loader.set_partial("alpha", fp_v1_only, vec![("1".to_string(), 1.5)], vec![]);
+        let r5 = registry.reconcile_repository().expect("r5 remove v2");
+        assert_eq!(r5.loaded, vec!["alpha"]);
+        assert!(r5.failed.is_empty());
+        assert_eq!(loader.load_calls.load(AtomicOrdering::SeqCst), 3);
+        assert!(registry.resolve("alpha", Some("2")).is_none());
+        let (final_ver, _) = registry.resolve("alpha", None).expect("v1 now latest");
+        assert_eq!(final_ver, "1");
+    }
+
+    #[test]
+    fn test_explicit_partial_reload_preserves_healthy_failed_version_and_unloads_removed() {
+        let loader = Arc::new(PartialMockLoader::new());
+        let fp_init = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(100)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(200)),
+                PartialMockLoader::version_fp("3", "libalpha.so", Some(300)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_init,
+            vec![
+                ("1".to_string(), 1.0),
+                ("2".to_string(), 2.0),
+                ("3".to_string(), 3.0),
+            ],
+            vec![],
+        );
+
+        let registry = ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn ModelLoader>,
+        );
+        registry.load_model("alpha").expect("initial load");
+
+        // Update v1, fail v2, and remove v3.
+        let fp_partial = ModelFingerprint {
+            versions: vec![
+                PartialMockLoader::version_fp("1", "libalpha.so", Some(150)),
+                PartialMockLoader::version_fp("2", "libalpha.so", Some(250)),
+            ],
+        };
+        loader.set_partial(
+            "alpha",
+            fp_partial,
+            vec![("1".to_string(), 1.5)],
+            vec![("2", "invalid_sidecar on v2")],
+        );
+        let err = registry
+            .load_model("alpha")
+            .expect_err("partial reload must return error");
+        assert!(err.message().contains("invalid_sidecar on v2"));
+
+        // Healthy v2 is preserved, v1 is updated, and genuinely removed v3 is unloaded.
+        let (default_ver, default_backend) = registry.resolve("alpha", None).expect("default v2");
+        assert_eq!(default_ver, "2");
+        assert_eq!(
+            default_backend.infer(&[]).expect("infer")[0],
+            2.0f32.to_le_bytes()
+        );
+        let (v1_ver, v1_backend) = registry.resolve("alpha", Some("1")).expect("updated v1");
+        assert_eq!(v1_ver, "1");
+        assert_eq!(
+            v1_backend.infer(&[]).expect("infer")[0],
+            1.5f32.to_le_bytes()
+        );
+        assert!(registry.resolve("alpha", Some("3")).is_none());
     }
 }

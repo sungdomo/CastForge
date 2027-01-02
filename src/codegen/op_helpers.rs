@@ -812,7 +812,7 @@ pub(crate) enum ReduceWindowReducer {
 
 impl ReduceWindowReducer {
     /// Classifies a `stablehlo.reduce_window` reducer op name into a reducer kind.
-    pub(crate) fn from_op_name(reducer_op: Option<&str>) -> Self {
+    fn from_op_name(reducer_op: Option<&str>) -> Self {
         let red_op = reducer_op.unwrap_or("add");
         if red_op.contains("maximum") || red_op.contains("max") {
             Self::Max

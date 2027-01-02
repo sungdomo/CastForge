@@ -336,8 +336,14 @@ pub struct OptArgs {
     pub mlir_print: MlirPrintArgs,
 
     /// Verify StableHLO shape & type inference rules after passes
-    #[arg(long = "verify-shapes")]
-    pub verify_shapes: bool,
+    /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+    #[arg(
+        long = "verify-shapes",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub verify_shapes: Option<bool>,
 
     /// Print pass execution statistics to stderr (--stats=false or -q to suppress)
     #[arg(
@@ -462,6 +468,21 @@ pub struct OptArgs {
     /// (repeatable) for static PTQ and SmoothQuant activation observers
     #[arg(long = "calibration-data", value_name = "PATH")]
     pub calibration_data: Vec<PathBuf>,
+
+    /// Node, tensor key, SSA name, or location glob pattern(s) to exclude from quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-exclude-nodes", value_name = "PATTERN")]
+    pub quantize_exclude_nodes: Vec<String>,
+
+    /// Node, tensor key, SSA name, or location glob pattern(s) to include in quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-include-nodes", value_name = "PATTERN")]
+    pub quantize_include_nodes: Vec<String>,
+
+    /// Qualified or unqualified operator type glob pattern(s) to quantize (e.g.,
+    /// `stablehlo.dot_general`; repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-op-types", value_name = "OP_TYPE")]
+    pub quantize_op_types: Vec<String>,
 
     /// Verify emitted diagnostics against inline `expected-*` comments
     /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
@@ -1123,7 +1144,12 @@ pub struct ExportArgs {
     #[arg(
         long = "gguf-pure",
         requires = "gguf_type",
-        conflicts_with_all = ["gguf_leave_output_tensor", "gguf_output_tensor_type"]
+        conflicts_with_all = [
+            "gguf_leave_output_tensor",
+            "gguf_output_tensor_type",
+            "gguf_token_embedding_type",
+            "gguf_tensor_type",
+        ]
     )]
     pub gguf_pure: bool,
 
@@ -1138,6 +1164,21 @@ pub struct ExportArgs {
     /// Explicit GGML type override for the output/head tensor when exporting to GGUF
     #[arg(long = "gguf-output-tensor-type")]
     pub gguf_output_tensor_type: Option<String>,
+
+    /// Path to a `llama.cpp` `.gguf`, legacy `.dat`, or JSON importance-matrix file for
+    /// importance-weighted GGUF K-quant encoding (`Q4_K`, `Q5_K`, `Q6_K`)
+    #[arg(long = "imatrix", value_name = "PATH")]
+    pub imatrix: Option<PathBuf>,
+
+    /// Explicit GGML type override for token embedding tensors (`token_embd.weight` /
+    /// `embed_tokens.weight`) when exporting to GGUF
+    #[arg(long = "gguf-token-embedding-type", value_name = "TYPE")]
+    pub gguf_token_embedding_type: Option<String>,
+
+    /// Repeatable regex-based per-tensor GGML type override (`<regex=type>`) evaluated in
+    /// declaration order (first match wins; takes precedence over all other GGUF overrides)
+    #[arg(long = "gguf-tensor-type", value_name = "REGEX=TYPE")]
+    pub gguf_tensor_type: Vec<String>,
 
     /// Maximum tensor payload size per SafeTensors shard (e.g. `5GB`, `2GiB`, `500MB`, or byte
     /// count; defaults to `5GB` when `-o` ends with `.safetensors.index.json`)
@@ -1278,8 +1319,14 @@ pub struct ReduceArgs {
     pub max_steps: usize,
 
     /// Verify StableHLO shape & type inference rules on every candidate
-    #[arg(long = "verify-shapes")]
-    pub verify_shapes: bool,
+    /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+    #[arg(
+        long = "verify-shapes",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true"
+    )]
+    pub verify_shapes: Option<bool>,
 
     #[command(flatten)]
     pub resources: ResourceEmitArgs,
@@ -1327,6 +1374,10 @@ pub enum CacheCommand {
         /// (e.g. `512M`, `2G`, `1048576`)
         #[arg(long = "max-bytes", value_name = "BYTES")]
         max_bytes: Option<String>,
+
+        /// Verify full SHA-256 integrity digests for surviving cached artifacts
+        #[arg(long = "verify")]
+        verify: bool,
     },
 }
 
@@ -1356,8 +1407,14 @@ pub enum Commands {
         mlir_print: MlirPrintArgs,
 
         /// Verify StableHLO shape & type inference rules in addition to SSA dominance
-        #[arg(long = "verify-shapes")]
-        verify_shapes: bool,
+        /// (`--verify-shapes`, `--verify-shapes=true`, or `--verify-shapes=false`)
+        #[arg(
+            long = "verify-shapes",
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
+        verify_shapes: Option<bool>,
 
         /// Verify emitted diagnostics against inline `expected-*` comments
         /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
@@ -1666,6 +1723,99 @@ pub enum ModelControlModeArg {
     Poll,
 }
 
+/// Access log output format for `castforge serve`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormatArg {
+    /// Human-readable single-line `key=value` access logs.
+    #[default]
+    Text,
+    /// Structured single-line JSON access logs.
+    Json,
+}
+
+/// Model version loading policy for `castforge serve --model-repository`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelVersionPolicyArg {
+    /// Load only the highest `num_versions` numeric version directories (default: `1`).
+    Latest {
+        /// Number of highest versions to keep loaded (must be `>= 1`).
+        num_versions: usize,
+    },
+    /// Load every numeric version directory present on disk.
+    All,
+    /// Load only the listed positive integer version numbers.
+    Specific(Vec<u64>),
+}
+
+impl Default for ModelVersionPolicyArg {
+    fn default() -> Self {
+        Self::Latest { num_versions: 1 }
+    }
+}
+
+fn parse_model_version_policy_arg(raw: &str) -> Result<ModelVersionPolicyArg, String> {
+    if raw == "all" {
+        return Ok(ModelVersionPolicyArg::All);
+    }
+    if raw == "latest" {
+        return Ok(ModelVersionPolicyArg::Latest { num_versions: 1 });
+    }
+    if let Some(rest) = raw.strip_prefix("latest:") {
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "Invalid model version policy `{raw}`: expected `latest:<N>` with integer N >= 1"
+            ));
+        }
+        let num_versions = rest.parse::<usize>().map_err(|_| {
+            format!(
+                "Invalid model version policy `{raw}`: expected `latest:<N>` with integer N >= 1"
+            )
+        })?;
+        if num_versions == 0 {
+            return Err(format!(
+                "Invalid model version policy `{raw}`: `latest:<N>` requires N >= 1"
+            ));
+        }
+        return Ok(ModelVersionPolicyArg::Latest { num_versions });
+    }
+    if let Some(rest) = raw.strip_prefix("specific:") {
+        if rest.is_empty() {
+            return Err(format!(
+                "Invalid model version policy `{raw}`: expected `specific:<v1,v2,...>` \
+                 with positive integer version numbers"
+            ));
+        }
+        let mut versions = Vec::new();
+        for part in rest.split(',') {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!(
+                    "Invalid model version policy `{raw}`: `{part}` is not a positive integer \
+                     version"
+                ));
+            }
+            let ver = part.parse::<u64>().map_err(|_| {
+                format!(
+                    "Invalid model version policy `{raw}`: `{part}` is not a valid positive \
+                     integer version"
+                )
+            })?;
+            if ver == 0 {
+                return Err(format!(
+                    "Invalid model version policy `{raw}`: version numbers must be >= 1"
+                ));
+            }
+            versions.push(ver);
+        }
+        versions.sort_unstable();
+        versions.dedup();
+        return Ok(ModelVersionPolicyArg::Specific(versions));
+    }
+    Err(format!(
+        "Invalid model version policy `{raw}`: expected `latest`, `latest:<N>`, `all`, \
+         or `specific:<v1,v2,...>`"
+    ))
+}
+
 /// CLI arguments for `castforge serve`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct ServeArgs {
@@ -1714,6 +1864,18 @@ pub struct ServeArgs {
         conflicts_with = "model"
     )]
     pub repository_poll_secs: u64,
+
+    /// Model version loading policy for `--model-repository`: `latest`, `latest:<N>` (`N >= 1`),
+    /// `all`, or `specific:<v1,v2,...>` (defaults to `latest:1`)
+    #[arg(
+        long = "model-version-policy",
+        value_name = "POLICY",
+        default_value = "latest:1",
+        value_parser = parse_model_version_policy_arg,
+        requires = "model_repository",
+        conflicts_with = "model"
+    )]
+    pub model_version_policy: ModelVersionPolicyArg,
 
     /// Exit immediately at startup if any model in `--model-repository` fails to load
     #[arg(
@@ -1781,6 +1943,16 @@ pub struct ServeArgs {
     )]
     pub metrics: bool,
 
+    /// Dedicated TCP port for Prometheus `/metrics` scraping (`0` selects an ephemeral OS port;
+    /// when omitted, `/metrics` is served on the primary `--port`)
+    #[arg(long = "metrics-port")]
+    pub metrics_port: Option<u16>,
+
+    /// Host address to bind the dedicated Prometheus `/metrics` listener on (defaults to `--host`;
+    /// requires `--metrics-port`)
+    #[arg(long = "metrics-address", requires = "metrics_port")]
+    pub metrics_address: Option<String>,
+
     /// Maximum combined batch size for opt-in dynamic request batching (disabled when omitted)
     #[arg(long = "max-batch-size", value_parser = parse_positive_usize_arg)]
     pub max_batch_size: Option<usize>,
@@ -1797,6 +1969,34 @@ pub struct ServeArgs {
         requires = "max_batch_size"
     )]
     pub preferred_batch_sizes: Vec<usize>,
+
+    /// Emit per-request HTTP access logs to stderr (`--access-log=false` to disable)
+    #[arg(
+        long = "access-log",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log: bool,
+
+    /// Format for HTTP access logs (`text` or `json`)
+    #[arg(
+        long = "log-format",
+        value_enum,
+        default_value_t = LogFormatArg::Text
+    )]
+    pub log_format: LogFormatArg,
+
+    /// Include `/v2/health/*`, `/health`, and `/metrics` probe requests in access logs
+    #[arg(
+        long = "access-log-health",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log_health: bool,
 }
 
 #[cfg(test)]
@@ -2079,10 +2279,80 @@ mod tests {
                 assert_eq!(args.model_repository, Some(PathBuf::from("/srv/models")));
                 assert_eq!(args.metadata, None);
                 assert_eq!(args.model_control_mode, ModelControlModeArg::Explicit);
+                assert_eq!(
+                    args.model_version_policy,
+                    ModelVersionPolicyArg::Latest { num_versions: 1 }
+                );
                 assert!(args.exit_on_error);
             }
             _ => panic!("expected Commands::Serve"),
         }
+
+        // --model-version-policy variants parse cleanly with --model-repository
+        for (raw, expected) in [
+            ("latest", ModelVersionPolicyArg::Latest { num_versions: 1 }),
+            (
+                "latest:3",
+                ModelVersionPolicyArg::Latest { num_versions: 3 },
+            ),
+            ("all", ModelVersionPolicyArg::All),
+            (
+                "specific:3,1,3",
+                ModelVersionPolicyArg::Specific(vec![1, 3]),
+            ),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model-repository",
+                "/srv/models",
+                "--model-version-policy",
+                raw,
+            ])
+            .expect("valid --model-version-policy should parse");
+            match parsed.command {
+                Commands::Serve(args) => assert_eq!(args.model_version_policy, expected),
+                _ => panic!("expected Commands::Serve"),
+            }
+        }
+
+        // Invalid --model-version-policy values -> error
+        for bad in [
+            "",
+            "latest:",
+            "latest:0",
+            "latest:-1",
+            "specific:",
+            "specific:0",
+            "specific:1,,2",
+            "unknown",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "castforge",
+                    "serve",
+                    "--model-repository",
+                    "/srv/models",
+                    "--model-version-policy",
+                    bad,
+                ])
+                .is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        // --model-version-policy with --model -> error
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--model-version-policy",
+                "all",
+            ])
+            .is_err()
+        );
 
         // --exit-on-error without --model-repository -> error
         assert!(
@@ -2381,6 +2651,103 @@ mod tests {
             Commands::Serve(args) => assert!(!args.metrics),
             _ => panic!("expected Commands::Serve"),
         }
+
+        let dedicated_port = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--metrics-port",
+            "8002",
+        ])
+        .expect("serve --metrics-port");
+        match dedicated_port.command {
+            Commands::Serve(args) => {
+                assert!(args.metrics);
+                assert_eq!(args.metrics_port, Some(8002));
+                assert_eq!(args.metrics_address, None);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let dedicated_addr = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--metrics-port",
+            "0",
+            "--metrics-address",
+            "127.0.0.1",
+        ])
+        .expect("serve --metrics-port --metrics-address");
+        match dedicated_addr.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.metrics_port, Some(0));
+                assert_eq!(args.metrics_address.as_deref(), Some("127.0.0.1"));
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--metrics-address",
+                "127.0.0.1",
+            ])
+            .is_err(),
+            "--metrics-address without --metrics-port must fail"
+        );
+    }
+
+    #[test]
+    fn test_serve_access_log_flags_defaults_overrides_and_validation() {
+        let default_cli =
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so"]).expect("default serve");
+        match default_cli.command {
+            Commands::Serve(args) => {
+                assert!(args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Text);
+                assert!(!args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let overridden = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--access-log=false",
+            "--log-format",
+            "json",
+            "--access-log-health",
+        ])
+        .expect("serve access log overrides");
+        match overridden.command {
+            Commands::Serve(args) => {
+                assert!(!args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Json);
+                assert!(args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--log-format",
+                "xml",
+            ])
+            .is_err(),
+            "invalid --log-format value must be rejected"
+        );
     }
 
     #[test]
