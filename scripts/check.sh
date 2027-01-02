@@ -26,8 +26,8 @@ Modes:
   --no-default-features  Run workspace tests and Clippy with
                          --no-default-features.
   --fuzz-only            Run fuzz/Cargo.toml formatting and Clippy checks.
-  --capi-python          Run C99 header lint, castforge-capi build, C FFI
-                         (shared/static, relocated pkg-config + CMake), and
+  --capi-python          Run C99/C++17 header lint, castforge-capi build, C/C++
+                         FFI (shared/static, relocated pkg-config + CMake), and
                          Python SDK checks.
   --wgsl-only            Emit and validate all four WGSL shaders with naga (fails
                          if naga is missing).
@@ -406,8 +406,9 @@ run_fuzz_checks() {
 }
 
 run_capi_python() {
-  echo "==> Checking C99 header, C FFI (shared/static, pkg-config, CMake), and Python SDK"
+  echo "==> Checking C99/C++17 headers, C/C++ FFI (shared/static, pkg-config, CMake), & Python"
   cc -fsyntax-only -Wall -Wextra -Werror -std=c99 include/castforge.h
+  c++ -x c++-header -fsyntax-only -Wall -Wextra -Werror -std=c++17 include/castforge.hpp
   cargo build --locked -p castforge-capi
   lib_dir="${CARGO_TARGET_DIR:-target}/debug"
   abs_lib_dir=$(CDPATH='' cd -- "$lib_dir" && pwd)
@@ -419,6 +420,12 @@ run_capi_python() {
   cc -Wall -Wextra -Werror -std=c99 -Iinclude examples/c_embed.c \
     "$abs_lib_dir/libcastforge.a" -lpthread -ldl -lm -o "$tmp_dir/c_embed_static"
   "$tmp_dir/c_embed_static"
+  c++ -Wall -Wextra -Werror -std=c++17 -Iinclude examples/cpp_embed.cpp \
+    -L"$abs_lib_dir" -Wl,-rpath,"$abs_lib_dir" -lcastforge -o "$tmp_dir/cpp_embed"
+  "$tmp_dir/cpp_embed"
+  c++ -Wall -Wextra -Werror -std=c++17 -Iinclude examples/cpp_embed.cpp \
+    "$abs_lib_dir/libcastforge.a" -lpthread -ldl -lm -o "$tmp_dir/cpp_embed_static"
+  "$tmp_dir/cpp_embed_static"
   staged_prefix="$tmp_dir/staged-prefix"
   relocated_prefix="$tmp_dir/relocated-prefix"
   ./scripts/package-capi-prefix.sh \
@@ -433,6 +440,10 @@ run_capi_python() {
     cc -Wall -Wextra -Werror -std=c99 examples/c_embed.c \
       $pc_flags -Wl,-rpath,"$relocated_prefix/lib" -o "$tmp_dir/c_embed_pc"
     "$tmp_dir/c_embed_pc"
+    # shellcheck disable=SC2086
+    c++ -Wall -Wextra -Werror -std=c++17 examples/cpp_embed.cpp \
+      $pc_flags -Wl,-rpath,"$relocated_prefix/lib" -o "$tmp_dir/cpp_embed_pc"
+    "$tmp_dir/cpp_embed_pc"
   elif [ "$strict" -eq 1 ] || [ -n "${CI:-}" ]; then
     echo "ERROR: pkg-config is not installed; castforge.pc validation is required." >&2
     exit 1
@@ -447,7 +458,7 @@ run_capi_python() {
     mkdir -p "$cmake_src"
     cat <<'EOF' > "$cmake_src/CMakeLists.txt"
 cmake_minimum_required(VERSION 3.16)
-project(castforge_consumer C)
+project(castforge_consumer C CXX)
 find_package(CastForge ${CASTFORGE_REQ_VERSION} REQUIRED)
 
 add_executable(c_embed_shared "${CASTFORGE_EXAMPLE_SRC}")
@@ -457,14 +468,25 @@ target_link_libraries(c_embed_shared PRIVATE CastForge::castforge)
 add_executable(c_embed_static "${CASTFORGE_EXAMPLE_SRC}")
 target_compile_options(c_embed_static PRIVATE -std=c99 -Wall -Wextra -Werror)
 target_link_libraries(c_embed_static PRIVATE CastForge::castforge_static)
+
+add_executable(cpp_embed_shared "${CASTFORGE_CPP_EXAMPLE_SRC}")
+target_compile_options(cpp_embed_shared PRIVATE -std=c++17 -Wall -Wextra -Werror)
+target_link_libraries(cpp_embed_shared PRIVATE CastForge::castforge)
+
+add_executable(cpp_embed_static "${CASTFORGE_CPP_EXAMPLE_SRC}")
+target_compile_options(cpp_embed_static PRIVATE -std=c++17 -Wall -Wextra -Werror)
+target_link_libraries(cpp_embed_static PRIVATE CastForge::castforge_static)
 EOF
     cmake -S "$cmake_src" -B "$cmake_build" \
       -DCMAKE_PREFIX_PATH="$relocated_prefix" \
       -DCASTFORGE_REQ_VERSION="${major_ver}.0" \
-      -DCASTFORGE_EXAMPLE_SRC="$repo_root/examples/c_embed.c"
+      -DCASTFORGE_EXAMPLE_SRC="$repo_root/examples/c_embed.c" \
+      -DCASTFORGE_CPP_EXAMPLE_SRC="$repo_root/examples/cpp_embed.cpp"
     cmake --build "$cmake_build"
     "$cmake_build/c_embed_shared"
     "$cmake_build/c_embed_static"
+    "$cmake_build/cpp_embed_shared"
+    "$cmake_build/cpp_embed_static"
   elif [ "$strict" -eq 1 ] || [ -n "${CI:-}" ]; then
     echo "ERROR: cmake is not installed; CMake package validation is required." >&2
     exit 1

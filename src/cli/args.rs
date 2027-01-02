@@ -469,6 +469,21 @@ pub struct OptArgs {
     #[arg(long = "calibration-data", value_name = "PATH")]
     pub calibration_data: Vec<PathBuf>,
 
+    /// Node, tensor key, SSA name, or location glob pattern(s) to exclude from quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-exclude-nodes", value_name = "PATTERN")]
+    pub quantize_exclude_nodes: Vec<String>,
+
+    /// Node, tensor key, SSA name, or location glob pattern(s) to include in quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-include-nodes", value_name = "PATTERN")]
+    pub quantize_include_nodes: Vec<String>,
+
+    /// Qualified or unqualified operator type glob pattern(s) to quantize (e.g.,
+    /// `stablehlo.dot_general`; repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-op-types", value_name = "OP_TYPE")]
+    pub quantize_op_types: Vec<String>,
+
     /// Verify emitted diagnostics against inline `expected-*` comments
     /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
     #[arg(
@@ -1129,7 +1144,12 @@ pub struct ExportArgs {
     #[arg(
         long = "gguf-pure",
         requires = "gguf_type",
-        conflicts_with_all = ["gguf_leave_output_tensor", "gguf_output_tensor_type"]
+        conflicts_with_all = [
+            "gguf_leave_output_tensor",
+            "gguf_output_tensor_type",
+            "gguf_token_embedding_type",
+            "gguf_tensor_type",
+        ]
     )]
     pub gguf_pure: bool,
 
@@ -1144,6 +1164,21 @@ pub struct ExportArgs {
     /// Explicit GGML type override for the output/head tensor when exporting to GGUF
     #[arg(long = "gguf-output-tensor-type")]
     pub gguf_output_tensor_type: Option<String>,
+
+    /// Path to a `llama.cpp` `.gguf`, legacy `.dat`, or JSON importance-matrix file for
+    /// importance-weighted GGUF K-quant encoding (`Q4_K`, `Q5_K`, `Q6_K`)
+    #[arg(long = "imatrix", value_name = "PATH")]
+    pub imatrix: Option<PathBuf>,
+
+    /// Explicit GGML type override for token embedding tensors (`token_embd.weight` /
+    /// `embed_tokens.weight`) when exporting to GGUF
+    #[arg(long = "gguf-token-embedding-type", value_name = "TYPE")]
+    pub gguf_token_embedding_type: Option<String>,
+
+    /// Repeatable regex-based per-tensor GGML type override (`<regex=type>`) evaluated in
+    /// declaration order (first match wins; takes precedence over all other GGUF overrides)
+    #[arg(long = "gguf-tensor-type", value_name = "REGEX=TYPE")]
+    pub gguf_tensor_type: Vec<String>,
 
     /// Maximum tensor payload size per SafeTensors shard (e.g. `5GB`, `2GiB`, `500MB`, or byte
     /// count; defaults to `5GB` when `-o` ends with `.safetensors.index.json`)
@@ -1339,6 +1374,10 @@ pub enum CacheCommand {
         /// (e.g. `512M`, `2G`, `1048576`)
         #[arg(long = "max-bytes", value_name = "BYTES")]
         max_bytes: Option<String>,
+
+        /// Verify full SHA-256 integrity digests for surviving cached artifacts
+        #[arg(long = "verify")]
+        verify: bool,
     },
 }
 
@@ -1684,6 +1723,16 @@ pub enum ModelControlModeArg {
     Poll,
 }
 
+/// Access log output format for `castforge serve`.
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogFormatArg {
+    /// Human-readable single-line `key=value` access logs.
+    #[default]
+    Text,
+    /// Structured single-line JSON access logs.
+    Json,
+}
+
 /// Model version loading policy for `castforge serve --model-repository`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelVersionPolicyArg {
@@ -1894,6 +1943,16 @@ pub struct ServeArgs {
     )]
     pub metrics: bool,
 
+    /// Dedicated TCP port for Prometheus `/metrics` scraping (`0` selects an ephemeral OS port;
+    /// when omitted, `/metrics` is served on the primary `--port`)
+    #[arg(long = "metrics-port")]
+    pub metrics_port: Option<u16>,
+
+    /// Host address to bind the dedicated Prometheus `/metrics` listener on (defaults to `--host`;
+    /// requires `--metrics-port`)
+    #[arg(long = "metrics-address", requires = "metrics_port")]
+    pub metrics_address: Option<String>,
+
     /// Maximum combined batch size for opt-in dynamic request batching (disabled when omitted)
     #[arg(long = "max-batch-size", value_parser = parse_positive_usize_arg)]
     pub max_batch_size: Option<usize>,
@@ -1910,6 +1969,34 @@ pub struct ServeArgs {
         requires = "max_batch_size"
     )]
     pub preferred_batch_sizes: Vec<usize>,
+
+    /// Emit per-request HTTP access logs to stderr (`--access-log=false` to disable)
+    #[arg(
+        long = "access-log",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log: bool,
+
+    /// Format for HTTP access logs (`text` or `json`)
+    #[arg(
+        long = "log-format",
+        value_enum,
+        default_value_t = LogFormatArg::Text
+    )]
+    pub log_format: LogFormatArg,
+
+    /// Include `/v2/health/*`, `/health`, and `/metrics` probe requests in access logs
+    #[arg(
+        long = "access-log-health",
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub access_log_health: bool,
 }
 
 #[cfg(test)]
@@ -2564,6 +2651,103 @@ mod tests {
             Commands::Serve(args) => assert!(!args.metrics),
             _ => panic!("expected Commands::Serve"),
         }
+
+        let dedicated_port = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--metrics-port",
+            "8002",
+        ])
+        .expect("serve --metrics-port");
+        match dedicated_port.command {
+            Commands::Serve(args) => {
+                assert!(args.metrics);
+                assert_eq!(args.metrics_port, Some(8002));
+                assert_eq!(args.metrics_address, None);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let dedicated_addr = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--metrics-port",
+            "0",
+            "--metrics-address",
+            "127.0.0.1",
+        ])
+        .expect("serve --metrics-port --metrics-address");
+        match dedicated_addr.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.metrics_port, Some(0));
+                assert_eq!(args.metrics_address.as_deref(), Some("127.0.0.1"));
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--metrics-address",
+                "127.0.0.1",
+            ])
+            .is_err(),
+            "--metrics-address without --metrics-port must fail"
+        );
+    }
+
+    #[test]
+    fn test_serve_access_log_flags_defaults_overrides_and_validation() {
+        let default_cli =
+            Cli::try_parse_from(["castforge", "serve", "--model", "m.so"]).expect("default serve");
+        match default_cli.command {
+            Commands::Serve(args) => {
+                assert!(args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Text);
+                assert!(!args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let overridden = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--access-log=false",
+            "--log-format",
+            "json",
+            "--access-log-health",
+        ])
+        .expect("serve access log overrides");
+        match overridden.command {
+            Commands::Serve(args) => {
+                assert!(!args.access_log);
+                assert_eq!(args.log_format, LogFormatArg::Json);
+                assert!(args.access_log_health);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--log-format",
+                "xml",
+            ])
+            .is_err(),
+            "invalid --log-format value must be rejected"
+        );
     }
 
     #[test]

@@ -165,7 +165,8 @@ module @tiled_gemm_demo {
     let wgsl_tiled =
         generate_code_with_config(&module, CodegenTarget::Wgsl, &gpu_cfg).expect("tiled wgsl");
     assert!(wgsl_tiled.contains("@compute @workgroup_size(128)"));
-    assert!(wgsl_tiled.contains("_wgsl(@builtin(global_invocation_id)"));
+    assert!(wgsl_tiled.contains("_wgsl(@builtin(workgroup_id)"));
+    assert!(wgsl_tiled.contains("workgroupBarrier()"));
 }
 
 #[test]
@@ -367,7 +368,10 @@ module @multi_arch_demo {
 
     let ocl_code = generate_code(&module, CodegenTarget::OpenCl).expect("emit opencl");
     assert!(ocl_code.contains("__kernel void main_opencl_kernel("));
-    assert!(ocl_code.contains("get_global_id(0)"));
+    assert!(ocl_code.contains("__local"));
+    assert!(ocl_code.contains("barrier(CLK_LOCAL_MEM_FENCE)"));
+    assert!(ocl_code.contains("get_group_id(0)"));
+    assert!(ocl_code.contains("get_local_id(0)"));
 
     // 3. Pluggable `CodegenBackend` + `BackendRegistry` for adding a new target in ~15 lines
     struct CustomHalideBackend;
@@ -4417,8 +4421,12 @@ module @gemv_epilogue {
             "{label} matmul must perform exactly one global store per output element:\n{src}"
         );
         assert!(
-            src.contains("(32u - 1u) / threads + 1u"),
-            "{label} GEMV must launch 32 threads without u32 overflow:\n{src}"
+            src.contains("const unsigned int blocks = 2u;"),
+            "{label} tiled GEMV must launch 2 tile workgroups for 1x8x32 with tile_n=16:\n{src}"
+        );
+        assert!(
+            src.contains("__shared__") && src.contains("__syncthreads();"),
+            "{label} tiled GEMV must stage tiles in shared memory with barriers:\n{src}"
         );
     }
 
