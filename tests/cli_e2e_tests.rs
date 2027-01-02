@@ -12213,3 +12213,369 @@ fn test_discovered_config_rejects_cache_dir_across_subcommands_and_allows_explic
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_project_config_codegen_parallel_false_overrides_config_threads() {
+    let root = unique_tmp_path("proj_cfg_par_threads", "dir");
+    fs::create_dir_all(&root).expect("create root dir");
+
+    let mlir_path = root.join("add.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @add_mod {\n",
+            "  func.func @forward(%a: tensor<16xf32>, %b: tensor<16xf32>) -> tensor<16xf32> {\n",
+            "    %c = stablehlo.add %a, %b : tensor<16xf32>\n",
+            "    func.return %c : tensor<16xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write add.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    fs::write(
+        root.join("castforge.toml"),
+        "target = \"c\"\nthreads = 8\n\n[codegen]\nthreads = 8\n",
+    )
+    .expect("write castforge.toml");
+
+    // 1. `--parallel=false` without CLI `--threads` suppresses config threads and succeeds.
+    let seq_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["codegen", "--parallel=false", mlir_s])
+        .output()
+        .expect("run codegen --parallel=false");
+    assert!(
+        seq_out.status.success(),
+        "codegen --parallel=false with config threads=8 failed: {}",
+        String::from_utf8_lossy(&seq_out.stderr)
+    );
+    let seq_stdout = String::from_utf8_lossy(&seq_out.stdout);
+    assert!(
+        !seq_stdout.contains("#pragma omp parallel"),
+        "expected sequential code without OpenMP pragma:\n{seq_stdout}"
+    );
+
+    // 2. Explicit CLI `--parallel=false --threads 8` still fails with conflict error.
+    let conflict = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["codegen", "--parallel=false", "--threads", "8", mlir_s])
+        .output()
+        .expect("run codegen --parallel=false --threads 8");
+    assert!(!conflict.status.success());
+    let conflict_err = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        conflict_err.contains("Conflicting flags") && conflict_err.contains("--parallel=false"),
+        "expected conflict error: {conflict_err}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_verify_shapes_false_and_bare_flag_across_commands() {
+    let root = unique_tmp_path("proj_cfg_vshapes", "dir");
+    fs::create_dir_all(&root).expect("create root dir");
+
+    // Valid SSA syntax that passes structural verification, but fails StableHLO shape inference.
+    let bad_shape_path = root.join("bad_shape.mlir");
+    fs::write(
+        &bad_shape_path,
+        concat!(
+            "module @bad_shape {\n",
+            "  func.func @main(%lo: tensor<4xf32>, %x: tensor<4xf32>, %hi: tensor<4xf32>)\n",
+            "      -> tensor<8xf32> {\n",
+            "    %y = \"stablehlo.clamp\"(%lo, %x, %hi)\n",
+            "      : (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) -> tensor<8xf32>\n",
+            "    func.return %y : tensor<8xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write bad_shape.mlir");
+    let bad_s = bad_shape_path.to_str().expect("bad utf8");
+
+    let valid_path = root.join("valid.mlir");
+    fs::write(
+        &valid_path,
+        concat!(
+            "module @valid {\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %y = stablehlo.add %x, %x : tensor<4xf32>\n",
+            "    func.return %y : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write valid.mlir");
+    let valid_s = valid_path.to_str().expect("valid utf8");
+
+    fs::write(root.join("castforge.toml"), "verify_shapes = true\n").expect("write castforge.toml");
+
+    // 1. `opt`: config verify_shapes=true fails; `--verify-shapes=false` succeeds; bare
+    //    `--verify-shapes valid.mlir` keeps `valid.mlir` as positional input.
+    let opt_fail = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["opt", "-p", "dce", bad_s])
+        .output()
+        .expect("run opt with config verify_shapes=true");
+    assert!(!opt_fail.status.success());
+
+    let opt_ok = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["opt", "-p", "dce", "--verify-shapes=false", bad_s])
+        .output()
+        .expect("run opt --verify-shapes=false");
+    assert!(
+        opt_ok.status.success(),
+        "opt --verify-shapes=false failed: {}",
+        String::from_utf8_lossy(&opt_ok.stderr)
+    );
+
+    let opt_bare = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "opt",
+            "--no-config",
+            "-p",
+            "dce",
+            "--verify-shapes",
+            valid_s,
+        ])
+        .output()
+        .expect("run opt --verify-shapes valid.mlir");
+    assert!(
+        opt_bare.status.success(),
+        "opt --verify-shapes valid.mlir failed: {}",
+        String::from_utf8_lossy(&opt_bare.stderr)
+    );
+
+    // 2. `parse`: config verify_shapes=true fails; `--verify-shapes=false` succeeds; bare works.
+    let parse_fail = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["parse", bad_s])
+        .output()
+        .expect("run parse with config verify_shapes=true");
+    assert!(!parse_fail.status.success());
+
+    let parse_ok = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["parse", "--verify-shapes=false", bad_s])
+        .output()
+        .expect("run parse --verify-shapes=false");
+    assert!(
+        parse_ok.status.success(),
+        "parse --verify-shapes=false failed: {}",
+        String::from_utf8_lossy(&parse_ok.stderr)
+    );
+
+    let parse_bare = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["parse", "--no-config", "--verify-shapes", valid_s])
+        .output()
+        .expect("run parse --verify-shapes valid.mlir");
+    assert!(
+        parse_bare.status.success(),
+        "parse --verify-shapes valid.mlir failed: {}",
+        String::from_utf8_lossy(&parse_bare.stderr)
+    );
+
+    // 3. `DirectPass` (`dce`): config verify_shapes=true fails; `--verify-shapes=false` succeeds.
+    let dp_fail = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["dce", bad_s])
+        .output()
+        .expect("run dce with config verify_shapes=true");
+    assert!(!dp_fail.status.success());
+
+    let dp_ok = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["dce", "--verify-shapes=false", bad_s])
+        .output()
+        .expect("run dce --verify-shapes=false");
+    assert!(
+        dp_ok.status.success(),
+        "dce --verify-shapes=false failed: {}",
+        String::from_utf8_lossy(&dp_ok.stderr)
+    );
+
+    let dp_bare = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["dce", "--no-config", "--verify-shapes", valid_s])
+        .output()
+        .expect("run dce --verify-shapes valid.mlir");
+    assert!(
+        dp_bare.status.success(),
+        "dce --verify-shapes valid.mlir failed: {}",
+        String::from_utf8_lossy(&dp_bare.stderr)
+    );
+
+    // 4. `reduce`: `--verify-shapes=false` overrides config `verify_shapes = true`, and
+    //    `[reduce] verify_shapes = false` also overrides top-level `verify_shapes = true`.
+    let reduce_ok = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "reduce",
+            "--verify-shapes=false",
+            "--max-steps",
+            "1",
+            "--test",
+            "true",
+            bad_s,
+        ])
+        .output()
+        .expect("run reduce --verify-shapes=false");
+    assert!(
+        reduce_ok.status.success(),
+        "reduce --verify-shapes=false failed: {}",
+        String::from_utf8_lossy(&reduce_ok.stderr)
+    );
+
+    let reduce_bare = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "reduce",
+            "--no-config",
+            "--max-steps",
+            "1",
+            "--test",
+            "true",
+            "--verify-shapes",
+            valid_s,
+        ])
+        .output()
+        .expect("run reduce --verify-shapes valid.mlir");
+    assert!(
+        reduce_bare.status.success(),
+        "reduce --verify-shapes valid.mlir failed: {}",
+        String::from_utf8_lossy(&reduce_bare.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_project_config_new_subcommand_tables_and_empty_passes_clear() {
+    let root = unique_tmp_path("proj_cfg_subtables", "dir");
+    fs::create_dir_all(&root).expect("create root dir");
+
+    let mlir_path = root.join("dead.mlir");
+    fs::write(
+        &mlir_path,
+        concat!(
+            "module @dead_mod {\n",
+            "  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %dead = stablehlo.add %a, %a : tensor<4xf32>\n",
+            "    %c = stablehlo.add %a, %b : tensor<4xf32>\n",
+            "    func.return %c : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .expect("write dead.mlir");
+    let mlir_s = mlir_path.to_str().expect("mlir utf8");
+
+    fs::write(
+        root.join("castforge.toml"),
+        concat!(
+            "passes = \"dce\"\n",
+            "tolerance = 0.05\n\n",
+            "[export]\n",
+            "passes = \"\"\n\n",
+            "[import]\n",
+            "passes = \"\"\n\n",
+            "[inspect]\n",
+            "passes = \"\"\n\n",
+            "[diff]\n",
+            "passes = \"dce\"\n\n",
+            "[link]\n",
+            "passes = \"\"\n\n",
+            "[chain]\n\n",
+            "[reduce]\n",
+            "verify_shapes = false\n",
+        ),
+    )
+    .expect("write castforge.toml");
+
+    // 1. `[export] passes = ""` clears top-level `passes = "dce"`, preserving `%dead` in export.
+    let bc_path = root.join("exported.mlirbc");
+    let bc_s = bc_path.to_str().expect("bc utf8");
+    let exp_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["export", mlir_s, "-o", bc_s])
+        .output()
+        .expect("run export with [export] passes = \"\"");
+    assert!(
+        exp_out.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+
+    // 2. `[import] passes = ""` also preserves `%dead` when importing `.mlirbc`.
+    let imp_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["import", bc_s])
+        .output()
+        .expect("run import with [import] passes = \"\"");
+    assert!(
+        imp_out.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&imp_out.stderr)
+    );
+    let imp_stdout = String::from_utf8_lossy(&imp_out.stdout);
+    assert_eq!(
+        imp_stdout.matches("stablehlo.add").count(),
+        2,
+        "expected both stablehlo.add ops preserved when [export]/[import] clear passes:\n\
+         {imp_stdout}"
+    );
+
+    // 3. `[inspect] passes = ""` preserves both ops in inspection report.
+    let insp_out = Command::new(bin_path())
+        .current_dir(&root)
+        .args(["inspect", mlir_s, "--json"])
+        .output()
+        .expect("run inspect with [inspect] passes = \"\"");
+    assert!(
+        insp_out.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&insp_out.stderr)
+    );
+    let insp_json: serde_json::Value =
+        serde_json::from_slice(&insp_out.stdout).expect("parse inspect json");
+    assert_eq!(
+        insp_json["total_ops"].as_u64(),
+        Some(2),
+        "expected 2 stablehlo.add ops preserved when [inspect] clears passes: {insp_json}"
+    );
+
+    // 4. `castforge run -p ""` clears top-level `passes = "dce"` and skips pass verification
+    //    and tolerance inheritance.
+    let run_clear = Command::new(bin_path())
+        .current_dir(&root)
+        .args([
+            "run",
+            mlir_s,
+            "-p",
+            "",
+            "--inputs",
+            "1,2,3,4;5,6,7,8",
+            "--json",
+        ])
+        .output()
+        .expect("run with -p \"\"");
+    assert!(
+        run_clear.status.success(),
+        "run -p \"\" failed: {}",
+        String::from_utf8_lossy(&run_clear.stderr)
+    );
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&run_clear.stdout).expect("parse run json");
+    assert!(
+        run_json.get("verification").is_none() && run_json.get("tolerance").is_none(),
+        "expected run -p \"\" to skip pass execution and tolerance inheritance: {run_json}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

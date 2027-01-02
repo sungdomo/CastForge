@@ -196,7 +196,7 @@ impl Pass for FuseMatmulEpiloguePass {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct GemmFusionOptions {
+struct GemmFusionOptions {
     pub do_horiz: bool,
     pub do_deq: bool,
     pub do_epi: bool,
@@ -206,7 +206,7 @@ pub(crate) struct GemmFusionOptions {
 /// Executes horizontal dot collection, quantized dequant+GEMM fusion, and top-down GEMM epilogue
 /// fusion (`bias`, `bias_relu`, `bias_tanh`, `bias_scale`, `bias_silu`, `bias_gelu`, and chained
 /// `*_residual`) in a **single forward traversal** per block.
-pub(crate) fn fuse_gemm_single_traversal(
+fn fuse_gemm_single_traversal(
     module: &mut Module,
     opts: GemmFusionOptions,
 ) -> (usize, usize, usize) {

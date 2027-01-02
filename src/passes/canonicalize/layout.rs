@@ -39,7 +39,7 @@ impl Pass for ConvertLayoutPass {
     }
 }
 
-pub(crate) fn run_convert_layout(
+fn run_convert_layout(
     module: &mut Module,
     tgt_layout: &str,
     propagate: bool,
