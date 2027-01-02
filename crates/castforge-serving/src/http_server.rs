@@ -78,9 +78,9 @@ const CORS_EXPOSE_HEADERS: &str = "Inference-Header-Content-Length, Retry-After"
 const SOCKET_READ_BUF_BYTES: usize = 16 * 1024;
 const TIMEOUT_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 const COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
+const MIN_COMPRESSION_BYTES: usize = 1024;
 const MAX_INITIAL_BODY_ALLOC: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
-const MIN_COMPRESS_BODY_BYTES: usize = 1024;
 
 fn format_bind_addr(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -3661,9 +3661,7 @@ fn is_compression_eligible(
     binary_segments: &[OutputBuffer],
     uncompressed_len: usize,
 ) -> bool {
-    if resp.status == 204
-        || uncompressed_len < MIN_COMPRESS_BODY_BYTES
-        || !binary_segments.is_empty()
+    if resp.status == 204 || uncompressed_len < MIN_COMPRESSION_BYTES || !binary_segments.is_empty()
     {
         return false;
     }
@@ -4020,25 +4018,25 @@ fn write_response_to<W: Write>(
             std::io::Error::new(ErrorKind::InvalidInput, "response Content-Length overflow")
         })?
     };
+    let compression_eligible = is_compression_eligible(resp, binary_segments, uncompressed_len);
     let (compressed_body, content_encoding_header): (Option<Vec<u8>>, &str) =
-        if is_compression_eligible(resp, binary_segments, uncompressed_len) {
+        if compression_eligible {
             match response_encoding {
                 Some(enc) => match compress_response_body(&resp.body, enc) {
-                    Ok(compressed) => (
+                    Ok(compressed) if compressed.len() < uncompressed_len => (
                         Some(compressed),
                         match enc {
                             ResponseEncoding::Gzip => "Content-Encoding: gzip\r\n",
                             ResponseEncoding::Deflate => "Content-Encoding: deflate\r\n",
                         },
                     ),
-                    Err(_) => (None, ""),
+                    Ok(_) | Err(_) => (None, ""),
                 },
                 None => (None, ""),
             }
         } else {
             (None, "")
         };
-    let is_compressed = !content_encoding_header.is_empty();
     let allow_header = resp
         .allow
         .map(|methods| format!("Allow: {methods}\r\n"))
@@ -4056,7 +4054,7 @@ fn write_response_to<W: Write>(
         .map(|challenge| format!("WWW-Authenticate: {challenge}\r\n"))
         .unwrap_or_default();
     let vary_origin = matches!(cors_allow_origin, Some(origin) if origin != "*");
-    let vary_header = match (vary_origin, is_compressed) {
+    let vary_header = match (vary_origin, compression_eligible) {
         (true, true) => "Vary: Origin, Accept-Encoding\r\n",
         (true, false) => "Vary: Origin\r\n",
         (false, true) => "Vary: Accept-Encoding\r\n",
@@ -10207,7 +10205,7 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        let large_id = format!("comp-json-1-{}", "x".repeat(MIN_COMPRESS_BODY_BYTES));
+        let large_id = format!("comp-json-1-{}", "x".repeat(MIN_COMPRESSION_BYTES));
         let payload = serde_json::to_vec(&json!({
             "id": large_id,
             "inputs": [
@@ -10264,7 +10262,8 @@ mod tests {
             json!([11.0, 22.0, 33.0, 44.0])
         );
 
-        // 3. Deflate request + q=0 opt-out (uncompressed response).
+        // 3. Deflate request + q=0 opt-out (uncompressed response still emits Vary on eligible
+        // responses per RFC 9110 §12.5.5).
         let def_body = deflate_compress(&payload);
         let mut req_def = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
@@ -10278,14 +10277,15 @@ mod tests {
         let (st, head, resp_body) = send_raw_http_bytes(addr, &req_def);
         assert_eq!(st, 200);
         assert!(header_value(&head, "Content-Encoding").is_none());
-        assert!(header_value(&head, "Vary").is_none());
+        assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
         let decoded: Value = serde_json::from_slice(&resp_body).expect("plain json");
         assert_eq!(
             decoded["outputs"][0]["data"],
             json!([11.0, 22.0, 33.0, 44.0])
         );
 
-        // 4. Identity request encoding works identically to uncompressed.
+        // 4. Identity request encoding works identically to uncompressed and emits Vary on
+        // eligible responses.
         let mut req_id = format!(
             "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
              Content-Type: application/json\r\nContent-Encoding: identity\r\n\
@@ -10297,6 +10297,7 @@ mod tests {
         let (st, head, resp_body) = send_raw_http_bytes(addr, &req_id);
         assert_eq!(st, 200);
         assert!(header_value(&head, "Content-Encoding").is_none());
+        assert_eq!(header_value(&head, "Vary"), Some("Accept-Encoding"));
         let decoded: Value = serde_json::from_slice(&resp_body).expect("identity json");
         assert_eq!(
             decoded["outputs"][0]["data"],
@@ -10406,9 +10407,9 @@ mod tests {
         let stop = Arc::clone(&shutdown);
         let handle = thread::spawn(move || server.serve(stop));
 
-        // 1. Eligible (>= 1024 B) compressed response with specific CORS origin merges
-        // Vary: Origin, Accept-Encoding.
-        let cors_id = format!("cors-vary-{}", "v".repeat(MIN_COMPRESS_BODY_BYTES));
+        // 1. Eligible (>= 1024 B) compressed and uncompressed responses with specific CORS origin
+        // merge Vary: Origin, Accept-Encoding.
+        let cors_id = format!("cors-vary-{}", "v".repeat(MIN_COMPRESSION_BYTES));
         let infer_body = serde_json::to_vec(&json!({
             "id": cors_id,
             "inputs": [
@@ -10432,6 +10433,21 @@ mod tests {
         let decoded: Value = serde_json::from_slice(&gunzip_bytes(&body)).expect("decoded infer");
         assert_eq!(decoded["id"], cors_id);
 
+        let mut cors_plain_req = format!(
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            infer_body.len()
+        )
+        .into_bytes();
+        cors_plain_req.extend_from_slice(&infer_body);
+        let (st, head, body) = send_raw_http_bytes(addr, &cors_plain_req);
+        assert_eq!(st, 200);
+        assert!(header_value(&head, "Content-Encoding").is_none());
+        assert_eq!(header_value(&head, "Vary"), Some("Origin, Accept-Encoding"));
+        let decoded: Value = serde_json::from_slice(&body).expect("plain infer");
+        assert_eq!(decoded["id"], cors_id);
+
         // 1b. Small (< 1024 B) response with specific CORS origin skips compression and emits
         // Vary: Origin without Accept-Encoding.
         let (st, head, body) = send_raw_http_bytes(
@@ -10440,7 +10456,7 @@ mod tests {
               Accept-Encoding: gzip\r\nConnection: close\r\n\r\n",
         );
         assert_eq!(st, 200);
-        assert!(body.len() < MIN_COMPRESS_BODY_BYTES);
+        assert!(body.len() < MIN_COMPRESSION_BYTES);
         assert!(header_value(&head, "Content-Encoding").is_none());
         assert_eq!(header_value(&head, "Vary"), Some("Origin"));
         let meta: Value = serde_json::from_slice(&body).expect("plain metadata");
@@ -10596,8 +10612,8 @@ mod tests {
             .expect("serialize batch payload")
         };
 
-        let gz_id = format!("batch-gz-{}", "a".repeat(MIN_COMPRESS_BODY_BYTES));
-        let def_id = format!("batch-def-{}", "b".repeat(MIN_COMPRESS_BODY_BYTES));
+        let gz_id = format!("batch-gz-{}", "a".repeat(MIN_COMPRESSION_BYTES));
+        let def_id = format!("batch-def-{}", "b".repeat(MIN_COMPRESSION_BYTES));
         let gz_payload = gzip_compress(&mk_payload(&gz_id, 3.0));
         let def_payload = deflate_compress(&mk_payload(&def_id, 5.0));
 
@@ -11175,7 +11191,7 @@ mod tests {
         ];
         let header_payload = json!({"model_name": "shared_cmp", "outputs": []});
         let resp = HttpResponse::binary_inference(200, "OK", &header_payload, segs);
-        assert!(resp.content_length().expect("content_length") >= MIN_COMPRESS_BODY_BYTES);
+        assert!(resp.content_length().expect("content_length") >= MIN_COMPRESSION_BYTES);
 
         struct VectoredSliceSpy {
             out: Vec<u8>,
@@ -11241,7 +11257,7 @@ mod tests {
             "application/json",
             "text/plain; version=0.0.4; charset=utf-8",
         ] {
-            let small_body = "a".repeat(MIN_COMPRESS_BODY_BYTES - 1);
+            let small_body = "a".repeat(MIN_COMPRESSION_BYTES - 1);
             let small_resp = HttpResponse::text(200, "OK", content_type, small_body.clone());
             for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
                 let mut wire = Vec::new();
@@ -11252,12 +11268,12 @@ mod tests {
                 assert!(header_value(head_str, "Vary").is_none());
                 assert_eq!(
                     header_value(head_str, "Content-Length"),
-                    Some((MIN_COMPRESS_BODY_BYTES - 1).to_string().as_str())
+                    Some((MIN_COMPRESSION_BYTES - 1).to_string().as_str())
                 );
                 assert_eq!(&wire[hdr_end + 4..], small_body.as_bytes());
             }
 
-            let large_body = "b".repeat(MIN_COMPRESS_BODY_BYTES);
+            let large_body = "b".repeat(MIN_COMPRESSION_BYTES);
             let large_resp = HttpResponse::text(200, "OK", content_type, large_body.clone());
             for (enc, enc_name) in [
                 (ResponseEncoding::Gzip, "gzip"),
@@ -11280,11 +11296,65 @@ mod tests {
                 };
                 assert_eq!(decoded, large_body.as_bytes());
             }
+
+            // Eligible uncompressed response still emits Vary: Accept-Encoding (RFC 9110 §12.5.5).
+            let mut wire = Vec::new();
+            write_response_to(
+                &mut wire,
+                &large_resp,
+                None,
+                Some("https://app.example.com"),
+                None,
+            )
+            .expect("write uncompressed eligible");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(header_value(head_str, "Content-Encoding").is_none());
+            assert_eq!(
+                header_value(head_str, "Vary"),
+                Some("Origin, Accept-Encoding")
+            );
+            assert_eq!(&wire[hdr_end + 4..], large_body.as_bytes());
         }
 
-        // 2. application/octet-stream skips compression even when >= 1024 bytes and
+        // 2. Incompressible >= 1024-byte text/plain payload skips compressed output (inflation
+        // guard) while still emitting Vary: Accept-Encoding.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut random_bytes = Vec::with_capacity(MIN_COMPRESSION_BYTES);
+        for _ in 0..MIN_COMPRESSION_BYTES {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            random_bytes.push((state >> 56) as u8);
+        }
+        let incompressible = HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "text/plain",
+            allow: None,
+            retry_after_secs: None,
+            www_authenticate: None,
+            is_preflight: false,
+            body: random_bytes.clone(),
+            binary_payload: None,
+        };
+        for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
+            let mut wire = Vec::new();
+            write_response_to(&mut wire, &incompressible, None, None, Some(enc))
+                .expect("write incompressible");
+            let hdr_end = find_header_end(&wire).expect("header end");
+            let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
+            assert!(
+                header_value(head_str, "Content-Encoding").is_none(),
+                "incompressible body should not be inflated for {enc:?}"
+            );
+            assert_eq!(header_value(head_str, "Vary"), Some("Accept-Encoding"));
+            assert_eq!(&wire[hdr_end + 4..], random_bytes.as_slice());
+        }
+
+        // 3. application/octet-stream skips compression even when >= 1024 bytes and
         // binary_segments is empty.
-        let octet_body = "c".repeat(MIN_COMPRESS_BODY_BYTES * 2);
+        let octet_body = "c".repeat(MIN_COMPRESSION_BYTES * 2);
         let octet_resp =
             HttpResponse::text(200, "OK", "application/octet-stream", octet_body.clone());
         for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
@@ -11297,7 +11367,7 @@ mod tests {
             assert_eq!(&wire[hdr_end + 4..], octet_body.as_bytes());
         }
 
-        // 3. Health and readiness probes with Accept-Encoding: gzip skip compression.
+        // 4. Health and readiness probes with Accept-Encoding: gzip skip compression.
         let server = HttpServer::bind(
             HttpServerConfig {
                 host: "127.0.0.1".to_string(),
