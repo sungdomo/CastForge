@@ -1072,7 +1072,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let rendered = if fmt == VizFormat::Html {
                 let trace_steps = if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run_with_trace(&mut module)?
                 } else {
                     let mut pm = PassManager::new();
@@ -1114,7 +1114,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             } else {
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
-                    let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run(&mut module)?;
                 }
                 render_module(&module, fmt)
@@ -1304,7 +1304,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 if strict_rewrites {
                     validate_strict_rewrites(&registry, &pm, Some(&spec))?;
                 }
@@ -1778,7 +1778,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let passes_spec = passes.clone();
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let fn_id = resolve_target_func(&module, func.as_deref())?;
@@ -1988,7 +1988,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let before = analyze_module_cost_with_roofline(&module, &roofline);
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
                 let after = analyze_module_cost_with_roofline(&module, &roofline);
                 if json {
@@ -2127,7 +2127,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let wgpu_device = crate::codegen::WgpuDeviceOptions::from_arg_or_env(
@@ -2224,7 +2224,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 let mut cloned = mod_a.clone();
                 let spec = passes.as_deref().unwrap_or("canonicalize");
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
                 pm.run(&mut cloned)?;
                 cloned
             };
@@ -2382,7 +2382,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             };
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2526,7 +2526,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             load_optional_weights(&mut module, weights.as_ref(), false)?;
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut module)?;
             }
             let saved_weights = save_weights.is_some();
@@ -2729,7 +2729,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             }
             if let Some(spec) = passes {
                 let registry = PassRegistry::with_builtin_passes();
-                let mut pm = PassManager::from_pipeline_str(&registry, &spec)?;
+                let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                 pm.run(&mut base)?;
             }
             let mut seen_syms = std::collections::HashSet::new();
@@ -3005,7 +3005,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let cfg = ReduceConfig {
                 max_steps,
                 verify_shapes,
-                log_progress: true,
+                log_progress: !crate::cli::output::is_quiet(),
             };
             let (reduced, _report) =
                 ddmin_reduce_module_with_diagnostics(&module, &cfg, |cand, is_baseline| {
@@ -6677,7 +6677,7 @@ fn run_module_pass_pipeline(
     baseline: NumericBaseline<'_>,
 ) -> Result<()> {
     let registry = PassRegistry::with_builtin_passes();
-    let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+    let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
     if cfg.bisect {
         run_pipeline_with_bisect_func(
             &registry,

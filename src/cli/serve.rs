@@ -1263,13 +1263,15 @@ fn spawn_repository_poller(
                     })) {
                         Ok(Ok(report)) => {
                             for name in &report.loaded {
-                                eprintln!("castforge-serve: poll loaded model `{name}`");
+                                status_eprintln!("castforge-serve: poll loaded model `{name}`");
                             }
                             for name in &report.unloaded {
-                                eprintln!("castforge-serve: poll unloaded model `{name}`");
+                                status_eprintln!("castforge-serve: poll unloaded model `{name}`");
                             }
                             for (name, err) in &report.failed {
-                                eprintln!("Warning: poll failed to load model `{name}`: {err}");
+                                status_eprintln!(
+                                    "Warning: poll failed to load model `{name}`: {err}"
+                                );
                             }
                         }
                         Ok(Err(err)) => {
@@ -1527,8 +1529,10 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         None => None,
     };
 
-    println!("{banner}");
-    let _ = std::io::stdout().flush();
+    if !crate::cli::output::is_quiet() {
+        println!("{banner}");
+        let _ = std::io::stdout().flush();
+    }
 
     server
         .serve_until(|| SIGNAL_SHUTDOWN.load(Ordering::Acquire))

@@ -12306,6 +12306,288 @@ fn test_cli_six_core_commands_load_external_models_and_reject_split_input() {
 }
 
 #[test]
+fn test_cli_quiet_suppresses_pass_reduce_disk_cache_c_composites_and_autotune_warnings() {
+    let dir = unique_tmp_path("quiet_all_sinks", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir = concat!(
+        "module @quiet_probe {\n",
+        "  func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {\n",
+        "    %z = stablehlo.add %x, %y : tensor<4xf32>\n",
+        "    func.return %z : tensor<4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("utf8 mlir path");
+
+    // 1. PassManager call sites outside `opt` (inspect, viz, codegen, diff) inherit `-q`.
+    let inspect_noisy = run_cli(&["inspect", mlir_s, "-p", "calibrate-quantize"], None);
+    assert!(
+        inspect_noisy.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect_noisy.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&inspect_noisy.stderr).contains("[castforge:warn]"),
+        "expected calibrate-quantize warning without -q, got:\n{}",
+        String::from_utf8_lossy(&inspect_noisy.stderr)
+    );
+
+    for args in [
+        vec!["-q", "inspect", mlir_s, "-p", "calibrate-quantize"],
+        vec!["-q", "viz", mlir_s, "-p", "calibrate-quantize"],
+        vec![
+            "-q",
+            "codegen",
+            mlir_s,
+            "-t",
+            "rust",
+            "-p",
+            "calibrate-quantize",
+        ],
+        vec!["-q", "diff", mlir_s, "-p", "calibrate-quantize"],
+    ] {
+        let out = run_cli(&args, None);
+        assert!(
+            out.status.success(),
+            "quiet command {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("[castforge:warn]"),
+            "expected -q to suppress pass warnings for {args:?}, got:\n{stderr}"
+        );
+    }
+
+    // 2. Commands::Reduce suppresses `[castforge:reduce]` progress lines under `-q`.
+    #[cfg(unix)]
+    {
+        let reduce_noisy = run_cli(&["reduce", mlir_s, "--test", "true"], None);
+        assert!(
+            reduce_noisy.status.success(),
+            "reduce failed: {}",
+            String::from_utf8_lossy(&reduce_noisy.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&reduce_noisy.stderr).contains("[castforge:reduce]"),
+            "expected [castforge:reduce] without -q, got:\n{}",
+            String::from_utf8_lossy(&reduce_noisy.stderr)
+        );
+
+        let reduce_quiet = run_cli(&["-q", "reduce", mlir_s, "--test", "true"], None);
+        assert!(
+            reduce_quiet.status.success(),
+            "quiet reduce failed: {}",
+            String::from_utf8_lossy(&reduce_quiet.stderr)
+        );
+        let reduce_q_err = String::from_utf8_lossy(&reduce_quiet.stderr);
+        assert!(
+            !reduce_q_err.contains("[castforge:reduce]"),
+            "expected -q to suppress [castforge:reduce], got:\n{reduce_q_err}"
+        );
+        assert!(
+            String::from_utf8_lossy(&reduce_quiet.stdout).contains("func.func"),
+            "expected reduced MLIR on stdout even under -q"
+        );
+    }
+
+    // 3. disk_cache (`CASTFORGE_CACHE_MAX_BYTES`) and c_composites corrupt-cache warnings.
+    #[cfg(unix)]
+    {
+        let cache_dir = dir.join("native_cache");
+        let cache_s = cache_dir.to_str().expect("utf8 cache dir");
+        let out_so = dir.join("libquiet.so");
+        let out_so_s = out_so.to_str().expect("utf8 out so");
+
+        let bin = env!("CARGO_BIN_EXE_castforge");
+        let bad_max_noisy = Command::new(bin)
+            .args([
+                "codegen",
+                mlir_s,
+                "-t",
+                "lib",
+                "-o",
+                out_so_s,
+                "--cache-dir",
+                cache_s,
+            ])
+            .env("CASTFORGE_CACHE_MAX_BYTES", "not-a-valid-size")
+            .output()
+            .expect("run castforge codegen with invalid CASTFORGE_CACHE_MAX_BYTES");
+        assert!(
+            bad_max_noisy.status.success(),
+            "codegen -t lib failed: {}",
+            String::from_utf8_lossy(&bad_max_noisy.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&bad_max_noisy.stderr)
+                .contains("warning: ignoring invalid CASTFORGE_CACHE_MAX_BYTES"),
+            "expected disk_cache warning without -q, got:\n{}",
+            String::from_utf8_lossy(&bad_max_noisy.stderr)
+        );
+
+        // Corrupt the cached .so artifact to trigger c_composites integrity warning.
+        let cached_so = fs::read_dir(&cache_dir)
+            .expect("read cache dir")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("so"))
+            .expect("cached .so file");
+        fs::write(&cached_so, b"corrupted-native-artifact").expect("corrupt cached .so");
+
+        let corrupt_so_noisy = run_cli(
+            &[
+                "codegen",
+                mlir_s,
+                "-t",
+                "lib",
+                "-o",
+                out_so_s,
+                "--cache-dir",
+                cache_s,
+            ],
+            None,
+        );
+        assert!(
+            corrupt_so_noisy.status.success(),
+            "codegen recompile failed: {}",
+            String::from_utf8_lossy(&corrupt_so_noisy.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&corrupt_so_noisy.stderr)
+                .contains("warning: cached native artifact"),
+            "expected c_composites cache eviction warning without -q, got:\n{}",
+            String::from_utf8_lossy(&corrupt_so_noisy.stderr)
+        );
+
+        // Corrupt again and verify `-q` suppresses both disk_cache and c_composites warnings.
+        fs::write(&cached_so, b"corrupted-native-artifact-2").expect("corrupt cached .so again");
+        let corrupt_so_quiet = Command::new(bin)
+            .args([
+                "-q",
+                "codegen",
+                mlir_s,
+                "-t",
+                "lib",
+                "-o",
+                out_so_s,
+                "--cache-dir",
+                cache_s,
+            ])
+            .env("CASTFORGE_CACHE_MAX_BYTES", "not-a-valid-size")
+            .output()
+            .expect("run quiet castforge codegen with invalid CASTFORGE_CACHE_MAX_BYTES");
+        assert!(
+            corrupt_so_quiet.status.success(),
+            "quiet codegen recompile failed: {}",
+            String::from_utf8_lossy(&corrupt_so_quiet.stderr)
+        );
+        let q_err = String::from_utf8_lossy(&corrupt_so_quiet.stderr);
+        assert!(
+            !q_err.contains("warning: ignoring invalid CASTFORGE_CACHE_MAX_BYTES")
+                && !q_err.contains("warning: cached native artifact"),
+            "expected -q to suppress disk_cache and c_composites warnings, got:\n{q_err}"
+        );
+
+        // 4. autotune/bench corrupt cached JIT binary integrity warning.
+        let bench_cache = dir.join("bench_cache");
+        let bench_cache_s = bench_cache.to_str().expect("utf8 bench cache dir");
+        let bench_warm = run_cli(
+            &[
+                "-q",
+                "bench",
+                mlir_s,
+                "-t",
+                "c",
+                "--cache-dir",
+                bench_cache_s,
+                "--warmup",
+                "1",
+                "--iters",
+                "1",
+                "--skip-verify",
+            ],
+            None,
+        );
+        assert!(
+            bench_warm.status.success(),
+            "bench warm failed: {}",
+            String::from_utf8_lossy(&bench_warm.stderr)
+        );
+
+        let cached_bench = fs::read_dir(&bench_cache)
+            .expect("read bench cache dir")
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bench"))
+            .expect("cached .bench file");
+        fs::write(&cached_bench, b"corrupted-bench-binary").expect("corrupt cached .bench");
+
+        let bench_noisy = run_cli(
+            &[
+                "bench",
+                mlir_s,
+                "-t",
+                "c",
+                "--cache-dir",
+                bench_cache_s,
+                "--warmup",
+                "1",
+                "--iters",
+                "1",
+                "--skip-verify",
+            ],
+            None,
+        );
+        assert!(
+            bench_noisy.status.success(),
+            "bench noisy recompile failed: {}",
+            String::from_utf8_lossy(&bench_noisy.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&bench_noisy.stderr)
+                .contains("warning: cached JIT benchmark binary"),
+            "expected autotune cache eviction warning without -q, got:\n{}",
+            String::from_utf8_lossy(&bench_noisy.stderr)
+        );
+
+        fs::write(&cached_bench, b"corrupted-bench-binary-2").expect("corrupt cached .bench again");
+        let bench_quiet = run_cli(
+            &[
+                "-q",
+                "bench",
+                mlir_s,
+                "-t",
+                "c",
+                "--cache-dir",
+                bench_cache_s,
+                "--warmup",
+                "1",
+                "--iters",
+                "1",
+                "--skip-verify",
+            ],
+            None,
+        );
+        assert!(
+            bench_quiet.status.success(),
+            "bench quiet recompile failed: {}",
+            String::from_utf8_lossy(&bench_quiet.stderr)
+        );
+        let bench_q_err = String::from_utf8_lossy(&bench_quiet.stderr);
+        assert!(
+            !bench_q_err.contains("warning: cached JIT benchmark binary"),
+            "expected -q to suppress autotune cache eviction warning, got:\n{bench_q_err}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_discovered_config_rejects_cache_dir_across_subcommands_and_allows_explicit() {
     let root = unique_tmp_path("disc_cache_dir_sec", "dir");
     let _ = fs::remove_dir_all(&root);

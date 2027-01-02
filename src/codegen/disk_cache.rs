@@ -352,7 +352,7 @@ pub(crate) fn warn_implicit_cache_fallback_once(cache_root: &Path, err: &anyhow:
     emit_warning_once(
         &IMPLICIT_CACHE_FALLBACK_WARNED,
         || format_implicit_cache_fallback_warning(cache_root, err),
-        |msg| eprintln!("{msg}"),
+        |msg| crate::diagnostics::warn_eprintln!("{msg}"),
     );
 }
 
@@ -397,7 +397,7 @@ pub fn resolve_cache_max_bytes() -> Option<u64> {
     resolve_cache_max_bytes_from_str_with_warn(
         raw.as_deref(),
         &INVALID_CACHE_MAX_BYTES_WARNED,
-        |msg| eprintln!("{msg}"),
+        |msg| crate::diagnostics::warn_eprintln!("{msg}"),
     )
 }
 
