@@ -3924,6 +3924,146 @@ module @i64_id_mod {
         self.assertEqual(unknown_err.code, 99)
         self.assertEqual(unknown_err.code_name, "CASTFORGE_ERR_UNKNOWN")
 
+    def test_provider_fallbacks_and_dynamic_wgpu_metadata(self) -> None:
+        dyn_mlir = (
+            "module {\n"
+            "  func.func @main(%arg0: tensor<nxf32>, %arg1: tensor<nxf32>) -> tensor<nxf32> {\n"
+            "    %r = stablehlo.add %arg0, %arg1 : tensor<nxf32>\n"
+            "    return %r : tensor<nxf32>\n"
+            "  }\n"
+            "}\n"
+        )
+
+        # 1. Single succeeding provider returns an empty fallback list.
+        with InferenceSession(dyn_mlir, providers=["interpreter"], client=self.cf) as sess:
+            self.assertEqual(sess.execution_mode, "interpreter")
+            self.assertEqual(sess.get_provider_fallbacks(), [])
+
+        # 2. Dynamic model with invalid wgpu device URI falls back to interpreter at creation
+        #    time and records the skipped wgpu failure in get_provider_fallbacks().
+        with InferenceSession(
+            dyn_mlir,
+            providers=[("wgpu", {"device": "vulkan://9"}), "interpreter"],
+            client=self.cf,
+        ) as sess:
+            self.assertEqual(sess.execution_mode, "interpreter")
+            self.assertEqual(sess.get_providers(), ["interpreter"])
+            fallbacks = sess.get_provider_fallbacks()
+            self.assertEqual(len(fallbacks), 1)
+            self.assertEqual(fallbacks[0]["provider"], "wgpu")
+            self.assertIn(
+                fallbacks[0]["status"],
+                ("CASTFORGE_ERR_DEVICE", "CASTFORGE_ERR_UNSUPPORTED"),
+            )
+            self.assertIn(
+                fallbacks[0]["status_code"],
+                (int(CastForgeStatus.ERR_DEVICE), int(CastForgeStatus.ERR_UNSUPPORTED)),
+            )
+            self.assertIsInstance(fallbacks[0]["error"], str)
+            self.assertTrue(len(fallbacks[0]["error"]) > 0)
+
+            # Defensive copy: mutating returned list or dict must not mutate session state.
+            fallbacks[0]["provider"] = "mutated"
+            fallbacks.append({"provider": "extra"})
+            fresh = sess.get_provider_fallbacks()
+            self.assertEqual(len(fresh), 1)
+            self.assertEqual(fresh[0]["provider"], "wgpu")
+
+        # 2b. Dynamic model falling back from invalid wgpu to compiled runs inference cleanly.
+        if "compiled" in self.cf.get_available_providers():
+            with InferenceSession(
+                dyn_mlir,
+                providers=[("wgpu", {"device": "vulkan://9"}), "compiled", "interpreter"],
+                client=self.cf,
+            ) as dyn_compiled:
+                self.assertEqual(dyn_compiled.execution_mode, "compiled")
+                fb = dyn_compiled.get_provider_fallbacks()
+                self.assertEqual(len(fb), 1)
+                self.assertEqual(fb[0]["provider"], "wgpu")
+                out = dyn_compiled.run(
+                    [array.array("f", [1.0, 2.0, 3.0]), array.array("f", [4.0, 5.0, 6.0])]
+                )
+                self.assertEqual(list(struct.unpack("<3f", out[0].tobytes())), [5.0, 7.0, 9.0])
+
+        # 3. Mocked dynamic wgpu session exposes device_uri, adapter_name, and provider_fallbacks
+        #    immediately after creation before any run() call.
+        keepalive: list[Any] = []
+        mock_meta = {
+            "function": "main",
+            "execution_mode": "wgpu",
+            "providers": ["wgpu"],
+            "provider_options": {"wgpu": {"device": "vulkan://0"}},
+            "provider_fallbacks": [
+                {
+                    "provider": "compiled",
+                    "status": "CASTFORGE_ERR_UNSUPPORTED",
+                    "status_code": int(CastForgeStatus.ERR_UNSUPPORTED),
+                    "error": "host compiler unavailable",
+                }
+            ],
+            "openmp_enabled": False,
+            "device_uri": "vulkan://0",
+            "adapter_name": "Test GPU (vulkan)",
+            "inputs": [],
+            "outputs": [],
+        }
+
+        class _MockDynWgpuLib:
+            def castforge_free_string(self, ptr: ctypes.c_void_p) -> None:
+                _ = ptr
+
+            def castforge_session_destroy(self, handle: ctypes.c_void_p) -> None:
+                _ = handle
+
+            def castforge_session_create(
+                self,
+                src: bytes,
+                fn: bytes | None,
+                pipe: bytes | None,
+                weights: bytes | None,
+                cfg: bytes,
+                out_sess: Any,
+                out_err: Any,
+            ) -> int:
+                _ = (src, fn, pipe, weights, cfg, out_err)
+                out_sess._obj.value = 0x5678
+                return 0
+
+            def castforge_session_metadata(
+                self,
+                handle: ctypes.c_void_p,
+                out_meta: Any,
+                out_err: Any,
+            ) -> int:
+                _ = (handle, out_err)
+                buf = ctypes.create_string_buffer(json.dumps(mock_meta).encode("utf-8"))
+                keepalive.append(buf)
+                out_meta._obj.value = ctypes.addressof(buf)
+                return 0
+
+        mock_client = CastForge.__new__(CastForge)
+        mock_client._lib = _MockDynWgpuLib()  # type: ignore[assignment]
+        mock_client._lib_path = "mock-dyn-wgpu-libcastforge.so"
+
+        with mock_client.create_session(
+            dyn_mlir,
+            providers=["compiled", ("wgpu", {"device": "vulkan://0"})],
+        ) as wgpu_sess:
+            self.assertEqual(wgpu_sess.execution_mode, "wgpu")
+            self.assertEqual(wgpu_sess.device_uri, "vulkan://0")
+            self.assertEqual(wgpu_sess.adapter_name, "Test GPU (vulkan)")
+            self.assertEqual(
+                wgpu_sess.get_provider_fallbacks(),
+                [
+                    {
+                        "provider": "compiled",
+                        "status": "CASTFORGE_ERR_UNSUPPORTED",
+                        "status_code": int(CastForgeStatus.ERR_UNSUPPORTED),
+                        "error": "host compiler unavailable",
+                    }
+                ],
+            )
+
 
 def _current_test_host_triple() -> str:
     import platform

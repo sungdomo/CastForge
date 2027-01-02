@@ -2561,6 +2561,31 @@ class InferenceSession:
             self._provider_options: dict[str, dict[str, Any]] = parsed_opts
         else:
             self._provider_options = {p: {} for p in self._providers}
+        raw_fallbacks = meta.get("provider_fallbacks")
+        parsed_fallbacks: list[dict[str, Any]] = []
+        if isinstance(raw_fallbacks, list):
+            for entry in raw_fallbacks:
+                if isinstance(entry, Mapping):
+                    prov = entry.get("provider")
+                    status = entry.get("status")
+                    status_code = entry.get("status_code")
+                    error = entry.get("error")
+                    if (
+                        isinstance(prov, str)
+                        and isinstance(status, str)
+                        and isinstance(status_code, int)
+                        and not isinstance(status_code, bool)
+                        and isinstance(error, str)
+                    ):
+                        parsed_fallbacks.append(
+                            {
+                                "provider": prov,
+                                "status": status,
+                                "status_code": status_code,
+                                "error": error,
+                            }
+                        )
+        self._provider_fallbacks: tuple[dict[str, Any], ...] = tuple(parsed_fallbacks)
         raw_device_uri = meta.get("device_uri")
         self._device_uri: str | None = str(raw_device_uri) if raw_device_uri is not None else None
         raw_adapter_name = meta.get("adapter_name")
@@ -2698,6 +2723,10 @@ class InferenceSession:
     def get_provider_options(self) -> dict[str, dict[str, Any]]:
         """Return a mapping from active provider name to its configured options."""
         return {k: dict(v) for k, v in self._provider_options.items()}
+
+    def get_provider_fallbacks(self) -> list[dict[str, Any]]:
+        """Return skipped provider failure diagnostics recorded during session creation."""
+        return [dict(item) for item in self._provider_fallbacks]
 
     def close(self) -> None:
         """Release the native session handle, cached weights, and any compiled shared library."""
