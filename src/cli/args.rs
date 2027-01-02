@@ -1123,7 +1123,12 @@ pub struct ExportArgs {
     #[arg(
         long = "gguf-pure",
         requires = "gguf_type",
-        conflicts_with_all = ["gguf_leave_output_tensor", "gguf_output_tensor_type"]
+        conflicts_with_all = [
+            "gguf_leave_output_tensor",
+            "gguf_output_tensor_type",
+            "gguf_token_embedding_type",
+            "gguf_tensor_type",
+        ]
     )]
     pub gguf_pure: bool,
 
@@ -1138,6 +1143,16 @@ pub struct ExportArgs {
     /// Explicit GGML type override for the output/head tensor when exporting to GGUF
     #[arg(long = "gguf-output-tensor-type")]
     pub gguf_output_tensor_type: Option<String>,
+
+    /// Explicit GGML type override for token embedding tensors (`token_embd.weight` /
+    /// `embed_tokens.weight`) when exporting to GGUF
+    #[arg(long = "gguf-token-embedding-type", value_name = "TYPE")]
+    pub gguf_token_embedding_type: Option<String>,
+
+    /// Repeatable regex-based per-tensor GGML type override (`<regex=type>`) evaluated in
+    /// declaration order (first match wins; takes precedence over all other GGUF overrides)
+    #[arg(long = "gguf-tensor-type", value_name = "REGEX=TYPE")]
+    pub gguf_tensor_type: Vec<String>,
 
     /// Maximum tensor payload size per SafeTensors shard (e.g. `5GB`, `2GiB`, `500MB`, or byte
     /// count; defaults to `5GB` when `-o` ends with `.safetensors.index.json`)

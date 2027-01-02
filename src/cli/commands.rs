@@ -51,14 +51,14 @@ use crate::ir::viz::{
 use crate::ir::{
     BytecodeWriteOptions, ColorChoice, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
     DEFAULT_SAFETENSORS_MAX_SHARD_SIZE, Dim, ExportTensorView, GgmlType, GgufExportOptions,
-    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, LoadedTypedTensor,
-    MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason, OnnxExportOptions,
-    OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport, SafetensorsSaveReport,
-    SafetensorsShardOptions, TensorStore, TensorType, detect_export_format, detect_import_format,
-    export_gguf_file, export_gguf_file_with_report, export_onnx_binary_file_with_options,
-    export_onnx_file, format_shape_verify_errors, import_gguf_file,
-    import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file, is_mlir_bytecode,
-    load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
+    GgufExportPreset, GgufExportReport, GgufOutputTensorDisposition, GgufTensorTypeOverride,
+    LoadedTypedTensor, MAX_BYTECODE_VERSION, MIN_BYTECODE_VERSION, Module, OmittedResourceReason,
+    OnnxExportOptions, OpId, Payload, PrintOptions, ResourceEmitPolicy, ResourcePrintReport,
+    SafetensorsSaveReport, SafetensorsShardOptions, TensorStore, TensorType, detect_export_format,
+    detect_import_format, export_gguf_file, export_gguf_file_with_report,
+    export_onnx_binary_file_with_options, export_onnx_file, format_shape_verify_errors,
+    import_gguf_file, import_hf_model_dir_with_options, import_onnx_file, import_safetensors_file,
+    is_mlir_bytecode, load_npy_typed_file, load_safetensors_typed_file, parse_mlir_bytecode,
     parse_mlir_with_source_locations, print_mlir, print_mlir_with_report,
     verify_module_stablehlo_shapes, write_mlir_bytecode_with_report,
 };
@@ -2366,6 +2366,8 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 gguf_pure,
                 gguf_leave_output_tensor,
                 gguf_output_tensor_type,
+                gguf_token_embedding_type,
+                gguf_tensor_type,
                 max_shard_size,
             } = *args;
             let (passes, weights) = if let Some(cfg) = project_cfg {
@@ -2401,11 +2403,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let has_gguf_opts = gguf_type.is_some()
                 || gguf_pure
                 || gguf_leave_output_tensor
-                || gguf_output_tensor_type.is_some();
+                || gguf_output_tensor_type.is_some()
+                || gguf_token_embedding_type.is_some()
+                || !gguf_tensor_type.is_empty();
             if normalized_fmt != "gguf" && has_gguf_opts {
                 anyhow::bail!(
                     "GGUF quantization flags (`--gguf-type`, `--gguf-pure`, \
-                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`) are only \
+                     `--gguf-leave-output-tensor`, `--gguf-output-tensor-type`, \
+                     `--gguf-token-embedding-type`, `--gguf-tensor-type`) are only \
                      supported when exporting to `gguf` format \
                      (resolved format: `{normalized_fmt}`)"
                 );
@@ -2432,12 +2437,22 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     .as_deref()
                     .map(GgmlType::parse_export_target)
                     .transpose()?;
+                let parsed_token_embd_ty = gguf_token_embedding_type
+                    .as_deref()
+                    .map(GgmlType::parse_export_target)
+                    .transpose()?;
+                let parsed_tensor_overrides = gguf_tensor_type
+                    .iter()
+                    .map(|spec| GgufTensorTypeOverride::parse(spec))
+                    .collect::<Result<Vec<_>>>()?;
                 let opts = GgufExportOptions {
                     target_type: None,
                     preset: parsed_preset,
                     pure: gguf_pure,
                     leave_output_tensor: gguf_leave_output_tensor,
                     output_tensor_type: parsed_output_ty,
+                    token_embedding_type: parsed_token_embd_ty,
+                    tensor_type_overrides: parsed_tensor_overrides,
                 };
                 opts.validate()?;
                 Some(opts)

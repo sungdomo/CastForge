@@ -9649,6 +9649,263 @@ fn test_cli_gguf_option_validation_and_fallback_reporting() {
     let _ = fs::remove_file(&st_path);
 }
 
+#[test]
+fn cli_export_and_chain_gguf_tensor_type_and_token_embedding_overrides() {
+    use castforge::ir::{
+        DType, Dim, GgmlType, TensorBacking, TensorEntry, TensorStore, TensorType,
+        import_gguf_bytes,
+    };
+
+    let missing_in = unique_tmp_path("gguf_ov_missing", "safetensors");
+    let missing_in_s = missing_in.to_str().expect("missing utf8");
+    let out_dummy = unique_tmp_path("gguf_ov_dummy", "gguf");
+    let out_dummy_s = out_dummy.to_str().expect("dummy utf8");
+
+    // 1. Clap rejects --gguf-pure combined with --gguf-token-embedding-type or --gguf-tensor-type.
+    for (args, expected_terms) in [
+        (
+            vec![
+                "export",
+                missing_in_s,
+                "-o",
+                out_dummy_s,
+                "--gguf-type",
+                "q4_k",
+                "--gguf-pure",
+                "--gguf-token-embedding-type",
+                "q6_k",
+            ],
+            vec!["cannot be used with", "--gguf-token-embedding-type"],
+        ),
+        (
+            vec![
+                "export",
+                missing_in_s,
+                "-o",
+                out_dummy_s,
+                "--gguf-type",
+                "q4_k",
+                "--gguf-pure",
+                "--gguf-tensor-type",
+                ".*ffn_gate_inp.*=f32",
+            ],
+            vec!["cannot be used with", "--gguf-tensor-type"],
+        ),
+    ] {
+        let res = run_cli(&args, None);
+        assert!(
+            !res.status.success(),
+            "expected Clap parse failure for {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        for term in expected_terms {
+            assert!(
+                stderr.contains(term),
+                "expected `{term}` in stderr for {args:?}, got:\n{stderr}"
+            );
+        }
+    }
+
+    // 2. Non-GGUF format guard rejects the new flags before loading weights.
+    let out_onnx = unique_tmp_path("gguf_ov_bad_fmt", "onnx");
+    let out_onnx_s = out_onnx.to_str().expect("onnx utf8");
+    for extra in [
+        vec!["--gguf-token-embedding-type", "q6_k"],
+        vec!["--gguf-tensor-type", ".*ffn_gate_inp.*=f32"],
+    ] {
+        let mut args = vec!["export", missing_in_s, "-o", out_onnx_s];
+        args.extend(extra);
+        let res = run_cli(&args, None);
+        assert!(!res.status.success(), "expected format error for {args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("--gguf-token-embedding-type") && stderr.contains("--gguf-tensor-type"),
+            "expected new flags listed in format guard error, got:\n{stderr}"
+        );
+    }
+
+    // 3. Malformed rule, invalid regex, and unsupported target fail fast before model load.
+    for (flag, val, expected) in [
+        (
+            "--gguf-tensor-type",
+            "missing_equals",
+            "expected `<regex=type>`",
+        ),
+        ("--gguf-tensor-type", "[unclosed=f32", "Invalid regex"),
+        ("--gguf-tensor-type", ".*attn.*=q2_k", "Invalid target type"),
+        (
+            "--gguf-token-embedding-type",
+            "q2_k",
+            "Unsupported GGUF target type",
+        ),
+    ] {
+        let res = run_cli(
+            &["export", missing_in_s, "-o", out_dummy_s, flag, val],
+            None,
+        );
+        assert!(!res.status.success(), "expected failure for {flag} {val}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains(expected),
+            "expected `{expected}` for {flag} {val}, got:\n{stderr}"
+        );
+    }
+
+    // 4. End-to-end export with --gguf-type q4_k_m, --gguf-token-embedding-type q6_k, and
+    //    repeatable --gguf-tensor-type rules verifying first-match-wins precedence.
+    let mut store = TensorStore::new();
+    let vals: Vec<f32> = (0..512).map(|i| (i as f32) * 0.001).collect();
+    let shape = TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32);
+    for name in [
+        "token_embd.weight",
+        "blk.0.ffn_gate_inp.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.attn_k.weight",
+        "output.weight",
+    ] {
+        store.insert(TensorEntry::from_f32(name, shape.clone(), vals.clone()));
+    }
+    let st_path = unique_tmp_path("gguf_ov_in", "safetensors");
+    store
+        .save_safetensors_file(&st_path)
+        .expect("save safetensors");
+    let st_s = st_path.to_str().expect("st utf8");
+
+    let out_gguf = unique_tmp_path("gguf_ov_out", "gguf");
+    let out_gguf_s = out_gguf.to_str().expect("out gguf utf8");
+    let res = run_cli(
+        &[
+            "export",
+            st_s,
+            "-o",
+            out_gguf_s,
+            "--gguf-type",
+            "q4_k_m",
+            "--gguf-token-embedding-type",
+            "q6_k",
+            "--gguf-tensor-type",
+            ".*ffn_gate_inp.*=f32",
+            "--gguf-tensor-type",
+            r"blk\.0\.attn_q=q8_0",
+            "--gguf-tensor-type",
+            r"blk\.0\.attn_.*=f16",
+            "--gguf-tensor-type",
+            r"^output\.weight$=bf16",
+            "--gguf-output-tensor-type",
+            "f16",
+        ],
+        None,
+    );
+    assert!(
+        res.status.success(),
+        "export with overrides failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let imp = import_gguf_bytes(&fs::read(&out_gguf).expect("read gguf")).expect("import gguf");
+    assert!(matches!(
+        imp.tensor_store
+            .get("token_embd.weight")
+            .expect("token_embd")
+            .backing,
+        TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::Q6_K,
+            ..
+        }
+    ));
+    assert_eq!(
+        imp.tensor_store
+            .get("blk.0.ffn_gate_inp.weight")
+            .expect("router")
+            .ty
+            .dtype,
+        DType::F32
+    );
+    assert!(matches!(
+        imp.tensor_store
+            .get("blk.0.attn_q.weight")
+            .expect("attn_q")
+            .backing,
+        TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::Q8_0,
+            ..
+        }
+    ));
+    assert_eq!(
+        imp.tensor_store
+            .get("blk.0.attn_k.weight")
+            .expect("attn_k")
+            .ty
+            .dtype,
+        DType::F16
+    );
+    assert_eq!(
+        imp.tensor_store
+            .get("output.weight")
+            .expect("output")
+            .ty
+            .dtype,
+        DType::BF16
+    );
+    let _ = fs::remove_file(&out_gguf);
+
+    // 5. `castforge chain` supports token_embedding_type and semicolon-separated tensor_types.
+    let out_chain = unique_tmp_path("gguf_ov_chain", "gguf");
+    let out_chain_s = out_chain.to_str().expect("chain gguf utf8");
+    let chain_res = run_cli(
+        &[
+            "chain",
+            st_s,
+            "-s",
+            "import-safetensors,export-gguf(type=q4_k_m,token_embedding_type=q6_k,\
+             tensor_types=\".*ffn_gate_inp.*=f32;blk\\.0\\.attn_q=q8_0\")",
+            "-o",
+            out_chain_s,
+        ],
+        None,
+    );
+    assert!(
+        chain_res.status.success(),
+        "chain export-gguf with overrides failed: {}",
+        String::from_utf8_lossy(&chain_res.stderr)
+    );
+    let imp_chain =
+        import_gguf_bytes(&fs::read(&out_chain).expect("read chain gguf")).expect("import chain");
+    assert!(matches!(
+        imp_chain
+            .tensor_store
+            .get("token_embd.weight")
+            .expect("chain token_embd")
+            .backing,
+        TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::Q6_K,
+            ..
+        }
+    ));
+    assert_eq!(
+        imp_chain
+            .tensor_store
+            .get("blk.0.ffn_gate_inp.weight")
+            .expect("chain router")
+            .ty
+            .dtype,
+        DType::F32
+    );
+    assert!(matches!(
+        imp_chain
+            .tensor_store
+            .get("blk.0.attn_q.weight")
+            .expect("chain attn_q")
+            .backing,
+        TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::Q8_0,
+            ..
+        }
+    ));
+
+    let _ = fs::remove_file(&out_chain);
+    let _ = fs::remove_file(&st_path);
+}
+
 fn assert_closed_pipe_clean_exit(args: &[&str]) {
     use std::io::Read;
 

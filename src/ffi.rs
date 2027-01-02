@@ -6,12 +6,12 @@ use crate::codegen::{
     generate_synthetic_inputs, inspect_module, validate_thread_count, validate_workgroup_size,
 };
 use crate::ir::{
-    ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset, Module, OpId,
-    detect_export_format, detect_import_format, export_gguf_file, export_gguf_file_with_options,
-    export_onnx_binary_file, export_onnx_file, import_gguf_bytes, import_gguf_file,
-    import_hf_config_json, import_hf_model_dir, import_onnx_bytes, import_onnx_file,
-    import_onnx_json, import_safetensors_bytes, import_safetensors_file, is_mlir_bytecode,
-    parse_mlir, parse_mlir_bytecode, print_mlir,
+    ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset, GgufTensorTypeOverride,
+    Module, OpId, detect_export_format, detect_import_format, export_gguf_file,
+    export_gguf_file_with_options, export_onnx_binary_file, export_onnx_file, import_gguf_bytes,
+    import_gguf_file, import_hf_config_json, import_hf_model_dir, import_onnx_bytes,
+    import_onnx_file, import_onnx_json, import_safetensors_bytes, import_safetensors_file,
+    is_mlir_bytecode, parse_mlir, parse_mlir_bytecode, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
@@ -37,6 +37,36 @@ pub const CASTFORGE_ABI_VERSION: u32 = 1;
 
 const VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TensorTypeOverrideJson {
+    Spec(String),
+    Object {
+        pattern: String,
+        #[serde(alias = "type")]
+        target_type: String,
+    },
+}
+
+impl TensorTypeOverrideJson {
+    fn into_override(self) -> Result<GgufTensorTypeOverride, String> {
+        match self {
+            Self::Spec(spec) => GgufTensorTypeOverride::parse(&spec).map_err(|e| e.to_string()),
+            Self::Object {
+                pattern,
+                target_type,
+            } => {
+                let target_type =
+                    GgmlType::parse_export_target(&target_type).map_err(|e| e.to_string())?;
+                Ok(GgufTensorTypeOverride {
+                    pattern,
+                    target_type,
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ExportOptionsJson {
@@ -48,6 +78,14 @@ struct ExportOptionsJson {
     leave_output_tensor: Option<bool>,
     #[serde(alias = "gguf_output_tensor_type")]
     output_tensor_type: Option<String>,
+    #[serde(alias = "gguf_token_embedding_type")]
+    token_embedding_type: Option<String>,
+    #[serde(
+        alias = "gguf_tensor_type",
+        alias = "tensor_type",
+        alias = "tensor_types"
+    )]
+    tensor_type_overrides: Vec<TensorTypeOverrideJson>,
 }
 
 impl ExportOptionsJson {
@@ -56,6 +94,8 @@ impl ExportOptionsJson {
             || self.pure.is_some()
             || self.leave_output_tensor.is_some()
             || self.output_tensor_type.is_some()
+            || self.token_embedding_type.is_some()
+            || !self.tensor_type_overrides.is_empty()
     }
 
     fn into_gguf_options(self) -> Result<GgufExportOptions, String> {
@@ -71,12 +111,25 @@ impl ExportOptionsJson {
             .map(GgmlType::parse_export_target)
             .transpose()
             .map_err(|e| e.to_string())?;
+        let token_embedding_type = self
+            .token_embedding_type
+            .as_deref()
+            .map(GgmlType::parse_export_target)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let tensor_type_overrides = self
+            .tensor_type_overrides
+            .into_iter()
+            .map(TensorTypeOverrideJson::into_override)
+            .collect::<Result<Vec<_>, _>>()?;
         let opts = GgufExportOptions {
             target_type: None,
             preset,
             pure: self.pure.unwrap_or(false),
             leave_output_tensor: self.leave_output_tensor.unwrap_or(false),
             output_tensor_type,
+            token_embedding_type,
+            tensor_type_overrides,
         };
         opts.validate().map_err(|e| e.to_string())?;
         Ok(opts)
@@ -327,7 +380,9 @@ pub unsafe extern "C" fn castforge_export_model(
 /// `onnx`, `onnx-json`, or `safetensors`).
 ///
 /// For `gguf` export, `options_json` may specify `gguf_type` (or `type` / `target_type`), `pure`,
-/// `leave_output_tensor`, and `output_tensor_type`.
+/// `leave_output_tensor`, `output_tensor_type`, `token_embedding_type`, and
+/// `tensor_type_overrides` (list of `"<regex=type>"` strings or `{"pattern", "target_type"}`
+/// objects).
 ///
 /// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
 /// non-null).
@@ -2197,6 +2252,18 @@ mod tests {
                 r#"{"gguf_type":"q4_k","pure":true,"output_tensor_type":"f16"}"#,
                 "pure",
             ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"token_embedding_type":"q6_k"}"#,
+                "pure",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"tensor_type_overrides":[".*w.*=f16"]}"#,
+                "pure",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","tensor_type_overrides":["[bad=f16"]}"#,
+                "Invalid regex",
+            ),
             (r#"{"pure":true}"#, "requires"),
             (r#"{"leave_output_tensor":true}"#, "requires"),
         ] {
@@ -2220,6 +2287,36 @@ mod tests {
                 "expected `{expected}` for {json_str}, got: {err_msg}"
             );
         }
+
+        // Valid token_embedding_type and tensor_type_overrides succeed via FFI.
+        let out_overrides = tmp_dir.join("overrides.gguf");
+        let out_overrides_c =
+            CString::new(out_overrides.to_str().expect("utf8 path")).expect("cstr");
+        let opts_overrides = CString::new(concat!(
+            r#"{"gguf_type":"q4_k_m","token_embedding_type":"q6_k","#,
+            r#""tensor_type_overrides":[".*attn.*=f16","#,
+            r#"{"pattern":".*router.*","target_type":"f32"}]}"#,
+        ))
+        .expect("overrides json");
+        let mut ov_err: *mut c_char = std::ptr::null_mut();
+        let rc_ov = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_overrides_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opts_overrides.as_ptr(),
+                &raw mut ov_err,
+            )
+        };
+        assert_eq!(
+            rc_ov,
+            0,
+            "FFI export with overrides failed: {}",
+            take_c_string(ov_err)
+        );
+        assert!(out_overrides.exists());
 
         // Non-GGUF format rejects GGUF quantization options.
         let out_onnx = tmp_dir.join("mismatch.onnx");
