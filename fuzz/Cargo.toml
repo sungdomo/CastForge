@@ -37,6 +37,7 @@ unsafe_op_in_unsafe_fn = "warn"
 unused_qualifications = "warn"
 
 [lints.clippy]
+allow_attributes = "warn"
 as_ptr_cast_mut = "warn"
 assigning_clones = "warn"
 borrow_as_ptr = "warn"

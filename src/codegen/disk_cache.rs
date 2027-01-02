@@ -3968,7 +3968,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[expect(deprecated)]
     fn test_deprecated_get_path_compatibility() {
         let dir = temp_cache_dir("deprecated_get_path_compat");
         let cache = DiskArtifactCache::new(dir.join("cache"));

@@ -180,7 +180,7 @@ pub trait InferenceBackend: Send + Sync + 'static {
                 .collect();
             f32_inputs.push(vals);
         }
-        #[allow(deprecated)]
+        #[expect(deprecated)]
         let out_f32 = self.infer_f32(&f32_inputs)?;
         let mut out_bytes = Vec::with_capacity(out_f32.len() * 4);
         for v in out_f32 {
@@ -7171,7 +7171,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_legacy_infer_f32_fallback_via_default_infer() {
         struct LegacyAddBackend {
             metadata: ModelMetadataResponse,

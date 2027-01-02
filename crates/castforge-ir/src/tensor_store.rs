@@ -2152,7 +2152,7 @@ impl TensorStore {
     ///
     /// Retained for isolated one-off callers outside export loops; export loops should reuse an
     /// [`ExternalSliceReader`] to avoid reopening files and reallocating the 64 KiB buffer.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn stream_external_slice<W: std::io::Write>(
         path: &std::path::Path,
         offset: u64,
