@@ -5445,6 +5445,29 @@ fn render_timeline_html_views(
               <span>Clear</span>
               <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
             </button>
+            <div class="pane-resize-controls" role="group" aria-label="Inspector height">
+              <button
+                id="shrinkInspectorBtn"
+                type="button"
+                class="mini-btn pane-resize-btn"
+                aria-label="Shrink inspector"
+                title="Shrink inspector"
+              >&minus;</button>
+              <button
+                id="growInspectorBtn"
+                type="button"
+                class="mini-btn pane-resize-btn"
+                aria-label="Grow inspector"
+                title="Grow inspector"
+              >+</button>
+              <button
+                id="resetInspectorBtn"
+                type="button"
+                class="mini-btn pane-resize-btn"
+                aria-label="Reset inspector height"
+                title="Reset inspector height"
+              >&#8634;</button>
+            </div>
             <button
               id="inspectorExpandBtn"
               type="button"
@@ -10857,6 +10880,37 @@ function syncInspectorExpandButton() {{
   btn.title = inspectorExpanded ? 'Restore previous inspector height' : 'Expand inspector height';
 }}
 
+function syncInspectorResizeButtons(clamped, bounds) {{
+  const codePane = document.getElementById('codePane');
+  const shrinkBtn = document.getElementById('shrinkInspectorBtn');
+  const growBtn = document.getElementById('growInspectorBtn');
+  const resetBtn = document.getElementById('resetInspectorBtn');
+  const disableShrink = clamped <= bounds.min;
+  const disableGrow = clamped >= bounds.max;
+  const disableReset = !(codePane && codePane.style.getPropertyValue('--inspector-height'));
+  if (shrinkBtn) {{
+    withFocusHandoff(
+      shrinkBtn,
+      () => {{ shrinkBtn.disabled = disableShrink; }},
+      [growBtn, resetBtn, '#inspectorSplitter', '#inspectorExpandBtn']
+    );
+  }}
+  if (growBtn) {{
+    withFocusHandoff(
+      growBtn,
+      () => {{ growBtn.disabled = disableGrow; }},
+      [shrinkBtn, resetBtn, '#inspectorSplitter', '#inspectorExpandBtn']
+    );
+  }}
+  if (resetBtn) {{
+    withFocusHandoff(
+      resetBtn,
+      () => {{ resetBtn.disabled = disableReset; }},
+      [shrinkBtn, growBtn, '#inspectorSplitter', '#inspectorExpandBtn']
+    );
+  }}
+}}
+
 function syncInspectorSplitterAria() {{
   const splitter = document.getElementById('inspectorSplitter');
   const inspector = document.getElementById('inspector');
@@ -10867,6 +10921,7 @@ function syncInspectorSplitterAria() {{
   splitter.setAttribute('aria-valuemin', String(bounds.min));
   splitter.setAttribute('aria-valuemax', String(bounds.max));
   splitter.setAttribute('aria-valuenow', String(clamped));
+  syncInspectorResizeButtons(clamped, bounds);
   syncInspectorExpandButton();
 }}
 
@@ -10883,6 +10938,7 @@ function applyInspectorHeight(px, persist) {{
     splitter.setAttribute('aria-valuenow', String(clamped));
   }}
   if (persist) writeStoredInspectorHeight(clamped);
+  syncInspectorResizeButtons(clamped, bounds);
   syncInspectorExpandButton();
 }}
 
@@ -11066,6 +11122,33 @@ function setupInspectorSplitter() {{
       applyInspectorHeight(bounds.max, true);
     }}
   }});
+  const shrinkBtn = document.getElementById('shrinkInspectorBtn');
+  const growBtn = document.getElementById('growInspectorBtn');
+  const resetBtn = document.getElementById('resetInspectorBtn');
+  if (shrinkBtn) {{
+    shrinkBtn.addEventListener('click', () => {{
+      if (isCompactViewport()) return;
+      inspectorExpanded = false;
+      arenaAutoCollapsedByExpand = false;
+      const cur = inspector.getBoundingClientRect().height;
+      applyInspectorHeight(cur - INSPECTOR_SPLITTER_STEP, true);
+    }});
+  }}
+  if (growBtn) {{
+    growBtn.addEventListener('click', () => {{
+      if (isCompactViewport()) return;
+      inspectorExpanded = false;
+      arenaAutoCollapsedByExpand = false;
+      const cur = inspector.getBoundingClientRect().height;
+      applyInspectorHeight(cur + INSPECTOR_SPLITTER_STEP, true);
+    }});
+  }}
+  if (resetBtn) {{
+    resetBtn.addEventListener('click', () => {{
+      resetInspectorHeight(true);
+      announceStatus('Selected operation inspector height reset.');
+    }});
+  }}
   if (expandBtn) {{
     expandBtn.addEventListener('click', () => toggleInspectorExpanded());
   }}
@@ -14119,6 +14202,13 @@ module @weight_inspector_test {
             r#"aria-pressed="false""#,
             r#"title="Expand inspector height""#,
             ">Expand</button>",
+            r#"aria-label="Inspector height""#,
+            r#"id="shrinkInspectorBtn""#,
+            r#"id="growInspectorBtn""#,
+            r#"id="resetInspectorBtn""#,
+            r#"aria-label="Shrink inspector""#,
+            r#"aria-label="Grow inspector""#,
+            r#"aria-label="Reset inspector height""#,
             r#"id="arenaToggleBtn""#,
             r#"aria-controls="arenaPanel""#,
             r#"aria-expanded="true""#,
@@ -14128,11 +14218,14 @@ module @weight_inspector_test {
             "const INSPECTOR_HEIGHT_STORAGE_KEY = 'castforge-viz-inspector-height';",
             "const ARENA_COLLAPSED_STORAGE_KEY = 'castforge-viz-arena-collapsed';",
             "function getInspectorBounds()",
+            "function syncInspectorResizeButtons(clamped, bounds)",
             "function applyInspectorHeight(px, persist)",
             "function resetInspectorHeight(persist)",
             "function setArenaCollapsed(collapsed, persist, reallocate)",
             "function toggleInspectorExpanded()",
             "function setupInspectorSplitter()",
+            "applyInspectorHeight(cur - INSPECTOR_SPLITTER_STEP, true);",
+            "applyInspectorHeight(cur + INSPECTOR_SPLITTER_STEP, true);",
             "splitter.addEventListener('lostpointercapture', stopDrag);",
         ] {
             assert!(
@@ -14228,6 +14321,10 @@ module @weight_inspector_test {
         assert!(
             compact_block.contains(".inspector-expand-btn {\n      display: none;\n    }"),
             "compact layout must hide desktop .inspector-expand-btn"
+        );
+        assert!(
+            compact_block.contains(".pane-resize-controls {\n      display: none;\n    }"),
+            "compact layout must hide desktop .pane-resize-controls"
         );
     }
 
