@@ -5406,7 +5406,7 @@ fn render_timeline_html_views(
             class="mini-btn arena-toggle-btn"
             aria-expanded="true"
             aria-controls="arenaPanel"
-            aria-label="Collapse Arena Memory & Liveness Summary"
+            aria-label="Arena Memory & Liveness Summary"
             title="Collapse Arena Memory & Liveness Summary"
           ><span class="arena-toggle-icon" aria-hidden="true">&#9662;</span></button>
         </div>
@@ -10840,7 +10840,6 @@ function getInspectorBounds() {{
 function syncInspectorExpandButton() {{
   const btn = document.getElementById('inspectorExpandBtn');
   if (!btn) return;
-  btn.textContent = inspectorExpanded ? 'Restore' : 'Expand';
   btn.setAttribute('aria-pressed', inspectorExpanded ? 'true' : 'false');
   btn.title = inspectorExpanded ? 'Restore previous inspector height' : 'Expand inspector height';
 }}
@@ -10917,11 +10916,9 @@ function setArenaCollapsed(collapsed, persist, reallocate) {{
   if (arenaPanel) arenaPanel.hidden = next;
   if (btn) {{
     btn.setAttribute('aria-expanded', next ? 'false' : 'true');
-    const label = next
+    btn.title = next
       ? 'Expand Arena Memory & Liveness Summary'
       : 'Collapse Arena Memory & Liveness Summary';
-    btn.setAttribute('aria-label', label);
-    btn.title = label;
   }}
   if (persist) writeStoredArenaCollapsed(next);
 
@@ -14084,9 +14081,14 @@ module @weight_inspector_test {
             r#"aria-controls="inspector""#,
             r#"id="inspectorExpandBtn""#,
             r#"class="mini-btn inspector-expand-btn""#,
+            r#"aria-pressed="false""#,
+            r#"title="Expand inspector height""#,
+            ">Expand</button>",
             r#"id="arenaToggleBtn""#,
             r#"aria-controls="arenaPanel""#,
             r#"aria-expanded="true""#,
+            r#"aria-label="Arena Memory & Liveness Summary""#,
+            r#"title="Collapse Arena Memory & Liveness Summary""#,
             "height: var(--inspector-height, clamp(180px, 28vh, 260px));",
             "const INSPECTOR_HEIGHT_STORAGE_KEY = 'castforge-viz-inspector-height';",
             "const ARENA_COLLAPSED_STORAGE_KEY = 'castforge-viz-arena-collapsed';",
@@ -14103,6 +14105,51 @@ module @weight_inspector_test {
                 "rendered HTML missing inspector splitter / arena invariant `{needle}`"
             );
         }
+
+        assert!(
+            !html.contains(r#"aria-label="Collapse Arena Memory & Liveness Summary""#),
+            "#arenaToggleBtn must use a constant accessible name without state verb"
+        );
+        assert!(
+            !html.contains("btn.textContent = inspectorExpanded ? 'Restore' : 'Expand'"),
+            "#inspectorExpandBtn must keep constant 'Expand' label with aria-pressed"
+        );
+
+        let sync_expand_fn = html
+            .split("function syncInspectorExpandButton() {")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("syncInspectorExpandButton() function must exist");
+        assert!(
+            !sync_expand_fn.contains("btn.textContent"),
+            "syncInspectorExpandButton() must not mutate #inspectorExpandBtn textContent"
+        );
+        assert!(
+            sync_expand_fn.contains("btn.setAttribute('aria-pressed'"),
+            "syncInspectorExpandButton() must update aria-pressed"
+        );
+        assert!(
+            sync_expand_fn.contains("btn.title = inspectorExpanded"),
+            "syncInspectorExpandButton() must update hover tooltip title"
+        );
+
+        let set_arena_fn = html
+            .split("function setArenaCollapsed(collapsed, persist, reallocate) {")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .expect("setArenaCollapsed() function must exist");
+        assert!(
+            !set_arena_fn.contains("btn.setAttribute('aria-label'"),
+            "setArenaCollapsed() must not mutate #arenaToggleBtn aria-label"
+        );
+        assert!(
+            set_arena_fn.contains("btn.setAttribute('aria-expanded'"),
+            "setArenaCollapsed() must update aria-expanded"
+        );
+        assert!(
+            set_arena_fn.contains("btn.title = next"),
+            "setArenaCollapsed() must update hover tooltip title"
+        );
 
         let inspector_rule = html
             .split("  .inspector {")

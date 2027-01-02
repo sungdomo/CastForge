@@ -3542,7 +3542,7 @@
             class="mini-btn arena-toggle-btn"
             aria-expanded="true"
             aria-controls="arenaPanel"
-            aria-label="Collapse Arena Memory & Liveness Summary"
+            aria-label="Arena Memory & Liveness Summary"
             title="Collapse Arena Memory & Liveness Summary"
           ><span class="arena-toggle-icon" aria-hidden="true">&#9662;</span></button>
         </div>
@@ -8976,7 +8976,6 @@ function getInspectorBounds() {
 function syncInspectorExpandButton() {
   const btn = document.getElementById('inspectorExpandBtn');
   if (!btn) return;
-  btn.textContent = inspectorExpanded ? 'Restore' : 'Expand';
   btn.setAttribute('aria-pressed', inspectorExpanded ? 'true' : 'false');
   btn.title = inspectorExpanded ? 'Restore previous inspector height' : 'Expand inspector height';
 }
@@ -9053,11 +9052,9 @@ function setArenaCollapsed(collapsed, persist, reallocate) {
   if (arenaPanel) arenaPanel.hidden = next;
   if (btn) {
     btn.setAttribute('aria-expanded', next ? 'false' : 'true');
-    const label = next
+    btn.title = next
       ? 'Expand Arena Memory & Liveness Summary'
       : 'Collapse Arena Memory & Liveness Summary';
-    btn.setAttribute('aria-label', label);
-    btn.title = label;
   }
   if (persist) writeStoredArenaCollapsed(next);
 
