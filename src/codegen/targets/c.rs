@@ -366,7 +366,7 @@ fn select_c_simd_uk(simd_isa: SimdIsa, packed: bool, n_cap: usize) -> Option<CSi
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_c_simd_uk_1x_rows(
     out: &mut String,
     spec: CSimdUkSpec,
@@ -417,7 +417,7 @@ fn emit_c_simd_uk_1x_rows(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_c_simd_uk_tile(
     out: &mut String,
     spec: CSimdUkSpec,
@@ -653,7 +653,7 @@ fn select_c_simd_mkn(simd_isa: SimdIsa, packed: bool, n_cap: usize) -> Option<CS
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_c_simd_mkn_inner(
     out: &mut String,
     spec: CSimdMknSpec,
@@ -1876,7 +1876,7 @@ pub(super) fn c_idx(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_c_hlo_op(
     module: &Module,
     config: &TargetConfig,

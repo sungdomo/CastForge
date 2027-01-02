@@ -1129,7 +1129,7 @@ fn record_op_trace_snapshots(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn evaluate_region(
     module: &Module,
     reg_id: crate::ir::RegionId,
@@ -2954,7 +2954,7 @@ fn eval_dot_general<'a>(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn eval_fused_attention_2d<'a>(
     module: &Module,
     q_id: ValueId,

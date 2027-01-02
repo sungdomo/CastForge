@@ -447,7 +447,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
     sunk_count
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rewrite_unary_sink(
     module: &mut Module,
     block_id: crate::ir::BlockId,

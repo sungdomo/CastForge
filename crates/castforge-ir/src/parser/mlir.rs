@@ -1672,7 +1672,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn parse_reduce_like_short_op(
         &mut self,
         module: &mut Module,
@@ -2093,7 +2093,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn finalize_op_tail(
         &mut self,
         module: &mut Module,
@@ -2153,7 +2153,7 @@ impl<'a, 's> ParserCursor<'a, 's> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn finalize_simple_custom_op(
         &mut self,
         module: &mut Module,

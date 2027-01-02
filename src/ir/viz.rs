@@ -217,7 +217,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
     let mut edges = Vec::new();
     let mut counter = 0usize;
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn recurse_block(
         module: &Module,
         block_id: BlockId,

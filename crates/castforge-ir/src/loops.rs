@@ -146,31 +146,31 @@ impl IndexExpr {
     }
 
     #[deprecated(note = "use the `+` operator (`std::ops::Add`) instead")]
-    #[allow(clippy::should_implement_trait)]
+    #[expect(clippy::should_implement_trait)]
     pub fn add(lhs: IndexExpr, rhs: IndexExpr) -> Self {
         lhs + rhs
     }
 
     #[deprecated(note = "use the `-` operator (`std::ops::Sub`) instead")]
-    #[allow(clippy::should_implement_trait)]
+    #[expect(clippy::should_implement_trait)]
     pub fn sub(lhs: IndexExpr, rhs: IndexExpr) -> Self {
         lhs - rhs
     }
 
     #[deprecated(note = "use the `*` operator (`std::ops::Mul`) instead")]
-    #[allow(clippy::should_implement_trait)]
+    #[expect(clippy::should_implement_trait)]
     pub fn mul(lhs: IndexExpr, rhs: IndexExpr) -> Self {
         lhs * rhs
     }
 
     #[deprecated(note = "use the `/` operator (`std::ops::Div`) instead")]
-    #[allow(clippy::should_implement_trait)]
+    #[expect(clippy::should_implement_trait)]
     pub fn div(lhs: IndexExpr, rhs: IndexExpr) -> Self {
         lhs / rhs
     }
 
     #[deprecated(note = "use the `%` operator (`std::ops::Rem`) instead")]
-    #[allow(clippy::should_implement_trait)]
+    #[expect(clippy::should_implement_trait)]
     pub fn rem(lhs: IndexExpr, rhs: IndexExpr) -> Self {
         lhs % rhs
     }

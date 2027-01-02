@@ -2738,7 +2738,7 @@ impl ConstFillContext<'_> {
 }
 
 /// Emits a C-family statement (`C99`, `Cuda`, `Hip`, `Msl`, or `OpenCl`) from a typed [`LoopStmt`].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_c_family_loop_stmt(
     out: &mut String,
     stmt: &LoopStmt,
@@ -3107,7 +3107,7 @@ impl CFamilyLoopEmitter<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_c_family_loop_stmt_with_threshold(
     out: &mut String,
     stmt: &LoopStmt,
@@ -3137,7 +3137,7 @@ pub(crate) fn emit_c_family_loop_stmt_with_threshold(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_c_family_loop_stmt_with_options(
     out: &mut String,
     stmt: &LoopStmt,
@@ -3529,7 +3529,7 @@ impl WgslLoopEmitter<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
     stmt: &LoopStmt,
     ret_names: &[&str],

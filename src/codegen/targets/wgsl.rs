@@ -264,7 +264,7 @@ pub fn emit_wgsl_module_with_metadata(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_wgsl_const_decl(
     module: &Module,
     op: &Operation,
@@ -631,7 +631,7 @@ fn emit_wgsl_func(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_wgsl_op_stmt(
     module: &Module,
     block_args: &[ValueId],
@@ -1277,7 +1277,7 @@ fn emit_wgsl_op_stmt(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_wgsl_composite(
     module: &Module,
     op: &Operation,

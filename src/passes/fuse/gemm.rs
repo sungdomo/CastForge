@@ -466,7 +466,7 @@ pub(crate) fn apply_batched_moves_before(
     module.set_block_ops(block_id, new_ops);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_horizontal_dot_group(
     module: &mut Module,
     block_id: BlockId,

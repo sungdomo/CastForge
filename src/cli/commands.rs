@@ -3017,7 +3017,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
 type NumericBaseline<'a> = (&'a [Vec<f32>], &'a [Vec<f32>]);
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_pipeline_with_bisect_func(
     registry: &PassRegistry,
     pm: &mut PassManager,
@@ -5077,7 +5077,7 @@ fn resolve_aot_inputs(
     Ok(encoded)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn benchmark_precompiled_artifact(
     artifact_path: &Path,
     raw_inputs: Option<&str>,
@@ -6836,7 +6836,7 @@ fn validate_emit_bytecode_flags(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_module_output(
     cmd_name: &str,
     module: &Module,

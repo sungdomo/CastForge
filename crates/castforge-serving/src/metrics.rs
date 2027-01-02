@@ -231,7 +231,7 @@ impl ServingMetrics {
     }
 
     /// Records a successful inference request for a registry-resolved `(model, version)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn record_inference_success(
         &self,
         model: &str,
@@ -257,7 +257,7 @@ impl ServingMetrics {
 
     /// Records a successful inference request with explicit KServe v2 `inference_count` and
     /// `execution_count` increments (used by dynamic batching).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn record_inference_success_with_counts(
         &self,
         model: &str,
@@ -293,7 +293,7 @@ impl ServingMetrics {
     }
 
     /// Records a failed inference request (`is_server_error` distinguishes 5xx vs 4xx).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn record_inference_failure(
         &self,
         model: &str,

@@ -2195,7 +2195,7 @@ mod imp {
 
     /// Compiles `module` once on the default `wgpu` adapter, runs warmup and timed repetitions,
     /// and returns `(per_repetition_latency_ns, last_output_tensor, optional_stage_op_profiles)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn benchmark_wgsl_module(
         module: &Module,
         config: &TargetConfig,
@@ -2226,7 +2226,7 @@ mod imp {
     /// Compiles `module` once on the `wgpu` adapter selected by `device_options`, runs warmup and
     /// timed repetitions (without profiling overhead), reads back all output tensors, and
     /// optionally runs a separate post-benchmark profiling pass.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn benchmark_wgsl_module_with_device(
         module: &Module,
         config: &TargetConfig,
@@ -2771,7 +2771,7 @@ mod imp {
     }
 
     /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn benchmark_wgsl_module(
         _module: &Module,
         _config: &TargetConfig,
@@ -2787,7 +2787,7 @@ mod imp {
     }
 
     /// Returns an actionable error explaining that `--features gpu-wgpu` is required.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn benchmark_wgsl_module_with_device(
         _module: &Module,
         _config: &TargetConfig,

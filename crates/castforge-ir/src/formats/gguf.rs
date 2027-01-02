@@ -41,7 +41,7 @@ pub const SUPPORTED_GGUF_EXPORT_PRESETS: [&str; 13] = [
 
 /// Built-in GGUF export target preset: either a single uniform [`GgmlType`] or a llama.cpp
 /// mixed-precision quantization recipe (`Q4_K_S`, `Q4_K_M`, `Q5_K_S`, `Q5_K_M`).
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GgufExportPreset {
     /// Uniform target type (one of the nine supported export [`GgmlType`]s).
@@ -296,7 +296,7 @@ impl GgufExportReport {
 pub const MAX_GGUF_TOTAL_ELEMENTS: usize = crate::MAX_INLINE_DENSE_ELEMENTS;
 
 /// GGML tensor element encoding supported by the GGUF reader/writer.
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum GgmlType {

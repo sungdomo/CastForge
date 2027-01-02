@@ -68,7 +68,7 @@ fn format_expected_shapes(rows: i64, cols: i64, layout: &WeightLayout) -> String
 /// kept lazily in `TensorStore` via `dense_resource<{key}>`.
 ///
 /// Shape mismatches always fail (even when `allow_synthetic_weights` is `true`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_hf_weight(
     mlir: &mut String,
     store: &mut TensorStore,
