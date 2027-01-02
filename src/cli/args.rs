@@ -1781,6 +1781,16 @@ pub struct ServeArgs {
     )]
     pub metrics: bool,
 
+    /// Dedicated TCP port for Prometheus `/metrics` scraping (`0` selects an ephemeral OS port;
+    /// when omitted, `/metrics` is served on the primary `--port`)
+    #[arg(long = "metrics-port")]
+    pub metrics_port: Option<u16>,
+
+    /// Host address to bind the dedicated Prometheus `/metrics` listener on (defaults to `--host`;
+    /// requires `--metrics-port`)
+    #[arg(long = "metrics-address", requires = "metrics_port")]
+    pub metrics_address: Option<String>,
+
     /// Maximum combined batch size for opt-in dynamic request batching (disabled when omitted)
     #[arg(long = "max-batch-size", value_parser = parse_positive_usize_arg)]
     pub max_batch_size: Option<usize>,
@@ -2381,6 +2391,56 @@ mod tests {
             Commands::Serve(args) => assert!(!args.metrics),
             _ => panic!("expected Commands::Serve"),
         }
+
+        let dedicated_port = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--metrics-port",
+            "8002",
+        ])
+        .expect("serve --metrics-port");
+        match dedicated_port.command {
+            Commands::Serve(args) => {
+                assert!(args.metrics);
+                assert_eq!(args.metrics_port, Some(8002));
+                assert_eq!(args.metrics_address, None);
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        let dedicated_addr = Cli::try_parse_from([
+            "castforge",
+            "serve",
+            "--model",
+            "m.so",
+            "--metrics-port",
+            "0",
+            "--metrics-address",
+            "127.0.0.1",
+        ])
+        .expect("serve --metrics-port --metrics-address");
+        match dedicated_addr.command {
+            Commands::Serve(args) => {
+                assert_eq!(args.metrics_port, Some(0));
+                assert_eq!(args.metrics_address.as_deref(), Some("127.0.0.1"));
+            }
+            _ => panic!("expected Commands::Serve"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "castforge",
+                "serve",
+                "--model",
+                "m.so",
+                "--metrics-address",
+                "127.0.0.1",
+            ])
+            .is_err(),
+            "--metrics-address without --metrics-port must fail"
+        );
     }
 
     #[test]

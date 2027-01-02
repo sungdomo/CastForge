@@ -2995,6 +2995,8 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     api_keys: &args.api_keys,
                     api_key_file: args.api_key_file.as_deref(),
                     metrics_enabled: args.metrics,
+                    metrics_port: args.metrics_port,
+                    metrics_address: args.metrics_address.as_deref(),
                     max_batch_size: args.max_batch_size,
                     max_batch_delay_us: args.max_batch_delay_us,
                     preferred_batch_sizes: &args.preferred_batch_sizes,
