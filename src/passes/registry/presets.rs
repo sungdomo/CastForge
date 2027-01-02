@@ -62,7 +62,7 @@ impl Pass for OptO1Pass {
 pub struct OptO2Pass;
 
 impl OptO2Pass {
-    pub(crate) fn run_with_options(
+    fn run_with_options(
         &self,
         module: &mut Module,
         pack_horizontal_weights: bool,
@@ -108,9 +108,7 @@ impl OptO2Pass {
         Ok(PassResult::aggregate(self.name(), &steps))
     }
 
-    pub(crate) fn expand_for_trace_with_options(
-        pack_horizontal_weights: bool,
-    ) -> Vec<Box<dyn Pass>> {
+    fn expand_for_trace_with_options(pack_horizontal_weights: bool) -> Vec<Box<dyn Pass>> {
         vec![
             Box::new(OptO1Pass),
             Box::new(MergeWeightsPass {

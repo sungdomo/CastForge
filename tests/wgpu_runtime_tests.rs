@@ -2652,4 +2652,178 @@ module @wgpu_i64_oob {
         );
         unsafe { castforge_session_destroy(jit_sess) };
     }
+
+    #[test]
+    fn test_wgpu_hoisted_multi_kb_weights_and_repeated_inference() {
+        use castforge::ir::{DType, Dim, TensorEntry, TensorType};
+
+        // 64x64 weight matrix (4096 f32s = 16 KiB) + 64-element bias (256 B).
+        let mlir = r#"
+module @linear_16kb {
+  func.func @forward(%x: tensor<4x64xf32>) -> tensor<4x64xf32> {
+    %w = stablehlo.constant dense_resource<w_mat> : tensor<64x64xf32>
+    %b = stablehlo.constant dense_resource<b_vec> : tensor<4x64xf32>
+    %mm = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<4x64xf32>, tensor<64x64xf32>) -> tensor<4x64xf32>
+    %y = stablehlo.add %mm, %b : tensor<4x64xf32>
+    func.return %y : tensor<4x64xf32>
+  }
+}
+"#;
+        let w_data: Vec<f32> = (0..4096)
+            .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.01)
+            .collect();
+        let b_data: Vec<f32> = (0..256)
+            .map(|i| (((i * 13) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+
+        let mut module = parse_mlir(mlir).expect("parse linear_16kb MLIR");
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "w_mat",
+            TensorType::new(vec![Dim::Static(64), Dim::Static(64)], DType::F32),
+            w_data.clone(),
+        ));
+        module.tensor_store.insert(TensorEntry::from_f32(
+            "b_vec",
+            TensorType::new(vec![Dim::Static(4), Dim::Static(64)], DType::F32),
+            b_data.clone(),
+        ));
+
+        let cfg = TargetConfig::default();
+        let compiled =
+            emit_wgsl_module_with_metadata(&module, &cfg).expect("emit WGSL with metadata");
+        let plan = &compiled.kernels[0];
+
+        // 1. Both weights are hoisted into a single read-only Constants binding with zero fill
+        //    stages and bounded shader text (no 1024-element private array literals).
+        let const_bindings: Vec<_> = plan
+            .bindings
+            .iter()
+            .filter(|b| b.kind == WgslBindingKind::Constants)
+            .collect();
+        assert_eq!(const_bindings.len(), 1, "expected one Constants binding");
+        assert!(const_bindings[0].read_only);
+        assert!(!const_bindings[0].needs_zero_init);
+        assert_eq!(
+            const_bindings[0].byte_size,
+            plan.const_buffer_data.len() as u64
+        );
+        assert!(
+            plan.const_buffer_data.len() >= (4096 + 256) * 4,
+            "packed const payload must contain all weight and bias bytes"
+        );
+        assert_eq!(
+            plan.stages.len(),
+            2,
+            "expected only dot_general and add stages (zero ConstFill stages), got {:?}",
+            plan.stages
+        );
+        assert!(
+            compiled.shader_source.len() < 4096,
+            "WGSL shader text must stay bounded without embedded weight literals (got {} bytes)",
+            compiled.shader_source.len()
+        );
+        assert!(
+            !compiled.shader_source.contains("var _cf_data")
+                && !compiled.shader_source.contains("for (var _ci"),
+            "hoisted weights must not emit private array literals or fill loops:\n{}",
+            compiled.shader_source
+        );
+
+        // 2. Compile once and run repeated inferences with different inputs; persistent constant
+        //    storage buffer must produce exact numerical outputs on every call.
+        let exec = WgpuExecutor::compile(&module, &cfg, None).expect("compile WgpuExecutor");
+        for run in 0..3usize {
+            let x: Vec<f32> = (0..256)
+                .map(|i| (((i + run * 19) % 23) as f32 - 11.0) * 0.1)
+                .collect();
+            let got = exec
+                .execute(std::slice::from_ref(&x))
+                .expect("execute WgpuExecutor");
+            assert_eq!(got.len(), 256);
+            for r in 0..4 {
+                for c in 0..64 {
+                    let mut acc = 0.0_f32;
+                    for k in 0..64 {
+                        acc += x[r * 64 + k] * w_data[k * 64 + c];
+                    }
+                    let expected = acc + b_data[r * 64 + c];
+                    assert!(
+                        (got[r * 64 + c] - expected).abs() < 1e-3,
+                        "run {run} mismatch at ({r},{c}): got {}, expected {expected}",
+                        got[r * 64 + c]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_wgpu_hoisted_int_consts_and_unhoisted_const_output() {
+        use castforge::ir::{DType, Dim, TensorEntry, TensorType};
+
+        // 1. Hoisted i32 dense + splat constants executed via raw bytes on GPU.
+        let int_mlir = r#"
+module @hoisted_i32 {
+  func.func @forward(%x: tensor<4xi32>) -> tensor<4xi32> {
+    %c1 = stablehlo.constant dense<[-10, 0, 7, 123]> : tensor<4xi32>
+    %c2 = stablehlo.constant dense<5> : tensor<4xi32>
+    %s1 = stablehlo.add %x, %c1 : tensor<4xi32>
+    %s2 = stablehlo.add %s1, %c2 : tensor<4xi32>
+    func.return %s2 : tensor<4xi32>
+  }
+}
+"#;
+        let int_mod = parse_mlir(int_mlir).expect("parse hoisted_i32");
+        let int_exec =
+            WgpuExecutor::compile(&int_mod, &TargetConfig::default(), None).expect("compile i32");
+        assert!(
+            int_exec
+                .plan()
+                .bindings
+                .iter()
+                .any(|b| b.kind == WgslBindingKind::Constants && b.read_only)
+        );
+        let in_i32 = [1_i32, -2, 3, -4];
+        let in_bytes: Vec<u8> = in_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let out_bytes = int_exec
+            .execute_raw_bytes(&[&in_bytes])
+            .expect("execute hoisted i32");
+        let out_i32: Vec<i32> = out_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect();
+        assert_eq!(out_i32, vec![-4, 3, 15, 124]);
+
+        // 2. Direct constant output (1500 elements > 1024 WGSL chunk size) remains unhoisted,
+        //    uses gid.x bounds checks without quadratic loops, and produces exact output on GPU.
+        let const_out_mlir = r#"
+module @direct_const_out {
+  func.func @forward() -> tensor<1500xf32> {
+    %c = stablehlo.constant dense_resource<c_out> : tensor<1500xf32>
+    func.return %c : tensor<1500xf32>
+  }
+}
+"#;
+        let expected: Vec<f32> = (0..1500).map(|i| (i as f32) * 0.5 - 300.0).collect();
+        let mut const_out_mod = parse_mlir(const_out_mlir).expect("parse direct_const_out");
+        const_out_mod.tensor_store.insert(TensorEntry::from_f32(
+            "c_out",
+            TensorType::new(vec![Dim::Static(1500)], DType::F32),
+            expected.clone(),
+        ));
+        let compiled = emit_wgsl_module_with_metadata(&const_out_mod, &TargetConfig::default())
+            .expect("emit direct_const_out WGSL");
+        assert!(
+            !compiled.shader_source.contains("for (var _ci"),
+            "direct constant output must not emit unguarded per-thread loops:\n{}",
+            compiled.shader_source
+        );
+        let exec = WgpuExecutor::compile(&const_out_mod, &TargetConfig::default(), None)
+            .expect("compile direct_const_out");
+        let got = exec.execute(&[]).expect("execute direct_const_out");
+        assert_eq!(got, expected);
+    }
 }
