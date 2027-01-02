@@ -768,7 +768,7 @@ pub fn calibrate_value_ranges_observed(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_single_calibration_batch(
     module: &Module,
     fn_op_id: OpId,

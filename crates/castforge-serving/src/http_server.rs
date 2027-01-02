@@ -1404,7 +1404,7 @@ impl IdleParkerState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_idle_parker(
     poll: Poll,
     idle_rx: mpsc::Receiver<ParkedConnection>,
@@ -1429,7 +1429,7 @@ fn run_idle_parker(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_idle_parker_inner(
     mut poll: Poll,
     idle_rx: mpsc::Receiver<ParkedConnection>,
@@ -2062,7 +2062,7 @@ impl DispatchOutcome {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_batch_response_writer(
     batch_resp_rx: &Mutex<mpsc::Receiver<CompletedBatchItem<ParkedBatchRequest>>>,
     ready: &AtomicBool,
@@ -2265,7 +2265,7 @@ struct ReadTimeoutState {
     last_applied: Option<Duration>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn handle_connection(
     conn: ActiveConnection,
     queue_wait: Duration,
@@ -2743,7 +2743,7 @@ fn is_server_ready(ready: &AtomicBool, registry: &ModelRegistry) -> bool {
         ) || registry.has_loaded_models())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn dispatch_request(
     req: &ParsedRequest,
     request_start: Instant,
@@ -3294,7 +3294,7 @@ struct PreparedInferRequest<'a> {
     failure_recorder: InferFailureRecorder<'a>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn prepare_infer_request<'a>(
     body: &[u8],
     inference_header_content_length: Option<usize>,
@@ -3447,7 +3447,7 @@ fn handle_infer_sync(
     (resp, Some(compute_infer_dur))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn handle_infer_with_batching(
     body: &[u8],
     inference_header_content_length: Option<usize>,
@@ -3623,7 +3623,7 @@ fn handle_infer_with_batching(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn finalize_infer_response(
     raw_outputs: Vec<OutputBuffer>,
     metadata: &ModelMetadataResponse,
@@ -3896,7 +3896,7 @@ fn finalize_infer_response(
     http_resp
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn read_http_request(
     stream: &mut TcpStream,
     conn_buf: &mut ConnBuf,

@@ -1519,7 +1519,7 @@ fn check_dim_list_unique(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_gather_dims_and_shapes(
     op_shape: &[Dim],
     si_shape: &[Dim],
@@ -1903,7 +1903,7 @@ impl ResolvedGatherSpec {
 
     /// Resolves and validates a `stablehlo.gather` specification from static shapes and parsed
     /// attributes (deriving legacy 2D axis-0 defaults when dimension attributes are omitted).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn from_shapes_and_attrs(
         operand_shape: &[usize],
         start_indices_shape: &[usize],

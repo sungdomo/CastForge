@@ -1787,7 +1787,7 @@ fn jit_compiler_flags(target: CodegenTarget) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn jit_cache_key_with_compiler_version(
     module: &Module,
     target: CodegenTarget,
@@ -2588,7 +2588,7 @@ fn parse_jit_op_profiles(module: &Module, stdout: &[u8]) -> Vec<crate::codegen::
     raw_op_profiles
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rust_bench_harness(
     code: &mut String,
     call_fn: &str,
@@ -2783,7 +2783,7 @@ fn emit_rust_bench_harness(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_c_bench_harness(
     full_c: &mut String,
     call_fn: &str,

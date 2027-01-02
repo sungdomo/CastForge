@@ -308,7 +308,7 @@ impl Pass for SmoothQuantizePass {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_smoothquant(
     module: &mut Module,
     bits: u8,

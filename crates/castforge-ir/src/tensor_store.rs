@@ -1241,7 +1241,7 @@ impl TensorStore {
     ///   within [`MAX_INLINE_DENSE_ELEMENTS`] or return [`TensorStoreBudgetError`] otherwise.
     /// - Small inline constants (`<= INLINE_WEIGHT_PROMOTION_THRESHOLD`) are formatted as
     ///   [`Attribute::DenseElements`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn write_quantized_i8_constant(
         &mut self,
         key_hint: &str,

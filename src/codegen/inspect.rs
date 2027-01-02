@@ -135,7 +135,7 @@ pub fn inspect_tensor_store_only(name: &str, store: &TensorStore) -> ModuleInspe
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn inspect_block_ops(
     module: &Module,
     blk_id: BlockId,

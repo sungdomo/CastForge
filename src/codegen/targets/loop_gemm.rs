@@ -979,7 +979,6 @@ pub(crate) fn emit_rust_tiled_gemm(
 }
 
 /// Emits a workgroup shared-memory tiled GEMM body for CUDA, HIP, MSL, or OpenCL.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_gpu_c_tiled_gemm(
     out: &mut String,
     g: &TiledGemmStmt,
@@ -1340,7 +1339,7 @@ pub(crate) fn emit_wgsl_tiled_gemm_shared_decls(
 
 /// Emits a workgroup shared-memory tiled GEMM body for WebGPU WGSL with uniform barrier control
 /// flow (`naga`-compatible).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_wgsl_tiled_gemm(
     out: &mut String,
     g: &TiledGemmStmt,

@@ -751,7 +751,7 @@ struct ShapeJitState {
 }
 
 impl ShapeJitState {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         module: Module,
         fn_id: OpId,
@@ -4073,7 +4073,7 @@ unsafe fn session_create_from_file_inner(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 unsafe fn session_create_from_bytes_inner(
     data: *const u8,
     data_len: usize,

@@ -29,7 +29,7 @@ pub fn emit_rust_module(module: &Module) -> Result<String> {
     emit_rust_module_with_config(module, &TargetConfig::default())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rust_rowwise_softmax(
     module: &Module,
     plan: &MemoryPlan,
@@ -105,7 +105,7 @@ struct RustSimdUkPlan {
     b_name: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resolve_rust_simd_uk_plan(
     module: &Module,
     plan: &MemoryPlan,
@@ -259,7 +259,7 @@ fn emit_rust_uk_base_ptrs(out: &mut String, uk: &RustSimdUkPlan, indent: &str) -
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rust_simd_uk_1x_rows(
     out: &mut String,
     uk: &RustSimdUkPlan,
@@ -306,7 +306,7 @@ fn emit_rust_simd_uk_1x_rows(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rust_simd_uk_tile(
     out: &mut String,
     uk: &RustSimdUkPlan,
@@ -472,7 +472,7 @@ fn emit_rust_simd_uk_tile(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn try_emit_rust_simd_uk_full_gemm(
     out: &mut String,
     module: &Module,
@@ -543,7 +543,7 @@ fn arena_offset_expr(off: usize, idx: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resolve_rust_simd_mkn_plan(
     module: &Module,
     plan: &MemoryPlan,
@@ -608,7 +608,7 @@ fn resolve_rust_simd_mkn_plan(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rust_simd_mkn_inner(
     out: &mut String,
     simd: &RustSimdMknPlan,
@@ -1479,7 +1479,7 @@ fn emit_rust_func(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_rust_hlo_op(
     module: &Module,
     plan: &MemoryPlan,

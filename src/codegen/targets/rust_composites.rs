@@ -16,7 +16,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_rust_fused_attention(
     module: &Module,
     plan: &MemoryPlan,
@@ -158,7 +158,7 @@ pub(super) fn emit_rust_fused_attention(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_rust_fused_loop_chain(
     module: &Module,
     plan: &MemoryPlan,
@@ -224,7 +224,7 @@ fn rust_qmatmul_epilogue_expr(epilogue: &str, z_expr: Option<&str>) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_rust_qmatmul(
     module: &Module,
     plan: &MemoryPlan,
@@ -392,7 +392,7 @@ pub(super) fn emit_rust_qmatmul(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_rust_residual_rmsnorm(
     module: &Module,
     plan: &MemoryPlan,
@@ -439,7 +439,7 @@ pub(super) fn emit_rust_residual_rmsnorm(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_rust_layernorm(
     module: &Module,
     plan: &MemoryPlan,
@@ -511,7 +511,7 @@ fn write_rust_gated_mlp_activation(out: &mut String, ind: &str, act: &str) -> Re
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_rust_gated_mlp(
     module: &Module,
     plan: &MemoryPlan,

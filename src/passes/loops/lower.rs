@@ -2074,7 +2074,7 @@ fn build_inv_sum_stmts(l_var: &str, inv_var: &str) -> Vec<LoopStmt> {
     ]
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_attn_tile_stmts(
     ctx: &mut LowerCtx<'_>,
     spec: &FusedAttentionSpec,

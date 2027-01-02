@@ -27,7 +27,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_c_fused_attention(
     module: &Module,
     op: &crate::ir::Operation,
@@ -215,7 +215,7 @@ pub(super) fn emit_c_fused_attention(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_c_fused_loop_chain(
     module: &Module,
     inputs: &[ValueId],
@@ -287,7 +287,7 @@ fn qmatmul_epilogue_expr(epilogue: &str, z_info: Option<&str>) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_c_qmatmul(
     module: &Module,
     op: &crate::ir::Operation,
@@ -515,7 +515,7 @@ pub(super) fn emit_c_qmatmul(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_c_residual_rmsnorm(
     module: &Module,
     op: &crate::ir::Operation,
@@ -592,7 +592,7 @@ pub(super) fn emit_c_residual_rmsnorm(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_c_layernorm(
     module: &Module,
     op: &crate::ir::Operation,
@@ -689,7 +689,7 @@ fn write_c_gated_mlp_activation(out: &mut String, ind: &str, act: &str) -> Resul
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_c_gated_mlp(
     module: &Module,
     op: &crate::ir::Operation,

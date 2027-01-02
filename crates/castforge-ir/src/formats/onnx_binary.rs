@@ -5625,7 +5625,7 @@ fn einsum_reduce_unused(
     Ok((red, out_ty, new_labels))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn einsum_contract_pair(
     ctx: &mut LowerCtx,
     lhs_ssa: String,
@@ -5977,7 +5977,7 @@ fn slice_leading_dir(
     Ok((rs, out_ty))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn slice_2d_cols(
     ctx: &mut LowerCtx,
     src_ssa: &str,
@@ -7569,7 +7569,7 @@ fn collect_while_body_outputs(
     Ok((next_states, scan_vals))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn alloc_scan_output_buffers(
     ctx: &mut LowerCtx,
     trip_count: i64,
@@ -7591,7 +7591,7 @@ fn alloc_scan_output_buffers(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_while_body_epilogue(
     ctx: &mut LowerCtx,
     body_ops_mlir: &mut String,
@@ -7634,7 +7634,7 @@ fn emit_while_body_epilogue(
     Ok(state_tys_csv)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_stablehlo_while(
     ctx: &mut LowerCtx,
     prefix: &str,
@@ -9026,7 +9026,7 @@ fn parse_conv_attrs_and_out_shape(
     Ok((strides, hlo_pads, dilations, group, out_shape))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_nchw_convolution(
     ctx: &mut LowerCtx,
     x: (&str, &TensorType),

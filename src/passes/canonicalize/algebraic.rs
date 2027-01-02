@@ -402,7 +402,7 @@ fn is_splat_one(module: &Module, val_id: ValueId) -> bool {
         || FoldConstantsPass::const_splat(module, val_id).is_some_and(|v| (v - 1.0).abs() < 1e-9)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn update_or_clone_reassoc_const(
     module: &mut Module,
     rewriter: &mut BlockRewriter,
