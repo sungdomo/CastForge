@@ -818,6 +818,7 @@ fn test_sha256_vectors_traversal_symlink_tamper_and_ext_weight_key() {
         openmp_enabled: false,
         intra_op_num_threads: None,
         arena_f32_len: 0,
+        op_profile_meta: Vec::new(),
     };
     let sidecar = sidecar_path_for_lib(&fake_so);
     fs::write(&sidecar, serde_json::to_string(&meta).expect("json")).expect("write sidecar");
@@ -2102,6 +2103,7 @@ fn test_abi_version_1_rejected_before_dlopen() {
         openmp_enabled: false,
         intra_op_num_threads: Some(1),
         arena_f32_len: 0,
+        op_profile_meta: Vec::new(),
     };
     let val_err = legacy_meta
         .validate_for_runtime()
@@ -2776,6 +2778,59 @@ fn test_cli_cache_status_fast_default_vs_verify_detects_body_corruption() {
     );
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn test_cli_cache_prune_fast_default_vs_verify_removes_body_corruption() {
+    let dir = fresh_temp_dir("cli_cache_prune_verify");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache_dir = dir.join("cache");
+    let cache = DiskArtifactCache::new(&cache_dir);
+    let mut payload = b"\x7fELF".to_vec();
+    payload.extend_from_slice(&[0x42u8; 4096]);
+    let art_path = cache
+        .put_atomic("prune_verify_flag_key", "so", &payload, true)
+        .expect("put valid entry");
+
+    // Corrupt a byte deep inside the payload while keeping ELF magic and file length intact.
+    let mut corrupted = payload;
+    if let Some(last) = corrupted.last_mut() {
+        *last ^= 0xff;
+    }
+    fs::write(&art_path, &corrupted).expect("write body-corrupted artifact");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+
+    // Default `castforge cache prune` uses fast metadata+magic verification and skips full SHA-256.
+    let fast_out = Command::new(bin)
+        .args(["cache", "prune", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache prune fast");
+    assert!(fast_out.status.success());
+    let fast_json: serde_json::Value =
+        serde_json::from_slice(&fast_out.stdout).expect("fast prune json");
+    assert_eq!(fast_json["removed_entries"], 0);
+    assert!(
+        art_path.is_file(),
+        "default cache prune must skip full SHA-256 body verification"
+    );
+
+    // `castforge cache prune --verify` streams SHA-256 and removes the body-corrupted entry.
+    let verify_out = Command::new(bin)
+        .args(["cache", "prune", "--verify", "--json", "--cache-dir"])
+        .arg(&cache_dir)
+        .output()
+        .expect("cache prune --verify");
+    assert!(verify_out.status.success());
+    let verify_json: serde_json::Value =
+        serde_json::from_slice(&verify_out.stdout).expect("verify prune json");
+    assert_eq!(verify_json["removed_entries"], 1);
+    assert!(
+        !art_path.exists(),
+        "cache prune --verify must remove body-corrupted entry"
+    );
+}
+
 #[test]
 #[ignore = "microbenchmark for 16 MiB get_bytes/put_atomic and 144 MiB inspect latency"]
 fn bench_disk_cache_16mib_and_144mib() {
@@ -2832,6 +2887,81 @@ fn bench_disk_cache_16mib_and_144mib() {
     println!(
         "144 MiB (9x16 MiB) inspect fast: {inspect_fast_ms:.3} ms | \
          inspect --verify: {inspect_deep_ms:.3} ms"
+    );
+}
+
+#[test]
+#[ignore = "microbenchmark for 500-entry put_atomic scaling and prune runtime"]
+fn bench_disk_cache_500_entries_put_and_prune() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let dir = fresh_temp_dir("bench_500_put_prune");
+    let _cleanup = DirCleanup(dir.clone());
+    let cache = DiskArtifactCache::new(&dir);
+
+    let mut payload = vec![0x42u8; 64 * 1024];
+    payload[..4].copy_from_slice(b"\x7fELF");
+
+    let t_first_100 = Instant::now();
+    for i in 0..100u32 {
+        let key = format!("entry_{i:04}");
+        let path = cache.put_atomic(&key, "so", &payload, true).expect("put");
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + u64::from(i));
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(mtime));
+    }
+    let first_100_ms = t_first_100.elapsed().as_secs_f64() * 1000.0;
+
+    let t_next_400 = Instant::now();
+    for i in 100..500u32 {
+        let key = format!("entry_{i:04}");
+        let path = cache.put_atomic(&key, "so", &payload, true).expect("put");
+        let mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + u64::from(i));
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(mtime));
+    }
+    let next_400_ms = t_next_400.elapsed().as_secs_f64() * 1000.0;
+
+    // Backdate 400 entries so prune evicts 400 and keeps 100.
+    let now = SystemTime::now();
+    let fresh_mtime = now
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or(UNIX_EPOCH);
+    for i in 400..500u32 {
+        let path = cache.artifact_path(&format!("entry_{i:04}"), "so");
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(fresh_mtime));
+    }
+
+    let t_prune = Instant::now();
+    let report = cache
+        .prune(Some(Duration::from_secs(3600)), None)
+        .expect("prune 500 entries");
+    let prune_ms = t_prune.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(report.removed_entries, 400);
+
+    let t_prune_verify = Instant::now();
+    let verify_report = cache
+        .prune_with_verify(None, None, true)
+        .expect("prune_with_verify 100 surviving");
+    let prune_verify_ms = t_prune_verify.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(verify_report.removed_entries, 0);
+
+    println!(
+        "500x64 KiB put_atomic: first 100 = {first_100_ms:.2} ms ({:.3} ms/entry) | \
+         next 400 = {next_400_ms:.2} ms ({:.3} ms/entry)",
+        first_100_ms / 100.0,
+        next_400_ms / 400.0,
+    );
+    println!(
+        "prune (evict 400, keep 100): {prune_ms:.2} ms | \
+         prune_with_verify(true) on 100 survivors: {prune_verify_ms:.2} ms"
     );
 }
 

@@ -5,6 +5,7 @@ mod c_composites;
 mod const_resolve;
 pub mod gpu_c;
 pub mod loop_emit;
+mod loop_gemm;
 pub mod rust;
 mod rust_composites;
 pub mod wgsl;

@@ -2043,7 +2043,7 @@ fn compile_jit_benchmark_inner(
             }
             Ok(None) => {
                 if existed_before {
-                    eprintln!(
+                    crate::diagnostics::warn_eprintln!(
                         "warning: cached JIT benchmark binary `{}` failed integrity verification; \
                          evicted entry and recompiling from source",
                         candidate_path.display()
@@ -2160,7 +2160,7 @@ fn compile_jit_benchmark_inner(
                                 )
                             );
                         }
-                        eprintln!(
+                        crate::diagnostics::warn_eprintln!(
                             "{}",
                             crate::codegen::targets::format_openmp_fallback_warning(
                                 cc_desc,
@@ -2292,7 +2292,7 @@ fn execute_compiled_jit_benchmark_with_context(
             if let Some(cache_entry) = &compiled.cached_entry {
                 let cache = crate::codegen::DiskArtifactCache::new(&cache_entry.cache_root);
                 let _ = cache.evict(&cache_entry.key, "bench");
-                eprintln!(
+                crate::diagnostics::warn_eprintln!(
                     "warning: cached JIT benchmark binary `{}` failed to execute ({first_err}); \
                      evicting entry and recompiling once from source",
                     compiled.bin_path.display()

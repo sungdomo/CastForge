@@ -1,9 +1,10 @@
 //! Submodule `lowering` of `schedule_loops`.
 
 use crate::ir::{
-    Attribute, BlockId, DType, Dim, Module, OpDesc, OpName, TensorType, Type, ValueId,
+    Attribute, BlockId, BlockRewriter, DType, Dim, Module, OpDesc, OpName, TensorType, Type,
+    ValueId,
 };
-use crate::passes::{Pass, PassResult, insert_op_before};
+use crate::passes::{Pass, PassResult, rewriter_insert_op_before};
 use crate::stablehlo::StableHloOp;
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -295,6 +296,7 @@ impl Pass for LowerConvToGemmPass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
@@ -391,9 +393,9 @@ impl Pass for LowerConvToGemmPass {
                 im2col_attrs.insert("oh".to_string(), Attribute::Int(oh));
                 im2col_attrs.insert("ow".to_string(), Attribute::Int(ow));
 
-                let patches_val = insert_op_before(
+                let patches_val = rewriter_insert_op_before(
+                    &mut rewriter,
                     module,
-                    block_id,
                     op_id,
                     OpName::new("stablehlo", "composite"),
                     &[lhs],
@@ -411,9 +413,9 @@ impl Pass for LowerConvToGemmPass {
                         encoding: None,
                     });
                     created += 1;
-                    insert_op_before(
+                    rewriter_insert_op_before(
+                        &mut rewriter,
                         module,
-                        block_id,
                         op_id,
                         OpName::new("stablehlo", "reshape"),
                         &[rhs],
@@ -444,9 +446,9 @@ impl Pass for LowerConvToGemmPass {
                         dtype,
                         encoding: None,
                     });
-                    let dot_2d_val = insert_op_before(
+                    let dot_2d_val = rewriter_insert_op_before(
+                        &mut rewriter,
                         module,
-                        block_id,
                         op_id,
                         OpName::new("stablehlo", "dot_general"),
                         &[patches_val, rhs_2d],
@@ -462,6 +464,7 @@ impl Pass for LowerConvToGemmPass {
                     modified += 1;
                 }
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {
