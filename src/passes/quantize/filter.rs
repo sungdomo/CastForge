@@ -7,8 +7,8 @@ use crate::stablehlo::StableHloOp;
 /// Shared selective quantization filter across all quantization passes.
 ///
 /// Precedence rules:
-/// 1. `op_types` restricts eligible operator types (compute-op passes default to
-///    `stablehlo.dot_general` and `stablehlo.convolution` when empty).
+/// 1. `op_types` restricts eligible operator types by intersecting with each pass's supported op
+///    set (e.g. `stablehlo.dot_general` and `stablehlo.convolution` for compute-op passes).
 /// 2. `include_nodes` restricts to matching nodes/tensors/locations when non-empty.
 /// 3. `exclude_nodes` always takes precedence over `include_nodes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -138,16 +138,17 @@ impl QuantizeFilter {
         }
     }
 
-    /// Returns `true` if `op` matches `self.op_types`, defaulting to `DotGeneral` and
-    /// `Convolution` when `self.op_types` is empty.
+    /// Returns `true` if `op` is a supported compute op (`DotGeneral` or `Convolution`) and
+    /// matches `self.op_types` (or `self.op_types` is empty).
     pub fn matches_compute_op_type(&self, op: &Operation) -> bool {
-        if self.op_types.is_empty() {
-            is_default_compute_op(op)
-        } else {
-            self.op_types
+        if !is_default_compute_op(op) {
+            return false;
+        }
+        self.op_types.is_empty()
+            || self
+                .op_types
                 .iter()
                 .any(|pat| matches_op_type_pattern(pat, op))
-        }
     }
 
     /// Creates a [`FilterTracker`] to evaluate candidates and track unmatched patterns.
@@ -224,19 +225,22 @@ impl<'a> FilterTracker<'a> {
 
     /// Evaluates whether a compute operation (`op_id`) should be quantized/lowered.
     ///
-    /// Uses `op_types` (defaulting to `stablehlo.dot_general` and `stablehlo.convolution` when
-    /// empty), then applies `include_nodes` and `exclude_nodes` against the op's identifiers and
-    /// any direct `stablehlo.constant` weight operand identifiers.
+    /// Intersects `op_types` with the supported compute op set (`stablehlo.dot_general` and
+    /// `stablehlo.convolution`), then applies `include_nodes` and `exclude_nodes` against the op's
+    /// identifiers and any direct `stablehlo.constant` weight operand identifiers.
     pub fn allows_compute_op(&mut self, module: &Module, op_id: OpId) -> bool {
         let Some(op) = module.ops.get(op_id) else {
             return false;
         };
+        if !is_default_compute_op(op) {
+            return false;
+        }
         if self.filter.is_empty() {
-            return is_default_compute_op(op);
+            return true;
         }
 
         let op_type_ok = if self.filter.op_types.is_empty() {
-            is_default_compute_op(op)
+            true
         } else {
             let mut matched_any = false;
             for (idx, pat) in self.filter.op_types.iter().enumerate() {
@@ -455,5 +459,36 @@ module @precedence {
             }
         }
         assert_eq!(allowed, vec!["layers_1_mlp"]);
+    }
+
+    #[test]
+    fn test_op_types_wildcard_intersects_supported_compute_ops() {
+        let mlir = r#"
+module @wildcard_compute {
+  func.func @main(%x: tensor<2x4xf32>, %b: tensor<2x4xf32>) -> (tensor<2x4xf32>, tensor<2x4xf32>) {
+    %w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %dot = stablehlo.dot_general %x, %w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %sum = stablehlo.add %dot, %b : tensor<2x4xf32>
+    func.return %dot, %sum : tensor<2x4xf32>, tensor<2x4xf32>
+  }
+}
+"#;
+        let module = parse_mlir(mlir).expect("parse wildcard compute mlir");
+        let filter = QuantizeFilter {
+            op_types: vec!["*".to_string()],
+            ..Default::default()
+        };
+        let mut tracker = filter.tracker();
+        let mut allowed_ops = Vec::new();
+        for (op_id, op) in &module.ops {
+            if tracker.allows_compute_op(&module, op_id) {
+                allowed_ops.push(op.name.full_name());
+            }
+            if op.is_op("stablehlo", "add") || op.is_op("func", "return") {
+                assert!(!filter.matches_compute_op_type(op));
+            }
+        }
+        assert_eq!(allowed_ops, vec!["stablehlo.dot_general"]);
     }
 }

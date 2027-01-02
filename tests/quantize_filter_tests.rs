@@ -339,3 +339,106 @@ fn test_pipeline_parsing_and_pass_local_overrides_cli_defaults() {
         }
     }
 }
+
+#[test]
+fn test_op_types_wildcard_respects_per_pass_semantic_eligibility() {
+    let mlir = r#"
+module @semantic_eligibility {
+  func.func @main(
+      %x: tensor<2x4xf32>,
+      %img: tensor<1x2x2x2xf32>) -> (tensor<2x4xf32>, tensor<1x2x2x2xf32>) {
+    %w_dot = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %bias = stablehlo.constant dense<0.5> : tensor<2x4xf32>
+    %w_conv = stablehlo.constant dense<0.5> : tensor<2x2x1x1xf32>
+    %dot_out = stablehlo.dot_general %x, %w_dot, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %sum_out = stablehlo.add %dot_out, %bias : tensor<2x4xf32>
+    %conv_out = stablehlo.convolution %img, %w_conv
+      {window_strides = [1, 1], padding = [[0, 0], [0, 0]]}
+      : (tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>) -> tensor<1x2x2x2xf32>
+    func.return %sum_out, %conv_out : tensor<2x4xf32>, tensor<1x2x2x2xf32>
+  }
+}
+"#;
+    let wildcard = QuantizeFilter {
+        op_types: vec!["*".to_string()],
+        ..Default::default()
+    };
+
+    // 1. CalibrateQuantizePass with op_types="*" only quantizes dot_general and convolution,
+    // never stablehlo.add or the 2-operand func.return terminator.
+    let mut m_cal = parse_mlir(mlir).expect("parse");
+    let res_cal = CalibrateQuantizePass {
+        filter: wildcard.clone(),
+        quiet: true,
+        ..Default::default()
+    }
+    .run(&mut m_cal)
+    .expect("calibrate-quantize wildcard");
+    assert_eq!(res_cal.ops_modified, 2);
+    for op in m_cal.ops.values() {
+        if op.is_op("stablehlo", "dot_general") || op.is_op("stablehlo", "convolution") {
+            assert!(op.attributes.contains_key("quant_mode"));
+        } else if op.is_op("stablehlo", "add") || op.is_op("func", "return") {
+            assert!(
+                !op.attributes.contains_key("quant_mode"),
+                "unsupported op {} must not be quantized",
+                op.name.full_name()
+            );
+        }
+    }
+
+    // 2. LowerMixedPrecisionPass with op_types="*" only lowers dot_general and convolution,
+    // never stablehlo.add or func.return.
+    let mut m_amp = parse_mlir(mlir).expect("parse");
+    let res_amp = LowerMixedPrecisionPass {
+        filter: wildcard.clone(),
+        quiet: true,
+        ..Default::default()
+    }
+    .run(&mut m_amp)
+    .expect("lower-mixed-precision wildcard");
+    assert_eq!(res_amp.ops_modified, 2);
+    for op in m_amp.ops.values() {
+        if op.is_op("stablehlo", "dot_general") || op.is_op("stablehlo", "convolution") {
+            assert!(op.attributes.contains_key("compute_precision"));
+        } else if op.is_op("stablehlo", "add") || op.is_op("func", "return") {
+            assert!(
+                !op.attributes.contains_key("compute_precision"),
+                "unsupported op {} must not be lowered",
+                op.name.full_name()
+            );
+        }
+    }
+
+    // 3. SmoothQuantizePass with op_types="*" only scales activations for dot_general,
+    // never inserting a scaling multiply on stablehlo.add.
+    let mut m_sq = parse_mlir(mlir).expect("parse");
+    SmoothQuantizePass {
+        filter: wildcard,
+        quiet: true,
+        ..Default::default()
+    }
+    .run(&mut m_sq)
+    .expect("smooth-quantize wildcard");
+    let mul_count = m_sq
+        .ops
+        .values()
+        .filter(|op| op.is_op("stablehlo", "multiply"))
+        .count();
+    assert_eq!(
+        mul_count, 1,
+        "SmoothQuantizePass must only insert activation scaling multiply for dot_general"
+    );
+    for op in m_sq.ops.values() {
+        if op.is_op("stablehlo", "add") {
+            let lhs_def = m_sq.values[op.operands[0]].def;
+            if let castforge::ir::ValueDef::OpResult { op: def_op_id, .. } = lhs_def {
+                assert!(
+                    m_sq.ops[def_op_id].is_op("stablehlo", "dot_general"),
+                    "stablehlo.add LHS must remain dot_general, not a SmoothQuant multiply"
+                );
+            }
+        }
+    }
+}

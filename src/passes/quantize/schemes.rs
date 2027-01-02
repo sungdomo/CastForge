@@ -372,6 +372,7 @@ fn run_smoothquant(
             for &other_id in &users {
                 if let Some(&pos) = block_pos.get(&other_id)
                     && let Some(other_op) = module.ops.get(other_id)
+                    && other_op.is_op("stablehlo", "dot_general")
                     && filter.matches_compute_op_type(other_op)
                     && other_op.operands.len() == 2
                     && other_op.operands[1] == res_id
