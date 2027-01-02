@@ -1595,7 +1595,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     --text-secondary: #334155;
     --muted: #4b5563;
     --accent: #0369a1;
-    --accent-hover: #0284c7;
+    --accent-hover: #075985;
     --accent-text: #0369a1;
     --accent-text-strong: #075985;
     --accent-on-solid: #ffffff;
@@ -1634,7 +1634,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     --jump-btn-disabled-bg: #f1f5f9;
     --export-active-bg: #e0f2fe;
     --export-active-text: #075985;
-    --diff-add-text: #15803d;
+    --diff-add-text: #166534;
     --diff-add-bg: rgba(22, 163, 74, 0.12);
     --diff-add-border: rgba(22, 163, 74, 0.65);
     --diff-del-text: #b91c1c;
@@ -1717,7 +1717,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       --text-secondary: #334155;
       --muted: #4b5563;
       --accent: #0369a1;
-      --accent-hover: #0284c7;
+      --accent-hover: #075985;
       --accent-text: #0369a1;
       --accent-text-strong: #075985;
       --accent-on-solid: #ffffff;
@@ -1756,7 +1756,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       --jump-btn-disabled-bg: #f1f5f9;
       --export-active-bg: #e0f2fe;
       --export-active-text: #075985;
-      --diff-add-text: #15803d;
+      --diff-add-text: #166534;
       --diff-add-bg: rgba(22, 163, 74, 0.12);
       --diff-add-border: rgba(22, 163, 74, 0.65);
       --diff-del-text: #b91c1c;
@@ -2984,6 +2984,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .arg-chip-ssa {{
     font-weight: 700;
     color: var(--accent-text);
+  }}
+  .arg-chip:hover .arg-chip-ssa {{
+    color: var(--accent-text-strong);
   }}
   .arg-chip-ty {{
     font-size: 11px;
@@ -11741,6 +11744,9 @@ module @minimap_zoom_test {
             "color-scheme: light;",
             "--header-bg: #ffffff;",
             "--code-bg: #ffffff;",
+            "--accent-hover: #075985;",
+            "--diff-add-text: #166534;",
+            ".arg-chip:hover .arg-chip-ssa {",
             "--cat-arg-bg: #e0f2fe;",
             "--cat-constant-bg: #fef3c7;",
             "--cat-shape-bg: #f3e8ff;",
