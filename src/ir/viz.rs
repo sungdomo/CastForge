@@ -2,7 +2,11 @@
 //! Pass Timeline Debugger) and IR snapshot diffing translators (`castforge::ir::viz`).
 
 use crate::codegen::{MemoryPlan, build_memory_plan};
-use crate::ir::{Attribute, BlockId, Module, OpId, ValueDef, ValueId, print_mlir};
+use crate::ir::{
+    Attribute, BlockId, DType, GgmlBlockStorage, Module, OpId, Operation, TensorBacking,
+    TensorEntry, ValueDef, ValueId, bf16_bits_to_f32, decode_ggml_blocks, f8e4m3fn_bits_to_f32,
+    f8e5m2_bits_to_f32, f16_bits_to_f32, print_mlir,
+};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,6 +37,32 @@ where
     ordered.serialize(serializer)
 }
 
+/// Structured metadata for a `TensorStore` initializer referenced by a graph operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GraphInitializerJson {
+    pub key: String,
+    pub shape: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_elements: Option<u64>,
+    pub storage_dtype: String,
+    pub storage_bytes: usize,
+    pub backing: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_point: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ggml_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_values: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphNodeJson {
     pub id: String,
@@ -46,6 +76,8 @@ pub struct GraphNodeJson {
     #[serde(serialize_with = "serialize_sorted_map")]
     pub attributes: HashMap<String, String>,
     pub function_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initializers: Vec<GraphInitializerJson>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -168,6 +200,308 @@ fn classify_op_category(op_name: &str) -> &'static str {
 }
 
 const MAX_GRAPH_DENSE_LITERAL_CHARS: usize = 96;
+const MAX_INITIALIZER_SAMPLE_VALUES: usize = 8;
+
+fn format_sample_f32(v: f32) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let abs = v.abs();
+    if (1e-4..1e6).contains(&abs) {
+        let s = format!("{v:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" || trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        format!("{v:.3e}")
+    }
+}
+
+fn decode_raw_sample_values(bytes: &[u8], dtype: &DType, max_elems: usize) -> Vec<f32> {
+    if max_elems == 0 {
+        return Vec::new();
+    }
+    match dtype {
+        DType::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+        DType::F64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f64::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
+            .collect(),
+        DType::BF16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
+            .collect(),
+        DType::F8E4M3FN => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f8e4m3fn_bits_to_f32(b))
+            .collect(),
+        DType::F8E5M2 => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f8e5m2_bits_to_f32(b))
+            .collect(),
+        DType::I32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| i32::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::U32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| u32::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::I64 | DType::Index => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| i64::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::U64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| u64::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::I16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f32::from(i16::from_le_bytes(*c)))
+            .collect(),
+        DType::U16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f32::from(u16::from_le_bytes(*c)))
+            .collect(),
+        DType::I8 | DType::I4 => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f32::from(b as i8))
+            .collect(),
+        DType::U8 | DType::U4 | DType::I1 => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f32::from(b))
+            .collect(),
+        DType::QuantUniform {
+            storage_type,
+            scale,
+            zero_point,
+            ..
+        } => {
+            let Ok(sc) = scale.parse::<f32>() else {
+                return Vec::new();
+            };
+            let zp = *zero_point as f32;
+            decode_raw_sample_values(bytes, storage_type, max_elems)
+                .into_iter()
+                .map(|v| (v - zp) * sc)
+                .collect()
+        }
+    }
+}
+
+fn extract_initializer_samples(entry: &TensorEntry) -> Vec<String> {
+    let target_elems = entry
+        .ty
+        .num_elements()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(MAX_INITIALIZER_SAMPLE_VALUES)
+        .min(MAX_INITIALIZER_SAMPLE_VALUES);
+    if target_elems == 0 {
+        return Vec::new();
+    }
+    let vals: Vec<f32> = match &entry.backing {
+        TensorBacking::F32Data(v) => v.iter().copied().take(target_elems).collect(),
+        TensorBacking::SplatF32(v) => vec![*v; target_elems],
+        TensorBacking::QuantizedI8 {
+            data,
+            scale,
+            zero_point,
+        } => data
+            .iter()
+            .take(target_elems)
+            .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
+            .collect(),
+        TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
+            GgmlBlockStorage::InMemory(bytes) => {
+                let block_elems = ggml_type.block_elements();
+                let block_bytes = ggml_type.block_byte_size();
+                let blocks_needed = target_elems.div_ceil(block_elems);
+                let Some(prefix_bytes) = blocks_needed.checked_mul(block_bytes) else {
+                    return Vec::new();
+                };
+                let Some(decode_elems) = blocks_needed.checked_mul(block_elems) else {
+                    return Vec::new();
+                };
+                if bytes.len() < prefix_bytes {
+                    return Vec::new();
+                }
+                decode_ggml_blocks(&bytes[..prefix_bytes], decode_elems, *ggml_type)
+                    .map(|decoded| decoded.into_iter().take(target_elems).collect())
+                    .unwrap_or_default()
+            }
+            GgmlBlockStorage::ExternalFile { .. } => Vec::new(),
+        },
+        TensorBacking::InMemory(bytes) => {
+            decode_raw_sample_values(bytes, &entry.ty.dtype, target_elems)
+        }
+        TensorBacking::ExternalFile { .. } | TensorBacking::Symbolic => Vec::new(),
+    };
+    vals.into_iter().map(format_sample_f32).collect()
+}
+
+fn build_initializer_json(key: &str, entry: &TensorEntry) -> GraphInitializerJson {
+    let shape: Vec<String> = entry.ty.shape.iter().map(ToString::to_string).collect();
+    let num_elements = entry.ty.num_elements().and_then(|n| u64::try_from(n).ok());
+    let backing = match &entry.backing {
+        TensorBacking::InMemory(_) => "InMemory",
+        TensorBacking::F32Data(_) => "F32Data",
+        TensorBacking::SplatF32(_) => "SplatF32",
+        TensorBacking::QuantizedI8 { .. } => "QuantizedI8",
+        TensorBacking::QuantizedBlocks { .. } => "QuantizedBlocks",
+        TensorBacking::ExternalFile { .. } => "ExternalFile",
+        TensorBacking::Symbolic => "Symbolic",
+    }
+    .to_string();
+
+    let (external_path, external_offset, external_length) = match &entry.backing {
+        TensorBacking::ExternalFile {
+            path,
+            offset,
+            length,
+        }
+        | TensorBacking::QuantizedBlocks {
+            storage:
+                GgmlBlockStorage::ExternalFile {
+                    path,
+                    offset,
+                    length,
+                },
+            ..
+        } => (
+            Some(path.display().to_string()),
+            Some(*offset),
+            Some(*length),
+        ),
+        _ => (None, None, None),
+    };
+
+    let (mut scale, mut zero_point, ggml_type) = match &entry.backing {
+        TensorBacking::QuantizedI8 {
+            scale, zero_point, ..
+        } => (Some(format!("{scale}")), Some(*zero_point), None),
+        TensorBacking::QuantizedBlocks { ggml_type, .. } => {
+            (None, None, Some(format!("{ggml_type:?}")))
+        }
+        _ => (None, None, None),
+    };
+
+    if scale.is_none()
+        && let DType::QuantUniform {
+            scale: q_scale,
+            zero_point: q_zp,
+            ..
+        } = &entry.ty.dtype
+    {
+        scale = Some(q_scale.clone());
+        zero_point = Some(*q_zp);
+    }
+
+    GraphInitializerJson {
+        key: key.to_string(),
+        shape,
+        num_elements,
+        storage_dtype: entry.storage_dtype_label(),
+        storage_bytes: entry.storage_bytes(),
+        backing,
+        external_path,
+        external_offset,
+        external_length,
+        scale,
+        zero_point,
+        ggml_type,
+        sample_values: extract_initializer_samples(entry),
+    }
+}
+
+fn collect_attr_tensor_refs(attr: &Attribute, out: &mut Vec<String>) {
+    match attr {
+        Attribute::TensorRef { key, .. } => out.push(key.clone()),
+        Attribute::Dictionary(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    collect_attr_tensor_refs(v, out);
+                }
+            }
+        }
+        Attribute::Array(items) => {
+            for item in items {
+                collect_attr_tensor_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_op_initializers(module: &Module, op: &Operation) -> Vec<GraphInitializerJson> {
+    let mut attr_keys: Vec<&String> = op.attributes.keys().collect();
+    attr_keys.sort();
+    let mut ref_keys = Vec::new();
+    for k in attr_keys {
+        if let Some(attr) = op.attributes.get(k) {
+            collect_attr_tensor_refs(attr, &mut ref_keys);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut initializers = Vec::new();
+    for key in ref_keys {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if let Some(entry) = module.tensor_store.get(&key) {
+            initializers.push(build_initializer_json(&key, entry));
+        }
+    }
+    initializers
+}
 
 fn format_graph_attribute(attr: &Attribute) -> String {
     match attr {
@@ -178,10 +512,17 @@ fn format_graph_attribute(attr: &Attribute) -> String {
                 && raw_literal.len() > cutoff.saturating_add(32)
             {
                 let prefix = raw_literal[..cutoff].trim_end();
-                format!(
-                    "dense<{prefix}... ({} bytes total)> : {ty}",
-                    raw_literal.len()
-                )
+                if let Some(elems) = ty.num_elements() {
+                    format!(
+                        "dense<{prefix}... ({elems} elems, {} bytes total)> : {ty}",
+                        raw_literal.len()
+                    )
+                } else {
+                    format!(
+                        "dense<{prefix}... ({} bytes total)> : {ty}",
+                        raw_literal.len()
+                    )
+                }
             } else {
                 format!("dense<{raw_literal}> : {ty}")
             }
@@ -251,6 +592,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
                 target_name: None,
                 attributes: HashMap::new(),
                 function_name: fn_name.to_string(),
+                initializers: Vec::new(),
             });
             arg_node_ids.insert(arg_id, nid);
         }
@@ -285,6 +627,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
             for (k, v) in &op.attributes {
                 attrs.insert(k.clone(), format_graph_attribute(v));
             }
+            let initializers = collect_op_initializers(module, op);
             nodes.push(GraphNodeJson {
                 id: nid.clone(),
                 label: display_label,
@@ -296,6 +639,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
                 target_name,
                 attributes: attrs,
                 function_name: fn_name.to_string(),
+                initializers,
             });
             op_node_ids.insert(op_id, nid.clone());
 
@@ -3143,6 +3487,107 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     margin-top: 2px;
     font-size: 11.5px;
   }}
+  .inspector-copy-btn:not(.copied) {{
+    border-color: rgba(56, 189, 248, 0.5);
+    color: var(--accent);
+  }}
+  .inspector-copy-btn:not(.copied):hover:not(:disabled) {{
+    background: rgba(56, 189, 248, 0.14);
+    border-color: var(--accent);
+    color: #e0f2fe;
+  }}
+  .inspector-section-title {{
+    margin: 10px 0 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }}
+  .inspector-initializers {{
+    margin-bottom: 8px;
+  }}
+  .inspector-init-card {{
+    background: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+  }}
+  .inspector-init-head {{
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  }}
+  .inspector-init-key {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-all;
+  }}
+  .inspector-init-shape {{
+    margin-top: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }}
+  .inspector-init-grid {{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 10px;
+    font-size: 11px;
+  }}
+  .inspector-init-kv {{
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }}
+  .inspector-init-k {{
+    font-size: 10px;
+    color: var(--muted);
+  }}
+  .inspector-init-v {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }}
+  .inspector-init-v.accent {{
+    color: var(--accent);
+  }}
+  .inspector-init-preview {{
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(148, 163, 184, 0.18);
+  }}
+  .inspector-init-preview > summary {{
+    cursor: pointer;
+    font-size: 10.5px;
+    color: var(--muted);
+    user-select: none;
+  }}
+  .inspector-init-preview > summary:hover {{
+    color: var(--text);
+  }}
+  .inspector-init-values {{
+    margin-top: 5px;
+    padding: 5px 7px;
+    border-radius: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+    line-height: 1.45;
+  }}
   .inspector-edge-header {{
     display: flex;
     align-items: center;
@@ -4154,17 +4599,26 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         <div id="arenaPanel" class="arena-panel"></div>
         <div class="pane-header">
           <h2 class="pane-header-title">Selected Operation Inspector</h2>
-          <button
-            id="clearSelectionBtn"
-            type="button"
-            class="mini-btn inspector-clear-btn"
-            title="Clear selection (Esc)"
-            aria-keyshortcuts="Escape"
-            hidden
-          >
-            <span>Clear</span>
-            <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-          </button>
+          <div class="pane-header-actions">
+            <button
+              id="copyNodeJsonBtn"
+              type="button"
+              class="mini-btn inspector-copy-btn"
+              title="Copy selected node metadata and initializers as JSON"
+              hidden
+            >Copy JSON</button>
+            <button
+              id="clearSelectionBtn"
+              type="button"
+              class="mini-btn inspector-clear-btn"
+              title="Clear selection (Esc)"
+              aria-keyshortcuts="Escape"
+              hidden
+            >
+              <span>Clear</span>
+              <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+            </button>
+          </div>
         </div>
         <div class="inspector" id="inspector" aria-live="polite">
           Click any node or edge in the graph to inspect its tensor types and attributes.
@@ -4242,6 +4696,7 @@ let diffChangeEls = [];
 let currentChangeIdx = -1;
 let matchCountTimer = null;
 let copyFeedbackTimer = null;
+let copyNodeJsonFeedbackTimer = null;
 let activeCompactPane = 'graph';
 let compactTimelineOpen = false;
 let zoomScale = 1;
@@ -4582,9 +5037,15 @@ function setClearBtnVisible(visible) {{
   if (clearBtn) clearBtn.hidden = !visible;
 }}
 
+function setInspectorCopyBtnVisible(visible) {{
+  const copyBtn = document.getElementById('copyNodeJsonBtn');
+  if (copyBtn) copyBtn.hidden = !visible;
+}}
+
 function resetInspector() {{
   document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
   setClearBtnVisible(false);
+  setInspectorCopyBtnVisible(false);
   updateInspectorTabBadge('');
 }}
 
@@ -5012,6 +5473,61 @@ function copyActiveMlir() {{
   }}
 }}
 
+function buildSelectedNodeJsonPayload(node) {{
+  const payload = {{
+    id: node.id,
+    label: node.label,
+    op_name: node.op_name,
+    category: node.category,
+    function_name: node.function_name || 'main',
+    result_type: node.result_type || '()',
+    result_names: Array.isArray(node.result_names) ? node.result_names : [],
+    result_types: Array.isArray(node.result_types) ? node.result_types : [],
+    attributes: (node.attributes && typeof node.attributes === 'object') ? node.attributes : {{}}
+  }};
+  if (node.target_name) payload.target_name = node.target_name;
+  if (Array.isArray(node.initializers) && node.initializers.length > 0) {{
+    payload.initializers = node.initializers;
+  }}
+  return payload;
+}}
+
+function showNodeJsonCopyFeedback(ok) {{
+  const btn = document.getElementById('copyNodeJsonBtn');
+  if (copyNodeJsonFeedbackTimer !== null) {{
+    clearTimeout(copyNodeJsonFeedbackTimer);
+    copyNodeJsonFeedbackTimer = null;
+  }}
+  if (btn) {{
+    btn.textContent = ok ? 'Copied!' : 'Copy failed';
+    btn.classList.toggle('copied', ok);
+  }}
+  announceStatus(ok ? 'Copied node JSON to clipboard' : 'Failed to copy node JSON');
+  copyNodeJsonFeedbackTimer = setTimeout(() => {{
+    copyNodeJsonFeedbackTimer = null;
+    if (btn) {{
+      btn.textContent = 'Copy JSON';
+      btn.classList.remove('copied');
+    }}
+  }}, COPY_FEEDBACK_MS);
+}}
+
+function copySelectedNodeJson() {{
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const node = selectedNodeId ? nodes.find(n => n.id === selectedNodeId) : null;
+  if (!node) return;
+  const text = JSON.stringify(buildSelectedNodeJsonPayload(node), null, 2);
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {{
+    navigator.clipboard.writeText(text).then(
+      () => showNodeJsonCopyFeedback(true),
+      () => showNodeJsonCopyFeedback(fallbackCopyText(text))
+    );
+  }} else {{
+    showNodeJsonCopyFeedback(fallbackCopyText(text));
+  }}
+}}
+
 function renderMlirPane(f, autoScrollDiff) {{
   const codeEl = document.getElementById('mlirCode');
   const titleEl = document.getElementById('mlirHeaderTitle');
@@ -5272,6 +5788,7 @@ function clearSelection() {{
     }});
   }}
   const clearBtn = document.getElementById('clearSelectionBtn');
+  const copyJsonBtn = document.getElementById('copyNodeJsonBtn');
   const jumpBtn = document.getElementById('mlirJumpBtn');
   const inspector = document.getElementById('inspector');
   const prevCard = findRenderedCardById(prevId);
@@ -5281,11 +5798,13 @@ function clearSelection() {{
     : null;
   const focusTarget = (active && clearBtn && active === clearBtn)
     ? clearBtn
-    : (active && jumpBtn && active === jumpBtn)
-      ? jumpBtn
-      : (active && inspector && inspector.contains(active))
-        ? active
-        : prevEdgeLabel;
+    : (active && copyJsonBtn && active === copyJsonBtn)
+      ? copyJsonBtn
+      : (active && jumpBtn && active === jumpBtn)
+        ? jumpBtn
+        : (active && inspector && inspector.contains(active))
+          ? active
+          : prevEdgeLabel;
   if (focusTarget) {{
     withFocusHandoff(
       focusTarget,
@@ -5388,6 +5907,93 @@ function renderNodeRelItemsHtml(relNodes, relClass, emptyText, edges, node, edge
     }}).join('');
     return `<span class="inspector-rel-item">${{jumpBtn}}${{edgeBtns}}</span>`;
   }}).join('');
+}}
+
+function formatExternalSourceLabel(init) {{
+  if (!init || !init.external_path) return null;
+  const rawPath = String(init.external_path);
+  const parts = rawPath.split(/[\\/]/);
+  const fileName = parts[parts.length - 1] || rawPath;
+  const offset = Number(init.external_offset);
+  const length = Number(init.external_length);
+  const offsetHex = Number.isFinite(offset) ? '0x' + offset.toString(16) : '';
+  const shortText = offsetHex ? `${{fileName}} (offset ${{offsetHex}})` : fileName;
+  const lenText = Number.isFinite(length) ? `, ${{formatBytes(length)}}` : '';
+  const fullTitle = offsetHex
+    ? `${{rawPath}} (offset ${{offsetHex}}${{lenText}})`
+    : rawPath;
+  return {{ shortText, fullTitle }};
+}}
+
+function renderInitializersHtml(initializers) {{
+  if (!Array.isArray(initializers) || initializers.length === 0) return '';
+  const cards = initializers.map(init => {{
+    const shapeList = Array.isArray(init.shape) ? init.shape : [];
+    const shapeStr = shapeList.length > 0 ? shapeList.join(' x ') : 'scalar';
+    const hasElems = typeof init.num_elements === 'number' && Number.isFinite(init.num_elements);
+    const elemsStr = hasElems ? ` (${{init.num_elements.toLocaleString()}} elems)` : '';
+    const bytesNum = Number(init.storage_bytes);
+    const byteLabel = formatBytes(bytesNum);
+    const byteTitle = Number.isFinite(bytesNum)
+      ? `${{bytesNum.toLocaleString()}} bytes`
+      : byteLabel;
+    const rows = [
+      {{ k: 'Storage Dtype', v: init.storage_dtype || 'unknown' }},
+      {{ k: 'Byte Size', v: byteLabel, title: byteTitle }},
+      {{ k: 'Backing', v: init.backing || 'unknown' }}
+    ];
+    if (init.ggml_type) {{
+      rows.push({{ k: 'GGML Type', v: init.ggml_type }});
+    }}
+    if (init.scale !== undefined && init.scale !== null && init.scale !== '') {{
+      rows.push({{ k: 'Scale', v: String(init.scale) }});
+    }}
+    if (init.zero_point !== undefined && init.zero_point !== null) {{
+      rows.push({{ k: 'Zero Point', v: String(init.zero_point) }});
+    }}
+    if (hasElems && init.num_elements > 0 && Number.isFinite(bytesNum) && bytesNum > 0) {{
+      const f32Bytes = init.num_elements * 4;
+      if (f32Bytes > bytesNum) {{
+        const ratio = (f32Bytes / bytesNum).toFixed(1);
+        rows.push({{ k: 'Compression', v: `${{ratio}}x vs f32`, accent: true }});
+      }}
+    }}
+    const src = formatExternalSourceLabel(init);
+    if (src) {{
+      rows.push({{ k: 'Source', v: src.shortText, title: src.fullTitle }});
+    }}
+    const gridHtml = rows.map(r => {{
+      const cls = r.accent ? 'inspector-init-v accent' : 'inspector-init-v';
+      const titleAttr = r.title ? ` title="${{esc(r.title)}}"` : '';
+      return `<div class="inspector-init-kv">`
+        + `<span class="inspector-init-k">${{esc(r.k)}}</span>`
+        + `<span class="${{cls}}"${{titleAttr}}>${{esc(r.v)}}</span>`
+        + `</div>`;
+    }}).join('');
+    const samples = Array.isArray(init.sample_values) ? init.sample_values : [];
+    const previewHtml = samples.length > 0
+      ? `<details class="inspector-init-preview" open>`
+        + `<summary>Sample Values (first ${{samples.length}})</summary>`
+        + `<div class="inspector-init-values">[${{esc(samples.join(', '))}}]</div>`
+        + `</details>`
+      : '';
+    return `
+      <div class="inspector-init-card">
+        <div class="inspector-init-head">
+          <div class="inspector-init-key">${{esc(init.key || '')}}</div>
+          <div class="inspector-init-shape">${{esc(shapeStr + elemsStr)}}</div>
+        </div>
+        <div class="inspector-init-grid">${{gridHtml}}</div>
+        ${{previewHtml}}
+      </div>
+    `;
+  }}).join('');
+  return `
+    <div class="inspector-initializers">
+      <div class="inspector-section-title">Initializers (${{initializers.length}})</div>
+      ${{cards}}
+    </div>
+  `;
 }}
 
 function selectNode(node, cardEl, shouldScroll) {{
@@ -5511,6 +6117,7 @@ function selectNode(node, cardEl, shouldScroll) {{
         >Show in graph</button>
       </div>
     `;
+  const initializersHtml = renderInitializersHtml(node.initializers);
   const inspector = document.getElementById('inspector');
   inspector.innerHTML = `
     ${{hiddenNoticeHtml}}
@@ -5530,6 +6137,7 @@ function selectNode(node, cardEl, shouldScroll) {{
       <span class="inspector-rel-label">Consumers (${{consumerNodes.length}})</span>
       ${{consumerPills}}
     </div>
+    ${{initializersHtml}}
     <div class="inspector-attrs">${{attrs || fallback}}</div>
   `;
   const showBtn = document.getElementById('showHiddenNodeBtn');
@@ -5557,6 +6165,7 @@ function selectNode(node, cardEl, shouldScroll) {{
     }};
   }});
   setClearBtnVisible(true);
+  setInspectorCopyBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
   updateMlirActionBar();
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
@@ -5778,6 +6387,7 @@ function selectEdge(edge, shouldScroll) {{
     btn.onclick = () => jumpToNodeById(btn.dataset.targetId);
   }});
   setClearBtnVisible(true);
+  setInspectorCopyBtnVisible(false);
   highlightMlirForNode(prodNode, edges, shouldScroll !== false);
   updateMlirActionBar();
   updateInspectorTabBadge(ssa || 'Edge');
@@ -6060,7 +6670,8 @@ function nodeMatchesSearch(n, q, edges) {{
     n.label,
     n.category,
     n.result_type,
-    n.function_name
+    n.function_name,
+    n.target_name
   ];
   if (Array.isArray(n.result_names)) {{
     n.result_names.forEach(r => {{
@@ -6070,9 +6681,27 @@ function nodeMatchesSearch(n, q, edges) {{
       }}
     }});
   }}
+  if (n.attributes && typeof n.attributes === 'object') {{
+    Object.entries(n.attributes).forEach(([k, v]) => {{
+      hay.push(k, v);
+    }});
+  }}
+  if (Array.isArray(n.initializers)) {{
+    n.initializers.forEach(init => {{
+      if (!init) return;
+      hay.push(
+        init.key,
+        init.storage_dtype,
+        init.backing,
+        init.ggml_type,
+        init.external_path
+      );
+    }});
+  }}
   edges.forEach(e => {{
     if (e.from === n.id || e.to === n.id) {{
       if (e.ssa_name) hay.push('%' + e.ssa_name, e.ssa_name);
+      if (e.tensor_type) hay.push(e.tensor_type);
     }}
   }});
   return hay.some(v => String(v || '').toLowerCase().includes(q));
@@ -8317,6 +8946,7 @@ function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
         </div>
       `;
       setClearBtnVisible(true);
+      setInspectorCopyBtnVisible(false);
     }}
     return;
   }}
@@ -8344,6 +8974,7 @@ function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
       </div>
     `;
     setClearBtnVisible(true);
+    setInspectorCopyBtnVisible(false);
   }}
 }}
 
@@ -8902,6 +9533,7 @@ if (mlirCodeEl) {{
     activateMlirLine(lineEl);
   }});
 }}
+document.getElementById('copyNodeJsonBtn').onclick = () => copySelectedNodeJson();
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 const edgeLabelsToggleBtn = document.getElementById('edgeLabelsToggleBtn');
 if (edgeLabelsToggleBtn) {{
@@ -11096,6 +11728,221 @@ module @minimap_zoom_test {
             assert!(
                 !html.contains(forbidden),
                 "rendered HTML must not contain `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn build_graph_json_attaches_tensor_store_initializers_and_omits_when_empty() {
+        use crate::ir::{GgmlType, TensorType, encode_ggml_blocks};
+        use std::path::PathBuf;
+
+        let mlir = r#"
+module @weight_inspector_test {
+  func.func @main(%x: tensor<16xf32>) -> tensor<16xf32> {
+    %w_f32 = stablehlo.constant dense_resource<w_f32> : tensor<16xf32>
+    %w_splat = stablehlo.constant dense_resource<w_splat> : tensor<16xf32>
+    %w_q8 = stablehlo.constant dense_resource<w_q8> : tensor<16xf32>
+    %w_q4k = stablehlo.constant dense_resource<w_q4k> : tensor<256xf32>
+    %w_ext_q = stablehlo.constant dense_resource<w_ext_q> : tensor<256xf32>
+    %w_raw = stablehlo.constant dense_resource<w_raw> : tensor<16xf32>
+    %w_ext = stablehlo.constant dense_resource<w_ext> : tensor<16xf32>
+    %w_sym = stablehlo.constant dense_resource<w_sym> : tensor<16xf32>
+    %sum = stablehlo.add %x, %w_f32 : tensor<16xf32>
+    func.return %sum : tensor<16xf32>
+  }
+}
+"#;
+        let mut module = crate::ir::parse_mlir(mlir).expect("parse weight module");
+        let ty16 = TensorType::static_shape(&[16], DType::F32);
+        let ty256 = TensorType::static_shape(&[256], DType::F32);
+
+        let f32_vals: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
+        module
+            .tensor_store
+            .insert(TensorEntry::from_f32("w_f32", ty16.clone(), f32_vals));
+        module
+            .tensor_store
+            .insert(TensorEntry::from_splat_f32("w_splat", ty16.clone(), 0.25));
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: ty16.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data: (0..16).map(|i| i - 4).collect(),
+                scale: 0.125,
+                zero_point: 2,
+            },
+        });
+        let q4k_vals: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) * 0.01).collect();
+        let q4k_bytes =
+            encode_ggml_blocks(&q4k_vals, GgmlType::Q4_K).expect("encode Q4_K test block");
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q4k".to_string(),
+            ty: ty256.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::InMemory(q4k_bytes),
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_ext_q".to_string(),
+            ty: ty256,
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::ExternalFile {
+                    path: PathBuf::from("/nonexistent/weights.gguf"),
+                    offset: 0x104000,
+                    length: 144,
+                },
+            },
+        });
+        let raw_bytes: Vec<u8> = (0..16u32)
+            .flat_map(|i| (i as f32 + 1.0).to_le_bytes())
+            .collect();
+        module.tensor_store.insert(TensorEntry {
+            name: "w_raw".to_string(),
+            ty: ty16.clone(),
+            backing: TensorBacking::InMemory(raw_bytes),
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_ext".to_string(),
+            ty: ty16.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("/nonexistent/model.safetensors"),
+                offset: 64,
+                length: 64,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_sym".to_string(),
+            ty: ty16,
+            backing: TensorBacking::Symbolic,
+        });
+
+        let graph = build_graph_json(&module);
+        let find_node = |ssa: &str| {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.result_names.iter().any(|r| r == ssa))
+                .expect("expected graph node")
+        };
+
+        // Node without TensorStore entries omits `initializers` in JSON
+        let add_node = find_node("%sum");
+        assert!(add_node.initializers.is_empty());
+        let add_json = serde_json::to_string(add_node).expect("serialize add node");
+        assert!(!add_json.contains("\"initializers\""));
+
+        // F32Data caps sample values at 8
+        let f32_init = &find_node("%w_f32").initializers[0];
+        assert_eq!(f32_init.key, "w_f32");
+        assert_eq!(f32_init.backing, "F32Data");
+        assert_eq!(f32_init.storage_dtype, "f32");
+        assert_eq!(f32_init.storage_bytes, 64);
+        assert_eq!(f32_init.num_elements, Some(16));
+        assert_eq!(f32_init.sample_values.len(), 8);
+        assert_eq!(f32_init.sample_values[0], "0");
+        assert_eq!(f32_init.sample_values[1], "0.5");
+
+        // SplatF32
+        let splat_init = &find_node("%w_splat").initializers[0];
+        assert_eq!(splat_init.backing, "SplatF32");
+        assert_eq!(splat_init.sample_values.len(), 8);
+        assert!(splat_init.sample_values.iter().all(|v| v == "0.25"));
+
+        // QuantizedI8
+        let q8_init = &find_node("%w_q8").initializers[0];
+        assert_eq!(q8_init.backing, "QuantizedI8");
+        assert_eq!(q8_init.storage_dtype, "i8");
+        assert_eq!(q8_init.storage_bytes, 16);
+        assert_eq!(q8_init.scale.as_deref(), Some("0.125"));
+        assert_eq!(q8_init.zero_point, Some(2));
+        assert_eq!(q8_init.sample_values.len(), 8);
+        assert_eq!(q8_init.sample_values[0], "-0.75");
+
+        // QuantizedBlocks (InMemory)
+        let q4k_init = &find_node("%w_q4k").initializers[0];
+        assert_eq!(q4k_init.backing, "QuantizedBlocks");
+        assert_eq!(q4k_init.storage_dtype, "Q4_K");
+        assert_eq!(q4k_init.ggml_type.as_deref(), Some("Q4_K"));
+        assert_eq!(q4k_init.storage_bytes, 144);
+        assert_eq!(q4k_init.sample_values.len(), 8);
+        assert!(q4k_init.external_path.is_none());
+
+        // QuantizedBlocks (ExternalFile) skips decoding external file
+        let ext_q_init = &find_node("%w_ext_q").initializers[0];
+        assert_eq!(ext_q_init.backing, "QuantizedBlocks");
+        assert_eq!(ext_q_init.ggml_type.as_deref(), Some("Q4_K"));
+        assert_eq!(
+            ext_q_init.external_path.as_deref(),
+            Some("/nonexistent/weights.gguf")
+        );
+        assert_eq!(ext_q_init.external_offset, Some(0x104000));
+        assert_eq!(ext_q_init.external_length, Some(144));
+        assert!(ext_q_init.sample_values.is_empty());
+
+        // InMemory raw bytes
+        let raw_init = &find_node("%w_raw").initializers[0];
+        assert_eq!(raw_init.backing, "InMemory");
+        assert_eq!(raw_init.sample_values.len(), 8);
+        assert_eq!(raw_init.sample_values[0], "1");
+
+        // ExternalFile skips decoding external file
+        let ext_init = &find_node("%w_ext").initializers[0];
+        assert_eq!(ext_init.backing, "ExternalFile");
+        assert_eq!(
+            ext_init.external_path.as_deref(),
+            Some("/nonexistent/model.safetensors")
+        );
+        assert_eq!(ext_init.external_offset, Some(64));
+        assert_eq!(ext_init.external_length, Some(64));
+        assert!(ext_init.sample_values.is_empty());
+
+        // Symbolic
+        let sym_init = &find_node("%w_sym").initializers[0];
+        assert_eq!(sym_init.backing, "Symbolic");
+        assert!(sym_init.sample_values.is_empty());
+    }
+
+    #[test]
+    fn format_graph_attribute_includes_structured_dense_element_count() {
+        let vals = (0..128)
+            .map(|i| format!("{i}.0"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let attr = Attribute::DenseElements {
+            ty: crate::ir::TensorType::static_shape(&[8, 16], DType::F32),
+            raw_literal: Arc::from(format!("[{vals}]")),
+        };
+        let formatted = format_graph_attribute(&attr);
+        assert!(
+            formatted.contains("128 elems,"),
+            "expected structured element count in `{formatted}`"
+        );
+        assert!(
+            formatted.ends_with("bytes total)> : tensor<8x16xf32>"),
+            "expected tensor type summary in `{formatted}`"
+        );
+    }
+
+    #[test]
+    fn timeline_html_includes_weight_inspector_copy_json_and_attribute_search() {
+        let html = render_timeline_html(&[]);
+        for needle in [
+            r#"id="copyNodeJsonBtn""#,
+            "function renderInitializersHtml(initializers)",
+            "function buildSelectedNodeJsonPayload(node)",
+            "function copySelectedNodeJson()",
+            "function setInspectorCopyBtnVisible(visible)",
+            "document.getElementById('copyNodeJsonBtn').onclick = () => copySelectedNodeJson();",
+            "Object.entries(n.attributes).forEach(([k, v]) => {",
+            "if (Array.isArray(n.initializers)) {",
+            "if (e.tensor_type) hay.push(e.tensor_type);",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing weight inspector / search / copy hook `{needle}`"
             );
         }
     }
