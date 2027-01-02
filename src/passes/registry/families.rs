@@ -120,10 +120,18 @@ impl PassRegistry {
                 let samples = p.usize_or(&["samples", "num_samples"], 4)?;
                 let alpha = p.f32_or(&["alpha"], 0.5)?;
                 let hadamard = p.bool_or(&["hadamard"], false)?;
-                let calibration_data = p
-                    .string_opt(&["calibration_data"])
-                    .map(|raw| parse_calibration_data_option(&raw))
+                let calibration_data_opt = p.string_opt(&["calibration_data"]);
+                let calibration_data = calibration_data_opt
+                    .as_deref()
+                    .map(parse_calibration_data_option)
                     .unwrap_or_default();
+                if calibration_data_opt.is_some() && !QuantizePass::is_calibrating_scheme(&scheme) {
+                    anyhow::bail!(
+                        "quantize: option `calibration_data` is not supported for scheme \
+                         `{scheme}`; valid calibrating schemes are `w8a8`, `calibrate`, \
+                         `static`, `smoothquant`, and `smooth`"
+                    );
+                }
                 let observer = p.enum_or(
                     &["observer"],
                     CalibrationObserver::MinMax,
@@ -137,6 +145,7 @@ impl PassRegistry {
                          (expected a number in (0, 100])"
                     );
                 }
+                let filter = QuantizeFilter::from_option_parser(&mut p);
                 p.finish()?;
                 Ok(Box::new(QuantizePass {
                     scheme,
@@ -154,6 +163,7 @@ impl PassRegistry {
                     calibration_data,
                     observer,
                     percentile,
+                    filter,
                     quiet: false,
                 }))
             },

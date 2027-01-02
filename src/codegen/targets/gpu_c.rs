@@ -9,7 +9,7 @@ use crate::codegen::{
     IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel, LoopModule, LoopStmt, TargetConfig,
     try_lower_to_loop_ir, write_c_f32_hex_array,
 };
-use crate::ir::{ConstFillValues, Module};
+use crate::ir::{ConstFillValues, GemmEpilogueAct, GemmRhsDequant, Module, TiledGemmStmt};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -136,7 +136,38 @@ fn collect_loop_stmt_bufs<'a>(stmt: &'a LoopStmt, out: &mut HashSet<&'a str>) {
                 out.insert(arg.as_str());
             }
         }
+        LoopStmt::TiledGemm(g) => {
+            out.insert(g.dst.as_str());
+            out.insert(g.lhs.as_str());
+            out.insert(g.rhs.as_str());
+            if let Some(GemmRhsDequant::PerColScale { scale_buf }) = &g.rhs_dequant {
+                out.insert(scale_buf.as_str());
+            }
+            if let Some(ep) = &g.epilogue {
+                out.insert(ep.bias.as_str());
+                if let GemmEpilogueAct::BiasScale { scale_buf } = &ep.activation {
+                    out.insert(scale_buf.as_str());
+                }
+                if let Some(res) = &ep.residual {
+                    out.insert(res.as_str());
+                }
+            }
+        }
     }
+}
+
+pub(crate) fn find_tiled_gemm<'a>(stmts: &[&'a LoopStmt]) -> Option<&'a TiledGemmStmt> {
+    stmts.iter().find_map(|s| match s {
+        LoopStmt::TiledGemm(g) => Some(g.as_ref()),
+        _ => None,
+    })
+}
+
+pub(crate) fn find_tiled_gemm_in_slice(stmts: &[LoopStmt]) -> Option<&TiledGemmStmt> {
+    stmts.iter().find_map(|s| match s {
+        LoopStmt::TiledGemm(g) => Some(g.as_ref()),
+        _ => None,
+    })
 }
 
 fn collect_stage_referenced_bufs<'a>(
@@ -209,11 +240,15 @@ fn is_zero_splat(values: &ConstFillValues) -> bool {
         }
     }
 }
+#[cfg(test)]
 pub(crate) fn split_gpu_stages(kernel: &LoopKernel) -> GpuKernelPlan<'_> {
     split_gpu_stages_with_options(kernel, false)
 }
 
-fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> GpuKernelPlan<'_> {
+pub(crate) fn split_gpu_stages_with_options(
+    kernel: &LoopKernel,
+    hoist_consts: bool,
+) -> GpuKernelPlan<'_> {
     let param_names: HashSet<&str> = kernel.params.iter().map(|(n, _)| n.as_str()).collect();
     let output_names: HashSet<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
     let max_output_len = kernel.outputs.iter().map(|(_, l)| *l).max().unwrap_or(1);
@@ -280,6 +315,27 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
                     comments: std::mem::take(&mut pending_comments),
                     stmts: vec![stmt],
                     extent: (*upper).max(1),
+                    referenced_bufs: Vec::new(),
+                    referenced_arena_indices: Vec::new(),
+                    referenced_const_indices: Vec::new(),
+                });
+            }
+            LoopStmt::TiledGemm(g) => {
+                if !pending_assigns.is_empty() {
+                    stages.push(GpuStage {
+                        comments: Vec::new(),
+                        stmts: std::mem::take(&mut pending_assigns),
+                        extent: pending_extent.max(max_output_len).max(1),
+                        referenced_bufs: Vec::new(),
+                        referenced_arena_indices: Vec::new(),
+                        referenced_const_indices: Vec::new(),
+                    });
+                    pending_extent = 0;
+                }
+                stages.push(GpuStage {
+                    comments: std::mem::take(&mut pending_comments),
+                    stmts: vec![stmt],
+                    extent: g.total_out(),
                     referenced_bufs: Vec::new(),
                     referenced_arena_indices: Vec::new(),
                     referenced_const_indices: Vec::new(),
@@ -412,7 +468,7 @@ fn split_gpu_stages_with_options(kernel: &LoopKernel, hoist_consts: bool) -> Gpu
     }
 }
 
-pub(crate) fn stage_kernel_name(base: &str, suffix: &str, idx: usize, total: usize) -> String {
+fn stage_kernel_name(base: &str, suffix: &str, idx: usize, total: usize) -> String {
     if idx + 1 >= total {
         format!("{base}_{suffix}_kernel")
     } else {
@@ -711,6 +767,16 @@ fn emit_gpu_c_from_loop_ir(
 
         let out_names: Vec<&str> = kernel.outputs.iter().map(|(n, _)| n.as_str()).collect();
         let emit_stmt = |out: &mut String, stmt: &LoopStmt| -> Result<()> {
+            if let LoopStmt::TiledGemm(g) = stmt {
+                return super::loop_gemm::emit_gpu_c_tiled_gemm(
+                    out,
+                    g,
+                    spec.dialect,
+                    block_dim,
+                    1,
+                    &kernel.buffer_dtypes,
+                );
+            }
             let grid_stride =
                 spec.use_grid_stride_for_top_level_for && matches!(stmt, LoopStmt::For { .. });
             emit_c_family_loop_stmt_with_threshold(
@@ -768,7 +834,14 @@ fn emit_gpu_c_from_loop_ir(
                     };
                     stage_sig_params.push(fmt_param(is_const, ty, buf_name, buf_idx));
                 }
-                if let Some(extra) = spec.extra_sig_param {
+                let is_tiled_gemm = find_tiled_gemm(&stage.stmts).is_some();
+                if spec.dialect == LoopDialect::Msl && is_tiled_gemm {
+                    stage_sig_params.push(
+                        "uint wgid [[threadgroup_position_in_grid]], \
+                         uint lid [[thread_position_in_threadgroup]]"
+                            .to_string(),
+                    );
+                } else if let Some(extra) = spec.extra_sig_param {
                     stage_sig_params.push(extra.to_string());
                 }
                 let stage_sig_joined = stage_sig_params.join(", ");
@@ -780,7 +853,7 @@ fn emit_gpu_c_from_loop_ir(
                     "{} {fn_name}({stage_sig_joined}) {{",
                     spec.kernel_prefix
                 )?;
-                if let Some(decl) = spec.thread_decl {
+                if !is_tiled_gemm && let Some(decl) = spec.thread_decl {
                     writeln!(out, "{decl}")?;
                 }
                 for &idx in &stage.referenced_arena_indices {
@@ -822,7 +895,14 @@ fn emit_gpu_c_from_loop_ir(
                 sig_params.push(fmt_param(false, out_ty, out_name, buf_idx));
                 buf_idx += 1;
             }
-            if let Some(extra) = spec.extra_sig_param {
+            let is_tiled_gemm = find_tiled_gemm_in_slice(&kernel.body).is_some();
+            if spec.dialect == LoopDialect::Msl && is_tiled_gemm {
+                sig_params.push(
+                    "uint wgid [[threadgroup_position_in_grid]], \
+                     uint lid [[thread_position_in_threadgroup]]"
+                        .to_string(),
+                );
+            } else if let Some(extra) = spec.extra_sig_param {
                 sig_params.push(extra.to_string());
             }
             let sig_joined = sig_params.join(", ");
@@ -839,7 +919,7 @@ fn emit_gpu_c_from_loop_ir(
                 "{} {}_{}_kernel({sig_joined}) {{",
                 spec.kernel_prefix, kernel.name, spec.kernel_suffix
             )?;
-            if let Some(decl) = spec.thread_decl {
+            if !is_tiled_gemm && let Some(decl) = spec.thread_decl {
                 writeln!(out, "{decl}")?;
             }
             for stmt in &kernel.body {
@@ -1286,14 +1366,19 @@ fn emit_host_launcher(
             for (s_idx, stage) in gpu_plan.stages.iter().enumerate() {
                 let fn_name =
                     stage_kernel_name(&kernel.name, spec.kernel_suffix, s_idx, total_stages);
-                let stage_elems = u32::try_from(stage.extent.max(1)).map_err(|_| {
-                    anyhow::anyhow!(
-                        "GPU stage {s_idx} extent {} overflows u32 in kernel `{}`",
-                        stage.extent,
-                        kernel.name
-                    )
-                })?;
-                let grid = format!("({stage_elems}u - 1u) / threads + 1u");
+                let grid = if let Some(g) = find_tiled_gemm(&stage.stmts) {
+                    let wg_x = super::loop_gemm::gpu_gemm_workgroups_x(g, block_dim, spec.dialect)?;
+                    format!("{wg_x}u")
+                } else {
+                    let stage_elems = u32::try_from(stage.extent.max(1)).map_err(|_| {
+                        anyhow::anyhow!(
+                            "GPU stage {s_idx} extent {} overflows u32 in kernel `{}`",
+                            stage.extent,
+                            kernel.name
+                        )
+                    })?;
+                    format!("({stage_elems}u - 1u) / threads + 1u")
+                };
                 let stage_args = stage.referenced_bufs.join(", ");
                 emit_launch(out, &stage_pad, &fn_name, &grid, &stage_args)?;
                 writeln!(
@@ -1307,35 +1392,45 @@ fn emit_host_launcher(
             writeln!(out, "{pad}}} while (0);")?;
         } else if let Some(stage) = gpu_plan.stages.first() {
             let fn_name = stage_kernel_name(&kernel.name, spec.kernel_suffix, 0, total_stages);
-            let stage_elems = u32::try_from(stage.extent.max(1)).map_err(|_| {
-                anyhow::anyhow!(
-                    "GPU stage 0 extent {} overflows u32 in kernel `{}`",
-                    stage.extent,
-                    kernel.name
-                )
-            })?;
-            let grid = format!("({stage_elems}u - 1u) / threads + 1u");
+            let grid = if let Some(g) = find_tiled_gemm(&stage.stmts) {
+                let wg_x = super::loop_gemm::gpu_gemm_workgroups_x(g, block_dim, spec.dialect)?;
+                format!("{wg_x}u")
+            } else {
+                let stage_elems = u32::try_from(stage.extent.max(1)).map_err(|_| {
+                    anyhow::anyhow!(
+                        "GPU stage 0 extent {} overflows u32 in kernel `{}`",
+                        stage.extent,
+                        kernel.name
+                    )
+                })?;
+                format!("({stage_elems}u - 1u) / threads + 1u")
+            };
             let stage_args = stage.referenced_bufs.join(", ");
             emit_launch(out, pad, &fn_name, &grid, &stage_args)?;
         }
     } else {
-        let total_raw = kernel
-            .outputs
-            .iter()
-            .map(|(_, l)| *l)
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let total = u32::try_from(total_raw).map_err(|_| {
-            anyhow::anyhow!(
-                "GPU launch extent {total_raw} overflows u32 in kernel `{}`",
-                kernel.name
-            )
-        })?;
-        writeln!(
-            out,
-            "{pad}const unsigned int blocks = ({total}u - 1u) / threads + 1u;"
-        )?;
+        if let Some(g) = find_tiled_gemm_in_slice(&kernel.body) {
+            let wg_x = super::loop_gemm::gpu_gemm_workgroups_x(g, block_dim, spec.dialect)?;
+            writeln!(out, "{pad}const unsigned int blocks = {wg_x}u;")?;
+        } else {
+            let total_raw = kernel
+                .outputs
+                .iter()
+                .map(|(_, l)| *l)
+                .max()
+                .unwrap_or(1)
+                .max(1);
+            let total = u32::try_from(total_raw).map_err(|_| {
+                anyhow::anyhow!(
+                    "GPU launch extent {total_raw} overflows u32 in kernel `{}`",
+                    kernel.name
+                )
+            })?;
+            writeln!(
+                out,
+                "{pad}const unsigned int blocks = ({total}u - 1u) / threads + 1u;"
+            )?;
+        }
         let fn_name = format!("{prefix}_kernel");
         let single_args: Vec<&str> = kernel
             .params

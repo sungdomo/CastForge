@@ -3,7 +3,11 @@
 //! Consolidates `quantize-weights`, `quantize-groupwise`, `quantize-fp8`, `calibrate-quantize`,
 //! **SmoothQuant** (`scheme=smoothquant`), and `rotate-hadamard`.
 
-use super::calibration::{CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed};
+use super::calibration::{
+    CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed,
+    collect_block_func_names, format_func_names, record_unobserved_func,
+};
+use super::filter::QuantizeFilter;
 use super::formats::*;
 use crate::ir::{
     Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Module, OpDesc, OpId, OpName,
@@ -43,6 +47,7 @@ pub struct QuantizePass {
     pub calibration_data: Vec<PathBuf>,
     pub observer: CalibrationObserver,
     pub percentile: f64,
+    pub filter: QuantizeFilter,
     pub quiet: bool,
 }
 
@@ -64,8 +69,25 @@ impl Default for QuantizePass {
             calibration_data: Vec::new(),
             observer: CalibrationObserver::MinMax,
             percentile: 99.9,
+            filter: QuantizeFilter::default(),
             quiet: false,
         }
+    }
+}
+
+impl QuantizePass {
+    /// Returns `true` if `scheme` routes to a calibration-aware quantization pass
+    /// (`w8a8`, `calibrate`, `static`, `smoothquant`, or `smooth`).
+    pub fn is_calibrating_scheme(scheme: &str) -> bool {
+        matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "w8a8" | "calibrate" | "static" | "smoothquant" | "smooth"
+        )
+    }
+
+    /// Returns `true` if this `QuantizePass` configuration consumes calibration data.
+    pub fn uses_calibration(&self) -> bool {
+        Self::is_calibrating_scheme(&self.scheme)
     }
 }
 
@@ -92,10 +114,21 @@ impl Pass for QuantizePass {
         ]
     }
 
-    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
-        if self.calibration_data.is_empty() && !paths.is_empty() {
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) -> bool {
+        if !self.uses_calibration() {
+            return false;
+        }
+        if paths.is_empty() {
+            return !self.calibration_data.is_empty();
+        }
+        if self.calibration_data.is_empty() {
             self.calibration_data = paths.to_vec();
         }
+        true
+    }
+
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -110,13 +143,19 @@ impl Pass for QuantizePass {
             } else {
                 DType::F16
             };
-            return Ok(LowerMixedPrecisionPass { target_dtype }
-                .run(module)?
-                .with_name(self.name()));
+            return Ok(LowerMixedPrecisionPass {
+                target_dtype,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
+            }
+            .run(module)?
+            .with_name(self.name()));
         }
         if matches!(s.as_str(), "hadamard" | "quarot" | "spinquant") {
             return Ok(RotateHadamardPass {
                 block_size: self.block_size.max(2),
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?
             .with_name(self.name()));
@@ -127,6 +166,8 @@ impl Pass for QuantizePass {
             steps.push(
                 RotateHadamardPass {
                     block_size: self.block_size.max(2),
+                    filter: self.filter.clone(),
+                    quiet: self.quiet,
                 }
                 .run(module)?,
             );
@@ -138,17 +179,23 @@ impl Pass for QuantizePass {
                 group_size: self.group_size,
                 awq_salient: self.awq_salient || s == "awq",
                 salient_ratio: self.salient_ratio,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
             "fp8" | "mxfp8" | "e4m3" | "e5m2" => QuantizeFp8Pass {
                 format: self.format.clone(),
                 mxfp8: self.mxfp8,
                 block_size: self.block_size,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
             "fp4" | "mxfp4" | "nvfp4" | "e2m1" => QuantizeFp4Pass {
                 scheme: s,
                 block_size: self.block_size,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
             "w8a8" | "calibrate" | "static" => CalibrateQuantizePass {
@@ -157,6 +204,7 @@ impl Pass for QuantizePass {
                 calibration_data: self.calibration_data.clone(),
                 observer: self.observer,
                 percentile: self.percentile,
+                filter: self.filter.clone(),
                 quiet: self.quiet,
             }
             .run(module)?,
@@ -167,13 +215,21 @@ impl Pass for QuantizePass {
                 calibration_data: self.calibration_data.clone(),
                 observer: self.observer,
                 percentile: self.percentile,
+                filter: self.filter.clone(),
                 quiet: self.quiet,
             }
             .run(module)?,
-            "qat" | "qat_ste" | "ste" => InsertQatStePass { bits: self.bits }.run(module)?,
+            "qat" | "qat_ste" | "ste" => InsertQatStePass {
+                bits: self.bits,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
+            }
+            .run(module)?,
             _ => QuantizeWeightsPass {
                 bits: self.bits,
                 min_elements: self.min_elements,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
         };
@@ -190,6 +246,7 @@ pub struct SmoothQuantizePass {
     pub calibration_data: Vec<PathBuf>,
     pub observer: CalibrationObserver,
     pub percentile: f64,
+    pub filter: QuantizeFilter,
     pub quiet: bool,
 }
 
@@ -202,6 +259,7 @@ impl Default for SmoothQuantizePass {
             calibration_data: Vec::new(),
             observer: CalibrationObserver::MinMax,
             percentile: 99.9,
+            filter: QuantizeFilter::default(),
             quiet: false,
         }
     }
@@ -216,10 +274,18 @@ impl Pass for SmoothQuantizePass {
         "Migrates activation outlier difficulty into weights via SmoothQuant alpha scaling"
     }
 
-    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
-        if self.calibration_data.is_empty() && !paths.is_empty() {
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return !self.calibration_data.is_empty();
+        }
+        if self.calibration_data.is_empty() {
             self.calibration_data = paths.to_vec();
         }
+        true
+    }
+
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -235,6 +301,7 @@ impl Pass for SmoothQuantizePass {
             &self.calibration_data,
             self.observer,
             self.percentile,
+            &self.filter,
             self.quiet,
         )?
         .with_name(self.name()))
@@ -250,6 +317,7 @@ fn run_smoothquant(
     calibration_data: &[PathBuf],
     observer: CalibrationObserver,
     percentile: f64,
+    filter: &QuantizeFilter,
     quiet: bool,
 ) -> Result<PassResult> {
     let alpha = if alpha.is_nan() {
@@ -258,7 +326,8 @@ fn run_smoothquant(
         alpha.clamp(0.05, 0.95)
     };
     let (bits, qmin, qmax) = symmetric_int_quant_bounds(bits);
-    let (ranges, observed_samples, observer_label) = if !calibration_data.is_empty() {
+    let synthetic_samples = num_samples.max(1);
+    let (observed, fallback_ranges) = if !calibration_data.is_empty() {
         let obs = calibrate_value_ranges_observed(
             module,
             &CalibrationConfig {
@@ -268,7 +337,8 @@ fn run_smoothquant(
                 bits,
             },
         )?;
-        (obs.ranges, obs.batch_count, observer.as_str())
+        let fallback = calibrate_value_ranges(module, synthetic_samples);
+        (Some(obs), fallback)
     } else {
         if !quiet {
             eprintln!(
@@ -276,14 +346,16 @@ fn run_smoothquant(
                  falling back to synthetic heuristic activation ranges"
             );
         }
-        let samples = num_samples.max(1);
-        (
-            calibrate_value_ranges(module, samples),
-            samples,
-            "synthetic",
-        )
+        (None, calibrate_value_ranges(module, synthetic_samples))
     };
+    let block_func_names = if observed.is_some() {
+        collect_block_func_names(module)
+    } else {
+        HashMap::new()
+    };
+    let mut unobserved_funcs: Vec<String> = Vec::new();
     let mut modified = 0usize;
+    let mut tracker = filter.tracker();
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
     for block_id in blocks {
@@ -317,6 +389,9 @@ fn run_smoothquant(
             if num_elems < 2 {
                 continue;
             }
+            if !tracker.allows_weight_constant(module, op_id, res_id) {
+                continue;
+            }
             let Some(val_attr) = op.attributes.get("value").cloned() else {
                 continue;
             };
@@ -331,6 +406,7 @@ fn run_smoothquant(
                 if let Some(&pos) = block_pos.get(&other_id)
                     && let Some(other_op) = module.ops.get(other_id)
                     && other_op.is_op("stablehlo", "dot_general")
+                    && filter.matches_compute_op_type(other_op)
                     && other_op.operands.len() == 2
                     && other_op.operands[1] == res_id
                 {
@@ -338,14 +414,56 @@ fn run_smoothquant(
                 }
             }
             dot_consumers.sort_unstable_by_key(|&(pos, _, _)| pos);
-            let act_max = dot_consumers
-                .iter()
-                .filter_map(|&(_, _, act_id)| ranges.get(&act_id).copied())
-                .fold(0.0_f64, f64::max) as f32;
-            let eff_act_max = if act_max > 0.0 {
-                act_max
+            let (eff_act_max, op_samples, op_observer) = if let Some(obs) = &observed {
+                let in_observed_block = obs.observed_blocks.contains(&block_id);
+                let is_observed = if !dot_consumers.is_empty() {
+                    in_observed_block
+                        && dot_consumers
+                            .iter()
+                            .all(|&(_, _, act_id)| obs.ranges.contains_key(&act_id))
+                } else {
+                    in_observed_block && obs.ranges.contains_key(&res_id)
+                };
+                if is_observed {
+                    let act_max = dot_consumers
+                        .iter()
+                        .filter_map(|&(_, _, act_id)| obs.ranges.get(&act_id).copied())
+                        .fold(0.0_f64, f64::max) as f32;
+                    let eff = if act_max > 0.0 {
+                        act_max
+                    } else {
+                        obs.ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                    };
+                    (eff, obs.batch_count as i64, observer.as_str())
+                } else {
+                    record_unobserved_func(&mut unobserved_funcs, &block_func_names, block_id);
+                    let act_max = dot_consumers
+                        .iter()
+                        .filter_map(|&(_, _, act_id)| {
+                            in_observed_block
+                                .then(|| obs.ranges.get(&act_id).copied())
+                                .flatten()
+                                .or_else(|| fallback_ranges.get(&act_id).copied())
+                        })
+                        .fold(0.0_f64, f64::max) as f32;
+                    let eff = if act_max > 0.0 {
+                        act_max
+                    } else {
+                        fallback_ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                    };
+                    (eff, 0_i64, "unobserved_fallback")
+                }
             } else {
-                ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                let act_max = dot_consumers
+                    .iter()
+                    .filter_map(|&(_, _, act_id)| fallback_ranges.get(&act_id).copied())
+                    .fold(0.0_f64, f64::max) as f32;
+                let eff = if act_max > 0.0 {
+                    act_max
+                } else {
+                    fallback_ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                };
+                (eff, synthetic_samples as i64, "synthetic")
             };
             let w_max = raw_f32
                 .iter()
@@ -437,11 +555,11 @@ fn run_smoothquant(
             );
             op_mut.attributes.insert(
                 "castforge.calibration_observer".to_string(),
-                Attribute::String(observer_label.to_string()),
+                Attribute::String(op_observer.to_string()),
             );
             op_mut.attributes.insert(
                 "castforge.calibration_samples".to_string(),
-                Attribute::Int(observed_samples as i64),
+                Attribute::Int(op_samples),
             );
 
             for user_id in users {
@@ -460,11 +578,11 @@ fn run_smoothquant(
                     );
                     user_op.attributes.insert(
                         "castforge.calibration_observer".to_string(),
-                        Attribute::String(observer_label.to_string()),
+                        Attribute::String(op_observer.to_string()),
                     );
                     user_op.attributes.insert(
                         "castforge.calibration_samples".to_string(),
-                        Attribute::Int(observed_samples as i64),
+                        Attribute::Int(op_samples),
                     );
                 }
             }
@@ -483,6 +601,20 @@ fn run_smoothquant(
         }
     }
 
+    tracker.warn_unmatched("smooth-quantize", quiet);
+    if let Some(obs) = &observed
+        && !quiet
+        && !unobserved_funcs.is_empty()
+    {
+        let omitted = format_func_names(&unobserved_funcs);
+        eprintln!(
+            "[castforge:warn] smooth-quantize: calibration observed only `@{}`; \
+             using heuristic fallback (`unobserved_fallback`) for unobserved function(s): \
+             {omitted}",
+            obs.observed_func_name
+        );
+    }
+
     Ok(PassResult {
         pass_name: "quantize".to_string(),
         changed: modified > 0,
@@ -496,6 +628,8 @@ fn run_smoothquant(
 pub struct QuantizeWeightsPass {
     pub bits: u8,
     pub min_elements: usize,
+    pub filter: QuantizeFilter,
+    pub quiet: bool,
 }
 
 impl Default for QuantizeWeightsPass {
@@ -503,6 +637,8 @@ impl Default for QuantizeWeightsPass {
         Self {
             bits: 8,
             min_elements: 2,
+            filter: QuantizeFilter::default(),
+            quiet: false,
         }
     }
 }
@@ -516,9 +652,18 @@ impl Pass for QuantizeWeightsPass {
         "Post-training symmetric weight quantization (bits=8|4) with uniform_dequantize"
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
         let mut created = 0usize;
+        let mut tracker = self.filter.tracker();
         let mut tensor_ref_counts: HashMap<String, usize> = HashMap::new();
         for op in module.ops.values() {
             if let Some(Attribute::TensorRef { key, .. }) = op.attributes.get("value") {
@@ -547,6 +692,9 @@ impl Pass for QuantizeWeightsPass {
                 }
                 let num_elems = tensor_ty.num_elements().unwrap_or(0) as usize;
                 if num_elems < self.min_elements {
+                    continue;
+                }
+                if !tracker.allows_weight_constant(module, op_id, const_val_id) {
                     continue;
                 }
 
@@ -627,6 +775,8 @@ impl Pass for QuantizeWeightsPass {
             rewriter.apply(module);
         }
 
+        tracker.warn_unmatched(self.name(), self.quiet);
+
         Ok(PassResult {
             pass_name: self.name().to_string(),
             changed: modified > 0,
@@ -643,6 +793,8 @@ pub struct QuantizeGroupwisePass {
     pub group_size: usize,
     pub awq_salient: bool,
     pub salient_ratio: f32,
+    pub filter: QuantizeFilter,
+    pub quiet: bool,
 }
 
 impl Default for QuantizeGroupwisePass {
@@ -652,6 +804,8 @@ impl Default for QuantizeGroupwisePass {
             group_size: 32,
             awq_salient: true,
             salient_ratio: 0.01,
+            filter: QuantizeFilter::default(),
+            quiet: false,
         }
     }
 }
@@ -665,8 +819,17 @@ impl Pass for QuantizeGroupwisePass {
         "Group-wise AWQ/GPTQ weight quantization (bits=4|8, group_size=32, awq_salient=true)"
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
+        let mut tracker = self.filter.tracker();
         let (bits, qmin, qmax) = symmetric_int_quant_bounds(self.bits);
         let group_size = self.group_size.max(2);
         let ratio = self.salient_ratio.clamp(0.001, 0.5);
@@ -704,6 +867,9 @@ impl Pass for QuantizeGroupwisePass {
                     continue;
                 };
                 if num_elems < 2 {
+                    continue;
+                }
+                if !tracker.allows_weight_constant(module, op_id, res_id) {
                     continue;
                 }
                 let Some(val_attr) = op.attributes.get("value").cloned() else {
@@ -811,6 +977,8 @@ impl Pass for QuantizeGroupwisePass {
             }
         }
 
+        tracker.warn_unmatched(self.name(), self.quiet);
+
         Ok(PassResult {
             pass_name: self.name().to_string(),
             changed: modified > 0,
@@ -826,6 +994,8 @@ pub struct QuantizeFp8Pass {
     pub format: String,
     pub mxfp8: bool,
     pub block_size: usize,
+    pub filter: QuantizeFilter,
+    pub quiet: bool,
 }
 
 impl Default for QuantizeFp8Pass {
@@ -834,6 +1004,8 @@ impl Default for QuantizeFp8Pass {
             format: "e4m3".to_string(),
             mxfp8: true,
             block_size: 32,
+            filter: QuantizeFilter::default(),
+            quiet: false,
         }
     }
 }
@@ -847,8 +1019,17 @@ impl Pass for QuantizeFp8Pass {
         "Applies FP8 (E4M3/E5M2) and MXFP8 block-scaled quantization to weights and GEMMs"
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
+        let mut tracker = self.filter.tracker();
         let is_e5m2 = self.format.eq_ignore_ascii_case("e5m2");
         let fp8_max = if is_e5m2 { 57344.0_f32 } else { 448.0_f32 };
         let grid_steps = if is_e5m2 { 15.0_f32 } else { 31.0_f32 };
@@ -880,6 +1061,9 @@ impl Pass for QuantizeFp8Pass {
                     continue;
                 };
                 if num_elems < 2 {
+                    continue;
+                }
+                if !tracker.allows_weight_constant(module, op_id, res_id) {
                     continue;
                 }
                 let Some(val_attr) = op.attributes.get("value").cloned() else {
@@ -939,6 +1123,8 @@ impl Pass for QuantizeFp8Pass {
                 modified += 1;
             }
         }
+
+        tracker.warn_unmatched(self.name(), self.quiet);
 
         Ok(PassResult {
             pass_name: self.name().to_string(),

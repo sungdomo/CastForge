@@ -2851,7 +2851,9 @@ fn emit_rust_hlo_op(
                     module, plan, &inputs, res_val, res_len, steps_str, names, counter, out,
                 )?;
             } else if name == "castforge.fused_qmatmul" && inputs.len() >= 2 {
-                emit_rust_qmatmul(module, plan, op, &inputs, res_val, names, counter, out)?;
+                emit_rust_qmatmul(
+                    module, plan, op, &inputs, res_val, names, counter, config, out,
+                )?;
             } else if name == "castforge.fused_residual_rmsnorm" && inputs.len() >= 2 {
                 emit_rust_residual_rmsnorm(
                     module, plan, op, &inputs, res_val, res_len, names, counter, out,
@@ -2886,7 +2888,8 @@ fn emit_rust_hlo_op(
                 writeln!(out, "    }}")?;
             } else if name == "castforge.fused_gated_mlp" && inputs.len() >= 2 {
                 emit_rust_gated_mlp(
-                    module, plan, op, inputs[0], inputs[1], res_val, res_len, names, counter, out,
+                    module, plan, op, inputs[0], inputs[1], res_val, res_len, names, counter,
+                    config, out,
                 )?;
             } else if name == "castforge.fused_map_reduce" && inputs.len() >= 2 {
                 let in_len = tensor_len(module, inputs[0]);
@@ -3403,63 +3406,112 @@ fn emit_rust_hlo_op(
                 let g = groups.min(ic.max(1)).min(oc.max(1)).max(1);
                 let ic_g = w_ic.max(1).min((ic / g).max(1));
                 let oc_g = (oc / g).max(1);
-                let src_idx = if g > 1 {
-                    format!(
-                        "((b * {ih} + iy as usize) * {iw} + ix as usize) * {ic} + grp * {ic_g} + ci"
-                    )
-                } else {
-                    format!("((b * {ih} + iy as usize) * {iw} + ix as usize) * {ic} + ci")
-                };
-                let src = r_idx(module, plan, lhs, &src_idx, names, counter);
-                let flt = r_idx(
-                    module,
-                    plan,
-                    rhs,
-                    &format!("((ky * {kw} + kx) * {w_ic} + ci) * {oc} + co"),
-                    names,
-                    counter,
-                );
-                let dst = r_idx(
-                    module,
-                    plan,
-                    res_val,
-                    &format!("((b * {oh} + oy) * {ow} + ox) * {oc} + co"),
-                    names,
-                    counter,
-                );
+                let src = r_idx(module, plan, lhs, "in_base + ci", names, counter);
+                let flt = r_idx(module, plan, rhs, "w_base + co", names, counter);
+                let dst = r_idx(module, plan, res_val, "out_base + co", names, counter);
                 writeln!(out, "    for b in 0..{b_sz} {{")?;
                 writeln!(out, "        for oy in 0..{oh} {{")?;
                 writeln!(out, "            for ox in 0..{ow} {{")?;
-                writeln!(out, "                for co in 0..{oc} {{")?;
-                if g > 1 {
-                    writeln!(out, "                    let grp = co / {oc_g};")?;
-                }
-                writeln!(out, "                    let mut acc = 0.0_f32;")?;
-                writeln!(out, "                    for ky in 0..{kh} {{")?;
-                writeln!(out, "                        for kx in 0..{kw} {{")?;
                 writeln!(
                     out,
-                    "                            let iy = (oy * {sh} + ky * {dh}) as isize - {ph};"
+                    "                let out_base = ((b * {oh} + oy) * {ow} + ox) * {oc};"
                 )?;
+                writeln!(
+                    out,
+                    "                for co in 0..{oc} {{ {dst} = 0.0_f32; }}"
+                )?;
+                writeln!(out, "                for ky in 0..{kh} {{")?;
+                writeln!(
+                    out,
+                    "                    let iy = (oy * {sh} + ky * {dh}) as isize - {ph};"
+                )?;
+                writeln!(
+                    out,
+                    "                    if iy >= 0 && (iy as usize) < {ih} {{"
+                )?;
+                writeln!(out, "                        for kx in 0..{kw} {{")?;
                 writeln!(
                     out,
                     "                            let ix = (ox * {sw} + kx * {dw}) as isize - {pw};"
                 )?;
                 writeln!(
                     out,
-                    "                            if iy >= 0 && (iy as usize) < {ih} \
-                     && ix >= 0 && (ix as usize) < {iw} {{"
+                    "                            if ix >= 0 && (ix as usize) < {iw} {{"
                 )?;
-                let ci_lim = if g > 1 { ic_g } else { ic };
-                writeln!(
-                    out,
-                    "                                for ci in 0..{ci_lim} \
-                     {{ acc += {src} * {flt}; }}"
-                )?;
+                if g > 1 {
+                    let num_grps = oc.div_ceil(oc_g);
+                    let even_groups = g.checked_mul(oc_g) == Some(oc);
+                    writeln!(
+                        out,
+                        "                                for grp in 0..{num_grps} {{"
+                    )?;
+                    writeln!(
+                        out,
+                        "                                    let in_base = \
+                         ((b * {ih} + iy as usize) * {iw} + ix as usize) * {ic} + grp * {ic_g};"
+                    )?;
+                    writeln!(
+                        out,
+                        "                                    let co_start = grp * {oc_g};"
+                    )?;
+                    if even_groups {
+                        writeln!(
+                            out,
+                            "                                    let co_end = co_start + {oc_g};"
+                        )?;
+                    } else {
+                        writeln!(
+                            out,
+                            "                                    let co_end = \
+                             (co_start + {oc_g}).min({oc});"
+                        )?;
+                    }
+                    writeln!(
+                        out,
+                        "                                    for ci in 0..{ic_g} {{"
+                    )?;
+                    writeln!(
+                        out,
+                        "                                        let in_val = {src};"
+                    )?;
+                    writeln!(
+                        out,
+                        "                                        let w_base = \
+                         ((ky * {kw} + kx) * {w_ic} + ci) * {oc};"
+                    )?;
+                    writeln!(
+                        out,
+                        "                                        for co in co_start..co_end {{ \
+                         {dst} += in_val * {flt}; }}"
+                    )?;
+                    writeln!(out, "                                    }}")?;
+                    writeln!(out, "                                }}")?;
+                } else {
+                    writeln!(
+                        out,
+                        "                                let in_base = \
+                         ((b * {ih} + iy as usize) * {iw} + ix as usize) * {ic};"
+                    )?;
+                    writeln!(out, "                                for ci in 0..{ic} {{")?;
+                    writeln!(
+                        out,
+                        "                                    let in_val = {src};"
+                    )?;
+                    writeln!(
+                        out,
+                        "                                    let w_base = \
+                         ((ky * {kw} + kx) * {w_ic} + ci) * {oc};"
+                    )?;
+                    writeln!(
+                        out,
+                        "                                    for co in 0..{oc} {{ \
+                         {dst} += in_val * {flt}; }}"
+                    )?;
+                    writeln!(out, "                                }}")?;
+                }
                 writeln!(out, "                            }}")?;
                 writeln!(out, "                        }}")?;
                 writeln!(out, "                    }}")?;
-                writeln!(out, "                    {dst} = acc;")?;
                 writeln!(out, "                }}")?;
                 writeln!(out, "            }}")?;
                 writeln!(out, "        }}")?;

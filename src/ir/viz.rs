@@ -1457,13 +1457,118 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
 <title>CastForge — Interactive Pass Timeline &amp; Graph Debugger</title>
 <style>
   :root {{
+    color-scheme: dark;
     --bg: #0f172a;
     --panel: #1e293b;
+    --surface-subtle: #0b1120;
+    --header-bg: #020617;
+    --code-bg: #0b1120;
+    --code-bar-bg: #0a101d;
+    --control-bg: #0b1120;
+    --toolbar-bg: rgba(15, 23, 42, 0.94);
+    --canvas-dot: #1e293b;
+    --splitter-bg: #0b1120;
     --border: #334155;
     --border-interactive: #64748b;
     --text: #f8fafc;
+    --text-secondary: #cbd5e1;
     --muted: #94a3b8;
     --accent: #38bdf8;
+    --accent-hover: #7dd3fc;
+    --accent-text: #7dd3fc;
+    --accent-text-strong: #bae6fd;
+    --accent-on-solid: #082f49;
+    --accent-soft-bg: rgba(56, 189, 248, 0.14);
+    --accent-soft-bg-strong: rgba(56, 189, 248, 0.22);
+    --accent-border: rgba(56, 189, 248, 0.6);
+    --hover-subtle: rgba(255, 255, 255, 0.04);
+    --badge-bg: #0f172a;
+    --fn-bg: rgba(15, 23, 42, 0.72);
+    --fn-header-bg: rgba(30, 41, 59, 0.9);
+    --strip-bg: rgba(9, 16, 29, 0.85);
+    --arg-chip-bg: rgba(12, 42, 64, 0.82);
+    --arg-chip-hover-bg: rgba(14, 65, 98, 0.9);
+    --legend-bg: rgba(15, 23, 42, 0.9);
+    --legend-chip-bg: rgba(30, 41, 59, 0.75);
+    --empty-bg: rgba(30, 41, 59, 0.6);
+    --edge-label-bg: #0b1326;
+    --edge-label-text: #cbd5e1;
+    --edge-label-active-bg: #082032;
+    --minimap-bg: rgba(15, 23, 42, 0.94);
+    --minimap-header-bg: rgba(30, 41, 59, 0.94);
+    --minimap-body-bg: #080e1c;
+    --minimap-match-fill: #7dd3fc;
+    --minimap-active-fill: #fbbf24;
+    --minimap-active-stroke: #fef3c7;
+    --minimap-selected-stroke: #e0f2fe;
+    --hint-bg: rgba(15, 23, 42, 0.84);
+    --hint-border: rgba(51, 65, 85, 0.75);
+    --toast-bg: rgba(15, 23, 42, 0.95);
+    --toast-text: #f1f5f9;
+    --toast-icon: #34d399;
+    --toast-check-stroke: #0f172a;
+    --banner-bg: rgba(15, 23, 42, 0.96);
+    --jump-btn-bg: rgba(12, 29, 46, 0.92);
+    --jump-btn-hover-bg: rgba(17, 41, 64, 0.96);
+    --jump-btn-disabled-bg: rgba(15, 23, 42, 0.6);
+    --export-active-bg: #1e293b;
+    --export-active-text: #e0f2fe;
+    --diff-add-text: #4ade80;
+    --diff-add-bg: rgba(74, 222, 128, 0.08);
+    --diff-add-border: rgba(74, 222, 128, 0.7);
+    --diff-del-text: #f87171;
+    --diff-del-bg: rgba(248, 113, 113, 0.08);
+    --diff-del-border: rgba(248, 113, 113, 0.7);
+    --copied-border: #4ade80;
+    --copied-bg: rgba(74, 222, 128, 0.16);
+    --copied-text: #bbf7d0;
+    --producer-bg: #451a03;
+    --producer-hover-bg: #78350f;
+    --producer-text: #fcd34d;
+    --producer-border: rgba(245, 158, 11, 0.7);
+    --consumer-bg: #064e3b;
+    --consumer-hover-bg: #065f46;
+    --consumer-text: #6ee7b7;
+    --consumer-border: rgba(16, 185, 129, 0.7);
+    --delta-down-bg: rgba(6, 78, 59, 0.65);
+    --delta-down-text: #34d399;
+    --delta-down-border: rgba(16, 185, 129, 0.45);
+    --delta-up-bg: rgba(69, 26, 3, 0.65);
+    --delta-up-text: #fbbf24;
+    --delta-up-border: rgba(245, 158, 11, 0.45);
+    --notice-bg: rgba(245, 158, 11, 0.12);
+    --notice-border: rgba(245, 158, 11, 0.55);
+    --notice-text: #fde68a;
+    --notice-btn-bg: rgba(245, 158, 11, 0.18);
+    --notice-btn-hover-bg: rgba(245, 158, 11, 0.28);
+    --notice-btn-text: #fef3c7;
+    --node-card-bg: #1e293b;
+    --node-head-bg: rgba(15, 23, 42, 0.55);
+    --node-head-border: rgba(148, 163, 184, 0.22);
+    --node-cat-bg: rgba(15, 23, 42, 0.72);
+    --node-cat-border: rgba(248, 250, 252, 0.25);
+    --node-target-bg: rgba(15, 23, 42, 0.72);
+    --node-target-border: rgba(125, 211, 252, 0.35);
+    --node-target-text: #bae6fd;
+    --node-input-bg: rgba(15, 23, 42, 0.78);
+    --node-input-border: rgba(148, 163, 184, 0.28);
+    --node-input-text: #cbd5e1;
+    --cat-arg-border: #38bdf8;
+    --cat-arg-bg: #0c2a40;
+    --cat-constant-border: #f59e0b;
+    --cat-constant-bg: #382509;
+    --cat-shape-border: #a855f7;
+    --cat-shape-bg: #2a1442;
+    --cat-quant-border: #ec4899;
+    --cat-quant-bg: #3d122b;
+    --cat-composite-border: #10b981;
+    --cat-composite-bg: #093527;
+    --cat-return-border: #64748b;
+    --cat-return-bg: #1e293b;
+    --cat-compute-border: #60a5fa;
+    --cat-compute-bg: #172554;
+    --shadow-card: 0 4px 12px rgba(0, 0, 0, 0.25);
+    --shadow-float: 0 8px 24px rgba(2, 6, 23, 0.55);
     --dimmed-surface: #131c2e;
     --dimmed-surface-head: #0c1322;
     --dimmed-chip-bg: #0d1829;
@@ -1471,6 +1576,250 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     --dimmed-border: #64748b;
     --dimmed-text: #b6c4d6;
     --dimmed-text-muted: #94a3b8;
+  }}
+  :root[data-theme="light"] {{
+    color-scheme: light;
+    --bg: #f8fafc;
+    --panel: #ffffff;
+    --surface-subtle: #f1f5f9;
+    --header-bg: #ffffff;
+    --code-bg: #ffffff;
+    --code-bar-bg: #f8fafc;
+    --control-bg: #f1f5f9;
+    --toolbar-bg: rgba(255, 255, 255, 0.96);
+    --canvas-dot: #cbd5e1;
+    --splitter-bg: #e2e8f0;
+    --border: #cbd5e1;
+    --border-interactive: #64748b;
+    --text: #0f172a;
+    --text-secondary: #334155;
+    --muted: #4b5563;
+    --accent: #0369a1;
+    --accent-hover: #075985;
+    --accent-text: #0369a1;
+    --accent-text-strong: #075985;
+    --accent-on-solid: #ffffff;
+    --accent-soft-bg: rgba(3, 105, 161, 0.1);
+    --accent-soft-bg-strong: rgba(3, 105, 161, 0.16);
+    --accent-border: rgba(3, 105, 161, 0.45);
+    --hover-subtle: rgba(15, 23, 42, 0.04);
+    --badge-bg: #f1f5f9;
+    --fn-bg: rgba(255, 255, 255, 0.9);
+    --fn-header-bg: #f1f5f9;
+    --strip-bg: #f1f5f9;
+    --arg-chip-bg: #e0f2fe;
+    --arg-chip-hover-bg: #bae6fd;
+    --legend-bg: rgba(255, 255, 255, 0.94);
+    --legend-chip-bg: #f8fafc;
+    --empty-bg: rgba(241, 245, 249, 0.85);
+    --edge-label-bg: #ffffff;
+    --edge-label-text: #334155;
+    --edge-label-active-bg: #e0f2fe;
+    --minimap-bg: rgba(255, 255, 255, 0.96);
+    --minimap-header-bg: #f1f5f9;
+    --minimap-body-bg: #f8fafc;
+    --minimap-match-fill: #0284c7;
+    --minimap-active-fill: #d97706;
+    --minimap-active-stroke: #78350f;
+    --minimap-selected-stroke: #075985;
+    --hint-bg: rgba(255, 255, 255, 0.94);
+    --hint-border: #cbd5e1;
+    --toast-bg: rgba(255, 255, 255, 0.98);
+    --toast-text: #0f172a;
+    --toast-icon: #16a34a;
+    --toast-check-stroke: #ffffff;
+    --banner-bg: rgba(255, 255, 255, 0.98);
+    --jump-btn-bg: #e0f2fe;
+    --jump-btn-hover-bg: #bae6fd;
+    --jump-btn-disabled-bg: #f1f5f9;
+    --export-active-bg: #e0f2fe;
+    --export-active-text: #075985;
+    --diff-add-text: #166534;
+    --diff-add-bg: rgba(22, 163, 74, 0.12);
+    --diff-add-border: rgba(22, 163, 74, 0.65);
+    --diff-del-text: #b91c1c;
+    --diff-del-bg: rgba(220, 38, 38, 0.1);
+    --diff-del-border: rgba(220, 38, 38, 0.65);
+    --copied-border: #16a34a;
+    --copied-bg: rgba(22, 163, 74, 0.14);
+    --copied-text: #166534;
+    --producer-bg: #fef3c7;
+    --producer-hover-bg: #fde68a;
+    --producer-text: #92400e;
+    --producer-border: #d97706;
+    --consumer-bg: #d1fae5;
+    --consumer-hover-bg: #a7f3d0;
+    --consumer-text: #065f46;
+    --consumer-border: #059669;
+    --delta-down-bg: #d1fae5;
+    --delta-down-text: #065f46;
+    --delta-down-border: #10b981;
+    --delta-up-bg: #fef3c7;
+    --delta-up-text: #92400e;
+    --delta-up-border: #d97706;
+    --notice-bg: #fef3c7;
+    --notice-border: #d97706;
+    --notice-text: #78350f;
+    --notice-btn-bg: #fde68a;
+    --notice-btn-hover-bg: #fcd34d;
+    --notice-btn-text: #78350f;
+    --node-card-bg: #ffffff;
+    --node-head-bg: rgba(15, 23, 42, 0.05);
+    --node-head-border: rgba(100, 116, 139, 0.22);
+    --node-cat-bg: rgba(255, 255, 255, 0.85);
+    --node-cat-border: rgba(15, 23, 42, 0.16);
+    --node-target-bg: #e0f2fe;
+    --node-target-border: rgba(3, 105, 161, 0.35);
+    --node-target-text: #075985;
+    --node-input-bg: rgba(255, 255, 255, 0.85);
+    --node-input-border: rgba(100, 116, 139, 0.3);
+    --node-input-text: #334155;
+    --cat-arg-border: #0284c7;
+    --cat-arg-bg: #e0f2fe;
+    --cat-constant-border: #d97706;
+    --cat-constant-bg: #fef3c7;
+    --cat-shape-border: #7c3aed;
+    --cat-shape-bg: #f3e8ff;
+    --cat-quant-border: #db2777;
+    --cat-quant-bg: #fce7f3;
+    --cat-composite-border: #059669;
+    --cat-composite-bg: #d1fae5;
+    --cat-return-border: #64748b;
+    --cat-return-bg: #f1f5f9;
+    --cat-compute-border: #2563eb;
+    --cat-compute-bg: #dbeafe;
+    --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.08);
+    --shadow-float: 0 8px 24px rgba(15, 23, 42, 0.14);
+    --dimmed-surface: #f1f5f9;
+    --dimmed-surface-head: #e2e8f0;
+    --dimmed-chip-bg: #f1f5f9;
+    --dimmed-edge-bg: #f1f5f9;
+    --dimmed-border: #64748b;
+    --dimmed-text: #334155;
+    --dimmed-text-muted: #4b5563;
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root:not([data-theme="dark"]) {{
+      color-scheme: light;
+      --bg: #f8fafc;
+      --panel: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --header-bg: #ffffff;
+      --code-bg: #ffffff;
+      --code-bar-bg: #f8fafc;
+      --control-bg: #f1f5f9;
+      --toolbar-bg: rgba(255, 255, 255, 0.96);
+      --canvas-dot: #cbd5e1;
+      --splitter-bg: #e2e8f0;
+      --border: #cbd5e1;
+      --border-interactive: #64748b;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --muted: #4b5563;
+      --accent: #0369a1;
+      --accent-hover: #075985;
+      --accent-text: #0369a1;
+      --accent-text-strong: #075985;
+      --accent-on-solid: #ffffff;
+      --accent-soft-bg: rgba(3, 105, 161, 0.1);
+      --accent-soft-bg-strong: rgba(3, 105, 161, 0.16);
+      --accent-border: rgba(3, 105, 161, 0.45);
+      --hover-subtle: rgba(15, 23, 42, 0.04);
+      --badge-bg: #f1f5f9;
+      --fn-bg: rgba(255, 255, 255, 0.9);
+      --fn-header-bg: #f1f5f9;
+      --strip-bg: #f1f5f9;
+      --arg-chip-bg: #e0f2fe;
+      --arg-chip-hover-bg: #bae6fd;
+      --legend-bg: rgba(255, 255, 255, 0.94);
+      --legend-chip-bg: #f8fafc;
+      --empty-bg: rgba(241, 245, 249, 0.85);
+      --edge-label-bg: #ffffff;
+      --edge-label-text: #334155;
+      --edge-label-active-bg: #e0f2fe;
+      --minimap-bg: rgba(255, 255, 255, 0.96);
+      --minimap-header-bg: #f1f5f9;
+      --minimap-body-bg: #f8fafc;
+      --minimap-match-fill: #0284c7;
+      --minimap-active-fill: #d97706;
+      --minimap-active-stroke: #78350f;
+      --minimap-selected-stroke: #075985;
+      --hint-bg: rgba(255, 255, 255, 0.94);
+      --hint-border: #cbd5e1;
+      --toast-bg: rgba(255, 255, 255, 0.98);
+      --toast-text: #0f172a;
+      --toast-icon: #16a34a;
+      --toast-check-stroke: #ffffff;
+      --banner-bg: rgba(255, 255, 255, 0.98);
+      --jump-btn-bg: #e0f2fe;
+      --jump-btn-hover-bg: #bae6fd;
+      --jump-btn-disabled-bg: #f1f5f9;
+      --export-active-bg: #e0f2fe;
+      --export-active-text: #075985;
+      --diff-add-text: #166534;
+      --diff-add-bg: rgba(22, 163, 74, 0.12);
+      --diff-add-border: rgba(22, 163, 74, 0.65);
+      --diff-del-text: #b91c1c;
+      --diff-del-bg: rgba(220, 38, 38, 0.1);
+      --diff-del-border: rgba(220, 38, 38, 0.65);
+      --copied-border: #16a34a;
+      --copied-bg: rgba(22, 163, 74, 0.14);
+      --copied-text: #166534;
+      --producer-bg: #fef3c7;
+      --producer-hover-bg: #fde68a;
+      --producer-text: #92400e;
+      --producer-border: #d97706;
+      --consumer-bg: #d1fae5;
+      --consumer-hover-bg: #a7f3d0;
+      --consumer-text: #065f46;
+      --consumer-border: #059669;
+      --delta-down-bg: #d1fae5;
+      --delta-down-text: #065f46;
+      --delta-down-border: #10b981;
+      --delta-up-bg: #fef3c7;
+      --delta-up-text: #92400e;
+      --delta-up-border: #d97706;
+      --notice-bg: #fef3c7;
+      --notice-border: #d97706;
+      --notice-text: #78350f;
+      --notice-btn-bg: #fde68a;
+      --notice-btn-hover-bg: #fcd34d;
+      --notice-btn-text: #78350f;
+      --node-card-bg: #ffffff;
+      --node-head-bg: rgba(15, 23, 42, 0.05);
+      --node-head-border: rgba(100, 116, 139, 0.22);
+      --node-cat-bg: rgba(255, 255, 255, 0.85);
+      --node-cat-border: rgba(15, 23, 42, 0.16);
+      --node-target-bg: #e0f2fe;
+      --node-target-border: rgba(3, 105, 161, 0.35);
+      --node-target-text: #075985;
+      --node-input-bg: rgba(255, 255, 255, 0.85);
+      --node-input-border: rgba(100, 116, 139, 0.3);
+      --node-input-text: #334155;
+      --cat-arg-border: #0284c7;
+      --cat-arg-bg: #e0f2fe;
+      --cat-constant-border: #d97706;
+      --cat-constant-bg: #fef3c7;
+      --cat-shape-border: #7c3aed;
+      --cat-shape-bg: #f3e8ff;
+      --cat-quant-border: #db2777;
+      --cat-quant-bg: #fce7f3;
+      --cat-composite-border: #059669;
+      --cat-composite-bg: #d1fae5;
+      --cat-return-border: #64748b;
+      --cat-return-bg: #f1f5f9;
+      --cat-compute-border: #2563eb;
+      --cat-compute-bg: #dbeafe;
+      --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.08);
+      --shadow-float: 0 8px 24px rgba(15, 23, 42, 0.14);
+      --dimmed-surface: #f1f5f9;
+      --dimmed-surface-head: #e2e8f0;
+      --dimmed-chip-bg: #f1f5f9;
+      --dimmed-edge-bg: #f1f5f9;
+      --dimmed-border: #64748b;
+      --dimmed-text: #334155;
+      --dimmed-text-muted: #4b5563;
+    }}
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   .sr-only {{
@@ -1494,9 +1843,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     overflow: hidden;
   }}
   header {{
-    background: #020617;
+    background: var(--header-bg);
     border-bottom: 1px solid var(--border);
-    padding: 12px 20px;
+    padding: 10px 20px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1504,7 +1853,54 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     flex-wrap: wrap;
   }}
   header h1 {{ font-size: 16px; font-weight: 700; letter-spacing: 0.4px; color: var(--accent); }}
-  .controls {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
+  .header-actions {{
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }}
+  .controls {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .theme-switcher {{
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border-interactive);
+    background: var(--control-bg);
+  }}
+  .theme-btn {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 26px;
+    padding: 3px 8px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }}
+  .theme-btn:hover:not(:disabled) {{
+    color: var(--text);
+    border-color: transparent;
+    background: var(--hover-subtle);
+  }}
+  .theme-btn[aria-pressed="true"] {{
+    background: var(--panel);
+    color: var(--accent);
+    border-color: var(--border);
+    font-weight: 600;
+  }}
+  .theme-btn-icon {{
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }}
   button {{
     background: var(--panel);
     color: var(--text);
@@ -1563,13 +1959,13 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .mini-btn[aria-pressed="true"] {{
     border-color: var(--accent);
-    background: rgba(56, 189, 248, 0.18);
+    background: var(--accent-soft-bg);
     color: var(--text);
   }}
   .mini-btn.copied {{
-    border-color: #4ade80;
-    background: rgba(74, 222, 128, 0.16);
-    color: #bbf7d0;
+    border-color: var(--copied-border);
+    background: var(--copied-bg);
+    color: var(--copied-text);
   }}
   body.resizing-pane {{
     cursor: col-resize;
@@ -1604,7 +2000,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .pane-splitter {{
     width: 6px;
     cursor: col-resize;
-    background: #0b1120;
+    background: var(--splitter-bg);
     border-left: 1px solid var(--border-interactive);
     display: flex;
     align-items: center;
@@ -1622,7 +2018,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .pane-splitter:hover,
   .pane-splitter.dragging {{
-    background: rgba(56, 189, 248, 0.16);
+    background: var(--accent-soft-bg);
   }}
   .pane-splitter:hover .pane-splitter-grip,
   .pane-splitter.dragging .pane-splitter-grip {{
@@ -1680,7 +2076,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     vertical-align: middle;
   }}
   .mini-btn[aria-pressed="true"] .filter-dot {{
-    background: #4ade80;
+    background: var(--diff-add-text);
   }}
   .sidebar-empty {{
     padding: 14px 10px;
@@ -1707,9 +2103,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     cursor: pointer;
     transition: 0.15s;
   }}
-  .step-item:hover {{ background: rgba(255,255,255,0.04); }}
+  .step-item:hover {{ background: var(--hover-subtle); }}
   .step-item.active {{
-    background: rgba(56, 189, 248, 0.12);
+    background: var(--accent-soft-bg);
     border-color: var(--accent);
   }}
   .step-title {{
@@ -1728,10 +2124,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-size: 11px;
     color: var(--muted);
   }}
-  .badge {{ padding: 2px 6px; border-radius: 4px; background: #0f172a; }}
-  .badge.changed {{ color: #4ade80; }}
+  .badge {{ padding: 2px 6px; border-radius: 4px; background: var(--badge-bg); }}
+  .badge.changed {{ color: var(--diff-add-text); }}
   .badge.baseline {{
-    color: #cbd5e1;
+    color: var(--text-secondary);
     border: 1px solid var(--border);
   }}
   .badge.pinned {{
@@ -1743,7 +2139,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     letter-spacing: 0.05em;
   }}
   .badge.preset {{
-    color: #cbd5e1;
+    color: var(--text-secondary);
     border: 1px solid var(--border);
     font-weight: 600;
   }}
@@ -1752,7 +2148,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: radial-gradient(#1e293b 1px, transparent 1px);
+    background: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
     background-size: 20px 20px;
     padding: 0;
     min-width: 0;
@@ -1763,7 +2159,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     margin: 0;
     padding: 10px 14px;
     border-bottom: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.94);
+    background: var(--toolbar-bg);
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1798,7 +2194,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 3px 6px 3px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
-    background: rgba(11, 17, 32, 0.95);
+    background: var(--control-bg);
     transition: border-color 0.15s, box-shadow 0.15s;
   }}
   .search-esc-hint {{
@@ -1812,7 +2208,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .graph-search-row:focus-within {{
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+    box-shadow: 0 0 0 2px var(--accent-soft-bg-strong);
   }}
   .graph-search-field {{
     display: flex;
@@ -1847,7 +2243,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     align-items: center;
     border-radius: 6px;
     border: 1px solid var(--border-interactive);
-    background: #0b1120;
+    background: var(--panel);
     overflow: hidden;
     flex-shrink: 0;
   }}
@@ -1865,8 +2261,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: background 0.15s, color 0.15s, opacity 0.15s;
   }}
   .search-nav-btn:hover:not(:disabled) {{
-    background: rgba(56, 189, 248, 0.16);
-    color: #bae6fd;
+    background: var(--accent-soft-bg);
+    color: var(--accent-text-strong);
   }}
   .search-nav-btn:disabled {{
     opacity: 0.38;
@@ -1901,7 +2297,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     max-width: 100%;
     border-radius: 6px;
     border: 1px solid var(--border-interactive);
-    background: #0b1120;
+    background: var(--control-bg);
     overflow: hidden;
   }}
   .zoom-btn {{
@@ -1918,8 +2314,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: background 0.15s, color 0.15s;
   }}
   .zoom-btn:hover:not(:disabled) {{
-    background: rgba(56, 189, 248, 0.16);
-    color: #bae6fd;
+    background: var(--accent-soft-bg);
+    color: var(--accent-text-strong);
   }}
   .zoom-btn:focus-visible {{
     outline: 2px solid var(--accent);
@@ -1954,10 +2350,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-weight: 600;
   }}
   .export-btn.is-exported {{
-    background: #1e293b;
-    border-color: rgba(56, 189, 248, 0.8);
-    color: #e0f2fe;
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.4);
+    background: var(--export-active-bg);
+    border-color: var(--accent);
+    color: var(--export-active-text);
+    box-shadow: 0 0 0 2px var(--accent-soft-bg-strong);
   }}
   .edge-labels-btn {{
     min-height: 28px;
@@ -1968,12 +2364,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .edge-labels-btn[aria-pressed="true"] {{
     background: var(--accent);
     border-color: var(--accent);
-    color: #082f49;
+    color: var(--accent-on-solid);
   }}
   .edge-labels-btn[aria-pressed="true"]:hover {{
-    background: #7dd3fc;
-    border-color: #7dd3fc;
-    color: #082f49;
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    color: var(--accent-on-solid);
   }}
   .graph-viewport-shell {{
     flex: 1;
@@ -2013,8 +2409,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     text-overflow: ellipsis;
     padding: 4px 10px;
     border-radius: 6px;
-    border: 1px solid rgba(51, 65, 85, 0.75);
-    background: rgba(15, 23, 42, 0.84);
+    border: 1px solid var(--hint-border);
+    background: var(--hint-bg);
     color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
@@ -2022,7 +2418,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     white-space: nowrap;
     pointer-events: none;
     user-select: none;
-    box-shadow: 0 1px 4px rgba(2, 6, 23, 0.35);
+    box-shadow: var(--shadow-card);
   }}
   .graph-viewport-shell.minimap-collapsed .graph-viewport-hint,
   .graph-viewport.minimap-collapsed .graph-viewport-hint {{
@@ -2042,8 +2438,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     width: 198px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
-    background: rgba(15, 23, 42, 0.94);
-    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.55);
+    background: var(--minimap-bg);
+    box-shadow: var(--shadow-float);
     overflow: hidden;
     user-select: none;
   }}
@@ -2057,7 +2453,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     gap: 6px;
     min-height: 28px;
     padding: 2px 6px 2px 10px;
-    background: rgba(30, 41, 59, 0.94);
+    background: var(--minimap-header-bg);
     border-bottom: 1px solid var(--border);
   }}
   .graph-minimap.is-collapsed .graph-minimap-header {{
@@ -2121,7 +2517,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .graph-minimap-body {{
     padding: 6px;
-    background: #080e1c;
+    background: var(--minimap-body-bg);
   }}
   .graph-minimap-body[hidden] {{
     display: none;
@@ -2143,24 +2539,24 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     opacity: 0.22;
   }}
   .minimap-node.is-search-match {{
-    fill: #7dd3fc;
+    fill: var(--minimap-match-fill);
     opacity: 1;
   }}
   .minimap-node.is-search-active {{
-    fill: #fbbf24;
-    stroke: #fef3c7;
+    fill: var(--minimap-active-fill);
+    stroke: var(--minimap-active-stroke);
     stroke-width: 1.2;
     opacity: 1;
   }}
   .minimap-node.is-selected {{
-    fill: #38bdf8;
-    stroke: #e0f2fe;
+    fill: var(--accent);
+    stroke: var(--minimap-selected-stroke);
     stroke-width: 1.3;
     opacity: 1;
   }}
   .minimap-viewport-rect {{
-    fill: rgba(56, 189, 248, 0.16);
-    stroke: #38bdf8;
+    fill: var(--accent-soft-bg);
+    stroke: var(--accent);
     stroke-width: 1.5;
     pointer-events: none;
   }}
@@ -2179,9 +2575,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     border-radius: 8px;
     border: 1px solid transparent;
     background:
-      linear-gradient(rgba(15, 23, 42, 0.96), rgba(15, 23, 42, 0.96)) padding-box,
-      linear-gradient(90deg, rgba(56, 189, 248, 0.75), rgba(245, 158, 11, 0.75)) border-box;
-    box-shadow: 0 4px 16px rgba(2, 6, 23, 0.55);
+      linear-gradient(var(--banner-bg), var(--banner-bg)) padding-box,
+      linear-gradient(90deg, var(--accent), #f59e0b) border-box;
+    box-shadow: var(--shadow-float);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2209,7 +2605,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .search-banner-query {{
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    color: #7dd3fc;
+    color: var(--accent-text);
   }}
   .search-banner-actions {{
     display: inline-flex;
@@ -2221,7 +2617,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 2px 6px;
     border-radius: 4px;
     border: 1px solid var(--border-interactive);
-    background: #1e293b;
+    background: var(--panel);
     color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10px;
@@ -2233,7 +2629,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     border-radius: 6px;
     border: 1px solid var(--accent);
     background: var(--accent);
-    color: #082f49;
+    color: var(--accent-on-solid);
     font-size: 11px;
     font-weight: 700;
     white-space: nowrap;
@@ -2241,8 +2637,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: background 0.15s, border-color 0.15s;
   }}
   .search-banner-clear-btn:hover {{
-    background: #7dd3fc;
-    border-color: #7dd3fc;
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
   }}
   .export-toast {{
     position: absolute;
@@ -2255,13 +2651,13 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     max-width: calc(100% - 28px);
     padding: 7px 10px 7px 12px;
     border-radius: 8px;
-    border: 1px solid #334155;
-    background: rgba(15, 23, 42, 0.95);
-    color: #f1f5f9;
+    border: 1px solid var(--border);
+    background: var(--toast-bg);
+    color: var(--toast-text);
     font-size: 12px;
     font-weight: 500;
     line-height: 1.3;
-    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+    box-shadow: var(--shadow-float);
   }}
   .graph-viewport-shell.minimap-collapsed .export-toast,
   .graph-viewport.minimap-collapsed .export-toast {{
@@ -2277,7 +2673,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .export-toast-icon {{
     width: 16px;
     height: 16px;
-    color: #34d399;
+    color: var(--toast-icon);
     flex-shrink: 0;
   }}
   .export-toast-msg {{
@@ -2296,21 +2692,21 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     border: none;
     border-radius: 4px;
     background: transparent;
-    color: #94a3b8;
+    color: var(--muted);
     cursor: pointer;
     flex-shrink: 0;
   }}
   .export-toast-close:hover {{
-    color: #f1f5f9;
-    background: rgba(148, 163, 184, 0.16);
+    color: var(--text);
+    background: var(--hover-subtle);
   }}
   .graph-stage {{
     position: relative;
     transform-origin: 0 0;
     will-change: transform;
     padding: 20px 24px 36px;
-    width: max-content;
-    min-width: 100%;
+    width: 100%;
+    min-width: 0;
   }}
   .graph-stage[hidden] {{
     display: none;
@@ -2346,7 +2742,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 8px 10px;
     border-radius: 8px;
     border: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.9);
+    background: var(--legend-bg);
     font-size: 11px;
     color: var(--muted);
     max-width: 100%;
@@ -2359,7 +2755,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 3px 9px;
     border-radius: 999px;
     border: 1px solid var(--border-interactive);
-    background: rgba(30, 41, 59, 0.75);
+    background: var(--legend-chip-bg);
     color: var(--text);
     font-size: 11px;
     cursor: pointer;
@@ -2370,7 +2766,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .legend-chip[aria-pressed="true"] {{
     border-color: var(--accent);
-    background: rgba(56, 189, 248, 0.22);
+    background: var(--accent-soft-bg-strong);
     color: var(--text);
   }}
   .legend-chip.dimmed {{
@@ -2397,7 +2793,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     width: min(1080px, 100%);
     border: 1px solid var(--border);
     border-radius: 10px;
-    background: rgba(15, 23, 42, 0.72);
+    background: var(--fn-bg);
     overflow: hidden;
     flex-shrink: 0;
   }}
@@ -2408,7 +2804,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     justify-content: space-between;
     gap: 8px;
     padding: 8px 14px;
-    background: rgba(30, 41, 59, 0.9);
+    background: var(--fn-header-bg);
     border-bottom: 1px solid var(--border);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12px;
@@ -2456,19 +2852,19 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .edge-path.is-hovered,
   .edge-path.is-active {{
-    stroke: #38bdf8;
+    stroke: var(--accent);
     stroke-width: 2.35;
     opacity: 1;
-    filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.55));
+    filter: drop-shadow(0 0 5px var(--accent-border));
   }}
   .edge-path.is-search-match {{
-    stroke: #38bdf8;
+    stroke: var(--accent);
     stroke-width: 2.1;
     opacity: 0.95;
   }}
   .edge-path.is-dimmed {{
-    stroke: #334155;
-    opacity: 0.18;
+    stroke: var(--border);
+    opacity: 0.25;
   }}
   .edge-hit {{
     fill: none;
@@ -2487,7 +2883,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: none;
   }}
   .edge-label-bg {{
-    fill: #0b1326;
+    fill: var(--edge-label-bg);
     stroke: var(--border-interactive);
     stroke-width: 1;
     transition: stroke 0.15s, fill 0.15s, filter 0.15s;
@@ -2496,7 +2892,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10.5px;
     font-weight: 500;
-    fill: #cbd5e1;
+    fill: var(--edge-label-text);
     user-select: none;
   }}
   .edge-label.is-dimmed .edge-label-bg {{
@@ -2510,26 +2906,26 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .edge-label:hover .edge-label-bg,
   .edge-label.is-hovered .edge-label-bg,
   .edge-label.is-active .edge-label-bg {{
-    fill: #082032;
-    stroke: #38bdf8;
+    fill: var(--edge-label-active-bg);
+    stroke: var(--accent);
     stroke-width: 1.5;
     stroke-dasharray: none;
-    filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.5));
+    filter: drop-shadow(0 0 6px var(--accent-border));
   }}
   .edge-label:hover .edge-label-text,
   .edge-label.is-hovered .edge-label-text,
   .edge-label.is-active .edge-label-text {{
-    fill: #7dd3fc;
+    fill: var(--accent-text);
     font-weight: 600;
   }}
   .edge-label:focus-visible {{
     outline: none;
   }}
   .edge-label:focus-visible .edge-label-bg {{
-    stroke: #7dd3fc;
+    stroke: var(--accent);
     stroke-width: 2;
     stroke-dasharray: none;
-    filter: drop-shadow(0 0 6px rgba(125, 211, 252, 0.65));
+    filter: drop-shadow(0 0 6px var(--accent-border));
   }}
   .inputs-strip {{
     position: relative;
@@ -2541,7 +2937,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid var(--border);
-    background: rgba(9, 16, 29, 0.85);
+    background: var(--strip-bg);
   }}
   .inputs-strip-header {{
     font-size: 11px;
@@ -2567,8 +2963,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     max-width: 100%;
     padding: 4px 10px;
     border-radius: 6px;
-    border: 1px solid rgba(56, 189, 248, 0.6);
-    background: rgba(12, 42, 64, 0.82);
+    border: 1px solid var(--accent-border);
+    background: var(--arg-chip-bg);
     color: var(--text);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12px;
@@ -2578,12 +2974,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
   }}
   .arg-chip:hover {{
-    border-color: #7dd3fc;
-    background: rgba(14, 65, 98, 0.9);
+    border-color: var(--accent);
+    background: var(--arg-chip-hover-bg);
   }}
   .arg-chip.selected {{
-    border-color: #7dd3fc;
-    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px rgba(56, 189, 248, 0.28);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px var(--accent-soft-bg-strong);
   }}
   .arg-chip.is-producer {{
     outline: 2px dashed #f59e0b;
@@ -2605,11 +3001,14 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .arg-chip-ssa {{
     font-weight: 700;
-    color: #7dd3fc;
+    color: var(--accent-text);
+  }}
+  .arg-chip:hover .arg-chip-ssa {{
+    color: var(--accent-text-strong);
   }}
   .arg-chip-ty {{
     font-size: 11px;
-    color: #cbd5e1;
+    color: var(--text-secondary);
   }}
   .rank-rows {{
     position: relative;
@@ -2634,7 +3033,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 18px 22px;
     border-radius: 8px;
     border: 1px dashed var(--border);
-    background: rgba(30, 41, 59, 0.6);
+    background: var(--empty-bg);
     color: var(--muted);
     font-size: 13px;
     text-align: center;
@@ -2642,7 +3041,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
   }}
   .code-pane {{
-    background: #0b1120;
+    background: var(--code-bg);
     border-left: 1px solid var(--border);
     display: flex;
     flex-direction: column;
@@ -2693,7 +3092,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .mlir-action-bar {{
     padding: 6px 14px;
     min-height: 36px;
-    background: #0a101d;
+    background: var(--code-bar-bg);
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
@@ -2716,26 +3115,26 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .mlir-jump-btn {{
     flex-shrink: 0;
-    background: rgba(12, 29, 46, 0.92);
-    border-color: rgba(56, 189, 248, 0.75);
-    color: #7dd3fc;
+    background: var(--jump-btn-bg);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
     font-weight: 600;
   }}
   .mlir-jump-btn:hover:not(:disabled) {{
-    background: rgba(17, 41, 64, 0.96);
+    background: var(--jump-btn-hover-bg);
     border-color: var(--accent);
-    color: #bae6fd;
+    color: var(--accent-text-strong);
   }}
   .mlir-jump-btn:disabled {{
     opacity: 0.45;
     cursor: default;
     border-color: var(--border);
     color: var(--muted);
-    background: rgba(15, 23, 42, 0.6);
+    background: var(--jump-btn-disabled-bg);
   }}
   .diff-summary-bar {{
     padding: 6px 14px;
-    background: rgba(15, 23, 42, 0.92);
+    background: var(--code-bar-bg);
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
@@ -2750,8 +3149,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     color: var(--muted);
   }}
-  .diff-count-del {{ color: #f87171; font-weight: 600; }}
-  .diff-count-add {{ color: #4ade80; font-weight: 600; }}
+  .diff-count-del {{ color: var(--diff-del-text); font-weight: 600; }}
+  .diff-count-add {{ color: var(--diff-add-text); font-weight: 600; }}
   .diff-nav {{
     display: flex;
     align-items: center;
@@ -2828,7 +3227,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: #0b1120;
+    background: var(--code-bg);
     border-left: 2px solid transparent;
     color: var(--accent);
     user-select: none;
@@ -2846,31 +3245,31 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 3px 14px 3px 4px;
   }}
   .diff-add {{
-    color: #4ade80;
-    background: rgba(74, 222, 128, 0.08);
+    color: var(--diff-add-text);
+    background: var(--diff-add-bg);
   }}
   .diff-add .mlir-line-gutter {{
-    border-left-color: rgba(74, 222, 128, 0.7);
-    background: linear-gradient(rgba(74, 222, 128, 0.08), rgba(74, 222, 128, 0.08)), #0b1120;
+    border-left-color: var(--diff-add-border);
+    background: linear-gradient(var(--diff-add-bg), var(--diff-add-bg)), var(--code-bg);
   }}
   .diff-del {{
-    color: #f87171;
-    background: rgba(248, 113, 113, 0.08);
+    color: var(--diff-del-text);
+    background: var(--diff-del-bg);
   }}
   .diff-del .mlir-line-gutter {{
-    border-left-color: rgba(248, 113, 113, 0.7);
-    background: linear-gradient(rgba(248, 113, 113, 0.08), rgba(248, 113, 113, 0.08)), #0b1120;
+    border-left-color: var(--diff-del-border);
+    background: linear-gradient(var(--diff-del-bg), var(--diff-del-bg)), var(--code-bg);
   }}
   .diff-meta {{ color: var(--accent); }}
   .diff-hunk {{
     color: var(--accent);
     margin-top: 6px;
-    background: rgba(56, 189, 248, 0.1);
+    background: var(--accent-soft-bg);
     font-weight: 600;
   }}
   .diff-hunk .mlir-line-gutter {{
     border-left-color: var(--accent);
-    background: linear-gradient(rgba(56, 189, 248, 0.1), rgba(56, 189, 248, 0.1)), #0b1120;
+    background: linear-gradient(var(--accent-soft-bg), var(--accent-soft-bg)), var(--code-bg);
   }}
   .diff-hunk .mlir-line-text {{
     padding: 3px 14px 3px 4px;
@@ -2887,7 +3286,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     color: var(--muted);
-    background: rgba(30, 41, 59, 0.75);
+    background: var(--surface-subtle);
     border: 1px dashed var(--border-interactive);
     border-left: none;
     border-right: none;
@@ -2897,21 +3296,23 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     border-color: var(--accent);
   }}
   .diff-active-change {{
-    box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.55);
+    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.55);
   }}
   .diff-active-change .mlir-line-gutter {{
-    box-shadow: inset 0 1px 0 rgba(250, 204, 21, 0.55),
-      inset 0 -1px 0 rgba(250, 204, 21, 0.55);
+    box-shadow: inset 0 1px 0 rgba(245, 158, 11, 0.55),
+      inset 0 -1px 0 rgba(245, 158, 11, 0.55);
   }}
   .mlir-line-match {{
-    background: rgba(56, 189, 248, 0.22);
-    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+    background: var(--accent-soft-bg-strong);
+    box-shadow: inset 0 0 0 1px var(--accent-border);
   }}
   .mlir-line-match .mlir-line-gutter {{
     border-left-color: var(--accent);
-    background: linear-gradient(rgba(56, 189, 248, 0.22), rgba(56, 189, 248, 0.22)), #0b1120;
-    box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.45),
-      inset 0 -1px 0 rgba(56, 189, 248, 0.45);
+    background:
+      linear-gradient(var(--accent-soft-bg-strong), var(--accent-soft-bg-strong)),
+      var(--code-bg);
+    box-shadow: inset 0 1px 0 var(--accent-border),
+      inset 0 -1px 0 var(--accent-border);
   }}
   .mlir-linkable {{
     cursor: pointer;
@@ -2920,16 +3321,18 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: background 0.12s;
   }}
   .mlir-linkable:hover {{
-    background: rgba(56, 189, 248, 0.14);
+    background: var(--accent-soft-bg);
   }}
   .mlir-linkable:hover .mlir-line-gutter {{
-    background: linear-gradient(rgba(56, 189, 248, 0.14), rgba(56, 189, 248, 0.14)), #0b1120;
+    background: linear-gradient(var(--accent-soft-bg), var(--accent-soft-bg)), var(--code-bg);
   }}
   .mlir-linkable.mlir-line-match:hover {{
-    background: rgba(56, 189, 248, 0.24);
+    background: var(--accent-soft-bg-strong);
   }}
   .mlir-linkable.mlir-line-match:hover .mlir-line-gutter {{
-    background: linear-gradient(rgba(56, 189, 248, 0.24), rgba(56, 189, 248, 0.24)), #0b1120;
+    background:
+      linear-gradient(var(--accent-soft-bg-strong), var(--accent-soft-bg-strong)),
+      var(--code-bg);
   }}
   .mlir-linkable:focus-visible {{
     outline: 2px solid var(--accent);
@@ -2953,7 +3356,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-variant-numeric: tabular-nums;
   }}
   .arena-metric {{
-    background: #0b1120;
+    background: var(--surface-subtle);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 6px 7px;
@@ -3003,14 +3406,14 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     white-space: nowrap;
   }}
   .arena-delta.down {{
-    background: rgba(6, 78, 59, 0.65);
-    color: #34d399;
-    border: 1px solid rgba(16, 185, 129, 0.45);
+    background: var(--delta-down-bg);
+    color: var(--delta-down-text);
+    border: 1px solid var(--delta-down-border);
   }}
   .arena-delta.up {{
-    background: rgba(69, 26, 3, 0.65);
-    color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.45);
+    background: var(--delta-up-bg);
+    color: var(--delta-up-text);
+    border: 1px solid var(--delta-up-border);
   }}
   .arena-reuse-row {{
     display: flex;
@@ -3028,7 +3431,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     white-space: nowrap;
   }}
   .arena-reuse-val {{
-    color: #cbd5e1;
+    color: var(--text-secondary);
     font-weight: 600;
   }}
   .arena-reuse-sep {{
@@ -3057,7 +3460,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .kbd-hint {{
     padding: 0 4px;
     border-radius: 3px;
-    background: #0f172a;
+    background: var(--badge-bg);
     border: 1px solid var(--border);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 9.5px;
@@ -3075,7 +3478,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: inline-block;
     padding: 1px 6px;
     border-radius: 4px;
-    background: #0f172a;
+    background: var(--badge-bg);
     border: 1px solid var(--border);
     font-size: 10.5px;
     color: var(--muted);
@@ -3109,22 +3512,22 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: background 0.15s, border-color 0.15s;
   }}
   .jump-pill.producer {{
-    background: #451a03;
-    color: #fcd34d;
-    border: 1px solid rgba(245, 158, 11, 0.7);
+    background: var(--producer-bg);
+    color: var(--producer-text);
+    border: 1px solid var(--producer-border);
   }}
   .jump-pill.producer:hover {{
-    background: #78350f;
-    border-color: #fbbf24;
+    background: var(--producer-hover-bg);
+    border-color: #d97706;
   }}
   .jump-pill.consumer {{
-    background: #064e3b;
-    color: #6ee7b7;
-    border: 1px solid rgba(16, 185, 129, 0.7);
+    background: var(--consumer-bg);
+    color: var(--consumer-text);
+    border: 1px solid var(--consumer-border);
   }}
   .jump-pill.consumer:hover {{
-    background: #065f46;
-    border-color: #34d399;
+    background: var(--consumer-hover-bg);
+    border-color: #059669;
   }}
   .inspector-rel-item {{
     display: inline-flex;
@@ -3138,9 +3541,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     align-items: center;
     padding: 2px 7px;
     border-radius: 6px;
-    background: rgba(56, 189, 248, 0.12);
-    color: #bae6fd;
-    border: 1px solid rgba(56, 189, 248, 0.5);
+    background: var(--accent-soft-bg);
+    color: var(--accent-text-strong);
+    border: 1px solid var(--accent-border);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10.5px;
     line-height: 1.35;
@@ -3148,14 +3551,14 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     transition: background 0.15s, border-color 0.15s, color 0.15s;
   }}
   .inspector-edge-btn:hover {{
-    background: rgba(56, 189, 248, 0.24);
-    border-color: #38bdf8;
-    color: #e0f2fe;
+    background: var(--accent-soft-bg-strong);
+    border-color: var(--accent);
+    color: var(--text);
   }}
   .inspector-edge-btn:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-    border-color: #38bdf8;
+    border-color: var(--accent);
   }}
   .inspector-attrs {{
     margin-top: 2px;
@@ -3172,14 +3575,14 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: inline-block;
     padding: 2px 8px;
     border-radius: 4px;
-    background: rgba(56, 189, 248, 0.15);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    color: #7dd3fc;
+    background: var(--accent-soft-bg);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
     font-size: 10.5px;
     font-weight: 600;
   }}
   .inspector-edge-ssa {{
-    color: #7dd3fc;
+    color: var(--accent-text);
     font-weight: 700;
   }}
   .inspector-type-box {{
@@ -3187,7 +3590,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     margin-bottom: 8px;
     border-radius: 6px;
     border: 1px solid var(--border);
-    background: #0b1120;
+    background: var(--surface-subtle);
   }}
   .inspector-type-label {{
     font-size: 10px;
@@ -3211,14 +3614,14 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     margin-bottom: 6px;
     border-radius: 6px;
     border: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.72);
+    background: var(--surface-subtle);
   }}
   .inspector-notice {{
     padding: 8px 10px;
     border-radius: 6px;
-    border: 1px solid rgba(245, 158, 11, 0.55);
-    background: rgba(245, 158, 11, 0.12);
-    color: #fde68a;
+    border: 1px solid var(--notice-border);
+    background: var(--notice-bg);
+    color: var(--notice-text);
     font-size: 12px;
   }}
   .inspector-notice.hidden-selection-notice {{
@@ -3236,13 +3639,13 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .inspector-notice-btn {{
     flex-shrink: 0;
-    border-color: rgba(245, 158, 11, 0.7);
-    background: rgba(245, 158, 11, 0.18);
-    color: #fef3c7;
+    border-color: var(--notice-border);
+    background: var(--notice-btn-bg);
+    color: var(--notice-btn-text);
   }}
   .inspector-notice-btn:hover {{
-    background: rgba(245, 158, 11, 0.28);
-    border-color: #fbbf24;
+    background: var(--notice-btn-hover-bg);
+    border-color: #d97706;
   }}
   .node-card {{
     position: relative;
@@ -3259,22 +3662,22 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     padding: 0;
     margin: 0;
     border: 1.5px solid var(--border);
-    background: #1e293b;
+    background: var(--node-card-bg);
     cursor: pointer;
     text-align: center;
     overflow: hidden;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+    box-shadow: var(--shadow-card);
     transition: border-color 0.15s, box-shadow 0.15s;
   }}
   .node-card:hover {{ border-color: var(--accent); }}
   .node-card.search-match,
   .arg-chip.search-match {{
-    border-color: #38bdf8;
-    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.55), 0 4px 12px rgba(56, 189, 248, 0.18);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent-border), 0 4px 12px var(--accent-soft-bg);
   }}
   .node-card.selected {{
-    border-color: #7dd3fc;
-    box-shadow: 0 0 0 2px var(--accent), 0 6px 16px rgba(56, 189, 248, 0.28);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent), 0 6px 16px var(--accent-soft-bg-strong);
   }}
   .node-card.search-dimmed,
   .arg-chip.search-dimmed {{
@@ -3348,8 +3751,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   }}
   .node-card.search-active-match,
   .arg-chip.search-active-match {{
-    border-color: #7dd3fc;
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.35);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft-bg-strong), 0 0 16px var(--accent-border);
     z-index: 2;
   }}
   .node-card.is-producer {{
@@ -3380,14 +3783,14 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     flex-shrink: 0;
   }}
   .rel-tag.producer {{
-    background: #451a03;
-    color: #fcd34d;
-    border: 1px solid rgba(245, 158, 11, 0.7);
+    background: var(--producer-bg);
+    color: var(--producer-text);
+    border: 1px solid var(--producer-border);
   }}
   .rel-tag.consumer {{
-    background: #064e3b;
-    color: #6ee7b7;
-    border: 1px solid rgba(16, 185, 129, 0.7);
+    background: var(--consumer-bg);
+    color: var(--consumer-text);
+    border: 1px solid var(--consumer-border);
   }}
   .arg-chip > .rel-tag {{
     position: absolute;
@@ -3397,15 +3800,18 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     pointer-events: none;
     line-height: 1.1;
     white-space: nowrap;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--shadow-card);
   }}
-  .cat-arg {{ border-color: #38bdf8; background: #0c2a40; }}
-  .cat-constant {{ border-color: #f59e0b; background: #382509; }}
-  .cat-shape {{ border-color: #a855f7; background: #2a1442; }}
-  .cat-quant {{ border-color: #ec4899; background: #3d122b; }}
-  .cat-composite {{ border-color: #10b981; background: #093527; }}
-  .cat-return {{ border-color: #64748b; background: #1e293b; }}
-  .cat-compute {{ border-color: #60a5fa; background: #172554; }}
+  .cat-arg {{ border-color: var(--cat-arg-border); background: var(--cat-arg-bg); }}
+  .cat-constant {{ border-color: var(--cat-constant-border); background: var(--cat-constant-bg); }}
+  .cat-shape {{ border-color: var(--cat-shape-border); background: var(--cat-shape-bg); }}
+  .cat-quant {{ border-color: var(--cat-quant-border); background: var(--cat-quant-bg); }}
+  .cat-composite {{
+    border-color: var(--cat-composite-border);
+    background: var(--cat-composite-bg);
+  }}
+  .cat-return {{ border-color: var(--cat-return-border); background: var(--cat-return-bg); }}
+  .cat-compute {{ border-color: var(--cat-compute-border); background: var(--cat-compute-bg); }}
   .node-head {{
     display: flex;
     align-items: center;
@@ -3413,8 +3819,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     flex-wrap: wrap;
     gap: 8px;
     padding: 6px 12px;
-    background: rgba(15, 23, 42, 0.55);
-    border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+    background: var(--node-head-bg);
+    border-bottom: 1px solid var(--node-head-border);
   }}
   .node-cat {{
     display: inline-block;
@@ -3423,8 +3829,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--text);
-    background: rgba(15, 23, 42, 0.72);
-    border: 1px solid rgba(248, 250, 252, 0.25);
+    background: var(--node-cat-bg);
+    border: 1px solid var(--node-cat-border);
     border-radius: 999px;
     padding: 1px 8px;
     flex-shrink: 0;
@@ -3467,9 +3873,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10.5px;
     font-weight: 600;
-    color: #bae6fd;
-    background: rgba(15, 23, 42, 0.72);
-    border: 1px solid rgba(125, 211, 252, 0.35);
+    color: var(--node-target-text);
+    background: var(--node-target-bg);
+    border: 1px solid var(--node-target-border);
     border-radius: 4px;
     padding: 1px 6px;
     word-break: break-all;
@@ -3486,16 +3892,16 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     display: flex;
     justify-content: center;
     padding-top: 6px;
-    border-top: 1px solid rgba(148, 163, 184, 0.2);
+    border-top: 1px solid var(--node-head-border);
   }}
   .node-input-pill {{
     display: inline-block;
     max-width: 100%;
     padding: 2px 8px;
     border-radius: 5px;
-    border: 1px solid rgba(148, 163, 184, 0.28);
-    background: rgba(15, 23, 42, 0.78);
-    color: #cbd5e1;
+    border: 1px solid var(--node-input-border);
+    background: var(--node-input-bg);
+    color: var(--node-input-text);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     line-height: 1.35;
@@ -3577,7 +3983,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       align-items: stretch;
       gap: 4px;
       padding: 6px 12px;
-      background: #020617;
+      background: var(--header-bg);
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
     }}
@@ -3606,7 +4012,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     }}
     .compact-tab[aria-selected="true"] {{
       border-color: var(--accent);
-      background: rgba(56, 189, 248, 0.18);
+      background: var(--accent-soft-bg);
       color: var(--text);
     }}
     .compact-tab.has-selection {{
@@ -3620,9 +4026,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       white-space: nowrap;
       padding: 1px 6px;
       border-radius: 999px;
-      border: 1px solid rgba(56, 189, 248, 0.65);
-      background: rgba(56, 189, 248, 0.2);
-      color: #bae6fd;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft-bg-strong);
+      color: var(--accent-text-strong);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 10px;
       font-weight: 600;
@@ -3769,10 +4175,65 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
 ></div>
 <header>
   <h1>CastForge Pass Timeline &amp; IR Debugger</h1>
-  <div class="controls" id="timelineControls">
-    <button id="prevBtn" type="button">&#8592; Prev Pass</button>
-    <span id="stepIndicator" role="status" aria-live="polite" aria-atomic="true">Step 0</span>
-    <button id="nextBtn" type="button">Next Pass &#8594;</button>
+  <div class="header-actions">
+    <div class="controls" id="timelineControls">
+      <button id="prevBtn" type="button">&#8592; Prev Pass</button>
+      <span id="stepIndicator" role="status" aria-live="polite" aria-atomic="true">Step 0</span>
+      <button id="nextBtn" type="button">Next Pass &#8594;</button>
+    </div>
+    <div class="theme-switcher" id="themeSwitcher" role="group" aria-label="Color theme">
+      <button
+        id="themeSystemBtn"
+        type="button"
+        class="theme-btn"
+        data-theme-mode="system"
+        aria-pressed="true"
+        title="Follow system color scheme"
+      >System</button>
+      <button
+        id="themeLightBtn"
+        type="button"
+        class="theme-btn"
+        data-theme-mode="light"
+        aria-pressed="false"
+        title="Switch to light theme"
+      >
+        <svg class="theme-btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.5" />
+          <path
+            d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+          <path
+            d="M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+        </svg>
+        <span>Light</span>
+      </button>
+      <button
+        id="themeDarkBtn"
+        type="button"
+        class="theme-btn"
+        data-theme-mode="dark"
+        aria-pressed="false"
+        title="Switch to dark theme"
+      >
+        <svg class="theme-btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path
+            d="M12.8 10.2A5.5 5.5 0 0 1 5.8 3.2a5.5 5.5 0 1 0 7 7z"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>Dark</span>
+      </button>
+    </div>
   </div>
 </header>
 <div class="workspace" id="workspace" data-active-pane="graph">
@@ -4022,7 +4483,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
             <circle cx="10" cy="10" r="8" fill="currentColor" />
             <path
               d="M7 10.3l2 2 4-4.5"
-              stroke="#0f172a"
+              stroke="var(--toast-check-stroke)"
               stroke-width="1.8"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -4215,6 +4676,86 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   </main>
 </div>
 <script>
+const THEME_STORAGE_KEY = 'castforge-viz-theme';
+const prefersLightQuery = typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-color-scheme: light)')
+  : null;
+let themePreference = 'system';
+let themeInitialized = false;
+
+function readStoredTheme() {{
+  try {{
+    const val = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (val === 'light' || val === 'dark' || val === 'system') return val;
+  }} catch (_err) {{}}
+  return 'system';
+}}
+
+function writeStoredTheme(mode) {{
+  try {{
+    window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+  }} catch (_err) {{}}
+}}
+
+function resolveEffectiveTheme(mode) {{
+  const pref = mode || themePreference;
+  if (pref === 'light' || pref === 'dark') return pref;
+  return (prefersLightQuery && prefersLightQuery.matches) ? 'light' : 'dark';
+}}
+
+function syncThemeButtons() {{
+  const switcher = document.getElementById('themeSwitcher');
+  if (!switcher) return;
+  switcher.querySelectorAll('[data-theme-mode]').forEach(btn => {{
+    const active = btn.dataset.themeMode === themePreference;
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }});
+}}
+
+function applyTheme(mode, persist) {{
+  const next = (mode === 'light' || mode === 'dark') ? mode : 'system';
+  themePreference = next;
+  if (next === 'light' || next === 'dark') {{
+    document.documentElement.setAttribute('data-theme', next);
+  }} else {{
+    document.documentElement.removeAttribute('data-theme');
+  }}
+  if (persist) writeStoredTheme(next);
+  syncThemeButtons();
+  if (themeInitialized) {{
+    renderEdgeOverlays();
+    if (!minimapCollapsed) renderMinimap();
+  }}
+}}
+
+function setupThemeSwitcher() {{
+  const switcher = document.getElementById('themeSwitcher');
+  if (switcher) {{
+    switcher.querySelectorAll('[data-theme-mode]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        applyTheme(btn.dataset.themeMode || 'system', true);
+        const eff = resolveEffectiveTheme();
+        announceStatus(`Theme set to ${{themePreference}} (${{eff}} mode).`);
+      }});
+    }});
+  }}
+  if (prefersLightQuery) {{
+    const onSchemeChange = () => {{
+      if (themePreference !== 'system') return;
+      renderEdgeOverlays();
+      if (!minimapCollapsed) renderMinimap();
+    }};
+    if (typeof prefersLightQuery.addEventListener === 'function') {{
+      prefersLightQuery.addEventListener('change', onSchemeChange);
+    }} else if (typeof prefersLightQuery.addListener === 'function') {{
+      prefersLightQuery.addListener(onSchemeChange);
+    }}
+  }}
+  syncThemeButtons();
+}}
+
+applyTheme(readStoredTheme(), false);
+
 const TIMELINE_DATA = {payload_json};
 const SNAPSHOTS = TIMELINE_DATA.snapshots || [];
 const FRAMES = (TIMELINE_DATA.frames || []).map(f => {{
@@ -4292,6 +4833,8 @@ let edgeOverlayRaf = null;
 let minimapCollapsed = false;
 let minimapUserToggled = false;
 const minimapState = {{
+  worldX: 0,
+  worldY: 0,
   worldW: 1,
   worldH: 1,
   scale: 1,
@@ -6544,6 +7087,55 @@ function zoomByFactor(factor) {{
   zoomAroundPoint(zoomScale * factor, rect.width / 2, rect.height / 2);
 }}
 
+function measureGraphContentBounds() {{
+  const stage = document.getElementById('graphStage');
+  const canvas = document.getElementById('canvasContent');
+  const fallbackW = stage
+    ? Math.max(1, stage.scrollWidth, stage.offsetWidth)
+    : 1;
+  const fallbackH = stage
+    ? Math.max(1, stage.scrollHeight, stage.offsetHeight)
+    : 1;
+  const fallback = {{
+    x: 0,
+    y: 0,
+    width: fallbackW,
+    height: fallbackH,
+    hasContent: false
+  }};
+  if (!stage || !canvas) return fallback;
+  const stRect = stage.getBoundingClientRect();
+  if (stRect.width <= 0 || stRect.height <= 0) return fallback;
+  const safeZoom = Math.max(MIN_ZOOM, zoomScale || 1);
+  const sx = stage.offsetWidth > 0 ? stRect.width / stage.offsetWidth : safeZoom;
+  const sy = stage.offsetHeight > 0 ? stRect.height / stage.offsetHeight : safeZoom;
+  const items = canvas.querySelectorAll('.fn-section, .node-card, .arg-chip');
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  items.forEach(el => {{
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const left = (r.left - stRect.left) / sx;
+    const top = (r.top - stRect.top) / sy;
+    const right = (r.right - stRect.left) / sx;
+    const bottom = (r.bottom - stRect.top) / sy;
+    if (left < minX) minX = left;
+    if (top < minY) minY = top;
+    if (right > maxX) maxX = right;
+    if (bottom > maxY) maxY = bottom;
+  }});
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return fallback;
+  return {{
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+    hasContent: true
+  }};
+}}
+
 function fitGraphToViewport() {{
   if (isGraphOverlayActive()) return;
   const vp = document.getElementById('graphViewport');
@@ -6558,16 +7150,20 @@ function fitGraphToViewport() {{
   vp.scrollLeft = 0;
   vp.scrollTop = 0;
   const vpRect = vp.getBoundingClientRect();
-  const cw = Math.max(1, stage.scrollWidth);
-  const ch = Math.max(1, stage.scrollHeight);
+  const bounds = measureGraphContentBounds();
+  const cw = Math.max(1, bounds.width);
+  const ch = Math.max(1, bounds.height);
   const pad = 16;
   const availW = Math.max(60, vpRect.width - pad * 2);
   const availH = Math.max(60, vpRect.height - pad * 2);
   zoomScale = clampZoom(Math.min(availW / cw, availH / ch, 1));
-  panX = Math.round((vpRect.width - cw * zoomScale) / 2);
-  panY = ch * zoomScale < availH
-    ? Math.round((vpRect.height - ch * zoomScale) / 2)
+  const scaledW = cw * zoomScale;
+  const scaledH = ch * zoomScale;
+  panX = Math.round((vpRect.width - scaledW) / 2 - bounds.x * zoomScale);
+  const targetTop = scaledH < availH
+    ? (vpRect.height - scaledH) / 2
     : pad;
+  panY = Math.round(targetTop - bounds.y * zoomScale);
   applyViewportTransform();
 }}
 
@@ -6576,16 +7172,46 @@ function resetViewport() {{
   const vp = document.getElementById('graphViewport');
   const stage = document.getElementById('graphStage');
   zoomScale = 1;
-  panY = 0;
   if (vp && stage) {{
     vp.scrollLeft = 0;
     vp.scrollTop = 0;
-    const vpW = vp.getBoundingClientRect().width;
-    const stW = stage.scrollWidth;
-    panX = stW < vpW ? Math.round((vpW - stW) / 2) : 0;
+    const vpRect = vp.getBoundingClientRect();
+    const bounds = measureGraphContentBounds();
+    const pad = 16;
+    const centerX = bounds.x + bounds.width / 2;
+    panX = vpRect.width > 0 ? Math.round(vpRect.width / 2 - centerX) : 0;
+    panY = bounds.hasContent ? Math.round(pad - bounds.y) : 0;
   }} else {{
     panX = 0;
+    panY = 0;
   }}
+  applyViewportTransform();
+}}
+
+function frameInitialViewport() {{
+  if (isGraphOverlayActive()) return;
+  const vp = document.getElementById('graphViewport');
+  const stage = document.getElementById('graphStage');
+  if (!vp || !stage) {{
+    resetViewport();
+    return;
+  }}
+  vp.scrollLeft = 0;
+  vp.scrollTop = 0;
+  const vpRect = vp.getBoundingClientRect();
+  const bounds = measureGraphContentBounds();
+  const pad = 16;
+  const availW = Math.max(60, vpRect.width - pad * 2);
+  zoomScale = bounds.hasContent && bounds.width > availW
+    ? clampZoom(availW / bounds.width)
+    : 1;
+  const scaledW = bounds.width * zoomScale;
+  panX = vpRect.width > 0
+    ? Math.round((vpRect.width - scaledW) / 2 - bounds.x * zoomScale)
+    : 0;
+  panY = bounds.hasContent
+    ? Math.round(pad - bounds.y * zoomScale)
+    : 0;
   applyViewportTransform();
 }}
 
@@ -7060,8 +7686,10 @@ function updateMinimapViewport() {{
   const visWorldY = (vp.scrollTop - panY) / safeZoom;
   const visWorldW = vpRect.width / safeZoom;
   const visWorldH = vpRect.height / safeZoom;
-  const rawX = minimapState.offsetX + visWorldX * minimapState.scale;
-  const rawY = minimapState.offsetY + visWorldY * minimapState.scale;
+  const rawX = minimapState.offsetX
+    + (visWorldX - minimapState.worldX) * minimapState.scale;
+  const rawY = minimapState.offsetY
+    + (visWorldY - minimapState.worldY) * minimapState.scale;
   const rawW = visWorldW * minimapState.scale;
   const rawH = visWorldH * minimapState.scale;
   const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));
@@ -7086,14 +7714,17 @@ function renderMinimap() {{
     return;
   }}
   const items = canvas.querySelectorAll('.node-card, .arg-chip');
-  const worldW = Math.max(1, stage.scrollWidth, stage.offsetWidth);
-  const worldH = Math.max(1, stage.scrollHeight, stage.offsetHeight);
   const stRect = stage.getBoundingClientRect();
   if (items.length === 0 || stRect.width <= 0 || stRect.height <= 0) {{
     minimapState.hasNodes = false;
     updateMinimapViewport();
     return;
   }}
+  const bounds = measureGraphContentBounds();
+  const worldX = bounds.x;
+  const worldY = bounds.y;
+  const worldW = Math.max(1, bounds.width);
+  const worldH = Math.max(1, bounds.height);
   const sx = stage.offsetWidth > 0 ? stRect.width / stage.offsetWidth : (zoomScale || 1);
   const sy = stage.offsetHeight > 0 ? stRect.height / stage.offsetHeight : (zoomScale || 1);
   const availW = MINIMAP_W - MINIMAP_PAD * 2;
@@ -7101,6 +7732,8 @@ function renderMinimap() {{
   const mmScale = Math.min(availW / worldW, availH / worldH);
   const offsetX = (MINIMAP_W - worldW * mmScale) / 2;
   const offsetY = (MINIMAP_H - worldH * mmScale) / 2;
+  minimapState.worldX = worldX;
+  minimapState.worldY = worldY;
   minimapState.worldW = worldW;
   minimapState.worldH = worldH;
   minimapState.scale = mmScale;
@@ -7121,12 +7754,13 @@ function renderMinimap() {{
     const catKey = el.classList.contains('arg-chip')
       ? 'arg'
       : (catMatch ? catMatch[1] : 'compute');
-    const palette = EXPORT_CAT_COLORS[catKey] || EXPORT_CAT_COLORS.compute;
+    const activeCats = getActiveExportTheme().cats;
+    const palette = activeCats[catKey] || activeCats.compute;
     const rect = document.createElementNS(SVG_NS, 'rect');
     rect.setAttribute('class', 'minimap-node');
     if (nid) rect.dataset.nodeId = nid;
-    rect.setAttribute('x', (offsetX + wx * mmScale).toFixed(1));
-    rect.setAttribute('y', (offsetY + wy * mmScale).toFixed(1));
+    rect.setAttribute('x', (offsetX + (wx - worldX) * mmScale).toFixed(1));
+    rect.setAttribute('y', (offsetY + (wy - worldY) * mmScale).toFixed(1));
     rect.setAttribute('width', Math.max(3, ww * mmScale).toFixed(1));
     rect.setAttribute('height', Math.max(2.5, wh * mmScale).toFixed(1));
     rect.setAttribute('rx', '1.5');
@@ -7146,8 +7780,8 @@ function panViewportFromMinimapEvent(e) {{
   if (svgRect.width <= 0 || svgRect.height <= 0) return;
   const mx = ((e.clientX - svgRect.left) / svgRect.width) * MINIMAP_W;
   const my = ((e.clientY - svgRect.top) / svgRect.height) * MINIMAP_H;
-  const wx = (mx - minimapState.offsetX) / minimapState.scale;
-  const wy = (my - minimapState.offsetY) / minimapState.scale;
+  const wx = minimapState.worldX + (mx - minimapState.offsetX) / minimapState.scale;
+  const wy = minimapState.worldY + (my - minimapState.offsetY) / minimapState.scale;
   const vpRect = vp.getBoundingClientRect();
   vp.scrollLeft = 0;
   vp.scrollTop = 0;
@@ -7469,9 +8103,16 @@ function renderEdgeOverlays() {{
     const defId = `edge-arrow-default-${{idx}}`;
     const actId = `edge-arrow-active-${{idx}}`;
     const dimId = `edge-arrow-dim-${{idx}}`;
+    const rootStyle = typeof getComputedStyle === 'function'
+      ? getComputedStyle(document.documentElement)
+      : null;
+    const activeEdgeColor = (rootStyle && rootStyle.getPropertyValue('--accent').trim())
+      || '#38bdf8';
+    const dimEdgeColor = (rootStyle && rootStyle.getPropertyValue('--border').trim())
+      || '#334155';
     defs.appendChild(createSvgArrowMarker(defId, defaultEdgeColor));
-    defs.appendChild(createSvgArrowMarker(actId, '#38bdf8'));
-    defs.appendChild(createSvgArrowMarker(dimId, '#334155'));
+    defs.appendChild(createSvgArrowMarker(actId, activeEdgeColor));
+    defs.appendChild(createSvgArrowMarker(dimId, dimEdgeColor));
     svg.appendChild(defs);
 
     const outLists = new Map();
@@ -7885,14 +8526,92 @@ function truncateSvgText(text, maxChars) {{
 }}
 
 const EXPORT_CAT_COLORS = {{
-  arg: {{ fill: '#0c2a40', stroke: '#38bdf8' }},
-  constant: {{ fill: '#382509', stroke: '#f59e0b' }},
-  shape: {{ fill: '#2a1442', stroke: '#a855f7' }},
-  quant: {{ fill: '#3d122b', stroke: '#ec4899' }},
-  composite: {{ fill: '#093527', stroke: '#10b981' }},
-  return: {{ fill: '#1e293b', stroke: '#64748b' }},
-  compute: {{ fill: '#172554', stroke: '#60a5fa' }}
+  dark: {{
+    arg: {{ fill: '#0c2a40', stroke: '#38bdf8' }},
+    constant: {{ fill: '#382509', stroke: '#f59e0b' }},
+    shape: {{ fill: '#2a1442', stroke: '#a855f7' }},
+    quant: {{ fill: '#3d122b', stroke: '#ec4899' }},
+    composite: {{ fill: '#093527', stroke: '#10b981' }},
+    return: {{ fill: '#1e293b', stroke: '#64748b' }},
+    compute: {{ fill: '#172554', stroke: '#60a5fa' }}
+  }},
+  light: {{
+    arg: {{ fill: '#e0f2fe', stroke: '#0284c7' }},
+    constant: {{ fill: '#fef3c7', stroke: '#d97706' }},
+    shape: {{ fill: '#f3e8ff', stroke: '#7c3aed' }},
+    quant: {{ fill: '#fce7f3', stroke: '#db2777' }},
+    composite: {{ fill: '#d1fae5', stroke: '#059669' }},
+    return: {{ fill: '#f1f5f9', stroke: '#64748b' }},
+    compute: {{ fill: '#dbeafe', stroke: '#2563eb' }}
+  }}
 }};
+
+const EXPORT_THEMES = {{
+  dark: {{
+    canvasBg: '#0d1322',
+    fnBg: '#0f172a',
+    fnBorder: '#334155',
+    fnHeaderBg: '#1e293b',
+    fnTitle: '#38bdf8',
+    fnCount: '#94a3b8',
+    stripBg: '#09101d',
+    stripBorder: '#334155',
+    stripHeader: '#94a3b8',
+    chipBg: '#0c2a40',
+    chipText: '#e2e8f0',
+    nodeHeadBg: 'rgba(15,23,42,0.55)',
+    nodeHeadBorder: 'rgba(148,163,184,0.25)',
+    nodeCat: '#f1f5f9',
+    nodeSsa: '#f1f5f9',
+    nodeOp: '#f8fafc',
+    nodeTargetBg: 'rgba(15,23,42,0.72)',
+    nodeTargetBorder: 'rgba(125,211,252,0.35)',
+    nodeTargetText: '#bae6fd',
+    nodeTy: '#94a3b8',
+    nodeInputSep: 'rgba(148,163,184,0.2)',
+    nodeInputBg: 'rgba(15,23,42,0.78)',
+    nodeInputBorder: 'rgba(148,163,184,0.28)',
+    nodeInputText: '#cbd5e1',
+    edgeLabelBg: '#0b1326',
+    edgeLabelBorder: '#64748b',
+    edgeLabelText: '#cbd5e1',
+    cats: EXPORT_CAT_COLORS.dark
+  }},
+  light: {{
+    canvasBg: '#f8fafc',
+    fnBg: '#ffffff',
+    fnBorder: '#cbd5e1',
+    fnHeaderBg: '#f1f5f9',
+    fnTitle: '#0369a1',
+    fnCount: '#4b5563',
+    stripBg: '#f1f5f9',
+    stripBorder: '#cbd5e1',
+    stripHeader: '#4b5563',
+    chipBg: '#e0f2fe',
+    chipText: '#075985',
+    nodeHeadBg: 'rgba(15,23,42,0.05)',
+    nodeHeadBorder: 'rgba(100,116,139,0.22)',
+    nodeCat: '#0f172a',
+    nodeSsa: '#0f172a',
+    nodeOp: '#0f172a',
+    nodeTargetBg: '#e0f2fe',
+    nodeTargetBorder: 'rgba(3,105,161,0.35)',
+    nodeTargetText: '#075985',
+    nodeTy: '#4b5563',
+    nodeInputSep: 'rgba(100,116,139,0.22)',
+    nodeInputBg: '#ffffff',
+    nodeInputBorder: '#cbd5e1',
+    nodeInputText: '#334155',
+    edgeLabelBg: '#ffffff',
+    edgeLabelBorder: '#64748b',
+    edgeLabelText: '#334155',
+    cats: EXPORT_CAT_COLORS.light
+  }}
+}};
+
+function getActiveExportTheme() {{
+  return resolveEffectiveTheme() === 'light' ? EXPORT_THEMES.light : EXPORT_THEMES.dark;
+}}
 
 function buildExportFilename(ext) {{
   const f = FRAMES[currentIdx];
@@ -7958,6 +8677,7 @@ function serializeGraphToSvg() {{
   let nodeCount = 0;
   let labelCount = 0;
   const defaultEdgeStroke = resolveDefaultEdgeColor();
+  const expTheme = getActiveExportTheme();
 
   const parts = [];
   sections.forEach((sec, secIdx) => {{
@@ -7972,7 +8692,7 @@ function serializeGraphToSvg() {{
     parts.push(
       `<rect x="${{sx.toFixed(1)}}" y="${{sy.toFixed(1)}}" `
       + `width="${{sw.toFixed(1)}}" height="${{sh.toFixed(1)}}" `
-      + `rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>`
+      + `rx="10" fill="${{expTheme.fnBg}}" stroke="${{expTheme.fnBorder}}" stroke-width="1"/>`
     );
 
     const hdr = sec.querySelector('.fn-header');
@@ -7985,10 +8705,10 @@ function serializeGraphToSvg() {{
       parts.push(
         `<rect x="${{hx.toFixed(1)}}" y="${{hy.toFixed(1)}}" `
         + `width="${{hw.toFixed(1)}}" height="${{hh.toFixed(1)}}" `
-        + `rx="10" fill="#1e293b"/>`
+        + `rx="10" fill="${{expTheme.fnHeaderBg}}"/>`
         + `<line x1="${{hx.toFixed(1)}}" y1="${{(hy + hh).toFixed(1)}}" `
         + `x2="${{(hx + hw).toFixed(1)}}" y2="${{(hy + hh).toFixed(1)}}" `
-        + `stroke="#334155" stroke-width="1"/>`
+        + `stroke="${{expTheme.fnBorder}}" stroke-width="1"/>`
       );
       const spans = hdr.querySelectorAll('span');
       const fnLabel = spans[0] ? spans[0].textContent : 'func.func';
@@ -8021,7 +8741,8 @@ function serializeGraphToSvg() {{
       parts.push(
         `<rect x="${{stX.toFixed(1)}}" y="${{stY.toFixed(1)}}" `
         + `width="${{stW.toFixed(1)}}" height="${{stH.toFixed(1)}}" `
-        + `rx="8" fill="#09101d" stroke="#334155" stroke-width="1"/>`
+        + `rx="8" fill="${{expTheme.stripBg}}" stroke="${{expTheme.stripBorder}}" `
+        + `stroke-width="1"/>`
       );
       const stripHdr = strip.querySelector('.inputs-strip-header');
       if (stripHdr) {{
@@ -8054,11 +8775,11 @@ function serializeGraphToSvg() {{
       const cy = (cr.top - canvasRect.top) / scaleY + pad;
       const cw = cr.width / scaleX;
       const ch = cr.height / scaleY;
-      const stroke = EXPORT_CAT_COLORS.arg.stroke;
+      const stroke = expTheme.cats.arg.stroke;
       parts.push(
         `<rect x="${{cx.toFixed(1)}}" y="${{cy.toFixed(1)}}" `
         + `width="${{cw.toFixed(1)}}" height="${{ch.toFixed(1)}}" `
-        + `rx="6" fill="#0c2a40" stroke="${{stroke}}" stroke-width="1"/>`
+        + `rx="6" fill="${{expTheme.chipBg}}" stroke="${{stroke}}" stroke-width="1"/>`
       );
       const ssaEl = chip.querySelector('.arg-chip-ssa');
       const tyEl = chip.querySelector('.arg-chip-ty');
@@ -8082,7 +8803,7 @@ function serializeGraphToSvg() {{
       const ch = cr.height / scaleY;
       const catMatch = (card.className || '').match(/\bcat-([a-z]+)\b/);
       const catKey = catMatch ? catMatch[1] : 'compute';
-      const palette = EXPORT_CAT_COLORS[catKey] || EXPORT_CAT_COLORS.compute;
+      const palette = expTheme.cats[catKey] || expTheme.cats.compute;
       parts.push(
         `<rect x="${{cx.toFixed(1)}}" y="${{cy.toFixed(1)}}" `
         + `width="${{cw.toFixed(1)}}" height="${{ch.toFixed(1)}}" `
@@ -8096,10 +8817,10 @@ function serializeGraphToSvg() {{
       parts.push(
         `<rect x="${{(cx + 1).toFixed(1)}}" y="${{(cy + 1).toFixed(1)}}" `
         + `width="${{(cw - 2).toFixed(1)}}" height="${{headH.toFixed(1)}}" `
-        + `rx="7" fill="rgba(15,23,42,0.55)"/>`
+        + `rx="7" fill="${{expTheme.nodeHeadBg}}"/>`
         + `<line x1="${{cx.toFixed(1)}}" y1="${{(cy + headH).toFixed(1)}}" `
         + `x2="${{(cx + cw).toFixed(1)}}" y2="${{(cy + headH).toFixed(1)}}" `
-        + `stroke="rgba(148,163,184,0.25)" stroke-width="1"/>`
+        + `stroke="${{expTheme.nodeHeadBorder}}" stroke-width="1"/>`
       );
       const catEl = card.querySelector('.node-cat');
       const ssaEl = card.querySelector('.node-ssa');
@@ -8154,8 +8875,8 @@ function serializeGraphToSvg() {{
           parts.push(
             `<rect x="${{tgX.toFixed(1)}}" y="${{tgY.toFixed(1)}}" `
             + `width="${{tgW.toFixed(1)}}" height="${{tgH.toFixed(1)}}" `
-            + `rx="4" fill="rgba(15,23,42,0.72)" stroke="rgba(125,211,252,0.35)" `
-            + `stroke-width="1"/>`
+            + `rx="4" fill="${{expTheme.nodeTargetBg}}" `
+            + `stroke="${{expTheme.nodeTargetBorder}}" stroke-width="1"/>`
             + `<text x="${{(tgX + tgW / 2).toFixed(1)}}" y="${{(tgY + tgH / 2).toFixed(1)}}" `
             + `text-anchor="middle" dominant-baseline="central" class="svg-node-target">`
             + `${{xmlEsc(truncateSvgText(targetEl.textContent, tgMaxCh))}}</text>`
@@ -8191,7 +8912,7 @@ function serializeGraphToSvg() {{
           parts.push(
             `<line x1="${{inX.toFixed(1)}}" y1="${{inY.toFixed(1)}}" `
             + `x2="${{(inX + inW).toFixed(1)}}" y2="${{inY.toFixed(1)}}" `
-            + `stroke="rgba(148,163,184,0.2)" stroke-width="1"/>`
+            + `stroke="${{expTheme.nodeInputSep}}" stroke-width="1"/>`
           );
         }}
       }}
@@ -8206,8 +8927,8 @@ function serializeGraphToSvg() {{
           parts.push(
             `<rect x="${{ipX.toFixed(1)}}" y="${{ipY.toFixed(1)}}" `
             + `width="${{ipW.toFixed(1)}}" height="${{ipH.toFixed(1)}}" `
-            + `rx="5" fill="rgba(15,23,42,0.78)" stroke="rgba(148,163,184,0.28)" `
-            + `stroke-width="1"/>`
+            + `rx="5" fill="${{expTheme.nodeInputBg}}" `
+            + `stroke="${{expTheme.nodeInputBorder}}" stroke-width="1"/>`
             + `<text x="${{(ipX + ipW / 2).toFixed(1)}}" y="${{(ipY + ipH / 2).toFixed(1)}}" `
             + `text-anchor="middle" dominant-baseline="central" class="svg-node-input-pill">`
             + `${{xmlEsc(truncateSvgText(inputPillEl.textContent, ipMaxCh))}}</text>`
@@ -8235,7 +8956,8 @@ function serializeGraphToSvg() {{
           `<g opacity="1">`
           + `<rect x="${{xmlEsc(x)}}" y="${{xmlEsc(y)}}" `
           + `width="${{xmlEsc(w)}}" height="${{xmlEsc(h)}}" `
-          + `rx="9" fill="#0b1326" stroke="#64748b" stroke-width="1"/>`
+          + `rx="9" fill="${{expTheme.edgeLabelBg}}" `
+          + `stroke="${{expTheme.edgeLabelBorder}}" stroke-width="1"/>`
           + `<text x="${{xmlEsc(tx)}}" y="${{xmlEsc(ty)}}" `
           + `text-anchor="middle" dominant-baseline="central" `
           + `class="svg-edge-label-txt">${{xmlEsc(txt.textContent || '')}}</text>`
@@ -8260,29 +8982,29 @@ function serializeGraphToSvg() {{
     + `<defs>${{defsParts}}</defs>`
     + `<style>`
     + `.svg-fn-title{{font:700 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#38bdf8;}}`
+    + `fill:${{expTheme.fnTitle}};}}`
     + `.svg-fn-count{{font:500 11px ui-sans-serif,system-ui,-apple-system,sans-serif;`
-    + `fill:#94a3b8;}}`
+    + `fill:${{expTheme.fnCount}};}}`
     + `.svg-strip-hdr{{font:700 10px ui-sans-serif,system-ui,-apple-system,sans-serif;`
-    + `fill:#94a3b8;letter-spacing:0.06em;text-transform:uppercase;}}`
+    + `fill:${{expTheme.stripHeader}};letter-spacing:0.06em;text-transform:uppercase;}}`
     + `.svg-chip-txt{{font:600 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#e2e8f0;}}`
+    + `fill:${{expTheme.chipText}};}}`
     + `.svg-node-cat{{font:700 9.5px ui-sans-serif,system-ui,-apple-system,sans-serif;`
-    + `fill:#f1f5f9;letter-spacing:0.05em;text-transform:uppercase;}}`
+    + `fill:${{expTheme.nodeCat}};letter-spacing:0.05em;text-transform:uppercase;}}`
     + `.svg-node-ssa{{font:700 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#f1f5f9;}}`
+    + `fill:${{expTheme.nodeSsa}};}}`
     + `.svg-node-op{{font:700 12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#f8fafc;}}`
+    + `fill:${{expTheme.nodeOp}};}}`
     + `.svg-node-target{{font:600 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,`
-    + `monospace;fill:#bae6fd;}}`
+    + `monospace;fill:${{expTheme.nodeTargetText}};}}`
     + `.svg-node-ty{{font:400 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#94a3b8;}}`
+    + `fill:${{expTheme.nodeTy}};}}`
     + `.svg-node-input-pill{{font:500 11px ui-monospace,SFMono-Regular,Menlo,Consolas,`
-    + `monospace;fill:#cbd5e1;}}`
+    + `monospace;fill:${{expTheme.nodeInputText}};}}`
     + `.svg-edge-label-txt{{font:500 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,`
-    + `monospace;fill:#cbd5e1;}}`
+    + `monospace;fill:${{expTheme.edgeLabelText}};}}`
     + `</style>`
-    + `<rect width="100%" height="100%" fill="#0d1322"/>`
+    + `<rect width="100%" height="100%" fill="${{expTheme.canvasBg}}"/>`
     + parts.join('')
     + `</svg>`;
   return {{ svg, width: totalW, height: totalH, nodeCount, labelCount }};
@@ -8347,7 +9069,7 @@ function exportGraphPng() {{
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.scale(scale, scale);
-      ctx.fillStyle = '#0d1322';
+      ctx.fillStyle = getActiveExportTheme().canvasBg;
       ctx.fillRect(0, 0, payload.width, payload.height);
       ctx.drawImage(img, 0, 0, payload.width, payload.height);
       if (typeof canvas.toBlob === 'function') {{
@@ -9087,6 +9809,7 @@ if (compactViewportQuery) {{
   }}
 }}
 syncCompactTabpanelSemantics();
+setupThemeSwitcher();
 setupPaneSplitter();
 setupViewportPanZoom();
 setupMinimap();
@@ -9102,7 +9825,8 @@ setMlirWrap(false);
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
 selectStep(FRAMES.length - 1);
-resetViewport();
+frameInitialViewport();
+themeInitialized = true;
 </script>
 </body>
 </html>"##
@@ -11324,6 +12048,101 @@ module @minimap_zoom_test {
             phone_shell_css.contains("height: clamp(280px, 44vh, 420px);")
                 && phone_shell_css.contains("height: clamp(280px, 44dvh, 420px);"),
             "phone .graph-viewport-shell must use compact clamp() height"
+        );
+    }
+
+    #[test]
+    fn timeline_html_constrains_stage_width_and_frames_by_content_bounds() {
+        let html = render_timeline_html(&[]);
+
+        let stage_rule = html
+            .split("  .graph-stage {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".graph-stage CSS rule must exist");
+        assert!(
+            stage_rule.contains("width: 100%;") && stage_rule.contains("min-width: 0;"),
+            ".graph-stage must constrain width to 100% with min-width: 0"
+        );
+        assert!(
+            !stage_rule.contains("width: max-content;"),
+            ".graph-stage must not inflate via width: max-content"
+        );
+
+        for needle in [
+            "function measureGraphContentBounds()",
+            "canvas.querySelectorAll('.fn-section, .node-card, .arg-chip')",
+            "function frameInitialViewport()",
+            "const bounds = measureGraphContentBounds();",
+            "minimapState.worldX = worldX;",
+            "minimapState.worldY = worldY;",
+            "selectStep(FRAMES.length - 1);\nframeInitialViewport();",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing content-bounds framing invariant `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_html_supports_light_dark_and_system_themes() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#":root[data-theme="light"] {"#,
+            "@media (prefers-color-scheme: light) {",
+            r#":root:not([data-theme="dark"]) {"#,
+            "color-scheme: dark;",
+            "color-scheme: light;",
+            "--header-bg: #ffffff;",
+            "--code-bg: #ffffff;",
+            "--accent-hover: #075985;",
+            "--diff-add-text: #166534;",
+            ".arg-chip:hover .arg-chip-ssa {",
+            "--cat-arg-bg: #e0f2fe;",
+            "--cat-constant-bg: #fef3c7;",
+            "--cat-shape-bg: #f3e8ff;",
+            "--cat-quant-bg: #fce7f3;",
+            "--cat-composite-bg: #d1fae5;",
+            "--cat-return-bg: #f1f5f9;",
+            "--cat-compute-bg: #dbeafe;",
+            r#"id="themeSwitcher""#,
+            r#"role="group""#,
+            r#"aria-label="Color theme""#,
+            r#"id="themeSystemBtn""#,
+            r#"id="themeLightBtn""#,
+            r#"id="themeDarkBtn""#,
+            r#"data-theme-mode="system""#,
+            r#"data-theme-mode="light""#,
+            r#"data-theme-mode="dark""#,
+            "const THEME_STORAGE_KEY = 'castforge-viz-theme';",
+            "window.matchMedia('(prefers-color-scheme: light)')",
+            "window.localStorage.getItem(THEME_STORAGE_KEY)",
+            "window.localStorage.setItem(THEME_STORAGE_KEY, mode)",
+            "function readStoredTheme()",
+            "function writeStoredTheme(mode)",
+            "function resolveEffectiveTheme(mode)",
+            "function applyTheme(mode, persist)",
+            "function setupThemeSwitcher()",
+            "applyTheme(readStoredTheme(), false);",
+            "const EXPORT_CAT_COLORS = {",
+            "const EXPORT_THEMES = {",
+            "function getActiveExportTheme()",
+            "const activeCats = getActiveExportTheme().cats;",
+            "const expTheme = getActiveExportTheme();",
+            "ctx.fillStyle = getActiveExportTheme().canvasBg;",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing theme support invariant `{needle}`"
+            );
+        }
+
+        // Verify no forbidden low-contrast #475569 was introduced in light theme tokens.
+        assert!(
+            !html.contains("#475569"),
+            "timeline HTML must not contain low-contrast #475569"
         );
     }
 }
