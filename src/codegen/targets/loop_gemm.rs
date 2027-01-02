@@ -2,7 +2,7 @@
 //! WGSL) backends from [`TiledGemmStmt`].
 
 use super::loop_emit::{
-    C99LoopEmitOptions, LoopDialect, target_type_name, target_zero_lit,
+    C99LoopEmitOptions, LoopDialect, WgslBufferRemap, target_type_name, target_zero_lit,
     write_c99_omp_or_unroll_pragma, write_indent, write_top_loop_expr_for_dst,
     write_wgsl_buf_access,
 };
@@ -12,7 +12,6 @@ use crate::ir::{
 };
 use anyhow::{Result, bail};
 use indexmap::IndexMap;
-use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Portable per-workgroup shared-memory budget (16 KiB, compatible with WebGPU & OpenCL minimums).
@@ -1350,7 +1349,7 @@ pub(crate) fn emit_wgsl_tiled_gemm(
     sh_rhs_name: &str,
     indent: usize,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     let m = g.m.max(1);
     let k = g.k.max(1);

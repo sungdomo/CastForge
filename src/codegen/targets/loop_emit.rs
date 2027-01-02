@@ -5,6 +5,7 @@
 //! supporting native multi-dtype storage and compute (`f32`, `f64`, `f16`, `bf16`, `i8..i64`,
 //! `u8..u64`, and `bool`).
 
+use crate::codegen::targets::wgsl::WgslStorageType;
 use crate::codegen::{
     DEFAULT_DENSE_CONST_FAST_THRESHOLD, STACK_ARENA_MAX_ELEMS, sanitize_comment, write_c_f32,
     write_c_f32_hex_array, write_rust_f32, write_rust_f32_bits_array, write_wgsl_f32,
@@ -581,31 +582,71 @@ fn index_needs_signed(expr: &IndexExpr) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WgslConstRef {
+    pub(crate) word_offset: usize,
+    pub(crate) storage_type: WgslStorageType,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WgslBufferRemap<'a> {
+    pub(crate) arena: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    pub(crate) consts: Option<(&'a str, &'a HashMap<&'a str, WgslConstRef>)>,
+}
+
 pub(super) fn write_wgsl_buf_access(
     out: &mut String,
     buf: &str,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
     write_idx: impl FnOnce(&mut String) -> Result<()>,
 ) -> Result<()> {
-    if let Some((arena_name, map)) = arena_offsets
-        && let Some(&off) = map.get(buf)
-    {
-        if off == 0 {
-            out.push_str(arena_name);
-            out.push('[');
-            write_idx(out)?;
-            out.push(']');
-        } else {
-            write!(out, "{arena_name}[{off}u + (")?;
-            write_idx(out)?;
-            out.push_str(")]");
+    if let Some(remap) = arena_offsets {
+        if let Some((arena_name, map)) = remap.arena
+            && let Some(&off) = map.get(buf)
+        {
+            if off == 0 {
+                out.push_str(arena_name);
+                out.push('[');
+                write_idx(out)?;
+                out.push(']');
+            } else {
+                write!(out, "{arena_name}[{off}u + (")?;
+                write_idx(out)?;
+                out.push_str(")]");
+            }
+            return Ok(());
         }
-    } else {
-        out.push_str(buf);
-        out.push('[');
-        write_idx(out)?;
-        out.push(']');
+        if let Some((consts_name, map)) = remap.consts
+            && let Some(cref) = map.get(buf)
+        {
+            let bitcast_prefix = match cref.storage_type {
+                WgslStorageType::F32 => Some("bitcast<f32>("),
+                WgslStorageType::I32 => Some("bitcast<i32>("),
+                WgslStorageType::U32 => None,
+            };
+            if let Some(prefix) = bitcast_prefix {
+                out.push_str(prefix);
+            }
+            if cref.word_offset == 0 {
+                out.push_str(consts_name);
+                out.push('[');
+                write_idx(out)?;
+                out.push(']');
+            } else {
+                write!(out, "{consts_name}[{}u + (", cref.word_offset)?;
+                write_idx(out)?;
+                out.push_str(")]");
+            }
+            if bitcast_prefix.is_some() {
+                out.push(')');
+            }
+            return Ok(());
+        }
     }
+    out.push_str(buf);
+    out.push('[');
+    write_idx(out)?;
+    out.push(']');
     Ok(())
 }
 
@@ -614,7 +655,7 @@ fn write_signed_index_typed(
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         IndexExpr::Const(v) => match dialect {
@@ -731,7 +772,7 @@ fn write_unsigned_index_typed(
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         IndexExpr::Const(v) => match dialect {
@@ -781,7 +822,7 @@ fn write_index_expr_typed(
     expr: &IndexExpr,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     let start = out.len();
     if index_needs_signed(expr) {
@@ -1239,7 +1280,7 @@ fn write_bool_expr_typed(
     dialect: LoopDialect,
     mode: ComputeMode,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         LoopExpr::Compare { op, lhs, rhs } => {
@@ -1325,7 +1366,7 @@ impl FloatPrecision {
 struct ExprEmitCtx<'a> {
     dialect: LoopDialect,
     buf_dtypes: &'a IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    arena_offsets: Option<&'a WgslBufferRemap<'a>>,
 }
 
 impl ExprEmitCtx<'_> {
@@ -1866,7 +1907,7 @@ fn write_expr_mode(
     dialect: LoopDialect,
     mode: ComputeMode,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match expr {
         LoopExpr::ConstF32(v) => match mode {
@@ -2175,7 +2216,7 @@ pub(super) fn write_top_loop_expr_for_dst(
     dst_dt: LoopDType,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     let mode = choose_compute_mode(dst_dt, expr, dialect, buf_dtypes);
     let start = out.len();
@@ -2191,7 +2232,7 @@ fn write_loop_cond_typed(
     cond: &LoopCond,
     dialect: LoopDialect,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
 ) -> Result<()> {
     match cond {
         LoopCond::InBounds { expr, lo, hi } => match dialect {
@@ -2434,7 +2475,7 @@ struct ConstFillContext<'a> {
     dst: &'a str,
     dialect: LoopDialect,
     thread_var: &'a str,
-    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    arena_offsets: Option<&'a WgslBufferRemap<'a>>,
     dense_const_fast_threshold: usize,
 }
 
@@ -2458,6 +2499,7 @@ impl ConstFillContext<'_> {
             const WGSL_CHUNK_ELEMS: usize = 1024;
             let (dst_buf, base_offset) = match self
                 .arena_offsets
+                .and_then(|r| r.arena)
                 .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
             {
                 Some((arena_name, off)) => (arena_name, off),
@@ -2471,28 +2513,41 @@ impl ConstFillContext<'_> {
             let mut offset = 0usize;
             while offset < len {
                 let chunk_len = (len - offset).min(WGSL_CHUNK_ELEMS);
+                let end = offset + chunk_len;
                 write_indent(out, indent);
-                writeln!(out, "{{")?;
+                if offset == 0 {
+                    writeln!(out, "if ({thread_var} < {chunk_len}u) {{")?;
+                } else {
+                    writeln!(
+                        out,
+                        "if ({thread_var} >= {offset}u && {thread_var} < {end}u) {{"
+                    )?;
+                }
                 write_indent(out, indent + 1);
                 write!(
                     out,
                     "var {tmp_name}: array<{ty}, {chunk_len}> = array<{ty}, {chunk_len}>("
                 )?;
-                write_range(out, offset..offset + chunk_len)?;
+                write_range(out, offset..end)?;
                 writeln!(out, ");")?;
-                let total_offset = base_offset + offset;
                 write_indent(out, indent + 1);
-                if total_offset == 0 {
+                if base_offset == 0 && offset == 0 {
+                    writeln!(out, "{dst_buf}[{thread_var}] = {tmp_name}[{thread_var}];")?;
+                } else if base_offset == 0 {
                     writeln!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                         _ci = _ci + 1u) {{ {dst_buf}[_ci] = {tmp_name}[_ci]; }}"
+                        "{dst_buf}[{thread_var}] = {tmp_name}[{thread_var} - {offset}u];"
+                    )?;
+                } else if offset == 0 {
+                    writeln!(
+                        out,
+                        "{dst_buf}[{base_offset}u + {thread_var}] = {tmp_name}[{thread_var}];"
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {chunk_len}u; \
-                         _ci = _ci + 1u) {{ {dst_buf}[{total_offset}u + _ci] = {tmp_name}[_ci]; }}"
+                        "{dst_buf}[{base_offset}u + {thread_var}] = \
+                         {tmp_name}[{thread_var} - {offset}u];"
                     )?;
                 }
                 write_indent(out, indent);
@@ -2680,28 +2735,23 @@ impl ConstFillContext<'_> {
             }
             LoopDialect::Wgsl => match self
                 .arena_offsets
+                .and_then(|r| r.arena)
                 .and_then(|(arena_name, m)| m.get(dst).map(|&off| (arena_name, off)))
             {
                 Some((arena_name, 0)) => {
                     write!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                         {{ {arena_name}[_ci] = "
+                        "if ({thread_var} < {len}u) {{ {arena_name}[{thread_var}] = "
                     )?;
                 }
                 Some((arena_name, off)) => {
                     write!(
                         out,
-                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                         {{ {arena_name}[{off}u + _ci] = "
+                        "if ({thread_var} < {len}u) {{ {arena_name}[{off}u + {thread_var}] = "
                     )?;
                 }
                 None => {
-                    write!(
-                        out,
-                        "for (var _ci: u32 = 0u; _ci < {len}u; _ci = _ci + 1u) \
-                         {{ {dst}[_ci] = "
-                    )?;
+                    write!(out, "if ({thread_var} < {len}u) {{ {dst}[{thread_var}] = ")?;
                 }
             },
             LoopDialect::Msl => {
@@ -3369,13 +3419,17 @@ pub fn emit_wgsl_loop_stmt(
     arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
     out: &mut String,
 ) -> Result<()> {
+    let remap = arena_offsets.map(|arena| WgslBufferRemap {
+        arena: Some(arena),
+        consts: None,
+    });
     emit_wgsl_loop_stmt_with_threshold(
         stmt,
         &[ret_name],
         indent,
         map_outer_to_gid,
         buf_dtypes,
-        arena_offsets,
+        remap.as_ref(),
         DEFAULT_DENSE_CONST_FAST_THRESHOLD,
         out,
     )
@@ -3384,7 +3438,7 @@ pub fn emit_wgsl_loop_stmt(
 struct WgslLoopEmitter<'a> {
     ret_names: &'a [&'a str],
     buf_dtypes: &'a IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&'a str, &'a HashMap<&'a str, usize>)>,
+    arena_offsets: Option<&'a WgslBufferRemap<'a>>,
     dense_const_fast_threshold: usize,
 }
 
@@ -3406,7 +3460,12 @@ impl WgslLoopEmitter<'_> {
             }
             LoopStmt::Alloc { name, len }
                 if !self.ret_names.contains(&name.as_str())
-                    && !arena_offsets.is_some_and(|(_, m)| m.contains_key(name.as_str())) =>
+                    && !arena_offsets
+                        .and_then(|r| r.arena)
+                        .is_some_and(|(_, m)| m.contains_key(name.as_str()))
+                    && !arena_offsets
+                        .and_then(|r| r.consts)
+                        .is_some_and(|(_, m)| m.contains_key(name.as_str())) =>
             {
                 let dt = buf_dtypes.get(name).copied().unwrap_or(LoopDType::F32);
                 let ty = target_type_name(dt, LoopDialect::Wgsl);
@@ -3420,7 +3479,7 @@ impl WgslLoopEmitter<'_> {
                     indent,
                     dst,
                     dialect: LoopDialect::Wgsl,
-                    thread_var: "",
+                    thread_var: "gid.x",
                     arena_offsets,
                     dense_const_fast_threshold: self.dense_const_fast_threshold,
                 }
@@ -3564,7 +3623,7 @@ pub(crate) fn emit_wgsl_loop_stmt_with_threshold(
     indent: usize,
     map_outer_to_gid: bool,
     buf_dtypes: &IndexMap<String, LoopDType>,
-    arena_offsets: Option<(&str, &HashMap<&str, usize>)>,
+    arena_offsets: Option<&WgslBufferRemap<'_>>,
     dense_const_fast_threshold: usize,
     out: &mut String,
 ) -> Result<()> {
