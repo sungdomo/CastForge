@@ -2,6 +2,7 @@
 //! indexing, on-demand block dequantization, and lossless typed metadata round-trip.
 
 use super::{ExportTensorView, sanitize_name};
+use crate::tensor_store::ExternalSliceReader;
 use crate::{
     Attribute, DType, Dim, GgmlBlockStorage, Module, OpDesc, OpName, TensorBacking, TensorEntry,
     TensorStore, TensorType, Type, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
@@ -2352,6 +2353,16 @@ fn write_gguf_plan<W: Write>(
     plan: &GgufExportPlan<'_>,
     writer: &mut W,
 ) -> Result<()> {
+    let mut ext_reader = ExternalSliceReader::new();
+    write_gguf_plan_with_reader(view, plan, writer, &mut ext_reader)
+}
+
+fn write_gguf_plan_with_reader<W: Write>(
+    view: &ExportTensorView<'_>,
+    plan: &GgufExportPlan<'_>,
+    writer: &mut W,
+    ext_reader: &mut ExternalSliceReader,
+) -> Result<()> {
     writer
         .write_all(&plan.header_bytes)
         .context("Failed to write GGUF header")?;
@@ -2372,15 +2383,15 @@ fn write_gguf_plan<W: Write>(
                 offset,
                 length,
             } => {
-                TensorStore::stream_external_slice(path, offset, length, &mut cw).with_context(
-                    || {
+                ext_reader
+                    .stream_slice(path, offset, length, &mut cw)
+                    .with_context(|| {
                         format!(
                             "Failed to stream external GGUF tensor `{}` from {}",
                             item.name,
                             path.display()
                         )
-                    },
-                )?;
+                    })?;
             }
             GgufWriteMode::RequantizeBlocks {
                 src_type,
@@ -2395,14 +2406,16 @@ fn write_gguf_plan<W: Write>(
                         offset,
                         length,
                     } => {
-                        raw_owned = TensorStore::read_external_slice(path, *offset, *length)
-                            .with_context(|| {
-                                format!(
-                                    "Failed to read external GGUF tensor `{}` from {}",
-                                    item.name,
-                                    path.display()
-                                )
-                            })?;
+                        raw_owned =
+                            ext_reader
+                                .read_slice(path, *offset, *length)
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to read external GGUF tensor `{}` from {}",
+                                        item.name,
+                                        path.display()
+                                    )
+                                })?;
                         raw_owned.as_slice()
                     }
                 };
@@ -5033,5 +5046,70 @@ mod tests {
                 actual_type: GgmlType::F16,
             }]
         );
+    }
+
+    #[test]
+    fn test_gguf_export_reuses_shard_handles_across_many_external_tensors() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_gguf_cache_export_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        const NUM_SHARDS: usize = 3;
+        const TENSORS_PER_SHARD: usize = 50;
+        const ELEMS_PER_TENSOR: usize = 32;
+        const BYTES_PER_TENSOR: usize = ELEMS_PER_TENSOR * 4;
+
+        let mut module = Module::new(Some("gguf_cache_test".to_string()));
+        for shard_idx in 0..NUM_SHARDS {
+            let path = dir.join(format!("gguf_shard_{shard_idx}.bin"));
+            let mut shard_bytes = Vec::with_capacity(TENSORS_PER_SHARD * BYTES_PER_TENSOR);
+            for t_idx in 0..TENSORS_PER_SHARD {
+                let offset = shard_bytes.len() as u64;
+                for elem in 0..ELEMS_PER_TENSOR {
+                    let val = (shard_idx * 100 + t_idx * 10 + elem) as f32 * 0.5;
+                    shard_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                module.tensor_store.insert(TensorEntry {
+                    name: format!("blk.{shard_idx}.w_{t_idx:03}"),
+                    ty: TensorType::new(vec![Dim::Static(ELEMS_PER_TENSOR as i64)], DType::F32),
+                    backing: TensorBacking::ExternalFile {
+                        path: path.clone(),
+                        offset,
+                        length: BYTES_PER_TENSOR as u64,
+                    },
+                });
+            }
+            fs::write(&path, &shard_bytes).expect("write shard");
+        }
+
+        let opts = GgufExportOptions::default();
+        let view = ExportTensorView::from_module(&module);
+        let plan = plan_gguf_export(&module, &view, &opts).expect("plan gguf export");
+
+        let mut cached_bytes = Vec::with_capacity(plan.total_bytes);
+        let mut ext_reader = ExternalSliceReader::new();
+        write_gguf_plan_with_reader(&view, &plan, &mut cached_bytes, &mut ext_reader)
+            .expect("cached gguf export");
+
+        assert_eq!(
+            ext_reader.open_count(),
+            NUM_SHARDS,
+            "150 external GGUF tensors across 3 shards must open only 3 file handles"
+        );
+        assert_eq!(ext_reader.cached_handles(), NUM_SHARDS);
+
+        let reference = export_gguf_bytes(&module).expect("export gguf bytes");
+        assert_eq!(cached_bytes, reference);
+
+        let roundtrip = import_gguf_bytes(&cached_bytes).expect("import roundtrip gguf");
+        assert_eq!(roundtrip.tensor_store.len(), NUM_SHARDS * TENSORS_PER_SHARD);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
