@@ -1,8 +1,8 @@
 //! WebGPU WGSL Compute Shader Code Generator (`CodegenTarget::Wgsl`).
 
 use crate::codegen::targets::loop_emit::{
-    LoopDialect, emit_wgsl_loop_stmt_with_threshold, estimate_loop_module_output_capacity,
-    target_type_name,
+    LoopDialect, WgslBufferRemap, WgslConstRef, emit_wgsl_loop_stmt_with_threshold,
+    estimate_loop_module_output_capacity, target_type_name,
 };
 use crate::codegen::{
     ConcatenateInput, DEFAULT_DENSE_CONST_FAST_THRESHOLD, FusedAttentionParams,
@@ -59,6 +59,8 @@ pub enum WgslBindingKind {
         /// Zero-based function parameter index.
         param_index: usize,
     },
+    /// Read-only packed constant buffer uploaded once at module compile time.
+    Constants,
     /// Shared read-write `cf_arena` activation workspace (`array<f32>`).
     Arena,
     /// Dedicated read-write non-arena workspace buffer.
@@ -132,6 +134,8 @@ pub struct WgslKernelDispatchPlan {
     pub arena_elems: usize,
     /// Dedicated non-arena workspaces as `(name, elem_count, storage_type)`.
     pub non_arena_workspaces: Vec<(String, usize, WgslStorageType)>,
+    /// Packed little-endian bytes for the read-only `Constants` binding (empty if unused).
+    pub const_buffer_data: Vec<u8>,
     /// Ordered output tensor descriptors for this kernel.
     pub outputs: Vec<WgslOutputDesc>,
     /// Ordered compute stages to dispatch sequentially.
@@ -622,6 +626,7 @@ fn emit_wgsl_func(
         bindings,
         arena_elems: 0,
         non_arena_workspaces: Vec::new(),
+        const_buffer_data: Vec::new(),
         outputs,
         stages: vec![WgslStageDispatch {
             entry_point: "main".to_string(),
@@ -2487,6 +2492,177 @@ fn analyze_kernel_buffer_zero_init(
         .collect()
 }
 
+const WGSL_CONST_OFFSET_ALIGN: usize = 16;
+
+fn align_up_usize(value: usize, align: usize) -> Result<usize> {
+    let rem = value % align;
+    if rem == 0 {
+        Ok(value)
+    } else {
+        value
+            .checked_add(align - rem)
+            .ok_or_else(|| anyhow::anyhow!("WGSL constant buffer alignment overflow"))
+    }
+}
+
+fn encode_wgsl_const_words(
+    out: &mut Vec<u8>,
+    values: &ConstFillValues,
+    dtype: LoopDType,
+    storage_type: WgslStorageType,
+) {
+    let push_splat = |buf: &mut Vec<u8>, word: [u8; 4], len: usize| {
+        buf.reserve(len.saturating_mul(4));
+        for _ in 0..len {
+            buf.extend_from_slice(&word);
+        }
+    };
+    match storage_type {
+        WgslStorageType::F32 => match values {
+            ConstFillValues::Splat { value, len } => push_splat(out, value.to_le_bytes(), *len),
+            ConstFillValues::SplatF64 { value, len } => {
+                push_splat(out, (*value as f32).to_le_bytes(), *len);
+            }
+            ConstFillValues::SplatInt { value, len } => {
+                push_splat(out, (*value as f32).to_le_bytes(), *len);
+            }
+            ConstFillValues::Dense(vals) => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals.iter() {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            ConstFillValues::DenseF64(vals) => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals {
+                    out.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+            }
+            ConstFillValues::DenseInt(vals) => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals {
+                    out.extend_from_slice(&(v as f32).to_le_bytes());
+                }
+            }
+        },
+        WgslStorageType::I32 => match values {
+            ConstFillValues::SplatInt { value, len } => {
+                push_splat(out, (*value as i32).to_le_bytes(), *len);
+            }
+            ConstFillValues::Splat { value, len } => {
+                push_splat(out, (*value as i64 as i32).to_le_bytes(), *len);
+            }
+            ConstFillValues::SplatF64 { value, len } => {
+                push_splat(out, (*value as i64 as i32).to_le_bytes(), *len);
+            }
+            ConstFillValues::DenseInt(vals) => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals {
+                    out.extend_from_slice(&(v as i32).to_le_bytes());
+                }
+            }
+            ConstFillValues::Dense(vals) => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals.iter() {
+                    out.extend_from_slice(&(v as i64 as i32).to_le_bytes());
+                }
+            }
+            ConstFillValues::DenseF64(vals) => {
+                out.reserve(vals.len().saturating_mul(4));
+                for &v in vals {
+                    out.extend_from_slice(&(v as i64 as i32).to_le_bytes());
+                }
+            }
+        },
+        WgslStorageType::U32 => {
+            let is_bool = dtype == LoopDType::Bool;
+            let enc_i64 = |v: i64| -> [u8; 4] {
+                if is_bool {
+                    u32::from(v != 0).to_le_bytes()
+                } else {
+                    (v.max(0) as u32).to_le_bytes()
+                }
+            };
+            let enc_f32 = |v: f32| -> [u8; 4] {
+                if is_bool {
+                    u32::from(v != 0.0).to_le_bytes()
+                } else {
+                    ((v as i64).max(0) as u32).to_le_bytes()
+                }
+            };
+            let enc_f64 = |v: f64| -> [u8; 4] {
+                if is_bool {
+                    u32::from(v != 0.0).to_le_bytes()
+                } else {
+                    ((v as i64).max(0) as u32).to_le_bytes()
+                }
+            };
+            match values {
+                ConstFillValues::SplatInt { value, len } => {
+                    push_splat(out, enc_i64(*value), *len);
+                }
+                ConstFillValues::Splat { value, len } => push_splat(out, enc_f32(*value), *len),
+                ConstFillValues::SplatF64 { value, len } => {
+                    push_splat(out, enc_f64(*value), *len);
+                }
+                ConstFillValues::DenseInt(vals) => {
+                    out.reserve(vals.len().saturating_mul(4));
+                    for &v in vals {
+                        out.extend_from_slice(&enc_i64(v));
+                    }
+                }
+                ConstFillValues::Dense(vals) => {
+                    out.reserve(vals.len().saturating_mul(4));
+                    for &v in vals.iter() {
+                        out.extend_from_slice(&enc_f32(v));
+                    }
+                }
+                ConstFillValues::DenseF64(vals) => {
+                    out.reserve(vals.len().saturating_mul(4));
+                    for &v in vals {
+                        out.extend_from_slice(&enc_f64(v));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pack_wgsl_host_consts<'a>(
+    host_consts: &'a [crate::codegen::targets::gpu_c::HostConstBuf<'a>],
+) -> Result<(Vec<u8>, HashMap<&'a str, WgslConstRef>)> {
+    if host_consts.is_empty() {
+        return Ok((Vec::new(), HashMap::new()));
+    }
+    let mut data = Vec::new();
+    let mut offsets = HashMap::with_capacity(host_consts.len());
+    for hc in host_consts {
+        let aligned_off = align_up_usize(data.len(), WGSL_CONST_OFFSET_ALIGN)?;
+        if aligned_off > data.len() {
+            data.resize(aligned_off, 0u8);
+        }
+        let storage_type = WgslStorageType::from_loop_dtype(hc.dtype);
+        let word_offset = aligned_off / 4;
+        offsets.insert(
+            hc.name.as_str(),
+            WgslConstRef {
+                word_offset,
+                storage_type,
+            },
+        );
+        if hc.len == 0 {
+            data.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            encode_wgsl_const_words(&mut data, hc.values, hc.dtype, storage_type);
+        }
+    }
+    let final_len = align_up_usize(data.len().max(4), 4)?;
+    if final_len > data.len() {
+        data.resize(final_len, 0u8);
+    }
+    Ok((data, offsets))
+}
+
 fn emit_wgsl_with_metadata_from_loop_ir_inner(
     loop_mod: &LoopModule,
     wg_size: u32,
@@ -2502,9 +2678,11 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
     for (group_idx, kernel) in loop_mod.kernels.iter().enumerate() {
         let group = u32::try_from(group_idx)
             .map_err(|_| anyhow::anyhow!("WGSL bind group index {group_idx} overflows u32"))?;
-        let gpu_plan = crate::codegen::targets::gpu_c::split_gpu_stages(kernel);
+        let gpu_plan = crate::codegen::targets::gpu_c::split_gpu_stages_with_options(kernel, true);
+        let (const_buffer_data, const_offsets) = pack_wgsl_host_consts(&gpu_plan.host_consts)?;
+        let has_consts = !const_buffer_data.is_empty();
         let has_workspaces = gpu_plan.arena_len > 0 || !gpu_plan.non_arena_bufs.is_empty();
-        let multi_stage = gpu_plan.stages.len() > 1 || has_workspaces;
+        let multi_stage = gpu_plan.stages.len() > 1 || has_workspaces || has_consts;
         let max_out_len = kernel.outputs.iter().map(|(_, l)| *l).max().unwrap_or(1);
         let single_stage_extent = gpu_plan
             .stages
@@ -2524,19 +2702,29 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
         } else {
             format!("cf_arena_{group_idx}")
         };
+        let consts_name = if group_idx == 0 {
+            "cf_consts".to_string()
+        } else {
+            format!("cf_consts_{group_idx}")
+        };
         let arena_offsets: HashMap<&str, usize> = gpu_plan
             .arena_bufs
             .iter()
             .map(|(name, _, off)| (name.as_str(), *off))
             .collect();
-        let arena_map =
-            (!arena_offsets.is_empty()).then_some((arena_name.as_str(), &arena_offsets));
+        let buf_remap = WgslBufferRemap {
+            arena: (!arena_offsets.is_empty()).then_some((arena_name.as_str(), &arena_offsets)),
+            consts: (!const_offsets.is_empty()).then_some((consts_name.as_str(), &const_offsets)),
+        };
+        let remap_ref =
+            (buf_remap.arena.is_some() || buf_remap.consts.is_some()).then_some(&buf_remap);
 
         let mut bindings = Vec::with_capacity(
             kernel.params.len()
+                + usize::from(has_consts)
                 + usize::from(gpu_plan.arena_len > 0)
                 + gpu_plan.non_arena_bufs.len()
-                + 1,
+                + kernel.outputs.len(),
         );
         let mut non_arena_workspaces = Vec::with_capacity(gpu_plan.non_arena_bufs.len());
         let mut binding_idx = 0usize;
@@ -2561,6 +2749,30 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                 out,
                 "@group({group_idx}) @binding({binding_idx}) \
                  var<storage, read> {name}: array<{ty}>;"
+            )?;
+            binding_idx += 1;
+        }
+        if has_consts {
+            let binding = u32::try_from(binding_idx)
+                .map_err(|_| anyhow::anyhow!("WGSL binding index {binding_idx} overflows u32"))?;
+            let const_words = const_buffer_data.len() / 4;
+            let const_bytes = u64::try_from(const_buffer_data.len())
+                .map_err(|_| anyhow::anyhow!("WGSL constant buffer byte size overflows u64"))?;
+            bindings.push(WgslBindingDesc {
+                group,
+                binding,
+                name: consts_name.clone(),
+                kind: WgslBindingKind::Constants,
+                storage_type: WgslStorageType::U32,
+                elem_count: const_words,
+                byte_size: const_bytes,
+                read_only: true,
+                needs_zero_init: false,
+            });
+            writeln!(
+                out,
+                "@group({group_idx}) @binding({binding_idx}) \
+                 var<storage, read> {consts_name}: array<u32>;"
             )?;
             binding_idx += 1;
         }
@@ -2692,7 +2904,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                         1,
                         true,
                         &kernel.buffer_dtypes,
-                        arena_map,
+                        remap_ref,
                         dense_const_fast_threshold,
                         &mut out,
                     )?;
@@ -2719,7 +2931,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
                     1,
                     true,
                     &kernel.buffer_dtypes,
-                    arena_map,
+                    remap_ref,
                     dense_const_fast_threshold,
                     &mut out,
                 )?;
@@ -2734,6 +2946,7 @@ fn emit_wgsl_with_metadata_from_loop_ir_inner(
             bindings,
             arena_elems: gpu_plan.arena_len,
             non_arena_workspaces,
+            const_buffer_data,
             outputs,
             stages,
         });
@@ -3179,5 +3392,231 @@ module @multi_stage {
             emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(shadowed_wider_kernel), 64)
                 .expect("emit shadowed wider WGSL");
         assert!(shadowed_wider_compiled.kernels[0].bindings[1].needs_zero_init);
+    }
+
+    #[test]
+    fn hoisted_constants_pack_aligned_bytes_and_omit_when_empty() {
+        // 1. Kernel without constants omits Constants binding and leaves const_buffer_data empty.
+        let no_const_mod = parse_mlir(SINGLE_STAGE_MLIR).expect("parse single-stage MLIR");
+        let no_const = emit_wgsl_module_with_metadata(&no_const_mod, &TargetConfig::default())
+            .expect("emit no-const WGSL");
+        let no_const_plan = &no_const.kernels[0];
+        assert!(no_const_plan.const_buffer_data.is_empty());
+        assert!(
+            no_const_plan
+                .bindings
+                .iter()
+                .all(|b| b.kind != WgslBindingKind::Constants)
+        );
+        assert!(!no_const.shader_source.contains("cf_consts"));
+
+        // 2. Kernel with mixed f32, i32, u32, and bool constants hoists all into one aligned
+        //    read-only cf_consts binding and dispatches only the compute stage.
+        let mut dtypes = IndexMap::new();
+        dtypes.insert("c_f32".to_string(), LoopDType::F32);
+        dtypes.insert("c_i32".to_string(), LoopDType::I32);
+        dtypes.insert("c_u32".to_string(), LoopDType::U32);
+        dtypes.insert("c_bool".to_string(), LoopDType::Bool);
+        dtypes.insert("out".to_string(), LoopDType::F32);
+        let kernel = LoopKernel {
+            name: "mixed_consts".to_string(),
+            params: vec![],
+            outputs: vec![("out".to_string(), 3)],
+            is_private: false,
+            buffer_dtypes: dtypes,
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![
+                LoopStmt::Alloc {
+                    name: "c_f32".to_string(),
+                    len: 3,
+                },
+                LoopStmt::ConstFill {
+                    dst: "c_f32".to_string(),
+                    values: ConstFillValues::Dense(std::sync::Arc::from([1.5_f32, -2.25, 3.0])),
+                },
+                LoopStmt::Alloc {
+                    name: "c_i32".to_string(),
+                    len: 3,
+                },
+                LoopStmt::ConstFill {
+                    dst: "c_i32".to_string(),
+                    values: ConstFillValues::DenseInt(vec![-7, 0, 42]),
+                },
+                LoopStmt::Alloc {
+                    name: "c_u32".to_string(),
+                    len: 3,
+                },
+                LoopStmt::ConstFill {
+                    dst: "c_u32".to_string(),
+                    values: ConstFillValues::SplatInt { value: 9, len: 3 },
+                },
+                LoopStmt::Alloc {
+                    name: "c_bool".to_string(),
+                    len: 3,
+                },
+                LoopStmt::ConstFill {
+                    dst: "c_bool".to_string(),
+                    values: ConstFillValues::DenseInt(vec![0, 5, -1]),
+                },
+                LoopStmt::For {
+                    var: "i".to_string(),
+                    lower: 0,
+                    upper: 3,
+                    step: 1,
+                    parallel: true,
+                    vectorized: false,
+                    unroll: 1,
+                    body: vec![LoopStmt::Assign {
+                        dst: "out".to_string(),
+                        index: IndexExpr::var("i"),
+                        expr: LoopExpr::binary(
+                            BinaryLoopOp::Add,
+                            LoopExpr::binary(
+                                BinaryLoopOp::Add,
+                                LoopExpr::load("c_f32", IndexExpr::var("i")),
+                                LoopExpr::load("c_i32", IndexExpr::var("i")),
+                            ),
+                            LoopExpr::binary(
+                                BinaryLoopOp::Add,
+                                LoopExpr::load("c_u32", IndexExpr::var("i")),
+                                LoopExpr::load("c_bool", IndexExpr::var("i")),
+                            ),
+                        ),
+                    }],
+                },
+            ],
+        };
+        let compiled = emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(kernel), 64)
+            .expect("emit mixed-const WGSL");
+        let plan = &compiled.kernels[0];
+        assert_eq!(
+            plan.stages.len(),
+            1,
+            "hoisted constants must not create extra compute stages"
+        );
+        let const_binding = plan
+            .bindings
+            .iter()
+            .find(|b| b.kind == WgslBindingKind::Constants)
+            .expect("Constants binding present");
+        assert!(const_binding.read_only);
+        assert!(!const_binding.needs_zero_init);
+        assert_eq!(const_binding.storage_type, WgslStorageType::U32);
+        assert_eq!(const_binding.byte_size, plan.const_buffer_data.len() as u64);
+        assert_eq!(plan.const_buffer_data.len() % 4, 0);
+
+        // Each 3-element (12-byte) constant is padded to a 16-byte boundary (4 u32 words):
+        // c_f32 @ word 0, c_i32 @ word 4, c_u32 @ word 8, c_bool @ word 12.
+        let words: Vec<u32> = plan
+            .const_buffer_data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        assert_eq!(f32::from_bits(words[0]), 1.5_f32);
+        assert_eq!(f32::from_bits(words[1]), -2.25_f32);
+        assert_eq!(f32::from_bits(words[2]), 3.0_f32);
+        assert_eq!(words[4] as i32, -7);
+        assert_eq!(words[5] as i32, 0);
+        assert_eq!(words[6] as i32, 42);
+        assert_eq!(words[8], 9);
+        assert_eq!(words[9], 9);
+        assert_eq!(words[10], 9);
+        assert_eq!(words[12], 0);
+        assert_eq!(words[13], 1);
+        assert_eq!(words[14], 1);
+
+        assert!(
+            compiled
+                .shader_source
+                .contains("var<storage, read> cf_consts: array<u32>;")
+        );
+        assert!(
+            compiled
+                .shader_source
+                .contains("bitcast<f32>(cf_consts[i])")
+        );
+        assert!(
+            compiled
+                .shader_source
+                .contains("bitcast<i32>(cf_consts[4u + (i)])")
+        );
+        assert!(compiled.shader_source.contains("cf_consts[8u + (i)]"));
+        assert!(compiled.shader_source.contains("cf_consts[12u + (i)]"));
+        assert!(!compiled.shader_source.contains("var _cf_data"));
+    }
+
+    #[test]
+    fn unhoisted_const_fill_uses_gid_bounds_without_quadratic_loops() {
+        // Output-targeted ConstFill cannot be hoisted and must be gid.x-guarded for both dense
+        // (>1024 elements across multiple chunks) and splat constants.
+        let dense_vals: Vec<f32> = (0..1500).map(|i| i as f32 * 0.25).collect();
+        let dense_kernel = LoopKernel {
+            name: "const_out_dense".to_string(),
+            params: vec![],
+            outputs: vec![("out".to_string(), 1500)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::ConstFill {
+                dst: "out".to_string(),
+                values: ConstFillValues::Dense(std::sync::Arc::from(dense_vals)),
+            }],
+        };
+        let dense_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(dense_kernel), 64)
+                .expect("emit unhoisted dense WGSL");
+        assert!(dense_compiled.kernels[0].const_buffer_data.is_empty());
+        assert_eq!(dense_compiled.kernels[0].stages[0].extent, 1500);
+        assert!(
+            dense_compiled
+                .shader_source
+                .contains("if (gid.x < 1024u) {")
+        );
+        assert!(
+            dense_compiled
+                .shader_source
+                .contains("out[gid.x] = _cf_data[gid.x];")
+        );
+        assert!(
+            dense_compiled
+                .shader_source
+                .contains("if (gid.x >= 1024u && gid.x < 1500u) {")
+        );
+        assert!(
+            dense_compiled
+                .shader_source
+                .contains("out[gid.x] = _cf_data[gid.x - 1024u];")
+        );
+        assert!(!dense_compiled.shader_source.contains("for (var _ci"));
+
+        let splat_kernel = LoopKernel {
+            name: "const_out_splat".to_string(),
+            params: vec![],
+            outputs: vec![("out".to_string(), 16)],
+            is_private: false,
+            buffer_dtypes: IndexMap::new(),
+            arena_len: 0,
+            arena_offsets: IndexMap::new(),
+            body: vec![LoopStmt::ConstFill {
+                dst: "out".to_string(),
+                values: ConstFillValues::Splat {
+                    value: 3.5,
+                    len: 16,
+                },
+            }],
+        };
+        let splat_compiled =
+            emit_wgsl_with_metadata_from_loop_ir(&make_loop_module(splat_kernel), 64)
+                .expect("emit unhoisted splat WGSL");
+        assert!(
+            splat_compiled
+                .shader_source
+                .contains("if (gid.x < 16u) { out[gid.x] = 3.5; }")
+        );
+        assert!(!splat_compiled.shader_source.contains("for (var _ci"));
     }
 }

@@ -2,10 +2,11 @@
 
 use crate::codegen::eval::evaluate_function_with_trace;
 use crate::ir::{
-    Dim, Module, OpId, TensorType, ValueId, load_npy_f32_file, load_safetensors_f32_file,
+    BlockId, Dim, Module, OpId, RegionId, TensorType, ValueId, load_npy_f32_file,
+    load_safetensors_f32_file,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Fixed histogram bin count used by streaming `Percentile` and `Entropy` observers.
@@ -70,6 +71,12 @@ pub struct ObservedCalibration {
     pub ranges: HashMap<ValueId, f64>,
     /// Number of representative input batches successfully executed and observed.
     pub batch_count: usize,
+    /// Blocks whose operations were executed and observed during calibration.
+    pub observed_blocks: HashSet<BlockId>,
+    /// Symbol name of the target function observed during calibration (e.g. `"main"`).
+    pub observed_func_name: String,
+    /// Names of other functions/subgraphs in the module omitted from trace calibration.
+    pub omitted_subgraphs: Vec<String>,
 }
 
 /// A decoded `f32` tensor loaded from an input `.npy` or `.safetensors` file.
@@ -738,9 +745,26 @@ pub fn calibrate_value_ranges_observed(
         })
         .collect();
 
+    let mut observed_blocks = HashSet::new();
+    observed_blocks.insert(blk_id);
+
+    let mut observed_func_name = String::new();
+    let mut omitted_subgraphs = Vec::new();
+    for (idx, &fid) in module.functions().iter().enumerate() {
+        let name = func_display_name(module, fid, idx);
+        if fid == fn_op_id {
+            observed_func_name = name;
+        } else {
+            omitted_subgraphs.push(name);
+        }
+    }
+
     Ok(ObservedCalibration {
         ranges,
         batch_count,
+        observed_blocks,
+        observed_func_name,
+        omitted_subgraphs,
     })
 }
 
@@ -794,6 +818,79 @@ fn run_single_calibration_batch(
         }
     }
     Ok(())
+}
+
+fn func_display_name(module: &Module, fn_op_id: OpId, index: usize) -> String {
+    module.ops[fn_op_id]
+        .attributes
+        .get("sym_name")
+        .and_then(|a| a.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("func_{index}"))
+}
+
+pub(super) fn collect_block_func_names(module: &Module) -> HashMap<BlockId, String> {
+    fn visit_region(
+        module: &Module,
+        region_id: RegionId,
+        func_name: &str,
+        out: &mut HashMap<BlockId, String>,
+    ) {
+        let Some(region) = module.regions.get(region_id) else {
+            return;
+        };
+        for &blk_id in &region.blocks {
+            out.insert(blk_id, func_name.to_string());
+            if let Some(blk) = module.blocks.get(blk_id) {
+                for &op_id in &blk.ops {
+                    if let Some(op) = module.ops.get(op_id) {
+                        for &child_reg in &op.regions {
+                            visit_region(module, child_reg, func_name, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut map = HashMap::new();
+    for (idx, &fn_id) in module.functions().iter().enumerate() {
+        let name = func_display_name(module, fn_id, idx);
+        if let Some(fn_op) = module.ops.get(fn_id) {
+            for &reg_id in &fn_op.regions {
+                visit_region(module, reg_id, &name, &mut map);
+            }
+        }
+    }
+    map
+}
+
+pub(super) fn record_unobserved_func(
+    unobserved_funcs: &mut Vec<String>,
+    block_func_names: &HashMap<BlockId, String>,
+    block_id: BlockId,
+) {
+    let name = block_func_names
+        .get(&block_id)
+        .cloned()
+        .unwrap_or_else(|| "<anonymous>".to_string());
+    if !unobserved_funcs.contains(&name) {
+        unobserved_funcs.push(name);
+    }
+}
+
+pub(super) fn format_func_names(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| {
+            if name.starts_with('<') {
+                name.clone()
+            } else {
+                format!("@{name}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn resolve_calibration_target_func(module: &Module) -> Result<OpId> {
@@ -965,5 +1062,97 @@ mod tests {
             assert_eq!(CalibrationObserver::parse(raw), Some(expected));
         }
         assert_eq!(CalibrationObserver::parse("unknown"), None);
+    }
+
+    #[test]
+    fn test_quantize_uses_calibration_and_pass_manager_consumption() {
+        use crate::passes::{CalibrateQuantizePass, Pass, PassManager, PassRegistry, QuantizePass};
+
+        for scheme in [
+            "w8a8",
+            "calibrate",
+            "static",
+            "smoothquant",
+            "smooth",
+            "W8A8",
+        ] {
+            let mut pass = QuantizePass {
+                scheme: scheme.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                pass.uses_calibration(),
+                "expected scheme `{scheme}` to use calibration"
+            );
+            assert!(
+                pass.set_calibration_data(&[PathBuf::from("batch.npy")]),
+                "expected scheme `{scheme}` to consume calibration data"
+            );
+        }
+
+        for scheme in [
+            "int8",
+            "weight",
+            "per_tensor",
+            "awq",
+            "gptq",
+            "fp8",
+            "fp4",
+            "qat",
+            "f16",
+            "bf16",
+            "hadamard",
+        ] {
+            let mut pass = QuantizePass {
+                scheme: scheme.to_string(),
+                ..Default::default()
+            };
+            assert!(
+                !pass.uses_calibration(),
+                "expected scheme `{scheme}` not to use calibration"
+            );
+            assert!(
+                !pass.set_calibration_data(&[PathBuf::from("batch.npy")]),
+                "expected scheme `{scheme}` to reject calibration data"
+            );
+        }
+
+        // Pass already holding pass-local calibration_data still reports consumed=true.
+        let mut local_cal = CalibrateQuantizePass {
+            calibration_data: vec![PathBuf::from("local.npy")],
+            ..Default::default()
+        };
+        assert!(local_cal.set_calibration_data(&[PathBuf::from("cli.npy")]));
+        assert_eq!(local_cal.calibration_data, vec![PathBuf::from("local.npy")]);
+
+        let registry = PassRegistry::with_builtin_passes();
+        let sample_paths = [PathBuf::from("batch.npy")];
+
+        let mut pm_non_cal =
+            PassManager::from_pipeline_str(&registry, "O2").expect("build O2 pipeline");
+        assert_eq!(pm_non_cal.set_calibration_data(&sample_paths), 0);
+
+        let mut pm_int8 = PassManager::from_pipeline_str(&registry, "quantize(scheme=int8)")
+            .expect("build quantize(scheme=int8)");
+        assert_eq!(pm_int8.set_calibration_data(&sample_paths), 0);
+
+        let mut pm_cal =
+            PassManager::from_pipeline_str(&registry, "calibrate-quantize,smooth-quantize")
+                .expect("build calibrating pipeline");
+        assert_eq!(pm_cal.set_calibration_data(&sample_paths), 2);
+        assert_eq!(pm_cal.set_calibration_data(&[]), 0);
+
+        // Pass-local calibration_data on non-calibrating quantize schemes is rejected.
+        let err_fp8 = PassManager::from_pipeline_str(
+            &registry,
+            "quantize(scheme=fp8,calibration_data=batch.npy)",
+        )
+        .err()
+        .expect("fp8 + calibration_data must fail");
+        let msg = err_fp8.to_string();
+        assert!(
+            msg.contains("calibration_data") && msg.contains("w8a8") && msg.contains("smoothquant"),
+            "unexpected error: {msg}"
+        );
     }
 }

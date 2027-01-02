@@ -434,7 +434,7 @@ fn test_commit3_gguf_hf_loopir_cuda_and_pass_fixes() {
     assert!(!hf_ir.contains("stablehlo.tanh"));
     hf_mod.verify_strict().expect("hf verify_strict");
 
-    // 3. O3 LoopIR + CUDA on llama_block.mlir: race-free attn_scores & zero stablehlo.* text
+    // 3. O3 LoopIR + CUDA on llama_block.mlir: tiled online softmax & zero stablehlo.* text
     let registry = PassRegistry::with_builtin_passes();
     let mut llama = parse_mlir(include_str!("../examples/llama_block.mlir")).expect("parse llama");
     let mut pm = PassManager::from_pipeline_str(&registry, "O3").expect("O3");
@@ -443,7 +443,9 @@ fn test_commit3_gguf_hf_loopir_cuda_and_pass_fixes() {
     let cuda_src = emit_cuda_module_with_config(&llama, &cfg).expect("emit cuda");
     assert!(!cuda_src.contains("stablehlo."));
     assert!(cuda_src.contains("fused_gated_mlp"));
-    assert!(cuda_src.contains("(qi * 2) + kj"));
+    assert!(!cuda_src.contains("attn_scores"));
+    assert!(cuda_src.contains("attn_stile"));
+    assert!(cuda_src.contains("(kj * 4) + dv"));
     assert!(!cuda_src.contains("shared_tile"));
 
     // 4. Compiled C99 LoopIR parity on O3 llama_block.mlir
