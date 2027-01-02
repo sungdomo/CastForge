@@ -988,6 +988,10 @@ pub trait Pass: Send + Sync {
     /// pass-local `calibration_data` option was configured.
     fn set_calibration_data(&mut self, _paths: &[PathBuf]) {}
 
+    /// Supplies CLI-level quantization filter defaults to quantization passes when no
+    /// pass-local filter option was configured.
+    fn set_quantize_filter(&mut self, _filter: &crate::passes::QuantizeFilter) {}
+
     /// Configures quiet mode so passes suppress non-fatal diagnostic warnings to stderr.
     fn set_quiet(&mut self, _quiet: bool) {}
 }
@@ -1277,6 +1281,16 @@ impl PassManager {
         }
         for pass in &mut self.passes {
             pass.set_calibration_data(paths);
+        }
+    }
+
+    /// Propagates CLI-provided quantization filter defaults to all scheduled quantization passes.
+    pub fn set_quantize_filter(&mut self, filter: &crate::passes::QuantizeFilter) {
+        if filter.is_empty() {
+            return;
+        }
+        for pass in &mut self.passes {
+            pass.set_quantize_filter(filter);
         }
     }
 

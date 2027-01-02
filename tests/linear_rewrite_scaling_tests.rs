@@ -229,9 +229,12 @@ module @hadamard_cache {
 "#;
     let m_orig = parse_mlir(src).expect("parse hadamard_cache");
     let mut m_rot = m_orig.clone();
-    let res = RotateHadamardPass { block_size: 4 }
-        .run(&mut m_rot)
-        .expect("run rotate-hadamard");
+    let res = RotateHadamardPass {
+        block_size: 4,
+        ..Default::default()
+    }
+    .run(&mut m_rot)
+    .expect("run rotate-hadamard");
     assert!(res.changed);
     assert_eq!(res.ops_modified, 2);
     // 1 shared 4x4 Hadamard constant + 2 activation rotation dot_generals = 3 created ops.
@@ -300,9 +303,12 @@ fn test_five_migrated_passes_verify_on_64l_llama() {
 
     // 5. RotateHadamardPass (verifies Hadamard constant caching across 64 layers)
     let mut m_had = base;
-    let had_res = RotateHadamardPass { block_size: 4 }
-        .run(&mut m_had)
-        .expect("rotate-hadamard");
+    let had_res = RotateHadamardPass {
+        block_size: 4,
+        ..Default::default()
+    }
+    .run(&mut m_had)
+    .expect("rotate-hadamard");
     assert!(had_res.changed);
     let h_mat_count = m_had
         .ops

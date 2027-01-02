@@ -11792,3 +11792,98 @@ fn test_cli_six_core_commands_load_external_models_and_reject_split_input() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_opt_quantize_filter_flags_override_and_warnings() {
+    let dir = unique_tmp_path("quantize_filter_cli_e2e", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mlir_src = r#"
+module @cli_qfilter {
+  func.func @main(
+      %x: tensor<2x4xf32>,
+      %img: tensor<1x2x2x2xf32>) -> (tensor<2x4xf32>, tensor<1x2x2x2xf32>) {
+    %decoder_0_w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %lm_head = stablehlo.constant dense<2.0> : tensor<4x4xf32>
+    %w_conv = stablehlo.constant dense<0.5> : tensor<2x2x1x1xf32>
+    %h = stablehlo.dot_general %x, %decoder_0_w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %y = stablehlo.dot_general %h, %lm_head, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %c = stablehlo.convolution %img, %w_conv
+      {window_strides = [1, 1], padding = [[0, 0], [0, 0]]}
+      : (tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>) -> tensor<1x2x2x2xf32>
+    func.return %y, %c : tensor<2x4xf32>, tensor<1x2x2x2xf32>
+  }
+}
+"#;
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("utf8");
+
+    // 1. CLI --quantize-exclude-nodes and --quantize-op-types propagate to scheduled passes.
+    let (ok, out, err) = run_cli_capture(&[
+        "opt",
+        mlir_s,
+        "--quantize-exclude-nodes",
+        "lm_head",
+        "--quantize-op-types",
+        "stablehlo.dot_general",
+        "--passes=quantize-weights",
+    ]);
+    assert!(ok, "cli quantize-weights failed: {err}");
+    assert_eq!(
+        out.matches("stablehlo.uniform_dequantize").count(),
+        1,
+        "only decoder_0_w should be quantized: {out}"
+    );
+    assert!(
+        !err.contains("[castforge:warn]"),
+        "matched patterns must not warn: {err}"
+    );
+
+    // 2. Pass-local exclude_nodes overrides CLI default.
+    let (ok2, out2, err2) = run_cli_capture(&[
+        "opt",
+        mlir_s,
+        "--quantize-exclude-nodes",
+        "lm_head;w_conv",
+        "--passes=quantize-weights(exclude_nodes=decoder_0_w)",
+    ]);
+    assert!(ok2, "cli override failed: {err2}");
+    assert_eq!(
+        out2.matches("stablehlo.uniform_dequantize").count(),
+        2,
+        "pass-local exclude_nodes should override CLI list: {out2}"
+    );
+
+    // 3. Unmatched pattern emits non-fatal stderr warning unless --quiet is set.
+    let (ok3, _out3, err3) = run_cli_capture(&[
+        "opt",
+        mlir_s,
+        "--quantize-exclude-nodes",
+        "does_not_exist*",
+        "--passes=quantize-weights",
+    ]);
+    assert!(ok3, "unmatched filter must be non-fatal: {err3}");
+    assert!(
+        err3.contains("[castforge:warn]") && err3.contains("does_not_exist*"),
+        "expected unmatched pattern warning on stderr: {err3}"
+    );
+
+    let (ok4, _out4, err4) = run_cli_capture(&[
+        "opt",
+        "--quiet",
+        mlir_s,
+        "--quantize-exclude-nodes",
+        "does_not_exist*",
+        "--passes=quantize-weights",
+    ]);
+    assert!(ok4, "quiet unmatched filter failed: {err4}");
+    assert!(
+        !err4.contains("[castforge:warn]"),
+        "--quiet must suppress unmatched filter warning: {err4}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

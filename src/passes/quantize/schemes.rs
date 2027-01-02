@@ -4,6 +4,7 @@
 //! **SmoothQuant** (`scheme=smoothquant`), and `rotate-hadamard`.
 
 use super::calibration::{CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed};
+use super::filter::QuantizeFilter;
 use super::formats::*;
 use crate::ir::{
     Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Module, OpDesc, OpId, OpName,
@@ -43,6 +44,7 @@ pub struct QuantizePass {
     pub calibration_data: Vec<PathBuf>,
     pub observer: CalibrationObserver,
     pub percentile: f64,
+    pub filter: QuantizeFilter,
     pub quiet: bool,
 }
 
@@ -64,6 +66,7 @@ impl Default for QuantizePass {
             calibration_data: Vec::new(),
             observer: CalibrationObserver::MinMax,
             percentile: 99.9,
+            filter: QuantizeFilter::default(),
             quiet: false,
         }
     }
@@ -98,6 +101,10 @@ impl Pass for QuantizePass {
         }
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
     fn set_quiet(&mut self, quiet: bool) {
         self.quiet = quiet;
     }
@@ -110,13 +117,19 @@ impl Pass for QuantizePass {
             } else {
                 DType::F16
             };
-            return Ok(LowerMixedPrecisionPass { target_dtype }
-                .run(module)?
-                .with_name(self.name()));
+            return Ok(LowerMixedPrecisionPass {
+                target_dtype,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
+            }
+            .run(module)?
+            .with_name(self.name()));
         }
         if matches!(s.as_str(), "hadamard" | "quarot" | "spinquant") {
             return Ok(RotateHadamardPass {
                 block_size: self.block_size.max(2),
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?
             .with_name(self.name()));
@@ -127,6 +140,8 @@ impl Pass for QuantizePass {
             steps.push(
                 RotateHadamardPass {
                     block_size: self.block_size.max(2),
+                    filter: self.filter.clone(),
+                    quiet: self.quiet,
                 }
                 .run(module)?,
             );
@@ -138,17 +153,23 @@ impl Pass for QuantizePass {
                 group_size: self.group_size,
                 awq_salient: self.awq_salient || s == "awq",
                 salient_ratio: self.salient_ratio,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
             "fp8" | "mxfp8" | "e4m3" | "e5m2" => QuantizeFp8Pass {
                 format: self.format.clone(),
                 mxfp8: self.mxfp8,
                 block_size: self.block_size,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
             "fp4" | "mxfp4" | "nvfp4" | "e2m1" => QuantizeFp4Pass {
                 scheme: s,
                 block_size: self.block_size,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
             "w8a8" | "calibrate" | "static" => CalibrateQuantizePass {
@@ -157,6 +178,7 @@ impl Pass for QuantizePass {
                 calibration_data: self.calibration_data.clone(),
                 observer: self.observer,
                 percentile: self.percentile,
+                filter: self.filter.clone(),
                 quiet: self.quiet,
             }
             .run(module)?,
@@ -167,13 +189,21 @@ impl Pass for QuantizePass {
                 calibration_data: self.calibration_data.clone(),
                 observer: self.observer,
                 percentile: self.percentile,
+                filter: self.filter.clone(),
                 quiet: self.quiet,
             }
             .run(module)?,
-            "qat" | "qat_ste" | "ste" => InsertQatStePass { bits: self.bits }.run(module)?,
+            "qat" | "qat_ste" | "ste" => InsertQatStePass {
+                bits: self.bits,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
+            }
+            .run(module)?,
             _ => QuantizeWeightsPass {
                 bits: self.bits,
                 min_elements: self.min_elements,
+                filter: self.filter.clone(),
+                quiet: self.quiet,
             }
             .run(module)?,
         };
@@ -190,6 +220,7 @@ pub struct SmoothQuantizePass {
     pub calibration_data: Vec<PathBuf>,
     pub observer: CalibrationObserver,
     pub percentile: f64,
+    pub filter: QuantizeFilter,
     pub quiet: bool,
 }
 
@@ -202,6 +233,7 @@ impl Default for SmoothQuantizePass {
             calibration_data: Vec::new(),
             observer: CalibrationObserver::MinMax,
             percentile: 99.9,
+            filter: QuantizeFilter::default(),
             quiet: false,
         }
     }
@@ -222,6 +254,10 @@ impl Pass for SmoothQuantizePass {
         }
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
     fn set_quiet(&mut self, quiet: bool) {
         self.quiet = quiet;
     }
@@ -235,6 +271,7 @@ impl Pass for SmoothQuantizePass {
             &self.calibration_data,
             self.observer,
             self.percentile,
+            &self.filter,
             self.quiet,
         )?
         .with_name(self.name()))
@@ -250,6 +287,7 @@ fn run_smoothquant(
     calibration_data: &[PathBuf],
     observer: CalibrationObserver,
     percentile: f64,
+    filter: &QuantizeFilter,
     quiet: bool,
 ) -> Result<PassResult> {
     let alpha = if alpha.is_nan() {
@@ -284,6 +322,7 @@ fn run_smoothquant(
         )
     };
     let mut modified = 0usize;
+    let mut tracker = filter.tracker();
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
 
     for block_id in blocks {
@@ -317,6 +356,9 @@ fn run_smoothquant(
             if num_elems < 2 {
                 continue;
             }
+            if !tracker.allows_weight_constant(module, op_id, res_id) {
+                continue;
+            }
             let Some(val_attr) = op.attributes.get("value").cloned() else {
                 continue;
             };
@@ -330,7 +372,7 @@ fn run_smoothquant(
             for &other_id in &users {
                 if let Some(&pos) = block_pos.get(&other_id)
                     && let Some(other_op) = module.ops.get(other_id)
-                    && other_op.is_op("stablehlo", "dot_general")
+                    && filter.matches_compute_op_type(other_op)
                     && other_op.operands.len() == 2
                     && other_op.operands[1] == res_id
                 {
@@ -483,6 +525,8 @@ fn run_smoothquant(
         }
     }
 
+    tracker.warn_unmatched("smooth-quantize", quiet);
+
     Ok(PassResult {
         pass_name: "quantize".to_string(),
         changed: modified > 0,
@@ -496,6 +540,8 @@ fn run_smoothquant(
 pub struct QuantizeWeightsPass {
     pub bits: u8,
     pub min_elements: usize,
+    pub filter: QuantizeFilter,
+    pub quiet: bool,
 }
 
 impl Default for QuantizeWeightsPass {
@@ -503,6 +549,8 @@ impl Default for QuantizeWeightsPass {
         Self {
             bits: 8,
             min_elements: 2,
+            filter: QuantizeFilter::default(),
+            quiet: false,
         }
     }
 }
@@ -516,9 +564,18 @@ impl Pass for QuantizeWeightsPass {
         "Post-training symmetric weight quantization (bits=8|4) with uniform_dequantize"
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
         let mut created = 0usize;
+        let mut tracker = self.filter.tracker();
         let mut tensor_ref_counts: HashMap<String, usize> = HashMap::new();
         for op in module.ops.values() {
             if let Some(Attribute::TensorRef { key, .. }) = op.attributes.get("value") {
@@ -547,6 +604,9 @@ impl Pass for QuantizeWeightsPass {
                 }
                 let num_elems = tensor_ty.num_elements().unwrap_or(0) as usize;
                 if num_elems < self.min_elements {
+                    continue;
+                }
+                if !tracker.allows_weight_constant(module, op_id, const_val_id) {
                     continue;
                 }
 
@@ -627,6 +687,8 @@ impl Pass for QuantizeWeightsPass {
             rewriter.apply(module);
         }
 
+        tracker.warn_unmatched(self.name(), self.quiet);
+
         Ok(PassResult {
             pass_name: self.name().to_string(),
             changed: modified > 0,
@@ -643,6 +705,8 @@ pub struct QuantizeGroupwisePass {
     pub group_size: usize,
     pub awq_salient: bool,
     pub salient_ratio: f32,
+    pub filter: QuantizeFilter,
+    pub quiet: bool,
 }
 
 impl Default for QuantizeGroupwisePass {
@@ -652,6 +716,8 @@ impl Default for QuantizeGroupwisePass {
             group_size: 32,
             awq_salient: true,
             salient_ratio: 0.01,
+            filter: QuantizeFilter::default(),
+            quiet: false,
         }
     }
 }
@@ -665,8 +731,17 @@ impl Pass for QuantizeGroupwisePass {
         "Group-wise AWQ/GPTQ weight quantization (bits=4|8, group_size=32, awq_salient=true)"
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
+        let mut tracker = self.filter.tracker();
         let (bits, qmin, qmax) = symmetric_int_quant_bounds(self.bits);
         let group_size = self.group_size.max(2);
         let ratio = self.salient_ratio.clamp(0.001, 0.5);
@@ -704,6 +779,9 @@ impl Pass for QuantizeGroupwisePass {
                     continue;
                 };
                 if num_elems < 2 {
+                    continue;
+                }
+                if !tracker.allows_weight_constant(module, op_id, res_id) {
                     continue;
                 }
                 let Some(val_attr) = op.attributes.get("value").cloned() else {
@@ -811,6 +889,8 @@ impl Pass for QuantizeGroupwisePass {
             }
         }
 
+        tracker.warn_unmatched(self.name(), self.quiet);
+
         Ok(PassResult {
             pass_name: self.name().to_string(),
             changed: modified > 0,
@@ -826,6 +906,8 @@ pub struct QuantizeFp8Pass {
     pub format: String,
     pub mxfp8: bool,
     pub block_size: usize,
+    pub filter: QuantizeFilter,
+    pub quiet: bool,
 }
 
 impl Default for QuantizeFp8Pass {
@@ -834,6 +916,8 @@ impl Default for QuantizeFp8Pass {
             format: "e4m3".to_string(),
             mxfp8: true,
             block_size: 32,
+            filter: QuantizeFilter::default(),
+            quiet: false,
         }
     }
 }
@@ -847,8 +931,17 @@ impl Pass for QuantizeFp8Pass {
         "Applies FP8 (E4M3/E5M2) and MXFP8 block-scaled quantization to weights and GEMMs"
     }
 
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+        self.filter.apply_cli_defaults(filter);
+    }
+
+    fn set_quiet(&mut self, quiet: bool) {
+        self.quiet = quiet;
+    }
+
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let mut modified = 0usize;
+        let mut tracker = self.filter.tracker();
         let is_e5m2 = self.format.eq_ignore_ascii_case("e5m2");
         let fp8_max = if is_e5m2 { 57344.0_f32 } else { 448.0_f32 };
         let grid_steps = if is_e5m2 { 15.0_f32 } else { 31.0_f32 };
@@ -880,6 +973,9 @@ impl Pass for QuantizeFp8Pass {
                     continue;
                 };
                 if num_elems < 2 {
+                    continue;
+                }
+                if !tracker.allows_weight_constant(module, op_id, res_id) {
                     continue;
                 }
                 let Some(val_attr) = op.attributes.get("value").cloned() else {
@@ -939,6 +1035,8 @@ impl Pass for QuantizeFp8Pass {
                 modified += 1;
             }
         }
+
+        tracker.warn_unmatched(self.name(), self.quiet);
 
         Ok(PassResult {
             pass_name: self.name().to_string(),
