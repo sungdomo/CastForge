@@ -3643,12 +3643,11 @@ fn render_timeline_html_views(
   }}
   .mlir-action-bar.is-idle .mlir-action-target {{
     color: var(--muted);
-    opacity: 0.78;
   }}
   .mlir-action-target {{
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
-    color: var(--muted);
+    color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -12604,6 +12603,24 @@ mod tests {
         assert!(
             !html.contains(".mlir-linkable:hover::after"),
             "overlapping ::after jump badge must be removed from .mlir-linkable"
+        );
+        assert!(
+            html.contains(
+                ".mlir-action-bar.is-idle .mlir-action-target {\n    color: var(--muted);\n  }"
+            ),
+            "idle .mlir-action-target must use var(--muted) at full opacity for WCAG contrast"
+        );
+        assert!(
+            html.contains(
+                ".mlir-action-target {\n    \
+                 font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;\n\
+                 \x20\x20\x20\x20font-size: 11px;\n    color: var(--text-secondary);"
+            ),
+            "active .mlir-action-target must use var(--text-secondary) for hierarchy"
+        );
+        assert!(
+            !html.contains("opacity: 0.78;"),
+            "idle .mlir-action-target must not apply opacity: 0.78"
         );
         assert!(
             !html.contains("Jump to linked graph node"),
