@@ -39,9 +39,9 @@ use crate::codegen::{
     apply_schedule_to_module, autotune_module, autotune_module_jit_with_options,
     autotune_module_with_search_space, build_memory_plan, compare_intermediate_tensors,
     compare_output_tensors_with_metrics, compare_output_tensors_with_tol,
-    compile_native_artifact_detailed, compute_workload_hash, emit_c_header, evaluate_function,
-    evaluate_function_profiled, evaluate_function_with_trace, evaluate_module, format_byte_size,
-    format_op_profile_table, format_tensor_type_label, generate_code_with_config,
+    compile_native_artifact_detailed, compute_workload_hash, emit_c_header_with_config,
+    evaluate_function, evaluate_function_profiled, evaluate_function_with_trace, evaluate_module,
+    format_byte_size, format_op_profile_table, format_tensor_type_label, generate_code_with_config,
     generate_synthetic_inputs, is_cache_disabled_by_env, jit_execute_and_benchmark_with_options,
     parse_byte_size, plan_native_compile, resolve_cache_dir, resolve_cache_max_bytes, tensor_len,
     trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
@@ -1422,7 +1422,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             }
 
             if let Some(hdr_path) = emit_header {
-                let hdr = emit_c_header(&module)?;
+                let hdr = emit_c_header_with_config(&module, &cfg)?;
                 fs::write(&hdr_path, hdr)
                     .with_context(|| format!("Failed to write header {}", hdr_path.display()))?;
             }
@@ -1430,7 +1430,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let plan = build_memory_plan(&module);
             match target_lower.as_str() {
                 "header" | "c-header" => {
-                    let hdr = emit_c_header(&module)?;
+                    let hdr = emit_c_header_with_config(&module, &cfg)?;
                     write_text_output(output.as_ref(), &hdr)?;
                 }
                 "loop-ir" | "loops" => {

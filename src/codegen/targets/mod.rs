@@ -15,7 +15,8 @@ pub use c::{
     CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
     SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
     compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
-    emit_c_from_loop_ir_with_config, emit_c_header, emit_c_module, emit_c_module_with_config,
+    emit_c_from_loop_ir_with_config, emit_c_header, emit_c_header_with_config, emit_c_module,
+    emit_c_module_with_config,
 };
 #[cfg(feature = "cli")]
 pub(crate) use c_composites::plan_native_compile;

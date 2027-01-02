@@ -2076,7 +2076,7 @@ fn bench_compute_artifact_cache_key_llama_8l_external_weights() {
 fn test_abi_version_1_rejected_before_dlopen() {
     assert_eq!(CASTFORGE_ABI_VERSION, 1);
     assert_eq!(castforge::ffi::castforge_abi_version(), 1);
-    assert_eq!(castforge::codegen::ARTIFACT_SESSION_ABI_VERSION, 4);
+    assert_eq!(castforge::codegen::ARTIFACT_SESSION_ABI_VERSION, 5);
 
     let dir = fresh_temp_dir("abi_v1_reject");
     let _cleanup = DirCleanup(dir.clone());
@@ -2110,7 +2110,7 @@ fn test_abi_version_1_rejected_before_dlopen() {
         .expect_err("legacy session ABI v1 metadata must fail validation");
     assert!(
         val_err.contains("session ABI version `1`")
-            && val_err.contains("session ABI versions `2`, `3`, and `4`"),
+            && val_err.contains("session ABI versions `2`, `3`, `4`, and `5`"),
         "unexpected session ABI v1 error: {val_err}"
     );
 
