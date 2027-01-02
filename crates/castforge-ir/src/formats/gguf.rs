@@ -500,7 +500,7 @@ pub enum GgufMetadataValue {
     String(String),
     Array {
         elem_type: GgufValueType,
-        values: Vec<GgufMetadataValue>,
+        values: Vec<Self>,
     },
     UInt64(u64),
     Int64(i64),

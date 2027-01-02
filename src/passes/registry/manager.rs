@@ -89,7 +89,7 @@ impl PassResult {
 
     /// Aggregates a sequence of child [`PassResult`]s into a single composite result for
     /// `pass_name`.
-    pub fn aggregate(pass_name: &str, steps: &[PassResult]) -> Self {
+    pub fn aggregate(pass_name: &str, steps: &[Self]) -> Self {
         Self {
             pass_name: pass_name.to_string(),
             changed: steps.iter().any(|r| r.changed),

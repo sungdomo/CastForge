@@ -3086,7 +3086,7 @@ impl TensorStore {
         let mut staged: Vec<TensorEntry> = Vec::new();
         let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (shard_name, (shard_path, expected_keys)) in shards {
-            let mut shard_store = TensorStore::new();
+            let mut shard_store = Self::new();
             shard_store
                 .load_safetensors_lazy_file(&shard_path)
                 .map_err(|e| {

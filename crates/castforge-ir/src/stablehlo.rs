@@ -285,7 +285,7 @@ impl StableHloOp {
         }
         let first_res = op.results.first().copied();
         match op.name.name.as_str() {
-            "constant" => Some(StableHloOp::Constant {
+            "constant" => Some(Self::Constant {
                 value: op.attributes.get("value")?.clone(),
                 result: first_res?,
             }),
@@ -294,118 +294,118 @@ impl StableHloOp {
                     Some(Attribute::Int(d)) => *d,
                     _ => 0,
                 };
-                Some(StableHloOp::Iota {
+                Some(Self::Iota {
                     iota_dimension: dim,
                     result: first_res?,
                 })
             }
-            "add" => Some(StableHloOp::Add {
+            "add" => Some(Self::Add {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "subtract" => Some(StableHloOp::Subtract {
+            "subtract" => Some(Self::Subtract {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "multiply" => Some(StableHloOp::Multiply {
+            "multiply" => Some(Self::Multiply {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "divide" => Some(StableHloOp::Divide {
+            "divide" => Some(Self::Divide {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "maximum" => Some(StableHloOp::Maximum {
+            "maximum" => Some(Self::Maximum {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "minimum" => Some(StableHloOp::Minimum {
+            "minimum" => Some(Self::Minimum {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "exponential" => Some(StableHloOp::Exp {
+            "exponential" => Some(Self::Exp {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "tanh" => Some(StableHloOp::Tanh {
+            "tanh" => Some(Self::Tanh {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "rsqrt" => Some(StableHloOp::Rsqrt {
+            "rsqrt" => Some(Self::Rsqrt {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "sqrt" => Some(StableHloOp::Sqrt {
+            "sqrt" => Some(Self::Sqrt {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "log" => Some(StableHloOp::Log {
+            "log" => Some(Self::Log {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "sine" => Some(StableHloOp::Sine {
+            "sine" => Some(Self::Sine {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "cosine" => Some(StableHloOp::Cosine {
+            "cosine" => Some(Self::Cosine {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "abs" => Some(StableHloOp::Abs {
+            "abs" => Some(Self::Abs {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "negate" => Some(StableHloOp::Negate {
+            "negate" => Some(Self::Negate {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "logistic" => Some(StableHloOp::Logistic {
+            "logistic" => Some(Self::Logistic {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "round_nearest_even" => Some(StableHloOp::RoundNearestEven {
+            "round_nearest_even" => Some(Self::RoundNearestEven {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "floor" => Some(StableHloOp::Floor {
+            "floor" => Some(Self::Floor {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "ceil" => Some(StableHloOp::Ceil {
+            "ceil" => Some(Self::Ceil {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "not" => Some(StableHloOp::Not {
+            "not" => Some(Self::Not {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "and" => Some(StableHloOp::And {
+            "and" => Some(Self::And {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "or" => Some(StableHloOp::Or {
+            "or" => Some(Self::Or {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "xor" => Some(StableHloOp::Xor {
+            "xor" => Some(Self::Xor {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "power" => Some(StableHloOp::Power {
+            "power" => Some(Self::Power {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
             }),
-            "clamp" => Some(StableHloOp::Clamp {
+            "clamp" => Some(Self::Clamp {
                 min: *op.operands.first()?,
                 operand: *op.operands.get(1)?,
                 max: *op.operands.get(2)?,
@@ -430,7 +430,7 @@ impl StableHloOp {
                     .and_then(|a| a.as_int_slice())
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
-                Some(StableHloOp::Pad {
+                Some(Self::Pad {
                     operand: *op.operands.first()?,
                     padding_value: *op.operands.get(1)?,
                     edge_padding_low,
@@ -451,7 +451,7 @@ impl StableHloOp {
                     Some(Attribute::Int(v)) => Some(*v),
                     _ => None,
                 };
-                Some(StableHloOp::Gather {
+                Some(Self::Gather {
                     operand: *op.operands.first()?,
                     start_indices: *op.operands.get(1)?,
                     offset_dims: get_ints("offset_dims"),
@@ -464,7 +464,7 @@ impl StableHloOp {
                     result: first_res?,
                 })
             }
-            "scatter" => Some(StableHloOp::Scatter {
+            "scatter" => Some(Self::Scatter {
                 operand: *op.operands.first()?,
                 scatter_indices: *op.operands.get(1)?,
                 updates: *op.operands.get(2)?,
@@ -477,36 +477,36 @@ impl StableHloOp {
                     .and_then(|a| a.as_int_slice())
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
-                Some(StableHloOp::DynamicSlice {
+                Some(Self::DynamicSlice {
                     operand: *op.operands.first()?,
                     start_indices: op.operands.iter().skip(1).copied().collect(),
                     slice_sizes,
                     result: first_res?,
                 })
             }
-            "dynamic_update_slice" => Some(StableHloOp::DynamicUpdateSlice {
+            "dynamic_update_slice" => Some(Self::DynamicUpdateSlice {
                 operand: *op.operands.first()?,
                 update: *op.operands.get(1)?,
                 start_indices: op.operands.iter().skip(2).copied().collect(),
                 result: first_res?,
             }),
-            "while" => Some(StableHloOp::While {
+            "while" => Some(Self::While {
                 operands: op.operands.to_vec(),
                 results: op.results.to_vec(),
             }),
-            "case" => Some(StableHloOp::Case {
+            "case" => Some(Self::Case {
                 index: *op.operands.first()?,
                 results: op.results.to_vec(),
             }),
-            "convert" => Some(StableHloOp::Convert {
+            "convert" => Some(Self::Convert {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "uniform_dequantize" => Some(StableHloOp::UniformDequantize {
+            "uniform_dequantize" => Some(Self::UniformDequantize {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
-            "reshape" => Some(StableHloOp::Reshape {
+            "reshape" => Some(Self::Reshape {
                 operand: *op.operands.first()?,
                 result: first_res?,
             }),
@@ -517,7 +517,7 @@ impl StableHloOp {
                     .and_then(|a| a.as_int_slice())
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
-                Some(StableHloOp::Transpose {
+                Some(Self::Transpose {
                     operand: *op.operands.first()?,
                     permutation: perm,
                     result: first_res?,
@@ -530,7 +530,7 @@ impl StableHloOp {
                     .and_then(|a| a.as_int_slice())
                     .map(|s| s.to_vec())
                     .unwrap_or_default();
-                Some(StableHloOp::BroadcastInDim {
+                Some(Self::BroadcastInDim {
                     operand: *op.operands.first()?,
                     broadcast_dimensions: dims,
                     result: first_res?,
@@ -555,7 +555,7 @@ impl StableHloOp {
                     .and_then(|a| a.as_int_slice())
                     .map(|s| s.to_vec())
                     .unwrap_or_else(|| vec![1; start_indices.len()]);
-                Some(StableHloOp::Slice {
+                Some(Self::Slice {
                     operand: *op.operands.first()?,
                     start_indices,
                     limit_indices,
@@ -572,7 +572,7 @@ impl StableHloOp {
                     Some(Attribute::Int(d)) => *d,
                     _ => 0,
                 };
-                Some(StableHloOp::Concatenate {
+                Some(Self::Concatenate {
                     inputs: op.operands.to_vec(),
                     dimension,
                     result: first_res?,
@@ -585,14 +585,14 @@ impl StableHloOp {
                     .and_then(|a| a.as_str())
                     .unwrap_or("EQ")
                     .to_string();
-                Some(StableHloOp::Compare {
+                Some(Self::Compare {
                     lhs: *op.operands.first()?,
                     rhs: *op.operands.get(1)?,
                     direction,
                     result: first_res?,
                 })
             }
-            "select" => Some(StableHloOp::Select {
+            "select" => Some(Self::Select {
                 pred: *op.operands.first()?,
                 on_true: *op.operands.get(1)?,
                 on_false: *op.operands.get(2)?,
@@ -624,7 +624,7 @@ impl StableHloOp {
                     .map(|s| s.to_vec())
                     .unwrap_or_else(|| vec![0]);
 
-                Some(StableHloOp::DotGeneral {
+                Some(Self::DotGeneral {
                     lhs: *op.operands.first()?,
                     rhs: *op.operands.get(1)?,
                     dimension_numbers: DotDimensionNumbers {
@@ -636,7 +636,7 @@ impl StableHloOp {
                     result: first_res?,
                 })
             }
-            "convolution" => Some(StableHloOp::Convolution {
+            "convolution" => Some(Self::Convolution {
                 lhs: *op.operands.first()?,
                 rhs: *op.operands.get(1)?,
                 result: first_res?,
@@ -656,7 +656,7 @@ impl StableHloOp {
                     .get("reducer")
                     .and_then(|a| a.as_str())
                     .map(|s| s.to_string());
-                Some(StableHloOp::Reduce {
+                Some(Self::Reduce {
                     inputs,
                     init_values,
                     dimensions,
@@ -704,7 +704,7 @@ impl StableHloOp {
                     .get("reducer")
                     .and_then(|a| a.as_str())
                     .map(|s| s.to_string());
-                Some(StableHloOp::ReduceWindow {
+                Some(Self::ReduceWindow {
                     inputs,
                     init_values,
                     window_dimensions,
@@ -716,7 +716,7 @@ impl StableHloOp {
                     results: op.results.to_vec(),
                 })
             }
-            "composite" => Some(StableHloOp::Composite {
+            "composite" => Some(Self::Composite {
                 name: op
                     .attributes
                     .get("name")
@@ -732,7 +732,7 @@ impl StableHloOp {
                 inputs: op.operands.to_vec(),
                 results: op.results.to_vec(),
             }),
-            "custom_call" => Some(StableHloOp::CustomCall {
+            "custom_call" => Some(Self::CustomCall {
                 call_target_name: op
                     .attributes
                     .get("call_target_name")
@@ -742,10 +742,10 @@ impl StableHloOp {
                 inputs: op.operands.to_vec(),
                 results: op.results.to_vec(),
             }),
-            "return" => Some(StableHloOp::Return {
+            "return" => Some(Self::Return {
                 operands: op.operands.to_vec(),
             }),
-            other => Some(StableHloOp::Other {
+            other => Some(Self::Other {
                 op_name: other.to_string(),
             }),
         }

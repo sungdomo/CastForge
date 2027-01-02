@@ -32,8 +32,8 @@ pub enum DType {
     F64,
     Index,
     QuantUniform {
-        storage_type: Box<DType>,
-        expressed_type: Box<DType>,
+        storage_type: Box<Self>,
+        expressed_type: Box<Self>,
         scale: String,
         zero_point: i64,
     },
@@ -42,37 +42,37 @@ pub enum DType {
 impl DType {
     pub fn bit_width(&self) -> usize {
         match self {
-            DType::I1 => 1,
-            DType::I4 | DType::U4 => 4,
-            DType::I8 | DType::U8 | DType::F8E4M3FN | DType::F8E5M2 => 8,
-            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 16,
-            DType::I32 | DType::U32 | DType::F32 => 32,
-            DType::I64 | DType::U64 | DType::F64 | DType::Index => 64,
-            DType::QuantUniform { storage_type, .. } => storage_type.bit_width(),
+            Self::I1 => 1,
+            Self::I4 | Self::U4 => 4,
+            Self::I8 | Self::U8 | Self::F8E4M3FN | Self::F8E5M2 => 8,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 16,
+            Self::I32 | Self::U32 | Self::F32 => 32,
+            Self::I64 | Self::U64 | Self::F64 | Self::Index => 64,
+            Self::QuantUniform { storage_type, .. } => storage_type.bit_width(),
         }
     }
 
     /// Returns the element storage byte width used by dense tensor encodings.
     pub(crate) const fn storage_byte_width(&self) -> usize {
         match self {
-            DType::I1
-            | DType::I4
-            | DType::U4
-            | DType::I8
-            | DType::U8
-            | DType::F8E4M3FN
-            | DType::F8E5M2
-            | DType::QuantUniform { .. } => 1,
-            DType::I16 | DType::U16 | DType::F16 | DType::BF16 => 2,
-            DType::I32 | DType::U32 | DType::F32 => 4,
-            DType::I64 | DType::U64 | DType::F64 | DType::Index => 8,
+            Self::I1
+            | Self::I4
+            | Self::U4
+            | Self::I8
+            | Self::U8
+            | Self::F8E4M3FN
+            | Self::F8E5M2
+            | Self::QuantUniform { .. } => 1,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 | Self::Index => 8,
         }
     }
 
     pub fn is_float(&self) -> bool {
         matches!(
             self,
-            DType::F8E4M3FN | DType::F8E5M2 | DType::F16 | DType::BF16 | DType::F32 | DType::F64
+            Self::F8E4M3FN | Self::F8E5M2 | Self::F16 | Self::BF16 | Self::F32 | Self::F64
         )
     }
 }
@@ -80,25 +80,25 @@ impl DType {
 impl fmt::Display for DType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DType::I1 => write!(f, "i1"),
-            DType::I4 => write!(f, "i4"),
-            DType::I8 => write!(f, "i8"),
-            DType::I16 => write!(f, "i16"),
-            DType::I32 => write!(f, "i32"),
-            DType::I64 => write!(f, "i64"),
-            DType::U4 => write!(f, "ui4"),
-            DType::U8 => write!(f, "ui8"),
-            DType::U16 => write!(f, "ui16"),
-            DType::U32 => write!(f, "ui32"),
-            DType::U64 => write!(f, "ui64"),
-            DType::F8E4M3FN => write!(f, "f8E4M3FN"),
-            DType::F8E5M2 => write!(f, "f8E5M2"),
-            DType::F16 => write!(f, "f16"),
-            DType::BF16 => write!(f, "bf16"),
-            DType::F32 => write!(f, "f32"),
-            DType::F64 => write!(f, "f64"),
-            DType::Index => write!(f, "index"),
-            DType::QuantUniform {
+            Self::I1 => write!(f, "i1"),
+            Self::I4 => write!(f, "i4"),
+            Self::I8 => write!(f, "i8"),
+            Self::I16 => write!(f, "i16"),
+            Self::I32 => write!(f, "i32"),
+            Self::I64 => write!(f, "i64"),
+            Self::U4 => write!(f, "ui4"),
+            Self::U8 => write!(f, "ui8"),
+            Self::U16 => write!(f, "ui16"),
+            Self::U32 => write!(f, "ui32"),
+            Self::U64 => write!(f, "ui64"),
+            Self::F8E4M3FN => write!(f, "f8E4M3FN"),
+            Self::F8E5M2 => write!(f, "f8E5M2"),
+            Self::F16 => write!(f, "f16"),
+            Self::BF16 => write!(f, "bf16"),
+            Self::F32 => write!(f, "f32"),
+            Self::F64 => write!(f, "f64"),
+            Self::Index => write!(f, "index"),
+            Self::QuantUniform {
                 storage_type,
                 expressed_type,
                 scale,
@@ -122,9 +122,9 @@ pub enum Dim {
 impl fmt::Display for Dim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Dim::Static(d) => write!(f, "{d}"),
-            Dim::Dynamic => write!(f, "?"),
-            Dim::Symbolic(s) => write!(f, "{s}"),
+            Self::Static(d) => write!(f, "{d}"),
+            Self::Dynamic => write!(f, "?"),
+            Self::Symbolic(s) => write!(f, "{s}"),
         }
     }
 }
@@ -211,10 +211,10 @@ impl fmt::Display for TensorType {
 pub enum Type {
     Tensor(TensorType),
     Scalar(DType),
-    Tuple(Vec<Type>),
+    Tuple(Vec<Self>),
     Function {
-        inputs: Vec<Type>,
-        results: Vec<Type>,
+        inputs: Vec<Self>,
+        results: Vec<Self>,
     },
     Opaque(String),
 }
@@ -222,7 +222,7 @@ pub enum Type {
 impl Type {
     pub fn as_tensor(&self) -> Option<&TensorType> {
         match self {
-            Type::Tensor(t) => Some(t),
+            Self::Tensor(t) => Some(t),
             _ => None,
         }
     }
@@ -231,9 +231,9 @@ impl Type {
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Type::Tensor(t) => write!(f, "{t}"),
-            Type::Scalar(d) => write!(f, "{d}"),
-            Type::Tuple(items) => {
+            Self::Tensor(t) => write!(f, "{t}"),
+            Self::Scalar(d) => write!(f, "{d}"),
+            Self::Tuple(items) => {
                 write!(f, "tuple<")?;
                 for (i, ty) in items.iter().enumerate() {
                     if i > 0 {
@@ -243,7 +243,7 @@ impl fmt::Display for Type {
                 }
                 write!(f, ">")
             }
-            Type::Function { inputs, results } => {
+            Self::Function { inputs, results } => {
                 write!(f, "(")?;
                 for (i, inp) in inputs.iter().enumerate() {
                     if i > 0 {
@@ -265,7 +265,7 @@ impl fmt::Display for Type {
                     write!(f, ")")
                 }
             }
-            Type::Opaque(raw) => write!(f, "{raw}"),
+            Self::Opaque(raw) => write!(f, "{raw}"),
         }
     }
 }
@@ -279,7 +279,7 @@ pub enum Attribute {
     String(String),
     SymbolRef(String),
     Type(Type),
-    Array(Vec<Attribute>),
+    Array(Vec<Self>),
     DenseIntArray(Vec<i64>),
     DenseF64Array(Vec<f64>),
     DenseElements {
@@ -291,7 +291,7 @@ pub enum Attribute {
         key: String,
         ty: TensorType,
     },
-    Dictionary(IndexMap<String, Attribute>),
+    Dictionary(IndexMap<String, Self>),
     Opaque(String),
 }
 
@@ -299,7 +299,7 @@ impl Attribute {
     /// Constructs a scalar splat `Attribute::DenseElements` directly from a single `f32` value
     /// without allocating or formatting a dense element vector.
     pub fn splat_f32(ty: TensorType, value: f32) -> Self {
-        Attribute::DenseElements {
+        Self::DenseElements {
             ty,
             raw_literal: Arc::from(format!("{value:?}")),
         }
@@ -307,14 +307,14 @@ impl Attribute {
 
     pub fn as_int_slice(&self) -> Option<&[i64]> {
         match self {
-            Attribute::DenseIntArray(v) => Some(v.as_slice()),
+            Self::DenseIntArray(v) => Some(v.as_slice()),
             _ => None,
         }
     }
 
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Attribute::String(s) | Attribute::SymbolRef(s) => Some(s.as_str()),
+            Self::String(s) | Self::SymbolRef(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -324,7 +324,7 @@ impl Attribute {
     /// value.
     pub fn as_splat_f64(&self) -> Option<f64> {
         match self {
-            Attribute::DenseElements { raw_literal, .. } => {
+            Self::DenseElements { raw_literal, .. } => {
                 let s = raw_literal.trim();
                 if !s.starts_with('[') {
                     return s.parse::<f64>().ok();
@@ -344,8 +344,8 @@ impl Attribute {
                 }
                 first
             }
-            Attribute::Float(f) => Some(*f),
-            Attribute::Int(i) => Some(*i as f64),
+            Self::Float(f) => Some(*f),
+            Self::Int(i) => Some(*i as f64),
             _ => None,
         }
     }
@@ -362,14 +362,14 @@ impl Attribute {
 
     pub fn as_bool(&self) -> Option<bool> {
         match self {
-            Attribute::Bool(b) => Some(*b),
+            Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
 
     pub fn as_float(&self) -> Option<f64> {
         match self {
-            Attribute::Float(f) => Some(*f),
+            Self::Float(f) => Some(*f),
             _ => None,
         }
     }
@@ -378,13 +378,13 @@ impl Attribute {
 impl fmt::Display for Attribute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Attribute::Bool(b) => write!(f, "{b}"),
-            Attribute::Int(i) => write!(f, "{i}"),
-            Attribute::Float(v) => write!(f, "{v:?}"),
-            Attribute::String(s) => write!(f, "\"{}\"", s.escape_default()),
-            Attribute::SymbolRef(s) => write!(f, "@{s}"),
-            Attribute::Type(ty) => write!(f, "{ty}"),
-            Attribute::Array(items) => {
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Int(i) => write!(f, "{i}"),
+            Self::Float(v) => write!(f, "{v:?}"),
+            Self::String(s) => write!(f, "\"{}\"", s.escape_default()),
+            Self::SymbolRef(s) => write!(f, "@{s}"),
+            Self::Type(ty) => write!(f, "{ty}"),
+            Self::Array(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
@@ -394,7 +394,7 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, "]")
             }
-            Attribute::DenseIntArray(vals) => {
+            Self::DenseIntArray(vals) => {
                 write!(f, "array<i64: ")?;
                 for (i, v) in vals.iter().enumerate() {
                     if i > 0 {
@@ -404,7 +404,7 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, ">")
             }
-            Attribute::DenseF64Array(vals) => {
+            Self::DenseF64Array(vals) => {
                 write!(f, "array<f64: ")?;
                 for (i, v) in vals.iter().enumerate() {
                     if i > 0 {
@@ -414,13 +414,13 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, ">")
             }
-            Attribute::DenseElements { ty, raw_literal } => {
+            Self::DenseElements { ty, raw_literal } => {
                 write!(f, "dense<{raw_literal}> : {ty}")
             }
-            Attribute::TensorRef { key, ty } => {
+            Self::TensorRef { key, ty } => {
                 write!(f, "dense_resource<{key}> : {ty}")
             }
-            Attribute::Dictionary(map) => {
+            Self::Dictionary(map) => {
                 write!(f, "{{")?;
                 for (i, (k, v)) in map.iter().enumerate() {
                     if i > 0 {
@@ -430,7 +430,7 @@ impl fmt::Display for Attribute {
                 }
                 write!(f, "}}")
             }
-            Attribute::Opaque(raw) => write!(f, "{raw}"),
+            Self::Opaque(raw) => write!(f, "{raw}"),
         }
     }
 }
@@ -550,46 +550,46 @@ pub enum VerifyError {
         expected: usize,
         tracked: usize,
     },
-    Multiple(Vec<VerifyError>),
+    Multiple(Vec<Self>),
 }
 
 impl fmt::Display for VerifyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            VerifyError::InvalidRootRegion => {
+            Self::InvalidRootRegion => {
                 write!(f, "Module root_region does not exist in regions arena")
             }
-            VerifyError::DanglingOperand { op_name, ctx } => {
+            Self::DanglingOperand { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` references missing operand ValueId",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::DanglingResult { op_name, ctx } => {
+            Self::DanglingResult { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` references missing result ValueId",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::DanglingRegion { op_name, ctx } => {
+            Self::DanglingRegion { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` references missing RegionId",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::DanglingBlockArgument => {
+            Self::DanglingBlockArgument => {
                 write!(f, "Block references missing argument ValueId")
             }
-            VerifyError::DanglingBlock => write!(f, "Region references missing BlockId"),
-            VerifyError::DanglingOp => write!(f, "Block references missing OpId"),
-            VerifyError::InvalidValueDef => write!(
+            Self::DanglingBlock => write!(f, "Region references missing BlockId"),
+            Self::DanglingOp => write!(f, "Block references missing OpId"),
+            Self::InvalidValueDef => write!(
                 f,
                 "SSA Value definition metadata does not match owning Operation or Block"
             ),
-            VerifyError::DuplicateBlock {
+            Self::DuplicateBlock {
                 block_index,
                 label,
                 func_name,
@@ -608,38 +608,38 @@ impl fmt::Display for VerifyError {
                     ),
                 }
             }
-            VerifyError::DuplicateOp { op_name, ctx } => {
+            Self::DuplicateOp { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` appears in more than one Block",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ArenaKeyMismatch { kind } => {
+            Self::ArenaKeyMismatch { kind } => {
                 write!(f, "SlotMap key identity mismatch for `{kind}`")
             }
-            VerifyError::TerminatorNotLast { op_name, ctx } => {
+            Self::TerminatorNotLast { op_name, ctx } => {
                 write!(
                     f,
                     "{}Terminator operation `{op_name}` is not the final operation in its block",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::UseBeforeDef { op_name, ctx } => {
+            Self::UseBeforeDef { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` uses operand before its definition in scope",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::UnresolvedCallee { callee, ctx } => {
+            Self::UnresolvedCallee { callee, ctx } => {
                 write!(
                     f,
                     "{}Call operation references undefined function `@{callee}`",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::CallArityMismatch {
+            Self::CallArityMismatch {
                 callee,
                 expected,
                 got,
@@ -651,7 +651,7 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ShapeOrAttributeMismatch {
+            Self::ShapeOrAttributeMismatch {
                 op_name,
                 detail,
                 ctx,
@@ -662,7 +662,7 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::OpArityMismatch {
+            Self::OpArityMismatch {
                 op_name,
                 expected,
                 got,
@@ -674,14 +674,14 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::NonDominatingUse { op_name, ctx } => {
+            Self::NonDominatingUse { op_name, ctx } => {
                 write!(
                     f,
                     "{}Operation `{op_name}` uses operand from a non-dominating sibling block",
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ImplicitBroadcast {
+            Self::ImplicitBroadcast {
                 op_name,
                 lhs_shape,
                 rhs_shape,
@@ -694,24 +694,24 @@ impl fmt::Display for VerifyError {
                     ctx.format_prefix()
                 )
             }
-            VerifyError::ParentBlockIndexMismatch { op_name } => {
+            Self::ParentBlockIndexMismatch { op_name } => {
                 write!(f, "Parent-block index mismatch for operation `{op_name}`")
             }
-            VerifyError::UseDefIndexMismatch { expected, tracked } => {
+            Self::UseDefIndexMismatch { expected, tracked } => {
                 write!(
                     f,
                     "Use-def index mismatch for value: expected {expected} use(s), \
                      tracked {tracked}"
                 )
             }
-            VerifyError::RegionRefCountMismatch { expected, tracked } => {
+            Self::RegionRefCountMismatch { expected, tracked } => {
                 write!(
                     f,
                     "Region ownership index mismatch: expected {expected} owner(s), \
                      tracked {tracked}"
                 )
             }
-            VerifyError::Multiple(errors) => {
+            Self::Multiple(errors) => {
                 writeln!(f, "{} IR verification errors:", errors.len())?;
                 for (i, err) in errors.iter().enumerate() {
                     if i + 1 < errors.len() {
@@ -730,29 +730,29 @@ impl VerifyError {
     /// Returns the source [`Location`] attached to this verification error, if any.
     pub fn location(&self) -> Option<&Location> {
         match self {
-            VerifyError::DanglingOperand { ctx, .. }
-            | VerifyError::DanglingResult { ctx, .. }
-            | VerifyError::DanglingRegion { ctx, .. }
-            | VerifyError::DuplicateOp { ctx, .. }
-            | VerifyError::TerminatorNotLast { ctx, .. }
-            | VerifyError::UseBeforeDef { ctx, .. }
-            | VerifyError::UnresolvedCallee { ctx, .. }
-            | VerifyError::CallArityMismatch { ctx, .. }
-            | VerifyError::OpArityMismatch { ctx, .. }
-            | VerifyError::NonDominatingUse { ctx, .. }
-            | VerifyError::ImplicitBroadcast { ctx, .. }
-            | VerifyError::ShapeOrAttributeMismatch { ctx, .. } => Some(&ctx.location),
-            VerifyError::InvalidRootRegion
-            | VerifyError::DanglingBlockArgument
-            | VerifyError::DanglingBlock
-            | VerifyError::DanglingOp
-            | VerifyError::InvalidValueDef
-            | VerifyError::DuplicateBlock { .. }
-            | VerifyError::ArenaKeyMismatch { .. }
-            | VerifyError::ParentBlockIndexMismatch { .. }
-            | VerifyError::UseDefIndexMismatch { .. }
-            | VerifyError::RegionRefCountMismatch { .. }
-            | VerifyError::Multiple(_) => None,
+            Self::DanglingOperand { ctx, .. }
+            | Self::DanglingResult { ctx, .. }
+            | Self::DanglingRegion { ctx, .. }
+            | Self::DuplicateOp { ctx, .. }
+            | Self::TerminatorNotLast { ctx, .. }
+            | Self::UseBeforeDef { ctx, .. }
+            | Self::UnresolvedCallee { ctx, .. }
+            | Self::CallArityMismatch { ctx, .. }
+            | Self::OpArityMismatch { ctx, .. }
+            | Self::NonDominatingUse { ctx, .. }
+            | Self::ImplicitBroadcast { ctx, .. }
+            | Self::ShapeOrAttributeMismatch { ctx, .. } => Some(&ctx.location),
+            Self::InvalidRootRegion
+            | Self::DanglingBlockArgument
+            | Self::DanglingBlock
+            | Self::DanglingOp
+            | Self::InvalidValueDef
+            | Self::DuplicateBlock { .. }
+            | Self::ArenaKeyMismatch { .. }
+            | Self::ParentBlockIndexMismatch { .. }
+            | Self::UseDefIndexMismatch { .. }
+            | Self::RegionRefCountMismatch { .. }
+            | Self::Multiple(_) => None,
         }
     }
 }
@@ -794,9 +794,9 @@ pub enum Location {
 impl fmt::Display for Location {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Location::Unknown => write!(f, "loc(unknown)"),
-            Location::Named(name) => write!(f, "loc(\"{name}\")"),
-            Location::FileLineCol { file, line, col } => {
+            Self::Unknown => write!(f, "loc(unknown)"),
+            Self::Named(name) => write!(f, "loc(\"{name}\")"),
+            Self::FileLineCol { file, line, col } => {
                 write!(f, "loc(\"{file}\":{line}:{col})")
             }
         }
@@ -2261,7 +2261,7 @@ impl Module {
     /// Deep-clones `src_regions` from `src_module` into `self`, updating `val_map`.
     pub fn clone_regions_from(
         &mut self,
-        src_module: &Module,
+        src_module: &Self,
         src_regions: &[RegionId],
         val_map: &mut std::collections::HashMap<ValueId, ValueId>,
     ) -> Vec<RegionId> {
