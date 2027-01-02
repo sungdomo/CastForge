@@ -1315,7 +1315,6 @@ impl PassManager {
                 },
             );
         }
-        pm.set_quiet(crate::diagnostics::is_quiet());
         Ok(pm)
     }
 
@@ -1328,7 +1327,6 @@ impl PassManager {
             let pass = registry.create_pass(&step.pass, &step.options)?;
             pm.push_boxed_with_config(pass, step.clone());
         }
-        pm.set_quiet(crate::diagnostics::is_quiet());
         Ok(pm)
     }
 
@@ -2677,86 +2675,5 @@ module @iter_repro {
         ));
         assert!(omitted_mlir.contains("-w \"weights/model.safetensors\""));
         parse_mlir(&omitted_mlir).expect("omitted-resource reproducer must parse");
-    }
-
-    #[test]
-    fn test_pass_manager_inherits_global_quiet_and_allows_override() {
-        use crate::diagnostics::Verbosity;
-        use crate::diagnostics::test_support::ScopedVerbosityGuard;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct QuietProbePass {
-            observed: Arc<AtomicBool>,
-        }
-
-        impl Pass for QuietProbePass {
-            fn name(&self) -> &'static str {
-                "quiet-probe"
-            }
-
-            fn description(&self) -> &'static str {
-                "Records set_quiet calls for testing"
-            }
-
-            fn set_quiet(&mut self, quiet: bool) {
-                self.observed.store(quiet, Ordering::SeqCst);
-            }
-
-            fn run(&mut self, _module: &mut Module) -> Result<PassResult> {
-                Ok(PassResult::unchanged(self.name()))
-            }
-        }
-
-        let observed = Arc::new(AtomicBool::new(false));
-        let mut registry = PassRegistry::new();
-        let probe_flag = Arc::clone(&observed);
-        registry.register(
-            "quiet-probe",
-            "Records set_quiet calls for testing",
-            move |_opts| {
-                Ok(Box::new(QuietProbePass {
-                    observed: Arc::clone(&probe_flag),
-                }))
-            },
-        );
-
-        let cfg = PipelineConfig {
-            settings: PipelineSettings::default(),
-            pipeline: vec![PassStepConfig {
-                pass: "quiet-probe".to_string(),
-                options: IndexMap::new(),
-            }],
-        };
-
-        let _guard = ScopedVerbosityGuard::set(Verbosity::Normal);
-
-        // Under Normal verbosity, constructed pipelines default to quiet = false.
-        let mut pm =
-            PassManager::from_pipeline_str(&registry, "quiet-probe").expect("from_pipeline_str");
-        assert!(!observed.load(Ordering::SeqCst));
-        pm.set_quiet(true);
-        assert!(observed.load(Ordering::SeqCst));
-
-        observed.store(true, Ordering::SeqCst);
-        let _pm_cfg = PassManager::from_config(&registry, &cfg).expect("from_config");
-        assert!(!observed.load(Ordering::SeqCst));
-
-        // Under Quiet verbosity, constructed pipelines default to quiet = true,
-        // and explicit set_quiet(false) still overrides the process default.
-        crate::diagnostics::set_verbosity(Verbosity::Quiet);
-
-        observed.store(false, Ordering::SeqCst);
-        let mut pm_quiet = PassManager::from_pipeline_str(&registry, "quiet-probe")
-            .expect("from_pipeline_str quiet");
-        assert!(observed.load(Ordering::SeqCst));
-        pm_quiet.set_quiet(false);
-        assert!(!observed.load(Ordering::SeqCst));
-
-        observed.store(false, Ordering::SeqCst);
-        let mut pm_cfg_quiet =
-            PassManager::from_config(&registry, &cfg).expect("from_config quiet");
-        assert!(observed.load(Ordering::SeqCst));
-        pm_cfg_quiet.set_quiet(false);
-        assert!(!observed.load(Ordering::SeqCst));
     }
 }

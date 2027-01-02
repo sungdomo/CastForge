@@ -17,7 +17,7 @@ use crate::ir::{
     Module, TensorStore, import_gguf_file, import_hf_model_dir, import_onnx_file,
     import_safetensors_file,
 };
-use crate::passes::{PassManager, PassRegistry};
+use crate::passes::PassRegistry;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -426,7 +426,7 @@ pub fn run_inspect(
     }
     if let Some(spec) = passes {
         let registry = PassRegistry::with_builtin_passes();
-        let mut pm = PassManager::from_pipeline_str(&registry, spec)?;
+        let mut pm = crate::cli::output::build_cli_pass_manager(&registry, spec)?;
         pm.run(&mut module)?;
     }
 

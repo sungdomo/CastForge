@@ -60,13 +60,30 @@ impl Verbosity {
 
 static GLOBAL_VERBOSITY: AtomicU8 = AtomicU8::new(Verbosity::Normal.to_u8());
 
+#[cfg(test)]
+thread_local! {
+    static TEST_VERBOSITY_OVERRIDE: std::cell::Cell<Option<Verbosity>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Updates the active process-wide [`Verbosity`] level.
 pub fn set_verbosity(verbosity: Verbosity) {
-    GLOBAL_VERBOSITY.store(verbosity.to_u8(), Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        TEST_VERBOSITY_OVERRIDE.with(|cell| cell.set(Some(verbosity)));
+    }
+    #[cfg(not(test))]
+    {
+        GLOBAL_VERBOSITY.store(verbosity.to_u8(), Ordering::Relaxed);
+    }
 }
 
 /// Returns the active process-wide [`Verbosity`] level.
 pub fn verbosity() -> Verbosity {
+    #[cfg(test)]
+    if let Some(override_level) = TEST_VERBOSITY_OVERRIDE.with(std::cell::Cell::get) {
+        return override_level;
+    }
     Verbosity::from_u8(GLOBAL_VERBOSITY.load(Ordering::Relaxed))
 }
 
@@ -105,35 +122,25 @@ pub(crate) use warn_eprintln;
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{Verbosity, set_verbosity, verbosity};
-    use std::sync::{Mutex, MutexGuard};
+    use super::{TEST_VERBOSITY_OVERRIDE, Verbosity};
 
-    static VERBOSITY_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    /// RAII guard that serializes tests mutating global verbosity and restores prior state.
+    /// RAII guard that scopes a thread-local verbosity override for the current test thread
+    /// and restores the previous override state on drop.
     pub(crate) struct ScopedVerbosityGuard {
-        _lock: MutexGuard<'static, ()>,
-        previous: Verbosity,
+        previous: Option<Verbosity>,
     }
 
     impl ScopedVerbosityGuard {
-        /// Locks global verbosity for the duration of a test and sets it to `level`.
+        /// Sets the current test thread's verbosity override to `level`.
         pub(crate) fn set(level: Verbosity) -> Self {
-            let lock = VERBOSITY_TEST_LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let previous = verbosity();
-            set_verbosity(level);
-            Self {
-                _lock: lock,
-                previous,
-            }
+            let previous = TEST_VERBOSITY_OVERRIDE.with(|cell| cell.replace(Some(level)));
+            Self { previous }
         }
     }
 
     impl Drop for ScopedVerbosityGuard {
         fn drop(&mut self) {
-            set_verbosity(self.previous);
+            TEST_VERBOSITY_OVERRIDE.with(|cell| cell.set(self.previous));
         }
     }
 }

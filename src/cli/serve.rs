@@ -269,14 +269,14 @@ impl FilesystemModelLoader {
 
     fn ensure_within_repo(&self, path: &Path) -> ServingResult<PathBuf> {
         let canonical = std::fs::canonicalize(path).map_err(|e| {
-            status_eprintln!(
+            eprintln!(
                 "castforge-serve: failed to resolve repository path `{}`: {e}",
                 path.display()
             );
             ServingError::invalid_arg("failed to resolve model repository entry")
         })?;
         if !canonical.starts_with(&self.repo_root) {
-            status_eprintln!(
+            eprintln!(
                 "castforge-serve: path `{}` escapes model repository root `{}`",
                 path.display(),
                 self.repo_root.display()
@@ -290,7 +290,7 @@ impl FilesystemModelLoader {
 
     fn list_top_level_model_names(&self) -> ServingResult<Vec<String>> {
         let entries = std::fs::read_dir(&self.repo_root).map_err(|e| {
-            status_eprintln!(
+            eprintln!(
                 "castforge-serve: failed to read model repository `{}`: {e}",
                 self.repo_root.display()
             );
@@ -299,7 +299,7 @@ impl FilesystemModelLoader {
         let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| {
-                status_eprintln!("castforge-serve: failed to read repository entry: {e}");
+                eprintln!("castforge-serve: failed to read repository entry: {e}");
                 ServingError::protocol("failed to read repository entry")
             })?;
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -335,7 +335,7 @@ impl FilesystemModelLoader {
         }
 
         let entries = std::fs::read_dir(&canonical_model_dir).map_err(|e| {
-            status_eprintln!(
+            eprintln!(
                 "castforge-serve: failed to read model directory `{}`: {e}",
                 canonical_model_dir.display()
             );
@@ -345,9 +345,7 @@ impl FilesystemModelLoader {
         let mut versions = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| {
-                status_eprintln!(
-                    "castforge-serve: failed to read version entry for `{validated}`: {e}"
-                );
+                eprintln!("castforge-serve: failed to read version entry for `{validated}`: {e}");
                 ServingError::invalid_arg(format!(
                     "failed to read version directory entry for `{validated}`"
                 ))
@@ -365,7 +363,7 @@ impl FilesystemModelLoader {
 
             let mut so_files = Vec::new();
             let files = std::fs::read_dir(&ver_dir).map_err(|e| {
-                status_eprintln!(
+                eprintln!(
                     "castforge-serve: failed to read version directory `{}`: {e}",
                     ver_dir.display()
                 );
@@ -375,7 +373,7 @@ impl FilesystemModelLoader {
             })?;
             for f in files {
                 let f = f.map_err(|e| {
-                    status_eprintln!(
+                    eprintln!(
                         "castforge-serve: failed to read artifact entry in `{}`: {e}",
                         ver_dir.display()
                     );
@@ -647,7 +645,7 @@ impl ModelLoader for FilesystemModelLoader {
         let mut loaded = Vec::with_capacity(versions.len());
         for (version, so_path) in versions {
             let session = CastForgeSession::from_precompiled_lib(&so_path, None).map_err(|e| {
-                status_eprintln!(
+                eprintln!(
                     "castforge-serve: failed to load `{model_name}` version `{version}` from \
                      `{}`: {e}",
                     so_path.display()
@@ -669,7 +667,7 @@ impl ModelLoader for FilesystemModelLoader {
             .map(|backend| backend.with_workspace_pool_capacity(self.workspace_pool_capacity))
             .map_err(|e| {
                 let raw = format!("{e:#}");
-                status_eprintln!(
+                eprintln!(
                     "castforge-serve: failed to initialize backend for `{model_name}` version \
                      `{version}`: {raw}"
                 );
@@ -1129,10 +1127,10 @@ fn spawn_repository_poller(
                             }
                         }
                         Ok(Err(err)) => {
-                            status_eprintln!("Warning: repository poll failed: {err}");
+                            eprintln!("Warning: repository poll failed: {err}");
                         }
                         Err(payload) => {
-                            status_eprintln!(
+                            eprintln!(
                                 "Warning: repository poll panicked: {}",
                                 panic_payload_message(payload.as_ref())
                             );

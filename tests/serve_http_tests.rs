@@ -2325,8 +2325,20 @@ fn test_castforge_serve_quiet_suppresses_banner_and_loader_poller_warnings() {
             "expected -q to suppress serve startup banner on stdout, got:\n{stdout}"
         );
         assert!(
-            stderr.is_empty(),
-            "expected -q to suppress serve loader/poller warnings on stderr, got:\n{stderr}"
+            !stderr.contains("Warning: failed to load model"),
+            "expected -q to suppress startup model load warnings, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("Warning: poll failed to load model"),
+            "expected -q to suppress poller per-model load warnings, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("castforge-serve: poll loaded model"),
+            "expected -q to suppress informational poller load messages, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("castforge-serve: failed to load `broken_model`"),
+            "expected operator-only loader failure cause to remain visible under -q, got:\n{stderr}"
         );
     }
 }
