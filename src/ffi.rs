@@ -7,11 +7,11 @@ use crate::codegen::{
 };
 use crate::ir::{
     ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset, GgufTensorTypeOverride,
-    Module, OpId, detect_export_format, detect_import_format, export_gguf_file,
-    export_gguf_file_with_options, export_onnx_binary_file, export_onnx_file, import_gguf_bytes,
-    import_gguf_file, import_hf_config_json, import_hf_model_dir, import_onnx_bytes,
-    import_onnx_file, import_onnx_json, import_safetensors_bytes, import_safetensors_file,
-    is_mlir_bytecode, parse_mlir, parse_mlir_bytecode, print_mlir,
+    MAX_GGUF_TENSOR_TYPE_OVERRIDES, Module, OpId, detect_export_format, detect_import_format,
+    export_gguf_file, export_gguf_file_with_options, export_onnx_binary_file, export_onnx_file,
+    import_gguf_bytes, import_gguf_file, import_hf_config_json, import_hf_model_dir,
+    import_onnx_bytes, import_onnx_file, import_onnx_json, import_safetensors_bytes,
+    import_safetensors_file, is_mlir_bytecode, parse_mlir, parse_mlir_bytecode, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
@@ -51,7 +51,7 @@ enum TensorTypeOverrideJson {
 impl TensorTypeOverrideJson {
     fn into_override(self) -> Result<GgufTensorTypeOverride, String> {
         match self {
-            Self::Spec(spec) => GgufTensorTypeOverride::parse(&spec).map_err(|e| e.to_string()),
+            Self::Spec(spec) => GgufTensorTypeOverride::parse(&spec).map_err(|e| format!("{e:#}")),
             Self::Object {
                 pattern,
                 target_type,
@@ -117,6 +117,13 @@ impl ExportOptionsJson {
             .map(GgmlType::parse_export_target)
             .transpose()
             .map_err(|e| e.to_string())?;
+        if self.tensor_type_overrides.len() > MAX_GGUF_TENSOR_TYPE_OVERRIDES {
+            return Err(format!(
+                "Too many GGUF tensor type overrides: {} exceeds maximum allowed \
+                 ({MAX_GGUF_TENSOR_TYPE_OVERRIDES})",
+                self.tensor_type_overrides.len()
+            ));
+        }
         let tensor_type_overrides = self
             .tensor_type_overrides
             .into_iter()
@@ -131,7 +138,7 @@ impl ExportOptionsJson {
             token_embedding_type,
             tensor_type_overrides,
         };
-        opts.validate().map_err(|e| e.to_string())?;
+        opts.validate().map_err(|e| format!("{e:#}"))?;
         Ok(opts)
     }
 }
@@ -2264,6 +2271,10 @@ mod tests {
                 r#"{"gguf_type":"q4_k","tensor_type_overrides":["[bad=f16"]}"#,
                 "Invalid regex",
             ),
+            (
+                r#"{"gguf_type":"q4_k","tensor_type_overrides":["a{10000}=f16"]}"#,
+                "size limit",
+            ),
             (r#"{"pure":true}"#, "requires"),
             (r#"{"leave_output_tensor":true}"#, "requires"),
         ] {
@@ -2287,6 +2298,34 @@ mod tests {
                 "expected `{expected}` for {json_str}, got: {err_msg}"
             );
         }
+
+        // Exceeding MAX_GGUF_TENSOR_TYPE_OVERRIDES via FFI JSON fails before regex compilation.
+        let excessive_rules: Vec<String> = (0..=MAX_GGUF_TENSOR_TYPE_OVERRIDES)
+            .map(|i| format!(r#""blk\\.{i}\\.attn_q=f16""#))
+            .collect();
+        let excessive_json = format!(
+            r#"{{"gguf_type":"q4_k","tensor_type_overrides":[{}]}}"#,
+            excessive_rules.join(",")
+        );
+        let excessive_c = CString::new(excessive_json).expect("excessive json");
+        let mut excess_err: *mut c_char = std::ptr::null_mut();
+        let rc_excess = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_q4km_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                excessive_c.as_ptr(),
+                &raw mut excess_err,
+            )
+        };
+        assert_ne!(rc_excess, 0, "expected FFI error for excessive rules");
+        let excess_msg = take_c_string(excess_err);
+        assert!(
+            excess_msg.contains("Too many GGUF tensor type overrides"),
+            "unexpected FFI error for excessive rules: {excess_msg}"
+        );
 
         // Valid token_embedding_type and tensor_type_overrides succeed via FFI.
         let out_overrides = tmp_dir.join("overrides.gguf");

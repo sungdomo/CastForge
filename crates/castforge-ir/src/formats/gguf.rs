@@ -2,6 +2,7 @@
 //! indexing, on-demand block dequantization, and lossless typed metadata round-trip.
 
 use super::{ExportTensorView, sanitize_name};
+use crate::tensor_store::ExternalSliceReader;
 use crate::{
     Attribute, DType, Dim, GgmlBlockStorage, Module, OpDesc, OpName, TensorBacking, TensorEntry,
     TensorStore, TensorType, Type, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits,
@@ -9,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use indexmap::IndexMap;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::HashSet;
@@ -25,6 +26,10 @@ const MAX_GGUF_HEADER_COUNTS: u64 = 65_536;
 const MAX_GGUF_ARRAY_DEPTH: usize = 32;
 const MAX_GGUF_ARRAY_LEN: usize = 1_000_000;
 const MAX_GGUF_SPLIT_COUNT: u32 = 99_999;
+/// Maximum number of `--gguf-tensor-type` regex override rules permitted in a single export.
+pub const MAX_GGUF_TENSOR_TYPE_OVERRIDES: usize = 256;
+const MAX_GGUF_OVERRIDE_REGEX_SIZE_BYTES: usize = 64 * 1024;
+const MAX_GGUF_OVERRIDE_REGEX_DFA_SIZE_BYTES: usize = 64 * 1024;
 const QK_K: usize = 256;
 const GGUF_SPLIT_METADATA_KEYS: [&str; 3] = ["split.no", "split.count", "split.tensors.count"];
 
@@ -127,6 +132,13 @@ pub struct GgufTensorTypeOverride {
     pub target_type: GgmlType,
 }
 
+fn compile_override_regex(pattern: &str) -> std::result::Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_GGUF_OVERRIDE_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_GGUF_OVERRIDE_REGEX_DFA_SIZE_BYTES)
+        .build()
+}
+
 impl GgufTensorTypeOverride {
     /// Parses a `<regex=type>` tensor override specification, splitting on the last `=` so regex
     /// patterns containing `=` remain valid.
@@ -143,7 +155,7 @@ impl GgufTensorTypeOverride {
         let target_type = GgmlType::parse_export_target(target_str).with_context(|| {
             format!("Invalid target type in GGUF tensor type override `{spec}`")
         })?;
-        Regex::new(pattern)
+        compile_override_regex(pattern)
             .with_context(|| format!("Invalid regex in GGUF tensor type override `{spec}`"))?;
         Ok(Self {
             pattern: pattern.to_string(),
@@ -161,7 +173,7 @@ impl GgufTensorTypeOverride {
                 self.pattern, self.target_type
             )
         })?;
-        let regex = Regex::new(&self.pattern).with_context(|| {
+        let regex = compile_override_regex(&self.pattern).with_context(|| {
             format!(
                 "Invalid regex in GGUF tensor type override `{}={:?}`",
                 self.pattern, self.target_type
@@ -232,6 +244,13 @@ impl GgufExportOptions {
         }
         if let Some(embd_target) = self.token_embedding_type {
             validate_gguf_export_target(embd_target)?;
+        }
+        if self.tensor_type_overrides.len() > MAX_GGUF_TENSOR_TYPE_OVERRIDES {
+            bail!(
+                "Too many GGUF tensor type overrides: {} exceeds maximum allowed \
+                 ({MAX_GGUF_TENSOR_TYPE_OVERRIDES})",
+                self.tensor_type_overrides.len()
+            );
         }
         let mut compiled = Vec::with_capacity(self.tensor_type_overrides.len());
         for rule in &self.tensor_type_overrides {
@@ -2456,6 +2475,16 @@ fn write_gguf_plan<W: Write>(
     plan: &GgufExportPlan<'_>,
     writer: &mut W,
 ) -> Result<()> {
+    let mut ext_reader = ExternalSliceReader::new();
+    write_gguf_plan_with_reader(view, plan, writer, &mut ext_reader)
+}
+
+fn write_gguf_plan_with_reader<W: Write>(
+    view: &ExportTensorView<'_>,
+    plan: &GgufExportPlan<'_>,
+    writer: &mut W,
+    ext_reader: &mut ExternalSliceReader,
+) -> Result<()> {
     writer
         .write_all(&plan.header_bytes)
         .context("Failed to write GGUF header")?;
@@ -2476,15 +2505,15 @@ fn write_gguf_plan<W: Write>(
                 offset,
                 length,
             } => {
-                TensorStore::stream_external_slice(path, offset, length, &mut cw).with_context(
-                    || {
+                ext_reader
+                    .stream_slice(path, offset, length, &mut cw)
+                    .with_context(|| {
                         format!(
                             "Failed to stream external GGUF tensor `{}` from {}",
                             item.name,
                             path.display()
                         )
-                    },
-                )?;
+                    })?;
             }
             GgufWriteMode::RequantizeBlocks {
                 src_type,
@@ -2499,14 +2528,16 @@ fn write_gguf_plan<W: Write>(
                         offset,
                         length,
                     } => {
-                        raw_owned = TensorStore::read_external_slice(path, *offset, *length)
-                            .with_context(|| {
-                                format!(
-                                    "Failed to read external GGUF tensor `{}` from {}",
-                                    item.name,
-                                    path.display()
-                                )
-                            })?;
+                        raw_owned =
+                            ext_reader
+                                .read_slice(path, *offset, *length)
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to read external GGUF tensor `{}` from {}",
+                                        item.name,
+                                        path.display()
+                                    )
+                                })?;
                         raw_owned.as_slice()
                     }
                 };
@@ -5404,5 +5435,118 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn gguf_tensor_type_override_rejects_oversized_regex_and_excessive_rules() {
+        // Pattern expands well beyond MAX_GGUF_OVERRIDE_REGEX_SIZE_BYTES (64 KiB) while remaining
+        // under regex's default 10 MiB limit, verifying the custom size cap is enforced.
+        let oversized_pattern = "a{10000}";
+        let parse_err = GgufTensorTypeOverride::parse(&format!("{oversized_pattern}=f16"))
+            .expect_err("oversized regex pattern must fail parse");
+        let parse_msg = format!("{parse_err:#}");
+        assert!(
+            parse_msg.contains("Invalid regex") && parse_msg.contains("size limit"),
+            "unexpected parse error for oversized regex: {parse_msg}"
+        );
+
+        let validate_err = GgufExportOptions {
+            tensor_type_overrides: vec![GgufTensorTypeOverride {
+                pattern: oversized_pattern.to_string(),
+                target_type: GgmlType::F16,
+            }],
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect_err("oversized regex pattern must fail validate");
+        let validate_msg = format!("{validate_err:#}");
+        assert!(
+            validate_msg.contains("Invalid regex") && validate_msg.contains("size limit"),
+            "unexpected validate error for oversized regex: {validate_msg}"
+        );
+
+        // Rule count above MAX_GGUF_TENSOR_TYPE_OVERRIDES is rejected.
+        let too_many_rules = (0..=MAX_GGUF_TENSOR_TYPE_OVERRIDES)
+            .map(|i| GgufTensorTypeOverride {
+                pattern: format!("blk\\.{i}\\.attn_q"),
+                target_type: GgmlType::F16,
+            })
+            .collect();
+        let count_err = GgufExportOptions {
+            tensor_type_overrides: too_many_rules,
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect_err("exceeding MAX_GGUF_TENSOR_TYPE_OVERRIDES must fail validate");
+        let count_msg = format!("{count_err:#}");
+        assert!(
+            count_msg.contains("Too many GGUF tensor type overrides"),
+            "unexpected error for excessive rules: {count_msg}"
+        );
+    }
+
+    #[test]
+    fn test_gguf_export_reuses_shard_handles_across_many_external_tensors() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_gguf_cache_export_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        const NUM_SHARDS: usize = 3;
+        const TENSORS_PER_SHARD: usize = 50;
+        const ELEMS_PER_TENSOR: usize = 32;
+        const BYTES_PER_TENSOR: usize = ELEMS_PER_TENSOR * 4;
+
+        let mut module = Module::new(Some("gguf_cache_test".to_string()));
+        for shard_idx in 0..NUM_SHARDS {
+            let path = dir.join(format!("gguf_shard_{shard_idx}.bin"));
+            let mut shard_bytes = Vec::with_capacity(TENSORS_PER_SHARD * BYTES_PER_TENSOR);
+            for t_idx in 0..TENSORS_PER_SHARD {
+                let offset = shard_bytes.len() as u64;
+                for elem in 0..ELEMS_PER_TENSOR {
+                    let val = (shard_idx * 100 + t_idx * 10 + elem) as f32 * 0.5;
+                    shard_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                module.tensor_store.insert(TensorEntry {
+                    name: format!("blk.{shard_idx}.w_{t_idx:03}"),
+                    ty: TensorType::new(vec![Dim::Static(ELEMS_PER_TENSOR as i64)], DType::F32),
+                    backing: TensorBacking::ExternalFile {
+                        path: path.clone(),
+                        offset,
+                        length: BYTES_PER_TENSOR as u64,
+                    },
+                });
+            }
+            fs::write(&path, &shard_bytes).expect("write shard");
+        }
+
+        let opts = GgufExportOptions::default();
+        let view = ExportTensorView::from_module(&module);
+        let plan = plan_gguf_export(&module, &view, &opts).expect("plan gguf export");
+
+        let mut cached_bytes = Vec::with_capacity(plan.total_bytes);
+        let mut ext_reader = ExternalSliceReader::new();
+        write_gguf_plan_with_reader(&view, &plan, &mut cached_bytes, &mut ext_reader)
+            .expect("cached gguf export");
+
+        assert_eq!(
+            ext_reader.open_count(),
+            NUM_SHARDS,
+            "150 external GGUF tensors across 3 shards must open only 3 file handles"
+        );
+        assert_eq!(ext_reader.cached_handles(), NUM_SHARDS);
+
+        let reference = export_gguf_bytes(&module).expect("export gguf bytes");
+        assert_eq!(cached_bytes, reference);
+
+        let roundtrip = import_gguf_bytes(&cached_bytes).expect("import roundtrip gguf");
+        assert_eq!(roundtrip.tensor_store.len(), NUM_SHARDS * TENSORS_PER_SHARD);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

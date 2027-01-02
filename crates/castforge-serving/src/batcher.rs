@@ -381,7 +381,8 @@ pub(crate) fn run_batch_coordinator<C>(
                 let oldest_enqueued = guard.queue[0].enqueued_at;
                 let elapsed = oldest_enqueued.elapsed();
 
-                let should_dispatch = guard.draining
+                let should_dispatch = !supports_native_batching
+                    || guard.draining
                     || max_batch_delay.is_zero()
                     || runnable_batch_size >= max_batch_size
                     || prefix_len < guard.queue.len()
@@ -1435,5 +1436,56 @@ mod tests {
         }
         seen.sort_unstable();
         assert_eq!(seen, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn test_non_native_backend_dispatches_immediately_without_coalescing_delay() {
+        let metadata = test_metadata("non_native_immediate");
+        let cfg = BatchCoordinatorConfig {
+            max_batch_size: 4,
+            max_batch_delay: Duration::from_millis(200),
+            preferred_batch_sizes: vec![2, 4],
+            max_queue_size: 8,
+        };
+        let shared = BatchCoordinatorShared::<u32>::new(cfg, &metadata).expect("cfg");
+        let submitter = shared.new_submitter();
+        let backend = Arc::new(SelectiveSequentialBackend {
+            metadata,
+            calls: AtomicUsize::new(0),
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(4);
+        let handle = spawn_test_pipeline(
+            Arc::clone(&shared),
+            Arc::clone(&backend) as Arc<dyn InferenceBackend>,
+            2,
+            reply_tx,
+        );
+
+        let started = Instant::now();
+        submitter
+            .try_submit(vec![encode_f32_pair(1.0, 2.0)], 1, 99)
+            .expect("submit");
+
+        let done = reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reply");
+        let elapsed = started.elapsed();
+        assert_eq!(done.context, 99);
+        let ok = done.reply.expect("must succeed");
+        assert_eq!(ok.outputs[0], encode_f32_pair(6.0, 7.0));
+        assert_eq!(ok.execution_count_delta, 1);
+        assert_eq!(backend.calls.load(Ordering::Acquire), 1);
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "non-native backend should dispatch immediately without waiting 200ms, took {elapsed:?}"
+        );
+        assert!(
+            ok.batch_wait < Duration::from_millis(100),
+            "non-native backend batch_wait should be near zero, got {:?}",
+            ok.batch_wait
+        );
+
+        drop(submitter);
+        handle.join().expect("clean exit");
     }
 }
