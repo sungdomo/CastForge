@@ -542,6 +542,220 @@ fn test_ffi_compiled_workspace_reuses_arena_and_abi_v4_precompiled_roundtrip() {
 }
 
 #[test]
+fn test_pooled_arena_numerical_equivalence_and_concurrency_across_all_paths() {
+    use castforge::ffi::{
+        CastForgeDType, CastForgeTensor, castforge_free_tensors, castforge_session_create,
+        castforge_session_destroy, castforge_session_run, castforge_session_run_into,
+    };
+    use std::ffi::{CString, c_char};
+    use std::sync::{Arc, Barrier};
+
+    if find_c_compiler().is_none() {
+        return;
+    }
+
+    // 1. Static >256 KiB model: repeated & concurrent calls across run_f32, castforge_session_run,
+    //    and castforge_session_run_into with alternating inputs to verify no stale-arena leakage.
+    let dir = fresh_temp_dir("pooled_concurrent_static");
+    let module = parse_mlir(LARGE_DIRECT_F32_MLIR).expect("parse mlir");
+    let cfg = TargetConfig::default();
+    let so_bytes = compile_shared_lib(&module, &cfg).expect("compile shared lib");
+    let so_path = dir.0.join("libpooled_static.so");
+    fs::write(&so_path, &so_bytes).expect("write so");
+
+    let mut meta = build_artifact_metadata(&module, Some("forward"), None).expect("build meta");
+    assert!(meta.arena_f32_len > 65_536);
+    meta.lib_sha256 = sha256_hex(&so_bytes);
+    fs::write(
+        sidecar_path_for_lib(&so_path),
+        serde_json::to_string_pretty(&meta).expect("serialize meta"),
+    )
+    .expect("write sidecar");
+
+    let session = Arc::new(
+        CastForgeSession::from_precompiled_lib(&so_path, None).expect("load precompiled session"),
+    );
+
+    let num_threads = 12usize; // Exceeds DEFAULT_ARENA_POOL_CAP (8) to exercise cap + drop path.
+    let barrier = Arc::new(Barrier::new(num_threads));
+    let mut handles = Vec::with_capacity(num_threads);
+    for tid in 0..num_threads {
+        let sess = Arc::clone(&session);
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let offset = (tid as f32) * 0.125 - 0.5;
+            let x: Vec<f32> = (0..70_000)
+                .map(|i| ((i % 13) as f32) * 0.25 + offset)
+                .collect();
+            let expected: Vec<f32> = x
+                .iter()
+                .map(|&v| {
+                    let t1 = v + 1.5;
+                    t1 * t1 + v
+                })
+                .collect();
+            let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut shape = [70_000_i64];
+
+            bar.wait();
+
+            for _ in 0..3 {
+                // a) run_f32
+                let out_f32 = sess.run_f32(std::slice::from_ref(&x)).expect("run_f32");
+                for (a, b) in out_f32.iter().zip(expected.iter()) {
+                    assert!((a - b).abs() < 1e-4, "tid={tid} run_f32: {a} vs {b}");
+                }
+
+                // b) castforge_session_run
+                let mut in_t = CastForgeTensor {
+                    data: x_bytes.as_ptr().cast_mut(),
+                    byte_len: x_bytes.len(),
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                };
+                let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+                let mut out_count = 0usize;
+                let mut err: *mut c_char = std::ptr::null_mut();
+                let rc = unsafe {
+                    castforge_session_run(
+                        Arc::as_ptr(&sess),
+                        &raw mut in_t,
+                        1,
+                        &raw mut out_ptr,
+                        &raw mut out_count,
+                        &raw mut err,
+                    )
+                };
+                assert_eq!(rc, 0, "tid={tid} castforge_session_run failed");
+                assert_eq!(out_count, 1);
+                let run_bytes =
+                    unsafe { std::slice::from_raw_parts((*out_ptr).data, (*out_ptr).byte_len) };
+                for (&chunk, &exp) in run_bytes.as_chunks::<4>().0.iter().zip(expected.iter()) {
+                    let val = f32::from_le_bytes(chunk);
+                    assert!((val - exp).abs() < 1e-4, "tid={tid} run: {val} vs {exp}");
+                }
+                unsafe { castforge_free_tensors(out_ptr, out_count) };
+
+                // c) castforge_session_run_into
+                let mut out_into = vec![0u8; x_bytes.len()];
+                let mut out_t = CastForgeTensor {
+                    data: out_into.as_mut_ptr(),
+                    byte_len: out_into.len(),
+                    shape: shape.as_mut_ptr(),
+                    rank: 1,
+                    dtype: CastForgeDType::F32 as i32,
+                };
+                let rc_into = unsafe {
+                    castforge_session_run_into(
+                        Arc::as_ptr(&sess),
+                        &raw mut in_t,
+                        1,
+                        &raw mut out_t,
+                        1,
+                        &raw mut err,
+                    )
+                };
+                assert_eq!(rc_into, 0, "tid={tid} castforge_session_run_into failed");
+                for (&chunk, &exp) in out_into.as_chunks::<4>().0.iter().zip(expected.iter()) {
+                    let val = f32::from_le_bytes(chunk);
+                    assert!(
+                        (val - exp).abs() < 1e-4,
+                        "tid={tid} run_into: {val} vs {exp}"
+                    );
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("worker thread join");
+    }
+
+    // 2. Shape-JIT dynamic model (>256 KiB activation arena per specialized batch size).
+    let jit_mlir = CString::new(
+        "module @pooled_shape_jit {\n\
+           func.func @forward(%x: tensor<?x35000xf32>) -> tensor<?x35000xf32> {\n\
+             %t1 = stablehlo.add %x, %x : tensor<?x35000xf32>\n\
+             %t2 = stablehlo.multiply %t1, %x : tensor<?x35000xf32>\n\
+             %t3 = stablehlo.add %t2, %t1 : tensor<?x35000xf32>\n\
+             func.return %t3 : tensor<?x35000xf32>\n\
+           }\n\
+         }\n",
+    )
+    .expect("jit mlir cstr");
+    let jit_cfg = CString::new(r#"{"execution_mode":"compiled"}"#).expect("jit cfg");
+    let mut jit_sess: *mut CastForgeSession = std::ptr::null_mut();
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let rc = unsafe {
+        castforge_session_create(
+            jit_mlir.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            jit_cfg.as_ptr(),
+            &raw mut jit_sess,
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc, 0, "shape-JIT session create failed");
+
+    for &(batch, scale) in &[(2_i64, 0.25_f32), (3_i64, 0.5_f32), (2_i64, 0.75_f32)] {
+        let elems = (batch as usize) * 35_000;
+        let x: Vec<f32> = (0..elems)
+            .map(|i| ((i % 11) as f32) * scale - 1.0)
+            .collect();
+        let expected: Vec<f32> = x
+            .iter()
+            .map(|&v| {
+                let t1 = v + v;
+                t1 * v + t1
+            })
+            .collect();
+        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut shape = [batch, 35_000_i64];
+        let mut in_t = CastForgeTensor {
+            data: x_bytes.as_ptr().cast_mut(),
+            byte_len: x_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 2,
+            dtype: CastForgeDType::F32 as i32,
+        };
+
+        // Repeat twice per batch to exercise warm pooled arena reuse in shape-JIT entry.
+        for _ in 0..2 {
+            let mut out_bytes = vec![0u8; x_bytes.len()];
+            let mut out_t = CastForgeTensor {
+                data: out_bytes.as_mut_ptr(),
+                byte_len: out_bytes.len(),
+                shape: shape.as_mut_ptr(),
+                rank: 2,
+                dtype: CastForgeDType::F32 as i32,
+            };
+            let rc_into = unsafe {
+                castforge_session_run_into(
+                    jit_sess,
+                    &raw mut in_t,
+                    1,
+                    &raw mut out_t,
+                    1,
+                    &raw mut err,
+                )
+            };
+            assert_eq!(rc_into, 0, "shape-JIT run_into failed for batch={batch}");
+            for (&chunk, &exp) in out_bytes.as_chunks::<4>().0.iter().zip(expected.iter()) {
+                let val = f32::from_le_bytes(chunk);
+                assert!(
+                    (val - exp).abs() < 1e-4,
+                    "shape-JIT batch={batch} mismatch: {val} vs {exp}"
+                );
+            }
+        }
+    }
+
+    unsafe { castforge_session_destroy(jit_sess) };
+}
+
+#[test]
 fn test_small_stack_arena_no_zero_fill_and_no_double_alloc() {
     let mlir = r#"
 module @small_stack_arena {
@@ -755,5 +969,235 @@ module @bench_large_arena {
          total_ms={:.2}, avg_us={avg_us:.1}, arena_f32_len={}",
         elapsed.as_secs_f64() * 1e3,
         ws.arena_f32_len()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_self_minor_page_faults() -> u64 {
+    let Ok(stat) = fs::read_to_string("/proc/self/stat") else {
+        return 0;
+    };
+    let Some((_, rest)) = stat.rsplit_once(") ") else {
+        return 0;
+    };
+    rest.split_whitespace()
+        .nth(7)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_self_minor_page_faults() -> u64 {
+    0
+}
+
+#[test]
+#[ignore = "microbenchmark for before/after pooled activation arena latency and page faults"]
+fn bench_pooled_activation_arena_paths() {
+    use castforge::ffi::{
+        CastForgeDType, CastForgeTensor, castforge_free_tensors, castforge_session_run,
+        castforge_session_run_into,
+    };
+    use std::ffi::c_char;
+
+    if find_c_compiler().is_none() {
+        return;
+    }
+    let mlir = r#"
+module @bench_pooled_arena {
+  func.func @forward(%x: tensor<524288xf32>) -> tensor<524288xf32> {
+    %t1 = stablehlo.add %x, %x : tensor<524288xf32>
+    %t2 = stablehlo.multiply %t1, %x : tensor<524288xf32>
+    %t3 = stablehlo.add %t2, %t1 : tensor<524288xf32>
+    func.return %t3 : tensor<524288xf32>
+  }
+}
+"#;
+    let dir = fresh_temp_dir("bench_pooled_arena");
+    let module = parse_mlir(mlir).expect("parse bench mlir");
+    let cfg = TargetConfig::default();
+    let so_bytes = compile_shared_lib(&module, &cfg).expect("compile bench so");
+    let so_path = dir.0.join("libbench_pooled_arena.so");
+    fs::write(&so_path, &so_bytes).expect("write bench so");
+
+    let mut meta = build_artifact_metadata(&module, Some("forward"), None).expect("meta");
+    meta.lib_sha256 = sha256_hex(&so_bytes);
+    let sidecar = sidecar_path_for_lib(&so_path);
+    fs::write(&sidecar, serde_json::to_string_pretty(&meta).expect("json")).expect("write sidecar");
+
+    let session = CastForgeSession::from_precompiled_lib(&so_path, None).expect("load bench");
+    let arena_elems = session.arena_f32_len();
+    assert!(
+        arena_elems > 65_536,
+        "expected multi-megabyte arena, got {arena_elems} f32 elems"
+    );
+
+    let x: Vec<f32> = (0..524_288).map(|i| (i % 17) as f32 * 0.125).collect();
+    let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut out_bytes = vec![0u8; x_bytes.len()];
+    let mut shape = [524_288_i64];
+
+    let iters = 100u32;
+
+    // 1. castforge_session_run_into
+    for _ in 0..5 {
+        let mut in_t = CastForgeTensor {
+            data: x_bytes.as_ptr().cast_mut(),
+            byte_len: x_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut out_t = CastForgeTensor {
+            data: out_bytes.as_mut_ptr(),
+            byte_len: out_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_run_into(
+                &raw const session,
+                &raw mut in_t,
+                1,
+                &raw mut out_t,
+                1,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+    let flt0 = read_self_minor_page_faults();
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let mut in_t = CastForgeTensor {
+            data: x_bytes.as_ptr().cast_mut(),
+            byte_len: x_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut out_t = CastForgeTensor {
+            data: out_bytes.as_mut_ptr(),
+            byte_len: out_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_run_into(
+                &raw const session,
+                &raw mut in_t,
+                1,
+                &raw mut out_t,
+                1,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+    let dt_into = t0.elapsed();
+    let flt_into = read_self_minor_page_faults().saturating_sub(flt0);
+
+    // 2. castforge_session_run
+    for _ in 0..5 {
+        let mut in_t = CastForgeTensor {
+            data: x_bytes.as_ptr().cast_mut(),
+            byte_len: x_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_count = 0usize;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_run(
+                &raw const session,
+                &raw mut in_t,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_count,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0);
+        unsafe { castforge_free_tensors(out_ptr, out_count) };
+    }
+    let flt0 = read_self_minor_page_faults();
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let mut in_t = CastForgeTensor {
+            data: x_bytes.as_ptr().cast_mut(),
+            byte_len: x_bytes.len(),
+            shape: shape.as_mut_ptr(),
+            rank: 1,
+            dtype: CastForgeDType::F32 as i32,
+        };
+        let mut out_ptr: *mut CastForgeTensor = std::ptr::null_mut();
+        let mut out_count = 0usize;
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe {
+            castforge_session_run(
+                &raw const session,
+                &raw mut in_t,
+                1,
+                &raw mut out_ptr,
+                &raw mut out_count,
+                &raw mut err,
+            )
+        };
+        assert_eq!(rc, 0);
+        unsafe { castforge_free_tensors(out_ptr, out_count) };
+    }
+    let dt_run = t0.elapsed();
+    let flt_run = read_self_minor_page_faults().saturating_sub(flt0);
+
+    // 3. CastForgeSession::run_f32
+    let f32_inputs = vec![x];
+    for _ in 0..5 {
+        let _ = session.run_f32(&f32_inputs).expect("warmup run_f32");
+    }
+    let flt0 = read_self_minor_page_faults();
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let _ = session.run_f32(&f32_inputs).expect("bench run_f32");
+    }
+    let dt_f32 = t0.elapsed();
+    let flt_f32 = read_self_minor_page_faults().saturating_sub(flt0);
+
+    // 4. CastForgeSession::run_typed_with_workspace (reference baseline)
+    let mut ws = session
+        .create_compiled_workspace()
+        .expect("create bench ws");
+    for _ in 0..5 {
+        session
+            .run_typed_with_workspace(&[x_bytes.as_slice()], &mut ws)
+            .expect("warmup ws");
+    }
+    let flt0 = read_self_minor_page_faults();
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        session
+            .run_typed_with_workspace(&[x_bytes.as_slice()], &mut ws)
+            .expect("bench ws");
+    }
+    let dt_ws = t0.elapsed();
+    let flt_ws = read_self_minor_page_faults().saturating_sub(flt0);
+
+    let arena_mib = (arena_elems * 4) as f64 / (1024.0 * 1024.0);
+    eprintln!(
+        "bench_pooled_activation_arena_paths (iters={iters}, arena={arena_elems} f32 = \
+         {arena_mib:.2} MiB):\n  \
+         castforge_session_run_into: avg_us={:.1}, minor_faults={flt_into}\n  \
+         castforge_session_run:      avg_us={:.1}, minor_faults={flt_run}\n  \
+         run_f32:                    avg_us={:.1}, minor_faults={flt_f32}\n  \
+         run_typed_with_workspace:   avg_us={:.1}, minor_faults={flt_ws}",
+        dt_into.as_secs_f64() * 1e6 / f64::from(iters),
+        dt_run.as_secs_f64() * 1e6 / f64::from(iters),
+        dt_f32.as_secs_f64() * 1e6 / f64::from(iters),
+        dt_ws.as_secs_f64() * 1e6 / f64::from(iters),
     );
 }
