@@ -5910,6 +5910,7 @@ fn test_quantize_passes_qdq_binary_onnx_export_and_roundtrip() {
         let res = QuantizeWeightsPass {
             bits,
             min_elements: 4,
+            ..Default::default()
         }
         .run(&mut m)
         .expect("run QuantizeWeightsPass");
@@ -5937,6 +5938,7 @@ fn test_quantize_passes_qdq_binary_onnx_export_and_roundtrip() {
     QuantizeWeightsPass {
         bits: 8,
         min_elements: 4,
+        ..Default::default()
     }
     .run(&mut combined)
     .expect("run QuantizeWeightsPass");

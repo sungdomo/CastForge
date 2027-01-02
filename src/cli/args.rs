@@ -469,6 +469,21 @@ pub struct OptArgs {
     #[arg(long = "calibration-data", value_name = "PATH")]
     pub calibration_data: Vec<PathBuf>,
 
+    /// Node, tensor key, SSA name, or location glob pattern(s) to exclude from quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-exclude-nodes", value_name = "PATTERN")]
+    pub quantize_exclude_nodes: Vec<String>,
+
+    /// Node, tensor key, SSA name, or location glob pattern(s) to include in quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-include-nodes", value_name = "PATTERN")]
+    pub quantize_include_nodes: Vec<String>,
+
+    /// Qualified or unqualified operator type glob pattern(s) to quantize (e.g.,
+    /// `stablehlo.dot_general`; repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-op-types", value_name = "OP_TYPE")]
+    pub quantize_op_types: Vec<String>,
+
     /// Verify emitted diagnostics against inline `expected-*` comments
     /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
     #[arg(

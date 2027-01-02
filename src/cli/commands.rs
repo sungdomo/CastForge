@@ -201,6 +201,9 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 inputs: raw_inputs,
                 input_files,
                 calibration_data,
+                quantize_exclude_nodes,
+                quantize_include_nodes,
+                quantize_op_types,
                 verify_diagnostics,
                 split_input:
                     SplitInputArgs {
@@ -379,6 +382,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             pm.set_quiet(crate::cli::output::is_quiet());
             apply_cli_calibration_data(&mut pm, &calibration_data)?;
+            let quantize_filter = crate::passes::QuantizeFilter::from_cli_args(
+                &quantize_exclude_nodes,
+                &quantize_include_nodes,
+                &quantize_op_types,
+            );
+            if !quantize_filter.is_empty() {
+                pm.set_quantize_filter(&quantize_filter);
+            }
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
