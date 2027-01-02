@@ -6,9 +6,9 @@ use crate::codegen::sidecar_path_for_lib;
 use crate::ffi::{CastForgeDType, CastForgeSession, CompiledExecutionWorkspace};
 use anyhow::{Context, Result};
 use castforge_serving::{
-    ApiKeyVerifier, CASTFORGE_PLATFORM, HttpServer, HttpServerConfig, InferenceBackend,
-    KServeDataType, LoadedModelVersion, ModelControlMode, ModelFingerprint, ModelLoader,
-    ModelMetadataResponse, ModelRegistry, ServingError, ServingResult, TensorMetadata,
+    AccessLogFormat, ApiKeyVerifier, CASTFORGE_PLATFORM, HttpServer, HttpServerConfig,
+    InferenceBackend, KServeDataType, LoadedModelVersion, ModelControlMode, ModelFingerprint,
+    ModelLoader, ModelMetadataResponse, ModelRegistry, ServingError, ServingResult, TensorMetadata,
     VersionFingerprint, validate_decoded_model_name, validate_version_dir_name,
 };
 use std::collections::BTreeMap;
@@ -846,6 +846,12 @@ pub struct ServeOptions<'a> {
     pub max_batch_delay_us: Option<u64>,
     /// Optional preferred batch sizes that trigger immediate dispatch when reached.
     pub preferred_batch_sizes: &'a [usize],
+    /// Whether to emit per-request HTTP access logs to stderr.
+    pub access_log: bool,
+    /// Structured access log output format (`text` or `json`).
+    pub log_format: AccessLogFormat,
+    /// Whether to include `/v2/health/*`, `/health`, and `/metrics` probes in access logs.
+    pub access_log_health: bool,
 }
 
 fn validate_session_dynamic_batching(metadata: &ModelMetadataResponse) -> Result<()> {
@@ -889,6 +895,9 @@ fn build_http_server_config(
         max_batch_size: opts.max_batch_size,
         max_batch_delay: opts.max_batch_delay_us.map(Duration::from_micros),
         preferred_batch_sizes: opts.preferred_batch_sizes.to_vec(),
+        access_log_enabled: opts.access_log,
+        access_log_format: opts.log_format,
+        access_log_health: opts.access_log_health,
         ..HttpServerConfig::default()
     };
     if let Some(workers) = opts.workers {
@@ -1569,6 +1578,9 @@ mod tests {
             max_batch_size: Some(8),
             max_batch_delay_us: Some(2000),
             preferred_batch_sizes: &[2, 4],
+            access_log: true,
+            log_format: AccessLogFormat::Json,
+            access_log_health: true,
         };
         let repo_batch_opts = ServeOptions {
             model: None,
@@ -1584,6 +1596,9 @@ mod tests {
         assert_eq!(cfg.max_batch_size, Some(8));
         assert_eq!(cfg.max_batch_delay, Some(Duration::from_micros(2000)));
         assert_eq!(cfg.preferred_batch_sizes, vec![2, 4]);
+        assert!(cfg.access_log_enabled);
+        assert_eq!(cfg.access_log_format, AccessLogFormat::Json);
+        assert!(cfg.access_log_health);
 
         let bad_pref = ServeOptions {
             preferred_batch_sizes: &[16],
@@ -1659,6 +1674,9 @@ mod tests {
             max_batch_size: None,
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
+            access_log: true,
+            log_format: AccessLogFormat::Text,
+            access_log_health: false,
         };
         let single_err =
             run_serve(&base_opts).expect_err("--exit-on-error with --model must be rejected");
@@ -1898,6 +1916,9 @@ mod tests {
             max_batch_size: None,
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
+            access_log: true,
+            log_format: AccessLogFormat::Text,
+            access_log_health: false,
         };
         let err = run_serve(&poll_single_opts).expect_err("poll with --model must fail");
         assert!(

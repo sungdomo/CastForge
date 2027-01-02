@@ -2978,6 +2978,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
+                let log_format = match args.log_format {
+                    crate::cli::args::LogFormatArg::Text => {
+                        castforge_serving::AccessLogFormat::Text
+                    }
+                    crate::cli::args::LogFormatArg::Json => {
+                        castforge_serving::AccessLogFormat::Json
+                    }
+                };
                 crate::cli::serve::run_serve(&crate::cli::serve::ServeOptions {
                     model: args.model.as_deref(),
                     model_repository: args.model_repository.as_deref(),
@@ -2998,6 +3006,9 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     max_batch_size: args.max_batch_size,
                     max_batch_delay_us: args.max_batch_delay_us,
                     preferred_batch_sizes: &args.preferred_batch_sizes,
+                    access_log: args.access_log,
+                    log_format,
+                    access_log_health: args.access_log_health,
                 })?;
             }
             #[cfg(not(feature = "serving"))]
