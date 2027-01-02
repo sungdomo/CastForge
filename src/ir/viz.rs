@@ -2,7 +2,11 @@
 //! Pass Timeline Debugger) and IR snapshot diffing translators (`castforge::ir::viz`).
 
 use crate::codegen::{MemoryPlan, build_memory_plan};
-use crate::ir::{Attribute, BlockId, Module, OpId, ValueDef, ValueId, print_mlir};
+use crate::ir::{
+    Attribute, BlockId, DType, GgmlBlockStorage, Module, OpId, Operation, TensorBacking,
+    TensorEntry, ValueDef, ValueId, bf16_bits_to_f32, decode_ggml_blocks, f8e4m3fn_bits_to_f32,
+    f8e5m2_bits_to_f32, f16_bits_to_f32, print_mlir,
+};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,6 +48,32 @@ where
     ordered.serialize(serializer)
 }
 
+/// Structured metadata for a `TensorStore` initializer referenced by a graph operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GraphInitializerJson {
+    pub key: String,
+    pub shape: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_elements: Option<u64>,
+    pub storage_dtype: String,
+    pub storage_bytes: usize,
+    pub backing: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_point: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ggml_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_values: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphNodeJson {
     pub id: String,
@@ -57,6 +87,8 @@ pub struct GraphNodeJson {
     #[serde(serialize_with = "serialize_sorted_map")]
     pub attributes: HashMap<String, String>,
     pub function_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initializers: Vec<GraphInitializerJson>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -198,6 +230,308 @@ fn classify_op_category(op_name: &str) -> &'static str {
 }
 
 const MAX_GRAPH_DENSE_LITERAL_CHARS: usize = 96;
+const MAX_INITIALIZER_SAMPLE_VALUES: usize = 8;
+
+fn format_sample_f32(v: f32) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let abs = v.abs();
+    if (1e-4..1e6).contains(&abs) {
+        let s = format!("{v:.4}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed == "-0" || trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        format!("{v:.3e}")
+    }
+}
+
+fn decode_raw_sample_values(bytes: &[u8], dtype: &DType, max_elems: usize) -> Vec<f32> {
+    if max_elems == 0 {
+        return Vec::new();
+    }
+    match dtype {
+        DType::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+        DType::F64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f64::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f16_bits_to_f32(u16::from_le_bytes(*c)))
+            .collect(),
+        DType::BF16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| bf16_bits_to_f32(u16::from_le_bytes(*c)))
+            .collect(),
+        DType::F8E4M3FN => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f8e4m3fn_bits_to_f32(b))
+            .collect(),
+        DType::F8E5M2 => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f8e5m2_bits_to_f32(b))
+            .collect(),
+        DType::I32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| i32::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::U32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| u32::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::I64 | DType::Index => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| i64::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::U64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| u64::from_le_bytes(*c) as f32)
+            .collect(),
+        DType::I16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f32::from(i16::from_le_bytes(*c)))
+            .collect(),
+        DType::U16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(max_elems)
+            .map(|c| f32::from(u16::from_le_bytes(*c)))
+            .collect(),
+        DType::I8 | DType::I4 => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f32::from(b as i8))
+            .collect(),
+        DType::U8 | DType::U4 | DType::I1 => bytes
+            .iter()
+            .take(max_elems)
+            .map(|&b| f32::from(b))
+            .collect(),
+        DType::QuantUniform {
+            storage_type,
+            scale,
+            zero_point,
+            ..
+        } => {
+            let Ok(sc) = scale.parse::<f32>() else {
+                return Vec::new();
+            };
+            let zp = *zero_point as f32;
+            decode_raw_sample_values(bytes, storage_type, max_elems)
+                .into_iter()
+                .map(|v| (v - zp) * sc)
+                .collect()
+        }
+    }
+}
+
+fn extract_initializer_samples(entry: &TensorEntry) -> Vec<String> {
+    let target_elems = entry
+        .ty
+        .num_elements()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(MAX_INITIALIZER_SAMPLE_VALUES)
+        .min(MAX_INITIALIZER_SAMPLE_VALUES);
+    if target_elems == 0 {
+        return Vec::new();
+    }
+    let vals: Vec<f32> = match &entry.backing {
+        TensorBacking::F32Data(v) => v.iter().copied().take(target_elems).collect(),
+        TensorBacking::SplatF32(v) => vec![*v; target_elems],
+        TensorBacking::QuantizedI8 {
+            data,
+            scale,
+            zero_point,
+        } => data
+            .iter()
+            .take(target_elems)
+            .map(|&q| (i64::from(q) - *zero_point) as f32 * *scale)
+            .collect(),
+        TensorBacking::QuantizedBlocks { ggml_type, storage } => match storage {
+            GgmlBlockStorage::InMemory(bytes) => {
+                let block_elems = ggml_type.block_elements();
+                let block_bytes = ggml_type.block_byte_size();
+                let blocks_needed = target_elems.div_ceil(block_elems);
+                let Some(prefix_bytes) = blocks_needed.checked_mul(block_bytes) else {
+                    return Vec::new();
+                };
+                let Some(decode_elems) = blocks_needed.checked_mul(block_elems) else {
+                    return Vec::new();
+                };
+                if bytes.len() < prefix_bytes {
+                    return Vec::new();
+                }
+                decode_ggml_blocks(&bytes[..prefix_bytes], decode_elems, *ggml_type)
+                    .map(|decoded| decoded.into_iter().take(target_elems).collect())
+                    .unwrap_or_default()
+            }
+            GgmlBlockStorage::ExternalFile { .. } => Vec::new(),
+        },
+        TensorBacking::InMemory(bytes) => {
+            decode_raw_sample_values(bytes, &entry.ty.dtype, target_elems)
+        }
+        TensorBacking::ExternalFile { .. } | TensorBacking::Symbolic => Vec::new(),
+    };
+    vals.into_iter().map(format_sample_f32).collect()
+}
+
+fn build_initializer_json(key: &str, entry: &TensorEntry) -> GraphInitializerJson {
+    let shape: Vec<String> = entry.ty.shape.iter().map(ToString::to_string).collect();
+    let num_elements = entry.ty.num_elements().and_then(|n| u64::try_from(n).ok());
+    let backing = match &entry.backing {
+        TensorBacking::InMemory(_) => "InMemory",
+        TensorBacking::F32Data(_) => "F32Data",
+        TensorBacking::SplatF32(_) => "SplatF32",
+        TensorBacking::QuantizedI8 { .. } => "QuantizedI8",
+        TensorBacking::QuantizedBlocks { .. } => "QuantizedBlocks",
+        TensorBacking::ExternalFile { .. } => "ExternalFile",
+        TensorBacking::Symbolic => "Symbolic",
+    }
+    .to_string();
+
+    let (external_path, external_offset, external_length) = match &entry.backing {
+        TensorBacking::ExternalFile {
+            path,
+            offset,
+            length,
+        }
+        | TensorBacking::QuantizedBlocks {
+            storage:
+                GgmlBlockStorage::ExternalFile {
+                    path,
+                    offset,
+                    length,
+                },
+            ..
+        } => (
+            Some(path.display().to_string()),
+            Some(*offset),
+            Some(*length),
+        ),
+        _ => (None, None, None),
+    };
+
+    let (mut scale, mut zero_point, ggml_type) = match &entry.backing {
+        TensorBacking::QuantizedI8 {
+            scale, zero_point, ..
+        } => (Some(format!("{scale}")), Some(*zero_point), None),
+        TensorBacking::QuantizedBlocks { ggml_type, .. } => {
+            (None, None, Some(format!("{ggml_type:?}")))
+        }
+        _ => (None, None, None),
+    };
+
+    if scale.is_none()
+        && let DType::QuantUniform {
+            scale: q_scale,
+            zero_point: q_zp,
+            ..
+        } = &entry.ty.dtype
+    {
+        scale = Some(q_scale.clone());
+        zero_point = Some(*q_zp);
+    }
+
+    GraphInitializerJson {
+        key: key.to_string(),
+        shape,
+        num_elements,
+        storage_dtype: entry.storage_dtype_label(),
+        storage_bytes: entry.storage_bytes(),
+        backing,
+        external_path,
+        external_offset,
+        external_length,
+        scale,
+        zero_point,
+        ggml_type,
+        sample_values: extract_initializer_samples(entry),
+    }
+}
+
+fn collect_attr_tensor_refs(attr: &Attribute, out: &mut Vec<String>) {
+    match attr {
+        Attribute::TensorRef { key, .. } => out.push(key.clone()),
+        Attribute::Dictionary(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                if let Some(v) = map.get(k) {
+                    collect_attr_tensor_refs(v, out);
+                }
+            }
+        }
+        Attribute::Array(items) => {
+            for item in items {
+                collect_attr_tensor_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_op_initializers(module: &Module, op: &Operation) -> Vec<GraphInitializerJson> {
+    let mut attr_keys: Vec<&String> = op.attributes.keys().collect();
+    attr_keys.sort();
+    let mut ref_keys = Vec::new();
+    for k in attr_keys {
+        if let Some(attr) = op.attributes.get(k) {
+            collect_attr_tensor_refs(attr, &mut ref_keys);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut initializers = Vec::new();
+    for key in ref_keys {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if let Some(entry) = module.tensor_store.get(&key) {
+            initializers.push(build_initializer_json(&key, entry));
+        }
+    }
+    initializers
+}
 
 fn format_graph_attribute(attr: &Attribute) -> String {
     match attr {
@@ -208,10 +542,17 @@ fn format_graph_attribute(attr: &Attribute) -> String {
                 && raw_literal.len() > cutoff.saturating_add(32)
             {
                 let prefix = raw_literal[..cutoff].trim_end();
-                format!(
-                    "dense<{prefix}... ({} bytes total)> : {ty}",
-                    raw_literal.len()
-                )
+                if let Some(elems) = ty.num_elements() {
+                    format!(
+                        "dense<{prefix}... ({elems} elems, {} bytes total)> : {ty}",
+                        raw_literal.len()
+                    )
+                } else {
+                    format!(
+                        "dense<{prefix}... ({} bytes total)> : {ty}",
+                        raw_literal.len()
+                    )
+                }
             } else {
                 format!("dense<{raw_literal}> : {ty}")
             }
@@ -281,6 +622,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
                 target_name: None,
                 attributes: HashMap::new(),
                 function_name: fn_name.to_string(),
+                initializers: Vec::new(),
             });
             arg_node_ids.insert(arg_id, nid);
         }
@@ -315,6 +657,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
             for (k, v) in &op.attributes {
                 attrs.insert(k.clone(), format_graph_attribute(v));
             }
+            let initializers = collect_op_initializers(module, op);
             nodes.push(GraphNodeJson {
                 id: nid.clone(),
                 label: display_label,
@@ -326,6 +669,7 @@ pub fn build_graph_json(module: &Module) -> GraphJson {
                 target_name,
                 attributes: attrs,
                 function_name: fn_name.to_string(),
+                initializers,
             });
             op_node_ids.insert(op_id, nid.clone());
 
@@ -1526,13 +1870,118 @@ fn render_timeline_html_views(
 <title>CastForge — Interactive Pass Timeline &amp; Graph Debugger</title>
 <style>
   :root {{
+    color-scheme: dark;
     --bg: #0f172a;
     --panel: #1e293b;
+    --surface-subtle: #0b1120;
+    --header-bg: #020617;
+    --code-bg: #0b1120;
+    --code-bar-bg: #0a101d;
+    --control-bg: #0b1120;
+    --toolbar-bg: rgba(15, 23, 42, 0.94);
+    --canvas-dot: #1e293b;
+    --splitter-bg: #0b1120;
     --border: #334155;
     --border-interactive: #64748b;
     --text: #f8fafc;
+    --text-secondary: #cbd5e1;
     --muted: #94a3b8;
     --accent: #38bdf8;
+    --accent-hover: #7dd3fc;
+    --accent-text: #7dd3fc;
+    --accent-text-strong: #bae6fd;
+    --accent-on-solid: #082f49;
+    --accent-soft-bg: rgba(56, 189, 248, 0.14);
+    --accent-soft-bg-strong: rgba(56, 189, 248, 0.22);
+    --accent-border: rgba(56, 189, 248, 0.6);
+    --hover-subtle: rgba(255, 255, 255, 0.04);
+    --badge-bg: #0f172a;
+    --fn-bg: rgba(15, 23, 42, 0.72);
+    --fn-header-bg: rgba(30, 41, 59, 0.9);
+    --strip-bg: rgba(9, 16, 29, 0.85);
+    --arg-chip-bg: rgba(12, 42, 64, 0.82);
+    --arg-chip-hover-bg: rgba(14, 65, 98, 0.9);
+    --legend-bg: rgba(15, 23, 42, 0.9);
+    --legend-chip-bg: rgba(30, 41, 59, 0.75);
+    --empty-bg: rgba(30, 41, 59, 0.6);
+    --edge-label-bg: #0b1326;
+    --edge-label-text: #cbd5e1;
+    --edge-label-active-bg: #082032;
+    --minimap-bg: rgba(15, 23, 42, 0.94);
+    --minimap-header-bg: rgba(30, 41, 59, 0.94);
+    --minimap-body-bg: #080e1c;
+    --minimap-match-fill: #7dd3fc;
+    --minimap-active-fill: #fbbf24;
+    --minimap-active-stroke: #fef3c7;
+    --minimap-selected-stroke: #e0f2fe;
+    --hint-bg: rgba(15, 23, 42, 0.84);
+    --hint-border: rgba(51, 65, 85, 0.75);
+    --toast-bg: rgba(15, 23, 42, 0.95);
+    --toast-text: #f1f5f9;
+    --toast-icon: #34d399;
+    --toast-check-stroke: #0f172a;
+    --banner-bg: rgba(15, 23, 42, 0.96);
+    --jump-btn-bg: rgba(12, 29, 46, 0.92);
+    --jump-btn-hover-bg: rgba(17, 41, 64, 0.96);
+    --jump-btn-disabled-bg: rgba(15, 23, 42, 0.6);
+    --export-active-bg: #1e293b;
+    --export-active-text: #e0f2fe;
+    --diff-add-text: #4ade80;
+    --diff-add-bg: rgba(74, 222, 128, 0.08);
+    --diff-add-border: rgba(74, 222, 128, 0.7);
+    --diff-del-text: #f87171;
+    --diff-del-bg: rgba(248, 113, 113, 0.08);
+    --diff-del-border: rgba(248, 113, 113, 0.7);
+    --copied-border: #4ade80;
+    --copied-bg: rgba(74, 222, 128, 0.16);
+    --copied-text: #bbf7d0;
+    --producer-bg: #451a03;
+    --producer-hover-bg: #78350f;
+    --producer-text: #fcd34d;
+    --producer-border: rgba(245, 158, 11, 0.7);
+    --consumer-bg: #064e3b;
+    --consumer-hover-bg: #065f46;
+    --consumer-text: #6ee7b7;
+    --consumer-border: rgba(16, 185, 129, 0.7);
+    --delta-down-bg: rgba(6, 78, 59, 0.65);
+    --delta-down-text: #34d399;
+    --delta-down-border: rgba(16, 185, 129, 0.45);
+    --delta-up-bg: rgba(69, 26, 3, 0.65);
+    --delta-up-text: #fbbf24;
+    --delta-up-border: rgba(245, 158, 11, 0.45);
+    --notice-bg: rgba(245, 158, 11, 0.12);
+    --notice-border: rgba(245, 158, 11, 0.55);
+    --notice-text: #fde68a;
+    --notice-btn-bg: rgba(245, 158, 11, 0.18);
+    --notice-btn-hover-bg: rgba(245, 158, 11, 0.28);
+    --notice-btn-text: #fef3c7;
+    --node-card-bg: #1e293b;
+    --node-head-bg: rgba(15, 23, 42, 0.55);
+    --node-head-border: rgba(148, 163, 184, 0.22);
+    --node-cat-bg: rgba(15, 23, 42, 0.72);
+    --node-cat-border: rgba(248, 250, 252, 0.25);
+    --node-target-bg: rgba(15, 23, 42, 0.72);
+    --node-target-border: rgba(125, 211, 252, 0.35);
+    --node-target-text: #bae6fd;
+    --node-input-bg: rgba(15, 23, 42, 0.78);
+    --node-input-border: rgba(148, 163, 184, 0.28);
+    --node-input-text: #cbd5e1;
+    --cat-arg-border: #38bdf8;
+    --cat-arg-bg: #0c2a40;
+    --cat-constant-border: #f59e0b;
+    --cat-constant-bg: #382509;
+    --cat-shape-border: #a855f7;
+    --cat-shape-bg: #2a1442;
+    --cat-quant-border: #ec4899;
+    --cat-quant-bg: #3d122b;
+    --cat-composite-border: #10b981;
+    --cat-composite-bg: #093527;
+    --cat-return-border: #64748b;
+    --cat-return-bg: #1e293b;
+    --cat-compute-border: #60a5fa;
+    --cat-compute-bg: #172554;
+    --shadow-card: 0 4px 12px rgba(0, 0, 0, 0.25);
+    --shadow-float: 0 8px 24px rgba(2, 6, 23, 0.55);
     --dimmed-surface: #131c2e;
     --dimmed-surface-head: #0c1322;
     --dimmed-chip-bg: #0d1829;
@@ -1540,6 +1989,250 @@ fn render_timeline_html_views(
     --dimmed-border: #64748b;
     --dimmed-text: #b6c4d6;
     --dimmed-text-muted: #94a3b8;
+  }}
+  :root[data-theme="light"] {{
+    color-scheme: light;
+    --bg: #f8fafc;
+    --panel: #ffffff;
+    --surface-subtle: #f1f5f9;
+    --header-bg: #ffffff;
+    --code-bg: #ffffff;
+    --code-bar-bg: #f8fafc;
+    --control-bg: #f1f5f9;
+    --toolbar-bg: rgba(255, 255, 255, 0.96);
+    --canvas-dot: #cbd5e1;
+    --splitter-bg: #e2e8f0;
+    --border: #cbd5e1;
+    --border-interactive: #64748b;
+    --text: #0f172a;
+    --text-secondary: #334155;
+    --muted: #4b5563;
+    --accent: #0369a1;
+    --accent-hover: #075985;
+    --accent-text: #0369a1;
+    --accent-text-strong: #075985;
+    --accent-on-solid: #ffffff;
+    --accent-soft-bg: rgba(3, 105, 161, 0.1);
+    --accent-soft-bg-strong: rgba(3, 105, 161, 0.16);
+    --accent-border: rgba(3, 105, 161, 0.45);
+    --hover-subtle: rgba(15, 23, 42, 0.04);
+    --badge-bg: #f1f5f9;
+    --fn-bg: rgba(255, 255, 255, 0.9);
+    --fn-header-bg: #f1f5f9;
+    --strip-bg: #f1f5f9;
+    --arg-chip-bg: #e0f2fe;
+    --arg-chip-hover-bg: #bae6fd;
+    --legend-bg: rgba(255, 255, 255, 0.94);
+    --legend-chip-bg: #f8fafc;
+    --empty-bg: rgba(241, 245, 249, 0.85);
+    --edge-label-bg: #ffffff;
+    --edge-label-text: #334155;
+    --edge-label-active-bg: #e0f2fe;
+    --minimap-bg: rgba(255, 255, 255, 0.96);
+    --minimap-header-bg: #f1f5f9;
+    --minimap-body-bg: #f8fafc;
+    --minimap-match-fill: #0284c7;
+    --minimap-active-fill: #d97706;
+    --minimap-active-stroke: #78350f;
+    --minimap-selected-stroke: #075985;
+    --hint-bg: rgba(255, 255, 255, 0.94);
+    --hint-border: #cbd5e1;
+    --toast-bg: rgba(255, 255, 255, 0.98);
+    --toast-text: #0f172a;
+    --toast-icon: #16a34a;
+    --toast-check-stroke: #ffffff;
+    --banner-bg: rgba(255, 255, 255, 0.98);
+    --jump-btn-bg: #e0f2fe;
+    --jump-btn-hover-bg: #bae6fd;
+    --jump-btn-disabled-bg: #f1f5f9;
+    --export-active-bg: #e0f2fe;
+    --export-active-text: #075985;
+    --diff-add-text: #166534;
+    --diff-add-bg: rgba(22, 163, 74, 0.12);
+    --diff-add-border: rgba(22, 163, 74, 0.65);
+    --diff-del-text: #b91c1c;
+    --diff-del-bg: rgba(220, 38, 38, 0.1);
+    --diff-del-border: rgba(220, 38, 38, 0.65);
+    --copied-border: #16a34a;
+    --copied-bg: rgba(22, 163, 74, 0.14);
+    --copied-text: #166534;
+    --producer-bg: #fef3c7;
+    --producer-hover-bg: #fde68a;
+    --producer-text: #92400e;
+    --producer-border: #d97706;
+    --consumer-bg: #d1fae5;
+    --consumer-hover-bg: #a7f3d0;
+    --consumer-text: #065f46;
+    --consumer-border: #059669;
+    --delta-down-bg: #d1fae5;
+    --delta-down-text: #065f46;
+    --delta-down-border: #10b981;
+    --delta-up-bg: #fef3c7;
+    --delta-up-text: #92400e;
+    --delta-up-border: #d97706;
+    --notice-bg: #fef3c7;
+    --notice-border: #d97706;
+    --notice-text: #78350f;
+    --notice-btn-bg: #fde68a;
+    --notice-btn-hover-bg: #fcd34d;
+    --notice-btn-text: #78350f;
+    --node-card-bg: #ffffff;
+    --node-head-bg: rgba(15, 23, 42, 0.05);
+    --node-head-border: rgba(100, 116, 139, 0.22);
+    --node-cat-bg: rgba(255, 255, 255, 0.85);
+    --node-cat-border: rgba(15, 23, 42, 0.16);
+    --node-target-bg: #e0f2fe;
+    --node-target-border: rgba(3, 105, 161, 0.35);
+    --node-target-text: #075985;
+    --node-input-bg: rgba(255, 255, 255, 0.85);
+    --node-input-border: rgba(100, 116, 139, 0.3);
+    --node-input-text: #334155;
+    --cat-arg-border: #0284c7;
+    --cat-arg-bg: #e0f2fe;
+    --cat-constant-border: #d97706;
+    --cat-constant-bg: #fef3c7;
+    --cat-shape-border: #7c3aed;
+    --cat-shape-bg: #f3e8ff;
+    --cat-quant-border: #db2777;
+    --cat-quant-bg: #fce7f3;
+    --cat-composite-border: #059669;
+    --cat-composite-bg: #d1fae5;
+    --cat-return-border: #64748b;
+    --cat-return-bg: #f1f5f9;
+    --cat-compute-border: #2563eb;
+    --cat-compute-bg: #dbeafe;
+    --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.08);
+    --shadow-float: 0 8px 24px rgba(15, 23, 42, 0.14);
+    --dimmed-surface: #f1f5f9;
+    --dimmed-surface-head: #e2e8f0;
+    --dimmed-chip-bg: #f1f5f9;
+    --dimmed-edge-bg: #f1f5f9;
+    --dimmed-border: #64748b;
+    --dimmed-text: #334155;
+    --dimmed-text-muted: #4b5563;
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root:not([data-theme="dark"]) {{
+      color-scheme: light;
+      --bg: #f8fafc;
+      --panel: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --header-bg: #ffffff;
+      --code-bg: #ffffff;
+      --code-bar-bg: #f8fafc;
+      --control-bg: #f1f5f9;
+      --toolbar-bg: rgba(255, 255, 255, 0.96);
+      --canvas-dot: #cbd5e1;
+      --splitter-bg: #e2e8f0;
+      --border: #cbd5e1;
+      --border-interactive: #64748b;
+      --text: #0f172a;
+      --text-secondary: #334155;
+      --muted: #4b5563;
+      --accent: #0369a1;
+      --accent-hover: #075985;
+      --accent-text: #0369a1;
+      --accent-text-strong: #075985;
+      --accent-on-solid: #ffffff;
+      --accent-soft-bg: rgba(3, 105, 161, 0.1);
+      --accent-soft-bg-strong: rgba(3, 105, 161, 0.16);
+      --accent-border: rgba(3, 105, 161, 0.45);
+      --hover-subtle: rgba(15, 23, 42, 0.04);
+      --badge-bg: #f1f5f9;
+      --fn-bg: rgba(255, 255, 255, 0.9);
+      --fn-header-bg: #f1f5f9;
+      --strip-bg: #f1f5f9;
+      --arg-chip-bg: #e0f2fe;
+      --arg-chip-hover-bg: #bae6fd;
+      --legend-bg: rgba(255, 255, 255, 0.94);
+      --legend-chip-bg: #f8fafc;
+      --empty-bg: rgba(241, 245, 249, 0.85);
+      --edge-label-bg: #ffffff;
+      --edge-label-text: #334155;
+      --edge-label-active-bg: #e0f2fe;
+      --minimap-bg: rgba(255, 255, 255, 0.96);
+      --minimap-header-bg: #f1f5f9;
+      --minimap-body-bg: #f8fafc;
+      --minimap-match-fill: #0284c7;
+      --minimap-active-fill: #d97706;
+      --minimap-active-stroke: #78350f;
+      --minimap-selected-stroke: #075985;
+      --hint-bg: rgba(255, 255, 255, 0.94);
+      --hint-border: #cbd5e1;
+      --toast-bg: rgba(255, 255, 255, 0.98);
+      --toast-text: #0f172a;
+      --toast-icon: #16a34a;
+      --toast-check-stroke: #ffffff;
+      --banner-bg: rgba(255, 255, 255, 0.98);
+      --jump-btn-bg: #e0f2fe;
+      --jump-btn-hover-bg: #bae6fd;
+      --jump-btn-disabled-bg: #f1f5f9;
+      --export-active-bg: #e0f2fe;
+      --export-active-text: #075985;
+      --diff-add-text: #166534;
+      --diff-add-bg: rgba(22, 163, 74, 0.12);
+      --diff-add-border: rgba(22, 163, 74, 0.65);
+      --diff-del-text: #b91c1c;
+      --diff-del-bg: rgba(220, 38, 38, 0.1);
+      --diff-del-border: rgba(220, 38, 38, 0.65);
+      --copied-border: #16a34a;
+      --copied-bg: rgba(22, 163, 74, 0.14);
+      --copied-text: #166534;
+      --producer-bg: #fef3c7;
+      --producer-hover-bg: #fde68a;
+      --producer-text: #92400e;
+      --producer-border: #d97706;
+      --consumer-bg: #d1fae5;
+      --consumer-hover-bg: #a7f3d0;
+      --consumer-text: #065f46;
+      --consumer-border: #059669;
+      --delta-down-bg: #d1fae5;
+      --delta-down-text: #065f46;
+      --delta-down-border: #10b981;
+      --delta-up-bg: #fef3c7;
+      --delta-up-text: #92400e;
+      --delta-up-border: #d97706;
+      --notice-bg: #fef3c7;
+      --notice-border: #d97706;
+      --notice-text: #78350f;
+      --notice-btn-bg: #fde68a;
+      --notice-btn-hover-bg: #fcd34d;
+      --notice-btn-text: #78350f;
+      --node-card-bg: #ffffff;
+      --node-head-bg: rgba(15, 23, 42, 0.05);
+      --node-head-border: rgba(100, 116, 139, 0.22);
+      --node-cat-bg: rgba(255, 255, 255, 0.85);
+      --node-cat-border: rgba(15, 23, 42, 0.16);
+      --node-target-bg: #e0f2fe;
+      --node-target-border: rgba(3, 105, 161, 0.35);
+      --node-target-text: #075985;
+      --node-input-bg: rgba(255, 255, 255, 0.85);
+      --node-input-border: rgba(100, 116, 139, 0.3);
+      --node-input-text: #334155;
+      --cat-arg-border: #0284c7;
+      --cat-arg-bg: #e0f2fe;
+      --cat-constant-border: #d97706;
+      --cat-constant-bg: #fef3c7;
+      --cat-shape-border: #7c3aed;
+      --cat-shape-bg: #f3e8ff;
+      --cat-quant-border: #db2777;
+      --cat-quant-bg: #fce7f3;
+      --cat-composite-border: #059669;
+      --cat-composite-bg: #d1fae5;
+      --cat-return-border: #64748b;
+      --cat-return-bg: #f1f5f9;
+      --cat-compute-border: #2563eb;
+      --cat-compute-bg: #dbeafe;
+      --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.08);
+      --shadow-float: 0 8px 24px rgba(15, 23, 42, 0.14);
+      --dimmed-surface: #f1f5f9;
+      --dimmed-surface-head: #e2e8f0;
+      --dimmed-chip-bg: #f1f5f9;
+      --dimmed-edge-bg: #f1f5f9;
+      --dimmed-border: #64748b;
+      --dimmed-text: #334155;
+      --dimmed-text-muted: #4b5563;
+    }}
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   .sr-only {{
@@ -1563,9 +2256,9 @@ fn render_timeline_html_views(
     overflow: hidden;
   }}
   header {{
-    background: #020617;
+    background: var(--header-bg);
     border-bottom: 1px solid var(--border);
-    padding: 12px 20px;
+    padding: 10px 20px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1573,7 +2266,54 @@ fn render_timeline_html_views(
     flex-wrap: wrap;
   }}
   header h1 {{ font-size: 16px; font-weight: 700; letter-spacing: 0.4px; color: var(--accent); }}
-  .controls {{ display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }}
+  .header-actions {{
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }}
+  .controls {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .theme-switcher {{
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border-interactive);
+    background: var(--control-bg);
+  }}
+  .theme-btn {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 26px;
+    padding: 3px 8px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.2;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }}
+  .theme-btn:hover:not(:disabled) {{
+    color: var(--text);
+    border-color: transparent;
+    background: var(--hover-subtle);
+  }}
+  .theme-btn[aria-pressed="true"] {{
+    background: var(--panel);
+    color: var(--accent);
+    border-color: var(--border);
+    font-weight: 600;
+  }}
+  .theme-btn-icon {{
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }}
   button {{
     background: var(--panel);
     color: var(--text);
@@ -1632,13 +2372,13 @@ fn render_timeline_html_views(
   }}
   .mini-btn[aria-pressed="true"] {{
     border-color: var(--accent);
-    background: rgba(56, 189, 248, 0.18);
+    background: var(--accent-soft-bg);
     color: var(--text);
   }}
   .mini-btn.copied {{
-    border-color: #4ade80;
-    background: rgba(74, 222, 128, 0.16);
-    color: #bbf7d0;
+    border-color: var(--copied-border);
+    background: var(--copied-bg);
+    color: var(--copied-text);
   }}
   body.resizing-pane {{
     cursor: col-resize;
@@ -1673,7 +2413,7 @@ fn render_timeline_html_views(
   .pane-splitter {{
     width: 6px;
     cursor: col-resize;
-    background: #0b1120;
+    background: var(--splitter-bg);
     border-left: 1px solid var(--border-interactive);
     display: flex;
     align-items: center;
@@ -1691,7 +2431,7 @@ fn render_timeline_html_views(
   }}
   .pane-splitter:hover,
   .pane-splitter.dragging {{
-    background: rgba(56, 189, 248, 0.16);
+    background: var(--accent-soft-bg);
   }}
   .pane-splitter:hover .pane-splitter-grip,
   .pane-splitter.dragging .pane-splitter-grip {{
@@ -1749,7 +2489,7 @@ fn render_timeline_html_views(
     vertical-align: middle;
   }}
   .mini-btn[aria-pressed="true"] .filter-dot {{
-    background: #4ade80;
+    background: var(--diff-add-text);
   }}
   .sidebar-empty {{
     padding: 14px 10px;
@@ -1776,9 +2516,9 @@ fn render_timeline_html_views(
     cursor: pointer;
     transition: 0.15s;
   }}
-  .step-item:hover {{ background: rgba(255,255,255,0.04); }}
+  .step-item:hover {{ background: var(--hover-subtle); }}
   .step-item.active {{
-    background: rgba(56, 189, 248, 0.12);
+    background: var(--accent-soft-bg);
     border-color: var(--accent);
   }}
   .step-title {{
@@ -1797,10 +2537,10 @@ fn render_timeline_html_views(
     font-size: 11px;
     color: var(--muted);
   }}
-  .badge {{ padding: 2px 6px; border-radius: 4px; background: #0f172a; }}
-  .badge.changed {{ color: #4ade80; }}
+  .badge {{ padding: 2px 6px; border-radius: 4px; background: var(--badge-bg); }}
+  .badge.changed {{ color: var(--diff-add-text); }}
   .badge.baseline {{
-    color: #cbd5e1;
+    color: var(--text-secondary);
     border: 1px solid var(--border);
   }}
   .badge.pinned {{
@@ -1812,7 +2552,7 @@ fn render_timeline_html_views(
     letter-spacing: 0.05em;
   }}
   .badge.preset {{
-    color: #cbd5e1;
+    color: var(--text-secondary);
     border: 1px solid var(--border);
     font-weight: 600;
   }}
@@ -1821,7 +2561,7 @@ fn render_timeline_html_views(
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    background: radial-gradient(#1e293b 1px, transparent 1px);
+    background: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
     background-size: 20px 20px;
     padding: 0;
     min-width: 0;
@@ -1832,7 +2572,7 @@ fn render_timeline_html_views(
     margin: 0;
     padding: 10px 14px;
     border-bottom: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.94);
+    background: var(--toolbar-bg);
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -1867,7 +2607,7 @@ fn render_timeline_html_views(
     padding: 3px 6px 3px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
-    background: rgba(11, 17, 32, 0.95);
+    background: var(--control-bg);
     transition: border-color 0.15s, box-shadow 0.15s;
   }}
   .search-esc-hint {{
@@ -1881,7 +2621,7 @@ fn render_timeline_html_views(
   }}
   .graph-search-row:focus-within {{
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.22);
+    box-shadow: 0 0 0 2px var(--accent-soft-bg-strong);
   }}
   .graph-search-field {{
     display: flex;
@@ -1916,7 +2656,7 @@ fn render_timeline_html_views(
     align-items: center;
     border-radius: 6px;
     border: 1px solid var(--border-interactive);
-    background: #0b1120;
+    background: var(--panel);
     overflow: hidden;
     flex-shrink: 0;
   }}
@@ -1934,8 +2674,8 @@ fn render_timeline_html_views(
     transition: background 0.15s, color 0.15s, opacity 0.15s;
   }}
   .search-nav-btn:hover:not(:disabled) {{
-    background: rgba(56, 189, 248, 0.16);
-    color: #bae6fd;
+    background: var(--accent-soft-bg);
+    color: var(--accent-text-strong);
   }}
   .search-nav-btn:disabled {{
     opacity: 0.38;
@@ -1970,7 +2710,7 @@ fn render_timeline_html_views(
     max-width: 100%;
     border-radius: 6px;
     border: 1px solid var(--border-interactive);
-    background: #0b1120;
+    background: var(--control-bg);
     overflow: hidden;
   }}
   .zoom-btn {{
@@ -1987,8 +2727,8 @@ fn render_timeline_html_views(
     transition: background 0.15s, color 0.15s;
   }}
   .zoom-btn:hover:not(:disabled) {{
-    background: rgba(56, 189, 248, 0.16);
-    color: #bae6fd;
+    background: var(--accent-soft-bg);
+    color: var(--accent-text-strong);
   }}
   .zoom-btn:focus-visible {{
     outline: 2px solid var(--accent);
@@ -2023,10 +2763,10 @@ fn render_timeline_html_views(
     font-weight: 600;
   }}
   .export-btn.is-exported {{
-    background: #1e293b;
-    border-color: rgba(56, 189, 248, 0.8);
-    color: #e0f2fe;
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.4);
+    background: var(--export-active-bg);
+    border-color: var(--accent);
+    color: var(--export-active-text);
+    box-shadow: 0 0 0 2px var(--accent-soft-bg-strong);
   }}
   .layout-toggle-group {{
     display: inline-flex;
@@ -2075,18 +2815,30 @@ fn render_timeline_html_views(
   .edge-labels-btn[aria-pressed="true"] {{
     background: var(--accent);
     border-color: var(--accent);
-    color: #082f49;
+    color: var(--accent-on-solid);
   }}
   .edge-labels-btn[aria-pressed="true"]:hover {{
-    background: #7dd3fc;
-    border-color: #7dd3fc;
-    color: #082f49;
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    color: var(--accent-on-solid);
+  }}
+  .graph-viewport-shell {{
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+    overflow: clip;
+    display: flex;
+    flex-direction: column;
   }}
   .graph-viewport {{
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
     position: relative;
-    overflow: hidden;
+    overflow: clip;
     cursor: grab;
     touch-action: none;
   }}
@@ -2096,7 +2848,7 @@ fn render_timeline_html_views(
   }}
   .graph-viewport.has-overlay {{
     cursor: default;
-    overflow: hidden;
+    overflow: clip;
   }}
   .graph-viewport-hint {{
     position: absolute;
@@ -2108,8 +2860,8 @@ fn render_timeline_html_views(
     text-overflow: ellipsis;
     padding: 4px 10px;
     border-radius: 6px;
-    border: 1px solid rgba(51, 65, 85, 0.75);
-    background: rgba(15, 23, 42, 0.84);
+    border: 1px solid var(--hint-border);
+    background: var(--hint-bg);
     color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
@@ -2117,11 +2869,14 @@ fn render_timeline_html_views(
     white-space: nowrap;
     pointer-events: none;
     user-select: none;
-    box-shadow: 0 1px 4px rgba(2, 6, 23, 0.35);
+    box-shadow: var(--shadow-card);
   }}
+  .graph-viewport-shell.minimap-collapsed .graph-viewport-hint,
   .graph-viewport.minimap-collapsed .graph-viewport-hint {{
     max-width: calc(100% - 134px);
   }}
+  .graph-viewport-shell.has-overlay .graph-viewport-hint,
+  .graph-viewport-shell.has-overlay .graph-minimap,
   .graph-viewport.has-overlay .graph-viewport-hint,
   .graph-viewport.has-overlay .graph-minimap {{
     display: none;
@@ -2134,8 +2889,8 @@ fn render_timeline_html_views(
     width: 198px;
     border-radius: 8px;
     border: 1px solid var(--border-interactive);
-    background: rgba(15, 23, 42, 0.94);
-    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.55);
+    background: var(--minimap-bg);
+    box-shadow: var(--shadow-float);
     overflow: hidden;
     user-select: none;
   }}
@@ -2149,7 +2904,7 @@ fn render_timeline_html_views(
     gap: 6px;
     min-height: 28px;
     padding: 2px 6px 2px 10px;
-    background: rgba(30, 41, 59, 0.94);
+    background: var(--minimap-header-bg);
     border-bottom: 1px solid var(--border);
   }}
   .graph-minimap.is-collapsed .graph-minimap-header {{
@@ -2213,7 +2968,7 @@ fn render_timeline_html_views(
   }}
   .graph-minimap-body {{
     padding: 6px;
-    background: #080e1c;
+    background: var(--minimap-body-bg);
   }}
   .graph-minimap-body[hidden] {{
     display: none;
@@ -2235,27 +2990,28 @@ fn render_timeline_html_views(
     opacity: 0.22;
   }}
   .minimap-node.is-search-match {{
-    fill: #7dd3fc;
+    fill: var(--minimap-match-fill);
     opacity: 1;
   }}
   .minimap-node.is-search-active {{
-    fill: #fbbf24;
-    stroke: #fef3c7;
+    fill: var(--minimap-active-fill);
+    stroke: var(--minimap-active-stroke);
     stroke-width: 1.2;
     opacity: 1;
   }}
   .minimap-node.is-selected {{
-    fill: #38bdf8;
-    stroke: #e0f2fe;
+    fill: var(--accent);
+    stroke: var(--minimap-selected-stroke);
     stroke-width: 1.3;
     opacity: 1;
   }}
   .minimap-viewport-rect {{
-    fill: rgba(56, 189, 248, 0.16);
-    stroke: #38bdf8;
+    fill: var(--accent-soft-bg);
+    stroke: var(--accent);
     stroke-width: 1.5;
     pointer-events: none;
   }}
+  .graph-viewport-shell.has-search-banner .graph-stage,
   .graph-viewport.has-search-banner .graph-stage {{
     padding-top: 64px;
   }}
@@ -2270,9 +3026,9 @@ fn render_timeline_html_views(
     border-radius: 8px;
     border: 1px solid transparent;
     background:
-      linear-gradient(rgba(15, 23, 42, 0.96), rgba(15, 23, 42, 0.96)) padding-box,
-      linear-gradient(90deg, rgba(56, 189, 248, 0.75), rgba(245, 158, 11, 0.75)) border-box;
-    box-shadow: 0 4px 16px rgba(2, 6, 23, 0.55);
+      linear-gradient(var(--banner-bg), var(--banner-bg)) padding-box,
+      linear-gradient(90deg, var(--accent), #f59e0b) border-box;
+    box-shadow: var(--shadow-float);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2300,7 +3056,7 @@ fn render_timeline_html_views(
   }}
   .search-banner-query {{
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    color: #7dd3fc;
+    color: var(--accent-text);
   }}
   .search-banner-actions {{
     display: inline-flex;
@@ -2312,7 +3068,7 @@ fn render_timeline_html_views(
     padding: 2px 6px;
     border-radius: 4px;
     border: 1px solid var(--border-interactive);
-    background: #1e293b;
+    background: var(--panel);
     color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10px;
@@ -2324,7 +3080,7 @@ fn render_timeline_html_views(
     border-radius: 6px;
     border: 1px solid var(--accent);
     background: var(--accent);
-    color: #082f49;
+    color: var(--accent-on-solid);
     font-size: 11px;
     font-weight: 700;
     white-space: nowrap;
@@ -2332,8 +3088,8 @@ fn render_timeline_html_views(
     transition: background 0.15s, border-color 0.15s;
   }}
   .search-banner-clear-btn:hover {{
-    background: #7dd3fc;
-    border-color: #7dd3fc;
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
   }}
   .export-toast {{
     position: absolute;
@@ -2346,17 +3102,19 @@ fn render_timeline_html_views(
     max-width: calc(100% - 28px);
     padding: 7px 10px 7px 12px;
     border-radius: 8px;
-    border: 1px solid #334155;
-    background: rgba(15, 23, 42, 0.95);
-    color: #f1f5f9;
+    border: 1px solid var(--border);
+    background: var(--toast-bg);
+    color: var(--toast-text);
     font-size: 12px;
     font-weight: 500;
     line-height: 1.3;
-    box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+    box-shadow: var(--shadow-float);
   }}
+  .graph-viewport-shell.minimap-collapsed .export-toast,
   .graph-viewport.minimap-collapsed .export-toast {{
     bottom: 52px;
   }}
+  .graph-viewport-shell.has-overlay .export-toast,
   .graph-viewport.has-overlay .export-toast {{
     bottom: 16px;
   }}
@@ -2366,7 +3124,7 @@ fn render_timeline_html_views(
   .export-toast-icon {{
     width: 16px;
     height: 16px;
-    color: #34d399;
+    color: var(--toast-icon);
     flex-shrink: 0;
   }}
   .export-toast-msg {{
@@ -2385,21 +3143,21 @@ fn render_timeline_html_views(
     border: none;
     border-radius: 4px;
     background: transparent;
-    color: #94a3b8;
+    color: var(--muted);
     cursor: pointer;
     flex-shrink: 0;
   }}
   .export-toast-close:hover {{
-    color: #f1f5f9;
-    background: rgba(148, 163, 184, 0.16);
+    color: var(--text);
+    background: var(--hover-subtle);
   }}
   .graph-stage {{
     position: relative;
     transform-origin: 0 0;
     will-change: transform;
     padding: 20px 24px 36px;
-    width: max-content;
-    min-width: 100%;
+    width: 100%;
+    min-width: 0;
   }}
   .graph-stage[hidden] {{
     display: none;
@@ -2435,7 +3193,7 @@ fn render_timeline_html_views(
     padding: 8px 10px;
     border-radius: 8px;
     border: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.9);
+    background: var(--legend-bg);
     font-size: 11px;
     color: var(--muted);
     max-width: 100%;
@@ -2448,7 +3206,7 @@ fn render_timeline_html_views(
     padding: 3px 9px;
     border-radius: 999px;
     border: 1px solid var(--border-interactive);
-    background: rgba(30, 41, 59, 0.75);
+    background: var(--legend-chip-bg);
     color: var(--text);
     font-size: 11px;
     cursor: pointer;
@@ -2459,7 +3217,7 @@ fn render_timeline_html_views(
   }}
   .legend-chip[aria-pressed="true"] {{
     border-color: var(--accent);
-    background: rgba(56, 189, 248, 0.22);
+    background: var(--accent-soft-bg-strong);
     color: var(--text);
   }}
   .legend-chip.dimmed {{
@@ -2486,7 +3244,7 @@ fn render_timeline_html_views(
     width: min(1080px, 100%);
     border: 1px solid var(--border);
     border-radius: 10px;
-    background: rgba(15, 23, 42, 0.72);
+    background: var(--fn-bg);
     overflow: hidden;
     flex-shrink: 0;
   }}
@@ -2497,7 +3255,7 @@ fn render_timeline_html_views(
     justify-content: space-between;
     gap: 8px;
     padding: 8px 14px;
-    background: rgba(30, 41, 59, 0.9);
+    background: var(--fn-header-bg);
     border-bottom: 1px solid var(--border);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12px;
@@ -2545,19 +3303,19 @@ fn render_timeline_html_views(
   }}
   .edge-path.is-hovered,
   .edge-path.is-active {{
-    stroke: #38bdf8;
+    stroke: var(--accent);
     stroke-width: 2.35;
     opacity: 1;
-    filter: drop-shadow(0 0 5px rgba(56, 189, 248, 0.55));
+    filter: drop-shadow(0 0 5px var(--accent-border));
   }}
   .edge-path.is-search-match {{
-    stroke: #38bdf8;
+    stroke: var(--accent);
     stroke-width: 2.1;
     opacity: 0.95;
   }}
   .edge-path.is-dimmed {{
-    stroke: #334155;
-    opacity: 0.18;
+    stroke: var(--border);
+    opacity: 0.25;
   }}
   .edge-hit {{
     fill: none;
@@ -2576,7 +3334,7 @@ fn render_timeline_html_views(
     display: none;
   }}
   .edge-label-bg {{
-    fill: #0b1326;
+    fill: var(--edge-label-bg);
     stroke: var(--border-interactive);
     stroke-width: 1;
     transition: stroke 0.15s, fill 0.15s, filter 0.15s;
@@ -2585,7 +3343,7 @@ fn render_timeline_html_views(
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10.5px;
     font-weight: 500;
-    fill: #cbd5e1;
+    fill: var(--edge-label-text);
     user-select: none;
   }}
   .edge-label.is-dimmed .edge-label-bg {{
@@ -2599,26 +3357,26 @@ fn render_timeline_html_views(
   .edge-label:hover .edge-label-bg,
   .edge-label.is-hovered .edge-label-bg,
   .edge-label.is-active .edge-label-bg {{
-    fill: #082032;
-    stroke: #38bdf8;
+    fill: var(--edge-label-active-bg);
+    stroke: var(--accent);
     stroke-width: 1.5;
     stroke-dasharray: none;
-    filter: drop-shadow(0 0 6px rgba(56, 189, 248, 0.5));
+    filter: drop-shadow(0 0 6px var(--accent-border));
   }}
   .edge-label:hover .edge-label-text,
   .edge-label.is-hovered .edge-label-text,
   .edge-label.is-active .edge-label-text {{
-    fill: #7dd3fc;
+    fill: var(--accent-text);
     font-weight: 600;
   }}
   .edge-label:focus-visible {{
     outline: none;
   }}
   .edge-label:focus-visible .edge-label-bg {{
-    stroke: #7dd3fc;
+    stroke: var(--accent);
     stroke-width: 2;
     stroke-dasharray: none;
-    filter: drop-shadow(0 0 6px rgba(125, 211, 252, 0.65));
+    filter: drop-shadow(0 0 6px var(--accent-border));
   }}
   .inputs-strip {{
     position: relative;
@@ -2630,7 +3388,7 @@ fn render_timeline_html_views(
     padding: 10px 12px;
     border-radius: 8px;
     border: 1px solid var(--border);
-    background: rgba(9, 16, 29, 0.85);
+    background: var(--strip-bg);
   }}
   .inputs-strip-header {{
     font-size: 11px;
@@ -2656,8 +3414,8 @@ fn render_timeline_html_views(
     max-width: 100%;
     padding: 4px 10px;
     border-radius: 6px;
-    border: 1px solid rgba(56, 189, 248, 0.6);
-    background: rgba(12, 42, 64, 0.82);
+    border: 1px solid var(--accent-border);
+    background: var(--arg-chip-bg);
     color: var(--text);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 12px;
@@ -2667,12 +3425,12 @@ fn render_timeline_html_views(
     transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
   }}
   .arg-chip:hover {{
-    border-color: #7dd3fc;
-    background: rgba(14, 65, 98, 0.9);
+    border-color: var(--accent);
+    background: var(--arg-chip-hover-bg);
   }}
   .arg-chip.selected {{
-    border-color: #7dd3fc;
-    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px rgba(56, 189, 248, 0.28);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent), 0 4px 12px var(--accent-soft-bg-strong);
   }}
   .arg-chip.is-producer {{
     outline: 2px dashed #f59e0b;
@@ -2694,11 +3452,14 @@ fn render_timeline_html_views(
   }}
   .arg-chip-ssa {{
     font-weight: 700;
-    color: #7dd3fc;
+    color: var(--accent-text);
+  }}
+  .arg-chip:hover .arg-chip-ssa {{
+    color: var(--accent-text-strong);
   }}
   .arg-chip-ty {{
     font-size: 11px;
-    color: #cbd5e1;
+    color: var(--text-secondary);
   }}
   .rank-rows {{
     position: relative;
@@ -2769,7 +3530,7 @@ fn render_timeline_html_views(
     padding: 18px 22px;
     border-radius: 8px;
     border: 1px dashed var(--border);
-    background: rgba(30, 41, 59, 0.6);
+    background: var(--empty-bg);
     color: var(--muted);
     font-size: 13px;
     text-align: center;
@@ -2777,7 +3538,7 @@ fn render_timeline_html_views(
     font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
   }}
   .code-pane {{
-    background: #0b1120;
+    background: var(--code-bg);
     border-left: 1px solid var(--border);
     display: flex;
     flex-direction: column;
@@ -2828,7 +3589,7 @@ fn render_timeline_html_views(
   .mlir-action-bar {{
     padding: 6px 14px;
     min-height: 36px;
-    background: #0a101d;
+    background: var(--code-bar-bg);
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
@@ -2851,26 +3612,26 @@ fn render_timeline_html_views(
   }}
   .mlir-jump-btn {{
     flex-shrink: 0;
-    background: rgba(12, 29, 46, 0.92);
-    border-color: rgba(56, 189, 248, 0.75);
-    color: #7dd3fc;
+    background: var(--jump-btn-bg);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
     font-weight: 600;
   }}
   .mlir-jump-btn:hover:not(:disabled) {{
-    background: rgba(17, 41, 64, 0.96);
+    background: var(--jump-btn-hover-bg);
     border-color: var(--accent);
-    color: #bae6fd;
+    color: var(--accent-text-strong);
   }}
   .mlir-jump-btn:disabled {{
     opacity: 0.45;
     cursor: default;
     border-color: var(--border);
     color: var(--muted);
-    background: rgba(15, 23, 42, 0.6);
+    background: var(--jump-btn-disabled-bg);
   }}
   .diff-summary-bar {{
     padding: 6px 14px;
-    background: rgba(15, 23, 42, 0.92);
+    background: var(--code-bar-bg);
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
@@ -2885,8 +3646,8 @@ fn render_timeline_html_views(
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     color: var(--muted);
   }}
-  .diff-count-del {{ color: #f87171; font-weight: 600; }}
-  .diff-count-add {{ color: #4ade80; font-weight: 600; }}
+  .diff-count-del {{ color: var(--diff-del-text); font-weight: 600; }}
+  .diff-count-add {{ color: var(--diff-add-text); font-weight: 600; }}
   .diff-nav {{
     display: flex;
     align-items: center;
@@ -2963,7 +3724,7 @@ fn render_timeline_html_views(
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    background: #0b1120;
+    background: var(--code-bg);
     border-left: 2px solid transparent;
     color: var(--accent);
     user-select: none;
@@ -2981,31 +3742,31 @@ fn render_timeline_html_views(
     padding: 3px 14px 3px 4px;
   }}
   .diff-add {{
-    color: #4ade80;
-    background: rgba(74, 222, 128, 0.08);
+    color: var(--diff-add-text);
+    background: var(--diff-add-bg);
   }}
   .diff-add .mlir-line-gutter {{
-    border-left-color: rgba(74, 222, 128, 0.7);
-    background: linear-gradient(rgba(74, 222, 128, 0.08), rgba(74, 222, 128, 0.08)), #0b1120;
+    border-left-color: var(--diff-add-border);
+    background: linear-gradient(var(--diff-add-bg), var(--diff-add-bg)), var(--code-bg);
   }}
   .diff-del {{
-    color: #f87171;
-    background: rgba(248, 113, 113, 0.08);
+    color: var(--diff-del-text);
+    background: var(--diff-del-bg);
   }}
   .diff-del .mlir-line-gutter {{
-    border-left-color: rgba(248, 113, 113, 0.7);
-    background: linear-gradient(rgba(248, 113, 113, 0.08), rgba(248, 113, 113, 0.08)), #0b1120;
+    border-left-color: var(--diff-del-border);
+    background: linear-gradient(var(--diff-del-bg), var(--diff-del-bg)), var(--code-bg);
   }}
   .diff-meta {{ color: var(--accent); }}
   .diff-hunk {{
     color: var(--accent);
     margin-top: 6px;
-    background: rgba(56, 189, 248, 0.1);
+    background: var(--accent-soft-bg);
     font-weight: 600;
   }}
   .diff-hunk .mlir-line-gutter {{
     border-left-color: var(--accent);
-    background: linear-gradient(rgba(56, 189, 248, 0.1), rgba(56, 189, 248, 0.1)), #0b1120;
+    background: linear-gradient(var(--accent-soft-bg), var(--accent-soft-bg)), var(--code-bg);
   }}
   .diff-hunk .mlir-line-text {{
     padding: 3px 14px 3px 4px;
@@ -3022,7 +3783,7 @@ fn render_timeline_html_views(
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     color: var(--muted);
-    background: rgba(30, 41, 59, 0.75);
+    background: var(--surface-subtle);
     border: 1px dashed var(--border-interactive);
     border-left: none;
     border-right: none;
@@ -3032,21 +3793,23 @@ fn render_timeline_html_views(
     border-color: var(--accent);
   }}
   .diff-active-change {{
-    box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.55);
+    box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.55);
   }}
   .diff-active-change .mlir-line-gutter {{
-    box-shadow: inset 0 1px 0 rgba(250, 204, 21, 0.55),
-      inset 0 -1px 0 rgba(250, 204, 21, 0.55);
+    box-shadow: inset 0 1px 0 rgba(245, 158, 11, 0.55),
+      inset 0 -1px 0 rgba(245, 158, 11, 0.55);
   }}
   .mlir-line-match {{
-    background: rgba(56, 189, 248, 0.22);
-    box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+    background: var(--accent-soft-bg-strong);
+    box-shadow: inset 0 0 0 1px var(--accent-border);
   }}
   .mlir-line-match .mlir-line-gutter {{
     border-left-color: var(--accent);
-    background: linear-gradient(rgba(56, 189, 248, 0.22), rgba(56, 189, 248, 0.22)), #0b1120;
-    box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.45),
-      inset 0 -1px 0 rgba(56, 189, 248, 0.45);
+    background:
+      linear-gradient(var(--accent-soft-bg-strong), var(--accent-soft-bg-strong)),
+      var(--code-bg);
+    box-shadow: inset 0 1px 0 var(--accent-border),
+      inset 0 -1px 0 var(--accent-border);
   }}
   .mlir-linkable {{
     cursor: pointer;
@@ -3055,16 +3818,18 @@ fn render_timeline_html_views(
     transition: background 0.12s;
   }}
   .mlir-linkable:hover {{
-    background: rgba(56, 189, 248, 0.14);
+    background: var(--accent-soft-bg);
   }}
   .mlir-linkable:hover .mlir-line-gutter {{
-    background: linear-gradient(rgba(56, 189, 248, 0.14), rgba(56, 189, 248, 0.14)), #0b1120;
+    background: linear-gradient(var(--accent-soft-bg), var(--accent-soft-bg)), var(--code-bg);
   }}
   .mlir-linkable.mlir-line-match:hover {{
-    background: rgba(56, 189, 248, 0.24);
+    background: var(--accent-soft-bg-strong);
   }}
   .mlir-linkable.mlir-line-match:hover .mlir-line-gutter {{
-    background: linear-gradient(rgba(56, 189, 248, 0.24), rgba(56, 189, 248, 0.24)), #0b1120;
+    background:
+      linear-gradient(var(--accent-soft-bg-strong), var(--accent-soft-bg-strong)),
+      var(--code-bg);
   }}
   .mlir-linkable:focus-visible {{
     outline: 2px solid var(--accent);
@@ -3088,7 +3853,7 @@ fn render_timeline_html_views(
     font-variant-numeric: tabular-nums;
   }}
   .arena-metric {{
-    background: #0b1120;
+    background: var(--surface-subtle);
     border: 1px solid var(--border);
     border-radius: 6px;
     padding: 6px 7px;
@@ -3138,14 +3903,14 @@ fn render_timeline_html_views(
     white-space: nowrap;
   }}
   .arena-delta.down {{
-    background: rgba(6, 78, 59, 0.65);
-    color: #34d399;
-    border: 1px solid rgba(16, 185, 129, 0.45);
+    background: var(--delta-down-bg);
+    color: var(--delta-down-text);
+    border: 1px solid var(--delta-down-border);
   }}
   .arena-delta.up {{
-    background: rgba(69, 26, 3, 0.65);
-    color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.45);
+    background: var(--delta-up-bg);
+    color: var(--delta-up-text);
+    border: 1px solid var(--delta-up-border);
   }}
   .arena-reuse-row {{
     display: flex;
@@ -3163,7 +3928,7 @@ fn render_timeline_html_views(
     white-space: nowrap;
   }}
   .arena-reuse-val {{
-    color: #cbd5e1;
+    color: var(--text-secondary);
     font-weight: 600;
   }}
   .arena-reuse-sep {{
@@ -3192,7 +3957,7 @@ fn render_timeline_html_views(
   .kbd-hint {{
     padding: 0 4px;
     border-radius: 3px;
-    background: #0f172a;
+    background: var(--badge-bg);
     border: 1px solid var(--border);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 9.5px;
@@ -3210,7 +3975,7 @@ fn render_timeline_html_views(
     display: inline-block;
     padding: 1px 6px;
     border-radius: 4px;
-    background: #0f172a;
+    background: var(--badge-bg);
     border: 1px solid var(--border);
     font-size: 10.5px;
     color: var(--muted);
@@ -3244,22 +4009,22 @@ fn render_timeline_html_views(
     transition: background 0.15s, border-color 0.15s;
   }}
   .jump-pill.producer {{
-    background: #451a03;
-    color: #fcd34d;
-    border: 1px solid rgba(245, 158, 11, 0.7);
+    background: var(--producer-bg);
+    color: var(--producer-text);
+    border: 1px solid var(--producer-border);
   }}
   .jump-pill.producer:hover {{
-    background: #78350f;
-    border-color: #fbbf24;
+    background: var(--producer-hover-bg);
+    border-color: #d97706;
   }}
   .jump-pill.consumer {{
-    background: #064e3b;
-    color: #6ee7b7;
-    border: 1px solid rgba(16, 185, 129, 0.7);
+    background: var(--consumer-bg);
+    color: var(--consumer-text);
+    border: 1px solid var(--consumer-border);
   }}
   .jump-pill.consumer:hover {{
-    background: #065f46;
-    border-color: #34d399;
+    background: var(--consumer-hover-bg);
+    border-color: #059669;
   }}
   .inspector-rel-item {{
     display: inline-flex;
@@ -3273,9 +4038,9 @@ fn render_timeline_html_views(
     align-items: center;
     padding: 2px 7px;
     border-radius: 6px;
-    background: rgba(56, 189, 248, 0.12);
-    color: #bae6fd;
-    border: 1px solid rgba(56, 189, 248, 0.5);
+    background: var(--accent-soft-bg);
+    color: var(--accent-text-strong);
+    border: 1px solid var(--accent-border);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10.5px;
     line-height: 1.35;
@@ -3283,18 +4048,119 @@ fn render_timeline_html_views(
     transition: background 0.15s, border-color 0.15s, color 0.15s;
   }}
   .inspector-edge-btn:hover {{
-    background: rgba(56, 189, 248, 0.24);
-    border-color: #38bdf8;
-    color: #e0f2fe;
+    background: var(--accent-soft-bg-strong);
+    border-color: var(--accent);
+    color: var(--text);
   }}
   .inspector-edge-btn:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-    border-color: #38bdf8;
+    border-color: var(--accent);
   }}
   .inspector-attrs {{
     margin-top: 2px;
     font-size: 11.5px;
+  }}
+  .inspector-copy-btn:not(.copied) {{
+    border-color: var(--accent-border, rgba(56, 189, 248, 0.5));
+    color: var(--accent);
+  }}
+  .inspector-copy-btn:not(.copied):hover:not(:disabled) {{
+    background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));
+    border-color: var(--accent);
+    color: var(--accent-text-strong, var(--text));
+  }}
+  .inspector-section-title {{
+    margin: 10px 0 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }}
+  .inspector-initializers {{
+    margin-bottom: 8px;
+  }}
+  .inspector-init-card {{
+    background: var(--surface-subtle, var(--bg));
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+  }}
+  .inspector-init-head {{
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--node-head-border, rgba(148, 163, 184, 0.18));
+  }}
+  .inspector-init-key {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-all;
+  }}
+  .inspector-init-shape {{
+    margin-top: 2px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }}
+  .inspector-init-grid {{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 10px;
+    font-size: 11px;
+  }}
+  .inspector-init-kv {{
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }}
+  .inspector-init-k {{
+    font-size: 10px;
+    color: var(--muted);
+  }}
+  .inspector-init-v {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }}
+  .inspector-init-v.accent {{
+    color: var(--accent);
+  }}
+  .inspector-init-preview {{
+    margin-top: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--node-head-border, rgba(148, 163, 184, 0.18));
+  }}
+  .inspector-init-preview > summary {{
+    cursor: pointer;
+    font-size: 10.5px;
+    color: var(--muted);
+    user-select: none;
+  }}
+  .inspector-init-preview > summary:hover {{
+    color: var(--text);
+  }}
+  .inspector-init-values {{
+    margin-top: 5px;
+    padding: 5px 7px;
+    border-radius: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 11px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+    line-height: 1.45;
   }}
   .inspector-edge-header {{
     display: flex;
@@ -3307,14 +4173,14 @@ fn render_timeline_html_views(
     display: inline-block;
     padding: 2px 8px;
     border-radius: 4px;
-    background: rgba(56, 189, 248, 0.15);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-    color: #7dd3fc;
+    background: var(--accent-soft-bg);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
     font-size: 10.5px;
     font-weight: 600;
   }}
   .inspector-edge-ssa {{
-    color: #7dd3fc;
+    color: var(--accent-text);
     font-weight: 700;
   }}
   .inspector-type-box {{
@@ -3322,7 +4188,7 @@ fn render_timeline_html_views(
     margin-bottom: 8px;
     border-radius: 6px;
     border: 1px solid var(--border);
-    background: #0b1120;
+    background: var(--surface-subtle);
   }}
   .inspector-type-label {{
     font-size: 10px;
@@ -3346,14 +4212,14 @@ fn render_timeline_html_views(
     margin-bottom: 6px;
     border-radius: 6px;
     border: 1px solid var(--border);
-    background: rgba(15, 23, 42, 0.72);
+    background: var(--surface-subtle);
   }}
   .inspector-notice {{
     padding: 8px 10px;
     border-radius: 6px;
-    border: 1px solid rgba(245, 158, 11, 0.55);
-    background: rgba(245, 158, 11, 0.12);
-    color: #fde68a;
+    border: 1px solid var(--notice-border);
+    background: var(--notice-bg);
+    color: var(--notice-text);
     font-size: 12px;
   }}
   .inspector-notice.hidden-selection-notice {{
@@ -3371,13 +4237,13 @@ fn render_timeline_html_views(
   }}
   .inspector-notice-btn {{
     flex-shrink: 0;
-    border-color: rgba(245, 158, 11, 0.7);
-    background: rgba(245, 158, 11, 0.18);
-    color: #fef3c7;
+    border-color: var(--notice-border);
+    background: var(--notice-btn-bg);
+    color: var(--notice-btn-text);
   }}
   .inspector-notice-btn:hover {{
-    background: rgba(245, 158, 11, 0.28);
-    border-color: #fbbf24;
+    background: var(--notice-btn-hover-bg);
+    border-color: #d97706;
   }}
   .node-card {{
     position: relative;
@@ -3394,22 +4260,22 @@ fn render_timeline_html_views(
     padding: 0;
     margin: 0;
     border: 1.5px solid var(--border);
-    background: #1e293b;
+    background: var(--node-card-bg);
     cursor: pointer;
     text-align: center;
     overflow: hidden;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+    box-shadow: var(--shadow-card);
     transition: border-color 0.15s, box-shadow 0.15s;
   }}
   .node-card:hover {{ border-color: var(--accent); }}
   .node-card.search-match,
   .arg-chip.search-match {{
-    border-color: #38bdf8;
-    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.55), 0 4px 12px rgba(56, 189, 248, 0.18);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent-border), 0 4px 12px var(--accent-soft-bg);
   }}
   .node-card.selected {{
-    border-color: #7dd3fc;
-    box-shadow: 0 0 0 2px var(--accent), 0 6px 16px rgba(56, 189, 248, 0.28);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent), 0 6px 16px var(--accent-soft-bg-strong);
   }}
   .node-card.search-dimmed,
   .arg-chip.search-dimmed {{
@@ -3483,8 +4349,8 @@ fn render_timeline_html_views(
   }}
   .node-card.search-active-match,
   .arg-chip.search-active-match {{
-    border-color: #7dd3fc;
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45), 0 0 16px rgba(56, 189, 248, 0.35);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft-bg-strong), 0 0 16px var(--accent-border);
     z-index: 2;
   }}
   .node-card.is-producer {{
@@ -3515,14 +4381,14 @@ fn render_timeline_html_views(
     flex-shrink: 0;
   }}
   .rel-tag.producer {{
-    background: #451a03;
-    color: #fcd34d;
-    border: 1px solid rgba(245, 158, 11, 0.7);
+    background: var(--producer-bg);
+    color: var(--producer-text);
+    border: 1px solid var(--producer-border);
   }}
   .rel-tag.consumer {{
-    background: #064e3b;
-    color: #6ee7b7;
-    border: 1px solid rgba(16, 185, 129, 0.7);
+    background: var(--consumer-bg);
+    color: var(--consumer-text);
+    border: 1px solid var(--consumer-border);
   }}
   .arg-chip > .rel-tag {{
     position: absolute;
@@ -3532,15 +4398,18 @@ fn render_timeline_html_views(
     pointer-events: none;
     line-height: 1.1;
     white-space: nowrap;
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    box-shadow: var(--shadow-card);
   }}
-  .cat-arg {{ border-color: #38bdf8; background: #0c2a40; }}
-  .cat-constant {{ border-color: #f59e0b; background: #382509; }}
-  .cat-shape {{ border-color: #a855f7; background: #2a1442; }}
-  .cat-quant {{ border-color: #ec4899; background: #3d122b; }}
-  .cat-composite {{ border-color: #10b981; background: #093527; }}
-  .cat-return {{ border-color: #64748b; background: #1e293b; }}
-  .cat-compute {{ border-color: #60a5fa; background: #172554; }}
+  .cat-arg {{ border-color: var(--cat-arg-border); background: var(--cat-arg-bg); }}
+  .cat-constant {{ border-color: var(--cat-constant-border); background: var(--cat-constant-bg); }}
+  .cat-shape {{ border-color: var(--cat-shape-border); background: var(--cat-shape-bg); }}
+  .cat-quant {{ border-color: var(--cat-quant-border); background: var(--cat-quant-bg); }}
+  .cat-composite {{
+    border-color: var(--cat-composite-border);
+    background: var(--cat-composite-bg);
+  }}
+  .cat-return {{ border-color: var(--cat-return-border); background: var(--cat-return-bg); }}
+  .cat-compute {{ border-color: var(--cat-compute-border); background: var(--cat-compute-bg); }}
   .node-head {{
     display: flex;
     align-items: center;
@@ -3548,8 +4417,8 @@ fn render_timeline_html_views(
     flex-wrap: wrap;
     gap: 8px;
     padding: 6px 12px;
-    background: rgba(15, 23, 42, 0.55);
-    border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+    background: var(--node-head-bg);
+    border-bottom: 1px solid var(--node-head-border);
   }}
   .node-cat {{
     display: inline-block;
@@ -3558,8 +4427,8 @@ fn render_timeline_html_views(
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--text);
-    background: rgba(15, 23, 42, 0.72);
-    border: 1px solid rgba(248, 250, 252, 0.25);
+    background: var(--node-cat-bg);
+    border: 1px solid var(--node-cat-border);
     border-radius: 999px;
     padding: 1px 8px;
     flex-shrink: 0;
@@ -3602,9 +4471,9 @@ fn render_timeline_html_views(
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 10.5px;
     font-weight: 600;
-    color: #bae6fd;
-    background: rgba(15, 23, 42, 0.72);
-    border: 1px solid rgba(125, 211, 252, 0.35);
+    color: var(--node-target-text);
+    background: var(--node-target-bg);
+    border: 1px solid var(--node-target-border);
     border-radius: 4px;
     padding: 1px 6px;
     word-break: break-all;
@@ -3621,16 +4490,16 @@ fn render_timeline_html_views(
     display: flex;
     justify-content: center;
     padding-top: 6px;
-    border-top: 1px solid rgba(148, 163, 184, 0.2);
+    border-top: 1px solid var(--node-head-border);
   }}
   .node-input-pill {{
     display: inline-block;
     max-width: 100%;
     padding: 2px 8px;
     border-radius: 5px;
-    border: 1px solid rgba(148, 163, 184, 0.28);
-    background: rgba(15, 23, 42, 0.78);
-    color: #cbd5e1;
+    border: 1px solid var(--node-input-border);
+    background: var(--node-input-bg);
+    color: var(--node-input-text);
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     font-size: 11px;
     line-height: 1.35;
@@ -3749,7 +4618,7 @@ fn render_timeline_html_views(
       align-items: stretch;
       gap: 4px;
       padding: 6px 12px;
-      background: #020617;
+      background: var(--header-bg);
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
     }}
@@ -3778,7 +4647,7 @@ fn render_timeline_html_views(
     }}
     .compact-tab[aria-selected="true"] {{
       border-color: var(--accent);
-      background: rgba(56, 189, 248, 0.18);
+      background: var(--accent-soft-bg);
       color: var(--text);
     }}
     .compact-tab.has-selection {{
@@ -3792,9 +4661,9 @@ fn render_timeline_html_views(
       white-space: nowrap;
       padding: 1px 6px;
       border-radius: 999px;
-      border: 1px solid rgba(56, 189, 248, 0.65);
-      background: rgba(56, 189, 248, 0.2);
-      color: #bae6fd;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft-bg-strong);
+      color: var(--accent-text-strong);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 10px;
       font-weight: 600;
@@ -3808,8 +4677,21 @@ fn render_timeline_html_views(
       overflow: auto;
       padding: 0;
     }}
+    .graph-viewport-shell {{
+      flex: 0 0 auto;
+      height: clamp(320px, 60vh, 620px);
+      height: clamp(320px, 60dvh, 620px);
+      max-width: 100%;
+      margin: 8px 10px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border-interactive);
+      overflow: clip;
+    }}
     .graph-viewport {{
-      min-height: 240px;
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 0;
+      max-height: 100%;
       max-width: 100%;
       overflow: auto;
       touch-action: pan-x pan-y;
@@ -3819,6 +4701,7 @@ fn render_timeline_html_views(
       bottom: 10px;
       max-width: calc(100% - 204px);
     }}
+    .graph-viewport-shell.minimap-collapsed .graph-viewport-hint,
     .graph-viewport.minimap-collapsed .graph-viewport-hint {{
       max-width: calc(100% - 120px);
     }}
@@ -3827,6 +4710,7 @@ fn render_timeline_html_views(
       bottom: 160px;
       max-width: calc(100% - 20px);
     }}
+    .graph-viewport-shell.minimap-collapsed .export-toast,
     .graph-viewport.minimap-collapsed .export-toast {{
       bottom: 48px;
     }}
@@ -3887,6 +4771,12 @@ fn render_timeline_html_views(
       max-height: none;
     }}
   }}
+  @media (max-width: 640px) {{
+    .graph-viewport-shell {{
+      height: clamp(280px, 44vh, 420px);
+      height: clamp(280px, 44dvh, 420px);
+    }}
+  }}
   @media (max-height: 500px) {{
     body {{
       height: auto;
@@ -3920,10 +4810,65 @@ fn render_timeline_html_views(
 ></div>
 <header>
   <h1>CastForge Pass Timeline &amp; IR Debugger</h1>
-  <div class="controls" id="timelineControls">
-    <button id="prevBtn" type="button">&#8592; Prev Pass</button>
-    <span id="stepIndicator" role="status" aria-live="polite" aria-atomic="true">Step 0</span>
-    <button id="nextBtn" type="button">Next Pass &#8594;</button>
+  <div class="header-actions">
+    <div class="controls" id="timelineControls">
+      <button id="prevBtn" type="button">&#8592; Prev Pass</button>
+      <span id="stepIndicator" role="status" aria-live="polite" aria-atomic="true">Step 0</span>
+      <button id="nextBtn" type="button">Next Pass &#8594;</button>
+    </div>
+    <div class="theme-switcher" id="themeSwitcher" role="group" aria-label="Color theme">
+      <button
+        id="themeSystemBtn"
+        type="button"
+        class="theme-btn"
+        data-theme-mode="system"
+        aria-pressed="true"
+        title="Follow system color scheme"
+      >System</button>
+      <button
+        id="themeLightBtn"
+        type="button"
+        class="theme-btn"
+        data-theme-mode="light"
+        aria-pressed="false"
+        title="Switch to light theme"
+      >
+        <svg class="theme-btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.5" />
+          <path
+            d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+          <path
+            d="M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+        </svg>
+        <span>Light</span>
+      </button>
+      <button
+        id="themeDarkBtn"
+        type="button"
+        class="theme-btn"
+        data-theme-mode="dark"
+        aria-pressed="false"
+        title="Switch to dark theme"
+      >
+        <svg class="theme-btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path
+            d="M12.8 10.2A5.5 5.5 0 0 1 5.8 3.2a5.5 5.5 0 1 0 7 7z"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>Dark</span>
+      </button>
+    </div>
   </div>
 </header>
 <div class="workspace" id="workspace" data-active-pane="graph">
@@ -4153,13 +5098,7 @@ fn render_timeline_html_views(
         </div>
         <div id="legendHost"></div>
       </div>
-      <div
-        class="graph-viewport"
-        id="graphViewport"
-        tabindex="0"
-        role="region"
-        aria-label="IR graph viewport"
-      >
+      <div class="graph-viewport-shell" id="graphViewportShell">
         <div
           class="search-zero-match-banner"
           id="searchZeroMatchBanner"
@@ -4178,10 +5117,18 @@ fn render_timeline_html_views(
             >Clear search</button>
           </span>
         </div>
-        <div class="graph-stage" id="graphStage">
-          <div id="canvasContent"></div>
+        <div
+          class="graph-viewport"
+          id="graphViewport"
+          tabindex="0"
+          role="region"
+          aria-label="IR graph viewport"
+        >
+          <div class="graph-stage" id="graphStage">
+            <div id="canvasContent"></div>
+          </div>
+          <div class="graph-overlay" id="graphOverlay" hidden></div>
         </div>
-        <div class="graph-overlay" id="graphOverlay" hidden></div>
         <div
           class="export-toast"
           id="exportToast"
@@ -4196,7 +5143,7 @@ fn render_timeline_html_views(
             <circle cx="10" cy="10" r="8" fill="currentColor" />
             <path
               d="M7 10.3l2 2 4-4.5"
-              stroke="#0f172a"
+              stroke="var(--toast-check-stroke)"
               stroke-width="1.8"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -4369,17 +5316,26 @@ fn render_timeline_html_views(
         <div id="arenaPanel" class="arena-panel"></div>
         <div class="pane-header">
           <h2 class="pane-header-title">Selected Operation Inspector</h2>
-          <button
-            id="clearSelectionBtn"
-            type="button"
-            class="mini-btn inspector-clear-btn"
-            title="Clear selection (Esc)"
-            aria-keyshortcuts="Escape"
-            hidden
-          >
-            <span>Clear</span>
-            <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
-          </button>
+          <div class="pane-header-actions">
+            <button
+              id="copyNodeJsonBtn"
+              type="button"
+              class="mini-btn inspector-copy-btn"
+              title="Copy selected node metadata and initializers as JSON"
+              hidden
+            >Copy JSON</button>
+            <button
+              id="clearSelectionBtn"
+              type="button"
+              class="mini-btn inspector-clear-btn"
+              title="Clear selection (Esc)"
+              aria-keyshortcuts="Escape"
+              hidden
+            >
+              <span>Clear</span>
+              <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+            </button>
+          </div>
         </div>
         <div class="inspector" id="inspector" aria-live="polite">
           Click any node or edge in the graph to inspect its tensor types and attributes.
@@ -4389,6 +5345,86 @@ fn render_timeline_html_views(
   </main>
 </div>
 <script>
+const THEME_STORAGE_KEY = 'castforge-viz-theme';
+const prefersLightQuery = typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-color-scheme: light)')
+  : null;
+let themePreference = 'system';
+let themeInitialized = false;
+
+function readStoredTheme() {{
+  try {{
+    const val = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (val === 'light' || val === 'dark' || val === 'system') return val;
+  }} catch (_err) {{}}
+  return 'system';
+}}
+
+function writeStoredTheme(mode) {{
+  try {{
+    window.localStorage.setItem(THEME_STORAGE_KEY, mode);
+  }} catch (_err) {{}}
+}}
+
+function resolveEffectiveTheme(mode) {{
+  const pref = mode || themePreference;
+  if (pref === 'light' || pref === 'dark') return pref;
+  return (prefersLightQuery && prefersLightQuery.matches) ? 'light' : 'dark';
+}}
+
+function syncThemeButtons() {{
+  const switcher = document.getElementById('themeSwitcher');
+  if (!switcher) return;
+  switcher.querySelectorAll('[data-theme-mode]').forEach(btn => {{
+    const active = btn.dataset.themeMode === themePreference;
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }});
+}}
+
+function applyTheme(mode, persist) {{
+  const next = (mode === 'light' || mode === 'dark') ? mode : 'system';
+  themePreference = next;
+  if (next === 'light' || next === 'dark') {{
+    document.documentElement.setAttribute('data-theme', next);
+  }} else {{
+    document.documentElement.removeAttribute('data-theme');
+  }}
+  if (persist) writeStoredTheme(next);
+  syncThemeButtons();
+  if (themeInitialized) {{
+    renderEdgeOverlays();
+    if (!minimapCollapsed) renderMinimap();
+  }}
+}}
+
+function setupThemeSwitcher() {{
+  const switcher = document.getElementById('themeSwitcher');
+  if (switcher) {{
+    switcher.querySelectorAll('[data-theme-mode]').forEach(btn => {{
+      btn.addEventListener('click', () => {{
+        applyTheme(btn.dataset.themeMode || 'system', true);
+        const eff = resolveEffectiveTheme();
+        announceStatus(`Theme set to ${{themePreference}} (${{eff}} mode).`);
+      }});
+    }});
+  }}
+  if (prefersLightQuery) {{
+    const onSchemeChange = () => {{
+      if (themePreference !== 'system') return;
+      renderEdgeOverlays();
+      if (!minimapCollapsed) renderMinimap();
+    }};
+    if (typeof prefersLightQuery.addEventListener === 'function') {{
+      prefersLightQuery.addEventListener('change', onSchemeChange);
+    }} else if (typeof prefersLightQuery.addListener === 'function') {{
+      prefersLightQuery.addListener(onSchemeChange);
+    }}
+  }}
+  syncThemeButtons();
+}}
+
+applyTheme(readStoredTheme(), false);
+
 const TIMELINE_DATA = {payload_json};
 const SNAPSHOTS = TIMELINE_DATA.snapshots || [];
 const FRAMES = (TIMELINE_DATA.frames || []).map(f => {{
@@ -4463,6 +5499,7 @@ let diffChangeEls = [];
 let currentChangeIdx = -1;
 let matchCountTimer = null;
 let copyFeedbackTimer = null;
+let copyNodeJsonFeedbackTimer = null;
 let activeCompactPane = 'graph';
 let compactTimelineOpen = false;
 let zoomScale = 1;
@@ -4472,6 +5509,8 @@ let edgeOverlayRaf = null;
 let minimapCollapsed = false;
 let minimapUserToggled = false;
 const minimapState = {{
+  worldX: 0,
+  worldY: 0,
   worldW: 1,
   worldH: 1,
   scale: 1,
@@ -4560,8 +5599,12 @@ function toggleLayoutDirection() {{
   }});
 }}
 
+function isCompactViewport() {{
+  return Boolean(compactViewportQuery && compactViewportQuery.matches);
+}}
+
 function syncCompactTabpanelSemantics() {{
-  const isCompact = Boolean(compactViewportQuery && compactViewportQuery.matches);
+  const isCompact = isCompactViewport();
   const panels = [
     ['canvasPane', 'tabGraph'],
     ['mlirPanel', 'tabMlir'],
@@ -4583,6 +5626,14 @@ function syncCompactTabpanelSemantics() {{
     hint.textContent = isCompact
       ? 'Ctrl/Cmd + scroll to zoom'
       : 'Scroll to pan \u00b7 Ctrl/Cmd + scroll to zoom \u00b7 Drag any card';
+  }}
+  if (!isCompact) {{
+    const vp = document.getElementById('graphViewport');
+    if (vp && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {{
+      vp.scrollLeft = 0;
+      vp.scrollTop = 0;
+      updateMinimapViewport();
+    }}
   }}
   if (!minimapUserToggled) {{
     setMinimapCollapsed(isCompact, false);
@@ -4708,6 +5759,7 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
   const banner = document.getElementById('searchZeroMatchBanner');
   const textEl = document.getElementById('searchZeroMatchText');
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   const show = Boolean(hasQuery && matchCount === 0 && !searchFilterOnly && renderedCount > 0);
   if (zeroMatchBannerTimer) {{
     clearTimeout(zeroMatchBannerTimer);
@@ -4715,6 +5767,7 @@ function syncZeroMatchBanner(hasQuery, rawQuery, matchCount, renderedCount, debo
   }}
   if (banner) banner.hidden = !show;
   if (vp) vp.classList.toggle('has-search-banner', show);
+  if (shell) shell.classList.toggle('has-search-banner', show);
   if (show && textEl) {{
     const noun = renderedCount === 1 ? 'node is' : 'nodes are';
     const suffix = ` \u2014 all ${{renderedCount}} ${{noun}} dimmed.`;
@@ -4863,9 +5916,15 @@ function setClearBtnVisible(visible) {{
   if (clearBtn) clearBtn.hidden = !visible;
 }}
 
+function setInspectorCopyBtnVisible(visible) {{
+  const copyBtn = document.getElementById('copyNodeJsonBtn');
+  if (copyBtn) copyBtn.hidden = !visible;
+}}
+
 function resetInspector() {{
   document.getElementById('inspector').textContent = INSPECTOR_PLACEHOLDER;
   setClearBtnVisible(false);
+  setInspectorCopyBtnVisible(false);
   updateInspectorTabBadge('');
 }}
 
@@ -5293,6 +6352,61 @@ function copyActiveMlir() {{
   }}
 }}
 
+function buildSelectedNodeJsonPayload(node) {{
+  const payload = {{
+    id: node.id,
+    label: node.label,
+    op_name: node.op_name,
+    category: node.category,
+    function_name: node.function_name || 'main',
+    result_type: node.result_type || '()',
+    result_names: Array.isArray(node.result_names) ? node.result_names : [],
+    result_types: Array.isArray(node.result_types) ? node.result_types : [],
+    attributes: (node.attributes && typeof node.attributes === 'object') ? node.attributes : {{}}
+  }};
+  if (node.target_name) payload.target_name = node.target_name;
+  if (Array.isArray(node.initializers) && node.initializers.length > 0) {{
+    payload.initializers = node.initializers;
+  }}
+  return payload;
+}}
+
+function showNodeJsonCopyFeedback(ok) {{
+  const btn = document.getElementById('copyNodeJsonBtn');
+  if (copyNodeJsonFeedbackTimer !== null) {{
+    clearTimeout(copyNodeJsonFeedbackTimer);
+    copyNodeJsonFeedbackTimer = null;
+  }}
+  if (btn) {{
+    btn.textContent = ok ? 'Copied!' : 'Copy failed';
+    btn.classList.toggle('copied', ok);
+  }}
+  announceStatus(ok ? 'Copied node JSON to clipboard' : 'Failed to copy node JSON');
+  copyNodeJsonFeedbackTimer = setTimeout(() => {{
+    copyNodeJsonFeedbackTimer = null;
+    if (btn) {{
+      btn.textContent = 'Copy JSON';
+      btn.classList.remove('copied');
+    }}
+  }}, COPY_FEEDBACK_MS);
+}}
+
+function copySelectedNodeJson() {{
+  const f = FRAMES[currentIdx];
+  const nodes = (f && f.graph && f.graph.nodes) ? f.graph.nodes : [];
+  const node = selectedNodeId ? nodes.find(n => n.id === selectedNodeId) : null;
+  if (!node) return;
+  const text = JSON.stringify(buildSelectedNodeJsonPayload(node), null, 2);
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {{
+    navigator.clipboard.writeText(text).then(
+      () => showNodeJsonCopyFeedback(true),
+      () => showNodeJsonCopyFeedback(fallbackCopyText(text))
+    );
+  }} else {{
+    showNodeJsonCopyFeedback(fallbackCopyText(text));
+  }}
+}}
+
 function renderMlirPane(f, autoScrollDiff) {{
   const codeEl = document.getElementById('mlirCode');
   const titleEl = document.getElementById('mlirHeaderTitle');
@@ -5553,6 +6667,7 @@ function clearSelection() {{
     }});
   }}
   const clearBtn = document.getElementById('clearSelectionBtn');
+  const copyJsonBtn = document.getElementById('copyNodeJsonBtn');
   const jumpBtn = document.getElementById('mlirJumpBtn');
   const inspector = document.getElementById('inspector');
   const prevCard = findRenderedCardById(prevId);
@@ -5562,11 +6677,13 @@ function clearSelection() {{
     : null;
   const focusTarget = (active && clearBtn && active === clearBtn)
     ? clearBtn
-    : (active && jumpBtn && active === jumpBtn)
-      ? jumpBtn
-      : (active && inspector && inspector.contains(active))
-        ? active
-        : prevEdgeLabel;
+    : (active && copyJsonBtn && active === copyJsonBtn)
+      ? copyJsonBtn
+      : (active && jumpBtn && active === jumpBtn)
+        ? jumpBtn
+        : (active && inspector && inspector.contains(active))
+          ? active
+          : prevEdgeLabel;
   if (focusTarget) {{
     withFocusHandoff(
       focusTarget,
@@ -5669,6 +6786,93 @@ function renderNodeRelItemsHtml(relNodes, relClass, emptyText, edges, node, edge
     }}).join('');
     return `<span class="inspector-rel-item">${{jumpBtn}}${{edgeBtns}}</span>`;
   }}).join('');
+}}
+
+function formatExternalSourceLabel(init) {{
+  if (!init || !init.external_path) return null;
+  const rawPath = String(init.external_path);
+  const parts = rawPath.split(/[\\/]/);
+  const fileName = parts[parts.length - 1] || rawPath;
+  const offset = Number(init.external_offset);
+  const length = Number(init.external_length);
+  const offsetHex = Number.isFinite(offset) ? '0x' + offset.toString(16) : '';
+  const shortText = offsetHex ? `${{fileName}} (offset ${{offsetHex}})` : fileName;
+  const lenText = Number.isFinite(length) ? `, ${{formatBytes(length)}}` : '';
+  const fullTitle = offsetHex
+    ? `${{rawPath}} (offset ${{offsetHex}}${{lenText}})`
+    : rawPath;
+  return {{ shortText, fullTitle }};
+}}
+
+function renderInitializersHtml(initializers) {{
+  if (!Array.isArray(initializers) || initializers.length === 0) return '';
+  const cards = initializers.map(init => {{
+    const shapeList = Array.isArray(init.shape) ? init.shape : [];
+    const shapeStr = shapeList.length > 0 ? shapeList.join(' x ') : 'scalar';
+    const hasElems = typeof init.num_elements === 'number' && Number.isFinite(init.num_elements);
+    const elemsStr = hasElems ? ` (${{init.num_elements.toLocaleString()}} elems)` : '';
+    const bytesNum = Number(init.storage_bytes);
+    const byteLabel = formatBytes(bytesNum);
+    const byteTitle = Number.isFinite(bytesNum)
+      ? `${{bytesNum.toLocaleString()}} bytes`
+      : byteLabel;
+    const rows = [
+      {{ k: 'Storage Dtype', v: init.storage_dtype || 'unknown' }},
+      {{ k: 'Byte Size', v: byteLabel, title: byteTitle }},
+      {{ k: 'Backing', v: init.backing || 'unknown' }}
+    ];
+    if (init.ggml_type) {{
+      rows.push({{ k: 'GGML Type', v: init.ggml_type }});
+    }}
+    if (init.scale !== undefined && init.scale !== null && init.scale !== '') {{
+      rows.push({{ k: 'Scale', v: String(init.scale) }});
+    }}
+    if (init.zero_point !== undefined && init.zero_point !== null) {{
+      rows.push({{ k: 'Zero Point', v: String(init.zero_point) }});
+    }}
+    if (hasElems && init.num_elements > 0 && Number.isFinite(bytesNum) && bytesNum > 0) {{
+      const f32Bytes = init.num_elements * 4;
+      if (f32Bytes > bytesNum) {{
+        const ratio = (f32Bytes / bytesNum).toFixed(1);
+        rows.push({{ k: 'Compression', v: `${{ratio}}x vs f32`, accent: true }});
+      }}
+    }}
+    const src = formatExternalSourceLabel(init);
+    if (src) {{
+      rows.push({{ k: 'Source', v: src.shortText, title: src.fullTitle }});
+    }}
+    const gridHtml = rows.map(r => {{
+      const cls = r.accent ? 'inspector-init-v accent' : 'inspector-init-v';
+      const titleAttr = r.title ? ` title="${{esc(r.title)}}"` : '';
+      return `<div class="inspector-init-kv">`
+        + `<span class="inspector-init-k">${{esc(r.k)}}</span>`
+        + `<span class="${{cls}}"${{titleAttr}}>${{esc(r.v)}}</span>`
+        + `</div>`;
+    }}).join('');
+    const samples = Array.isArray(init.sample_values) ? init.sample_values : [];
+    const previewHtml = samples.length > 0
+      ? `<details class="inspector-init-preview" open>`
+        + `<summary>Sample Values (first ${{samples.length}})</summary>`
+        + `<div class="inspector-init-values">[${{esc(samples.join(', '))}}]</div>`
+        + `</details>`
+      : '';
+    return `
+      <div class="inspector-init-card">
+        <div class="inspector-init-head">
+          <div class="inspector-init-key">${{esc(init.key || '')}}</div>
+          <div class="inspector-init-shape">${{esc(shapeStr + elemsStr)}}</div>
+        </div>
+        <div class="inspector-init-grid">${{gridHtml}}</div>
+        ${{previewHtml}}
+      </div>
+    `;
+  }}).join('');
+  return `
+    <div class="inspector-initializers">
+      <div class="inspector-section-title">Initializers (${{initializers.length}})</div>
+      ${{cards}}
+    </div>
+  `;
 }}
 
 function selectNode(node, cardEl, shouldScroll) {{
@@ -5792,6 +6996,7 @@ function selectNode(node, cardEl, shouldScroll) {{
         >Show in graph</button>
       </div>
     `;
+  const initializersHtml = renderInitializersHtml(node.initializers);
   const inspector = document.getElementById('inspector');
   inspector.innerHTML = `
     ${{hiddenNoticeHtml}}
@@ -5811,6 +7016,7 @@ function selectNode(node, cardEl, shouldScroll) {{
       <span class="inspector-rel-label">Consumers (${{consumerNodes.length}})</span>
       ${{consumerPills}}
     </div>
+    ${{initializersHtml}}
     <div class="inspector-attrs">${{attrs || fallback}}</div>
   `;
   const showBtn = document.getElementById('showHiddenNodeBtn');
@@ -5838,6 +7044,7 @@ function selectNode(node, cardEl, shouldScroll) {{
     }};
   }});
   setClearBtnVisible(true);
+  setInspectorCopyBtnVisible(true);
   highlightMlirForNode(node, edges, shouldScroll !== false);
   updateMlirActionBar();
   updateInspectorTabBadge(ssa ? '%' + ssa : (node.op_name || '1'));
@@ -6059,6 +7266,7 @@ function selectEdge(edge, shouldScroll) {{
     btn.onclick = () => jumpToNodeById(btn.dataset.targetId);
   }});
   setClearBtnVisible(true);
+  setInspectorCopyBtnVisible(false);
   highlightMlirForNode(prodNode, edges, shouldScroll !== false);
   updateMlirActionBar();
   updateInspectorTabBadge(ssa || 'Edge');
@@ -6341,7 +7549,8 @@ function nodeMatchesSearch(n, q, edges) {{
     n.label,
     n.category,
     n.result_type,
-    n.function_name
+    n.function_name,
+    n.target_name
   ];
   if (Array.isArray(n.result_names)) {{
     n.result_names.forEach(r => {{
@@ -6351,9 +7560,27 @@ function nodeMatchesSearch(n, q, edges) {{
       }}
     }});
   }}
+  if (n.attributes && typeof n.attributes === 'object') {{
+    Object.entries(n.attributes).forEach(([k, v]) => {{
+      hay.push(k, v);
+    }});
+  }}
+  if (Array.isArray(n.initializers)) {{
+    n.initializers.forEach(init => {{
+      if (!init) return;
+      hay.push(
+        init.key,
+        init.storage_dtype,
+        init.backing,
+        init.ggml_type,
+        init.external_path
+      );
+    }});
+  }}
   edges.forEach(e => {{
     if (e.from === n.id || e.to === n.id) {{
       if (e.ssa_name) hay.push('%' + e.ssa_name, e.ssa_name);
+      if (e.tensor_type) hay.push(e.tensor_type);
     }}
   }});
   return hay.some(v => String(v || '').toLowerCase().includes(q));
@@ -6670,6 +7897,7 @@ function showGraphOverlay(content) {{
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   if (overlay) {{
     overlay.innerHTML = '';
     if (content) overlay.appendChild(content);
@@ -6677,18 +7905,21 @@ function showGraphOverlay(content) {{
   }}
   if (stage) stage.hidden = true;
   if (vp) vp.classList.add('has-overlay');
+  if (shell) shell.classList.add('has-overlay');
 }}
 
 function clearGraphOverlay() {{
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   if (overlay) {{
     overlay.innerHTML = '';
     overlay.hidden = true;
   }}
   if (stage) stage.hidden = false;
   if (vp) vp.classList.remove('has-overlay');
+  if (shell) shell.classList.remove('has-overlay');
 }}
 
 function ensureGraphVisibleInViewport() {{
@@ -6766,6 +7997,55 @@ function zoomByFactor(factor) {{
   zoomAroundPoint(zoomScale * factor, rect.width / 2, rect.height / 2);
 }}
 
+function measureGraphContentBounds() {{
+  const stage = document.getElementById('graphStage');
+  const canvas = document.getElementById('canvasContent');
+  const fallbackW = stage
+    ? Math.max(1, stage.scrollWidth, stage.offsetWidth)
+    : 1;
+  const fallbackH = stage
+    ? Math.max(1, stage.scrollHeight, stage.offsetHeight)
+    : 1;
+  const fallback = {{
+    x: 0,
+    y: 0,
+    width: fallbackW,
+    height: fallbackH,
+    hasContent: false
+  }};
+  if (!stage || !canvas) return fallback;
+  const stRect = stage.getBoundingClientRect();
+  if (stRect.width <= 0 || stRect.height <= 0) return fallback;
+  const safeZoom = Math.max(MIN_ZOOM, zoomScale || 1);
+  const sx = stage.offsetWidth > 0 ? stRect.width / stage.offsetWidth : safeZoom;
+  const sy = stage.offsetHeight > 0 ? stRect.height / stage.offsetHeight : safeZoom;
+  const items = canvas.querySelectorAll('.fn-section, .node-card, .arg-chip');
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  items.forEach(el => {{
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return;
+    const left = (r.left - stRect.left) / sx;
+    const top = (r.top - stRect.top) / sy;
+    const right = (r.right - stRect.left) / sx;
+    const bottom = (r.bottom - stRect.top) / sy;
+    if (left < minX) minX = left;
+    if (top < minY) minY = top;
+    if (right > maxX) maxX = right;
+    if (bottom > maxY) maxY = bottom;
+  }});
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) return fallback;
+  return {{
+    x: minX,
+    y: minY,
+    width: Math.max(1, maxX - minX),
+    height: Math.max(1, maxY - minY),
+    hasContent: true
+  }};
+}}
+
 function fitGraphToViewport() {{
   if (isGraphOverlayActive()) return;
   const vp = document.getElementById('graphViewport');
@@ -6780,16 +8060,20 @@ function fitGraphToViewport() {{
   vp.scrollLeft = 0;
   vp.scrollTop = 0;
   const vpRect = vp.getBoundingClientRect();
-  const cw = Math.max(1, stage.scrollWidth);
-  const ch = Math.max(1, stage.scrollHeight);
+  const bounds = measureGraphContentBounds();
+  const cw = Math.max(1, bounds.width);
+  const ch = Math.max(1, bounds.height);
   const pad = 16;
   const availW = Math.max(60, vpRect.width - pad * 2);
   const availH = Math.max(60, vpRect.height - pad * 2);
   zoomScale = clampZoom(Math.min(availW / cw, availH / ch, 1));
-  panX = Math.round((vpRect.width - cw * zoomScale) / 2);
-  panY = ch * zoomScale < availH
-    ? Math.round((vpRect.height - ch * zoomScale) / 2)
+  const scaledW = cw * zoomScale;
+  const scaledH = ch * zoomScale;
+  panX = Math.round((vpRect.width - scaledW) / 2 - bounds.x * zoomScale);
+  const targetTop = scaledH < availH
+    ? (vpRect.height - scaledH) / 2
     : pad;
+  panY = Math.round(targetTop - bounds.y * zoomScale);
   applyViewportTransform();
 }}
 
@@ -6798,16 +8082,50 @@ function resetViewport() {{
   const vp = document.getElementById('graphViewport');
   const stage = document.getElementById('graphStage');
   zoomScale = 1;
-  panY = 0;
   if (vp && stage) {{
     vp.scrollLeft = 0;
     vp.scrollTop = 0;
-    const vpW = vp.getBoundingClientRect().width;
-    const stW = stage.scrollWidth;
-    panX = stW < vpW ? Math.round((vpW - stW) / 2) : 0;
+    const vpRect = vp.getBoundingClientRect();
+    const bounds = measureGraphContentBounds();
+    const pad = 16;
+    const centerX = bounds.x + bounds.width / 2;
+    panX = vpRect.width > 0 ? Math.round(vpRect.width / 2 - centerX) : 0;
+    panY = bounds.hasContent ? Math.round(pad - bounds.y) : 0;
   }} else {{
     panX = 0;
+    panY = 0;
   }}
+  applyViewportTransform();
+}}
+
+function frameInitialViewport() {{
+  if (isGraphOverlayActive()) return;
+  if (isHorizontalLayoutActive()) {{
+    fitGraphToViewport();
+    return;
+  }}
+  const vp = document.getElementById('graphViewport');
+  const stage = document.getElementById('graphStage');
+  if (!vp || !stage) {{
+    resetViewport();
+    return;
+  }}
+  vp.scrollLeft = 0;
+  vp.scrollTop = 0;
+  const vpRect = vp.getBoundingClientRect();
+  const bounds = measureGraphContentBounds();
+  const pad = 16;
+  const availW = Math.max(60, vpRect.width - pad * 2);
+  zoomScale = bounds.hasContent && bounds.width > availW
+    ? clampZoom(availW / bounds.width)
+    : 1;
+  const scaledW = bounds.width * zoomScale;
+  panX = vpRect.width > 0
+    ? Math.round((vpRect.width - scaledW) / 2 - bounds.x * zoomScale)
+    : 0;
+  panY = bounds.hasContent
+    ? Math.round(pad - bounds.y * zoomScale)
+    : 0;
   applyViewportTransform();
 }}
 
@@ -6842,43 +8160,63 @@ function rectsIntersect(a, b) {{
 
 function ensureRectInViewportSafeArea(vp, targetRect) {{
   if (!vp || !targetRect) return;
+  let rect = targetRect;
+  let hadDesktopScroll = false;
+  if (!isCompactViewport() && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {{
+    const prevLeft = vp.scrollLeft;
+    const prevTop = vp.scrollTop;
+    vp.scrollLeft = 0;
+    vp.scrollTop = 0;
+    hadDesktopScroll = true;
+    rect = {{
+      left: targetRect.left + prevLeft,
+      right: targetRect.right + prevLeft,
+      top: targetRect.top + prevTop,
+      bottom: targetRect.bottom + prevTop,
+      width: targetRect.width,
+      height: targetRect.height
+    }};
+  }}
   const vpRect = vp.getBoundingClientRect();
   if (vpRect.width <= 0 || vpRect.height <= 0) return;
-  if (targetRect.width <= 0 || targetRect.height <= 0) return;
+  if (rect.width <= 0 || rect.height <= 0) return;
   const margin = 24;
   const safeLeft = vpRect.left + margin;
   const safeRight = vpRect.right - margin;
   const safeTop = vpRect.top + margin;
   const safeBottom = vpRect.bottom - margin;
-  const outX = targetRect.left < safeLeft || targetRect.right > safeRight;
-  const outY = targetRect.top < safeTop || targetRect.bottom > safeBottom;
+  const outX = rect.left < safeLeft || rect.right > safeRight;
+  const outY = rect.top < safeTop || rect.bottom > safeBottom;
   const minimapObs = getVisibleMinimapObstacle(12);
-  const hitsMinimap = Boolean(minimapObs && rectsIntersect(targetRect, minimapObs));
-  if (!outX && !outY && !hitsMinimap) return;
+  const hitsMinimap = Boolean(minimapObs && rectsIntersect(rect, minimapObs));
+  if (!outX && !outY && !hitsMinimap) {{
+    if (hadDesktopScroll) updateMinimapViewport();
+    return;
+  }}
 
   let dx = 0;
   let dy = 0;
-  const targetCx = targetRect.left + targetRect.width / 2;
-  const targetCy = targetRect.top + targetRect.height / 2;
+  const targetCx = rect.left + rect.width / 2;
+  const targetCy = rect.top + rect.height / 2;
   const vpCx = vpRect.left + vpRect.width / 2;
   const vpCy = vpRect.top + vpRect.height / 2;
   if (outX) {{
-    dx = targetRect.width > (safeRight - safeLeft)
-      ? safeLeft - targetRect.left
+    dx = rect.width > (safeRight - safeLeft)
+      ? safeLeft - rect.left
       : vpCx - targetCx;
   }}
   if (outY) {{
-    dy = targetRect.height > (safeBottom - safeTop)
-      ? safeTop - targetRect.top
+    dy = rect.height > (safeBottom - safeTop)
+      ? safeTop - rect.top
       : vpCy - targetCy;
   }}
 
   if (minimapObs) {{
     const nextRect = {{
-      left: targetRect.left + dx,
-      right: targetRect.right + dx,
-      top: targetRect.top + dy,
-      bottom: targetRect.bottom + dy
+      left: rect.left + dx,
+      right: rect.right + dx,
+      top: rect.top + dy,
+      bottom: rect.bottom + dy
     }};
     if (rectsIntersect(nextRect, minimapObs)) {{
       const shiftUp = minimapObs.top - nextRect.bottom;
@@ -6896,12 +8234,15 @@ function ensureRectInViewportSafeArea(vp, targetRect) {{
       }} else if (fitsLeft) {{
         dx += shiftLeft;
       }} else {{
-        dx = safeLeft - targetRect.left;
-        dy = safeTop - targetRect.top;
+        dx = safeLeft - rect.left;
+        dy = safeTop - rect.top;
       }}
     }}
   }}
-  if (dx === 0 && dy === 0) return;
+  if (dx === 0 && dy === 0) {{
+    if (hadDesktopScroll) updateMinimapViewport();
+    return;
+  }}
   panX += dx;
   panY += dy;
   applyViewportTransform();
@@ -7108,6 +8449,10 @@ function setupViewportPanZoom() {{
       ? e.target.closest('.node-card, .arg-chip, .edge-label')
       : null;
     if (target && vp.contains(target)) {{
+      if (!isCompactViewport()) {{
+        vp.scrollLeft = 0;
+        vp.scrollTop = 0;
+      }}
       try {{
         if (!target.matches(':focus-visible')) return;
       }} catch (_) {{}}
@@ -7199,10 +8544,12 @@ function setMinimapCollapsed(collapsed, fromUser) {{
   minimapCollapsed = Boolean(collapsed);
   if (fromUser) minimapUserToggled = true;
   const vp = document.getElementById('graphViewport');
+  const shell = document.getElementById('graphViewportShell');
   const card = document.getElementById('graphMinimap');
   const body = document.getElementById('graphMinimapBody');
   const btn = document.getElementById('minimapToggleBtn');
   if (vp) vp.classList.toggle('minimap-collapsed', minimapCollapsed);
+  if (shell) shell.classList.toggle('minimap-collapsed', minimapCollapsed);
   if (card) card.classList.toggle('is-collapsed', minimapCollapsed);
   if (body) body.hidden = minimapCollapsed;
   if (btn) {{
@@ -7253,8 +8600,10 @@ function updateMinimapViewport() {{
   const visWorldY = (vp.scrollTop - panY) / safeZoom;
   const visWorldW = vpRect.width / safeZoom;
   const visWorldH = vpRect.height / safeZoom;
-  const rawX = minimapState.offsetX + visWorldX * minimapState.scale;
-  const rawY = minimapState.offsetY + visWorldY * minimapState.scale;
+  const rawX = minimapState.offsetX
+    + (visWorldX - minimapState.worldX) * minimapState.scale;
+  const rawY = minimapState.offsetY
+    + (visWorldY - minimapState.worldY) * minimapState.scale;
   const rawW = visWorldW * minimapState.scale;
   const rawH = visWorldH * minimapState.scale;
   const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));
@@ -7279,14 +8628,17 @@ function renderMinimap() {{
     return;
   }}
   const items = canvas.querySelectorAll('.node-card, .arg-chip');
-  const worldW = Math.max(1, stage.scrollWidth, stage.offsetWidth);
-  const worldH = Math.max(1, stage.scrollHeight, stage.offsetHeight);
   const stRect = stage.getBoundingClientRect();
   if (items.length === 0 || stRect.width <= 0 || stRect.height <= 0) {{
     minimapState.hasNodes = false;
     updateMinimapViewport();
     return;
   }}
+  const bounds = measureGraphContentBounds();
+  const worldX = bounds.x;
+  const worldY = bounds.y;
+  const worldW = Math.max(1, bounds.width);
+  const worldH = Math.max(1, bounds.height);
   const sx = stage.offsetWidth > 0 ? stRect.width / stage.offsetWidth : (zoomScale || 1);
   const sy = stage.offsetHeight > 0 ? stRect.height / stage.offsetHeight : (zoomScale || 1);
   const availW = MINIMAP_W - MINIMAP_PAD * 2;
@@ -7294,6 +8646,8 @@ function renderMinimap() {{
   const mmScale = Math.min(availW / worldW, availH / worldH);
   const offsetX = (MINIMAP_W - worldW * mmScale) / 2;
   const offsetY = (MINIMAP_H - worldH * mmScale) / 2;
+  minimapState.worldX = worldX;
+  minimapState.worldY = worldY;
   minimapState.worldW = worldW;
   minimapState.worldH = worldH;
   minimapState.scale = mmScale;
@@ -7314,12 +8668,13 @@ function renderMinimap() {{
     const catKey = el.classList.contains('arg-chip')
       ? 'arg'
       : (catMatch ? catMatch[1] : 'compute');
-    const palette = EXPORT_CAT_COLORS[catKey] || EXPORT_CAT_COLORS.compute;
+    const activeCats = getActiveExportTheme().cats;
+    const palette = activeCats[catKey] || activeCats.compute;
     const rect = document.createElementNS(SVG_NS, 'rect');
     rect.setAttribute('class', 'minimap-node');
     if (nid) rect.dataset.nodeId = nid;
-    rect.setAttribute('x', (offsetX + wx * mmScale).toFixed(1));
-    rect.setAttribute('y', (offsetY + wy * mmScale).toFixed(1));
+    rect.setAttribute('x', (offsetX + (wx - worldX) * mmScale).toFixed(1));
+    rect.setAttribute('y', (offsetY + (wy - worldY) * mmScale).toFixed(1));
     rect.setAttribute('width', Math.max(3, ww * mmScale).toFixed(1));
     rect.setAttribute('height', Math.max(2.5, wh * mmScale).toFixed(1));
     rect.setAttribute('rx', '1.5');
@@ -7339,8 +8694,8 @@ function panViewportFromMinimapEvent(e) {{
   if (svgRect.width <= 0 || svgRect.height <= 0) return;
   const mx = ((e.clientX - svgRect.left) / svgRect.width) * MINIMAP_W;
   const my = ((e.clientY - svgRect.top) / svgRect.height) * MINIMAP_H;
-  const wx = (mx - minimapState.offsetX) / minimapState.scale;
-  const wy = (my - minimapState.offsetY) / minimapState.scale;
+  const wx = minimapState.worldX + (mx - minimapState.offsetX) / minimapState.scale;
+  const wy = minimapState.worldY + (my - minimapState.offsetY) / minimapState.scale;
   const vpRect = vp.getBoundingClientRect();
   vp.scrollLeft = 0;
   vp.scrollTop = 0;
@@ -7436,6 +8791,10 @@ function setupMinimap() {{
   const vp = document.getElementById('graphViewport');
   if (vp) {{
     vp.addEventListener('scroll', () => {{
+      if (!isCompactViewport() && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {{
+        vp.scrollLeft = 0;
+        vp.scrollTop = 0;
+      }}
       if (!minimapCollapsed) updateMinimapViewport();
     }}, {{ passive: true }});
   }}
@@ -7768,9 +9127,16 @@ function renderEdgeOverlays() {{
     const defId = `edge-arrow-default-${{idx}}`;
     const actId = `edge-arrow-active-${{idx}}`;
     const dimId = `edge-arrow-dim-${{idx}}`;
+    const rootStyle = typeof getComputedStyle === 'function'
+      ? getComputedStyle(document.documentElement)
+      : null;
+    const activeEdgeColor = (rootStyle && rootStyle.getPropertyValue('--accent').trim())
+      || '#38bdf8';
+    const dimEdgeColor = (rootStyle && rootStyle.getPropertyValue('--border').trim())
+      || '#334155';
     defs.appendChild(createSvgArrowMarker(defId, defaultEdgeColor));
-    defs.appendChild(createSvgArrowMarker(actId, '#38bdf8'));
-    defs.appendChild(createSvgArrowMarker(dimId, '#334155'));
+    defs.appendChild(createSvgArrowMarker(actId, activeEdgeColor));
+    defs.appendChild(createSvgArrowMarker(dimId, dimEdgeColor));
     svg.appendChild(defs);
 
     const outLists = new Map();
@@ -8195,14 +9561,92 @@ function truncateSvgText(text, maxChars) {{
 }}
 
 const EXPORT_CAT_COLORS = {{
-  arg: {{ fill: '#0c2a40', stroke: '#38bdf8' }},
-  constant: {{ fill: '#382509', stroke: '#f59e0b' }},
-  shape: {{ fill: '#2a1442', stroke: '#a855f7' }},
-  quant: {{ fill: '#3d122b', stroke: '#ec4899' }},
-  composite: {{ fill: '#093527', stroke: '#10b981' }},
-  return: {{ fill: '#1e293b', stroke: '#64748b' }},
-  compute: {{ fill: '#172554', stroke: '#60a5fa' }}
+  dark: {{
+    arg: {{ fill: '#0c2a40', stroke: '#38bdf8' }},
+    constant: {{ fill: '#382509', stroke: '#f59e0b' }},
+    shape: {{ fill: '#2a1442', stroke: '#a855f7' }},
+    quant: {{ fill: '#3d122b', stroke: '#ec4899' }},
+    composite: {{ fill: '#093527', stroke: '#10b981' }},
+    return: {{ fill: '#1e293b', stroke: '#64748b' }},
+    compute: {{ fill: '#172554', stroke: '#60a5fa' }}
+  }},
+  light: {{
+    arg: {{ fill: '#e0f2fe', stroke: '#0284c7' }},
+    constant: {{ fill: '#fef3c7', stroke: '#d97706' }},
+    shape: {{ fill: '#f3e8ff', stroke: '#7c3aed' }},
+    quant: {{ fill: '#fce7f3', stroke: '#db2777' }},
+    composite: {{ fill: '#d1fae5', stroke: '#059669' }},
+    return: {{ fill: '#f1f5f9', stroke: '#64748b' }},
+    compute: {{ fill: '#dbeafe', stroke: '#2563eb' }}
+  }}
 }};
+
+const EXPORT_THEMES = {{
+  dark: {{
+    canvasBg: '#0d1322',
+    fnBg: '#0f172a',
+    fnBorder: '#334155',
+    fnHeaderBg: '#1e293b',
+    fnTitle: '#38bdf8',
+    fnCount: '#94a3b8',
+    stripBg: '#09101d',
+    stripBorder: '#334155',
+    stripHeader: '#94a3b8',
+    chipBg: '#0c2a40',
+    chipText: '#e2e8f0',
+    nodeHeadBg: 'rgba(15,23,42,0.55)',
+    nodeHeadBorder: 'rgba(148,163,184,0.25)',
+    nodeCat: '#f1f5f9',
+    nodeSsa: '#f1f5f9',
+    nodeOp: '#f8fafc',
+    nodeTargetBg: 'rgba(15,23,42,0.72)',
+    nodeTargetBorder: 'rgba(125,211,252,0.35)',
+    nodeTargetText: '#bae6fd',
+    nodeTy: '#94a3b8',
+    nodeInputSep: 'rgba(148,163,184,0.2)',
+    nodeInputBg: 'rgba(15,23,42,0.78)',
+    nodeInputBorder: 'rgba(148,163,184,0.28)',
+    nodeInputText: '#cbd5e1',
+    edgeLabelBg: '#0b1326',
+    edgeLabelBorder: '#64748b',
+    edgeLabelText: '#cbd5e1',
+    cats: EXPORT_CAT_COLORS.dark
+  }},
+  light: {{
+    canvasBg: '#f8fafc',
+    fnBg: '#ffffff',
+    fnBorder: '#cbd5e1',
+    fnHeaderBg: '#f1f5f9',
+    fnTitle: '#0369a1',
+    fnCount: '#4b5563',
+    stripBg: '#f1f5f9',
+    stripBorder: '#cbd5e1',
+    stripHeader: '#4b5563',
+    chipBg: '#e0f2fe',
+    chipText: '#075985',
+    nodeHeadBg: 'rgba(15,23,42,0.05)',
+    nodeHeadBorder: 'rgba(100,116,139,0.22)',
+    nodeCat: '#0f172a',
+    nodeSsa: '#0f172a',
+    nodeOp: '#0f172a',
+    nodeTargetBg: '#e0f2fe',
+    nodeTargetBorder: 'rgba(3,105,161,0.35)',
+    nodeTargetText: '#075985',
+    nodeTy: '#4b5563',
+    nodeInputSep: 'rgba(100,116,139,0.22)',
+    nodeInputBg: '#ffffff',
+    nodeInputBorder: '#cbd5e1',
+    nodeInputText: '#334155',
+    edgeLabelBg: '#ffffff',
+    edgeLabelBorder: '#64748b',
+    edgeLabelText: '#334155',
+    cats: EXPORT_CAT_COLORS.light
+  }}
+}};
+
+function getActiveExportTheme() {{
+  return resolveEffectiveTheme() === 'light' ? EXPORT_THEMES.light : EXPORT_THEMES.dark;
+}}
 
 function buildExportFilename(ext) {{
   const f = FRAMES[currentIdx];
@@ -8277,6 +9721,7 @@ function serializeGraphToSvg() {{
   let nodeCount = 0;
   let labelCount = 0;
   const defaultEdgeStroke = resolveDefaultEdgeColor();
+  const expTheme = getActiveExportTheme();
 
   const parts = [];
   sections.forEach((sec, secIdx) => {{
@@ -8291,7 +9736,7 @@ function serializeGraphToSvg() {{
     parts.push(
       `<rect x="${{sx.toFixed(1)}}" y="${{sy.toFixed(1)}}" `
       + `width="${{sw.toFixed(1)}}" height="${{sh.toFixed(1)}}" `
-      + `rx="10" fill="#0f172a" stroke="#334155" stroke-width="1"/>`
+      + `rx="10" fill="${{expTheme.fnBg}}" stroke="${{expTheme.fnBorder}}" stroke-width="1"/>`
     );
 
     const hdr = sec.querySelector('.fn-header');
@@ -8304,10 +9749,10 @@ function serializeGraphToSvg() {{
       parts.push(
         `<rect x="${{hx.toFixed(1)}}" y="${{hy.toFixed(1)}}" `
         + `width="${{hw.toFixed(1)}}" height="${{hh.toFixed(1)}}" `
-        + `rx="10" fill="#1e293b"/>`
+        + `rx="10" fill="${{expTheme.fnHeaderBg}}"/>`
         + `<line x1="${{hx.toFixed(1)}}" y1="${{(hy + hh).toFixed(1)}}" `
         + `x2="${{(hx + hw).toFixed(1)}}" y2="${{(hy + hh).toFixed(1)}}" `
-        + `stroke="#334155" stroke-width="1"/>`
+        + `stroke="${{expTheme.fnBorder}}" stroke-width="1"/>`
       );
       const spans = hdr.querySelectorAll('span');
       const fnLabel = spans[0] ? spans[0].textContent : 'func.func';
@@ -8340,7 +9785,8 @@ function serializeGraphToSvg() {{
       parts.push(
         `<rect x="${{stX.toFixed(1)}}" y="${{stY.toFixed(1)}}" `
         + `width="${{stW.toFixed(1)}}" height="${{stH.toFixed(1)}}" `
-        + `rx="8" fill="#09101d" stroke="#334155" stroke-width="1"/>`
+        + `rx="8" fill="${{expTheme.stripBg}}" stroke="${{expTheme.stripBorder}}" `
+        + `stroke-width="1"/>`
       );
       const stripHdr = strip.querySelector('.inputs-strip-header');
       if (stripHdr) {{
@@ -8373,11 +9819,11 @@ function serializeGraphToSvg() {{
       const cy = (cr.top - baseTop) / scaleY + pad;
       const cw = cr.width / scaleX;
       const ch = cr.height / scaleY;
-      const stroke = EXPORT_CAT_COLORS.arg.stroke;
+      const stroke = expTheme.cats.arg.stroke;
       parts.push(
         `<rect x="${{cx.toFixed(1)}}" y="${{cy.toFixed(1)}}" `
         + `width="${{cw.toFixed(1)}}" height="${{ch.toFixed(1)}}" `
-        + `rx="6" fill="#0c2a40" stroke="${{stroke}}" stroke-width="1"/>`
+        + `rx="6" fill="${{expTheme.chipBg}}" stroke="${{stroke}}" stroke-width="1"/>`
       );
       const ssaEl = chip.querySelector('.arg-chip-ssa');
       const tyEl = chip.querySelector('.arg-chip-ty');
@@ -8401,7 +9847,7 @@ function serializeGraphToSvg() {{
       const ch = cr.height / scaleY;
       const catMatch = (card.className || '').match(/\bcat-([a-z]+)\b/);
       const catKey = catMatch ? catMatch[1] : 'compute';
-      const palette = EXPORT_CAT_COLORS[catKey] || EXPORT_CAT_COLORS.compute;
+      const palette = expTheme.cats[catKey] || expTheme.cats.compute;
       parts.push(
         `<rect x="${{cx.toFixed(1)}}" y="${{cy.toFixed(1)}}" `
         + `width="${{cw.toFixed(1)}}" height="${{ch.toFixed(1)}}" `
@@ -8415,10 +9861,10 @@ function serializeGraphToSvg() {{
       parts.push(
         `<rect x="${{(cx + 1).toFixed(1)}}" y="${{(cy + 1).toFixed(1)}}" `
         + `width="${{(cw - 2).toFixed(1)}}" height="${{headH.toFixed(1)}}" `
-        + `rx="7" fill="rgba(15,23,42,0.55)"/>`
+        + `rx="7" fill="${{expTheme.nodeHeadBg}}"/>`
         + `<line x1="${{cx.toFixed(1)}}" y1="${{(cy + headH).toFixed(1)}}" `
         + `x2="${{(cx + cw).toFixed(1)}}" y2="${{(cy + headH).toFixed(1)}}" `
-        + `stroke="rgba(148,163,184,0.25)" stroke-width="1"/>`
+        + `stroke="${{expTheme.nodeHeadBorder}}" stroke-width="1"/>`
       );
       const catEl = card.querySelector('.node-cat');
       const ssaEl = card.querySelector('.node-ssa');
@@ -8473,8 +9919,8 @@ function serializeGraphToSvg() {{
           parts.push(
             `<rect x="${{tgX.toFixed(1)}}" y="${{tgY.toFixed(1)}}" `
             + `width="${{tgW.toFixed(1)}}" height="${{tgH.toFixed(1)}}" `
-            + `rx="4" fill="rgba(15,23,42,0.72)" stroke="rgba(125,211,252,0.35)" `
-            + `stroke-width="1"/>`
+            + `rx="4" fill="${{expTheme.nodeTargetBg}}" `
+            + `stroke="${{expTheme.nodeTargetBorder}}" stroke-width="1"/>`
             + `<text x="${{(tgX + tgW / 2).toFixed(1)}}" y="${{(tgY + tgH / 2).toFixed(1)}}" `
             + `text-anchor="middle" dominant-baseline="central" class="svg-node-target">`
             + `${{xmlEsc(truncateSvgText(targetEl.textContent, tgMaxCh))}}</text>`
@@ -8510,7 +9956,7 @@ function serializeGraphToSvg() {{
           parts.push(
             `<line x1="${{inX.toFixed(1)}}" y1="${{inY.toFixed(1)}}" `
             + `x2="${{(inX + inW).toFixed(1)}}" y2="${{inY.toFixed(1)}}" `
-            + `stroke="rgba(148,163,184,0.2)" stroke-width="1"/>`
+            + `stroke="${{expTheme.nodeInputSep}}" stroke-width="1"/>`
           );
         }}
       }}
@@ -8525,8 +9971,8 @@ function serializeGraphToSvg() {{
           parts.push(
             `<rect x="${{ipX.toFixed(1)}}" y="${{ipY.toFixed(1)}}" `
             + `width="${{ipW.toFixed(1)}}" height="${{ipH.toFixed(1)}}" `
-            + `rx="5" fill="rgba(15,23,42,0.78)" stroke="rgba(148,163,184,0.28)" `
-            + `stroke-width="1"/>`
+            + `rx="5" fill="${{expTheme.nodeInputBg}}" `
+            + `stroke="${{expTheme.nodeInputBorder}}" stroke-width="1"/>`
             + `<text x="${{(ipX + ipW / 2).toFixed(1)}}" y="${{(ipY + ipH / 2).toFixed(1)}}" `
             + `text-anchor="middle" dominant-baseline="central" class="svg-node-input-pill">`
             + `${{xmlEsc(truncateSvgText(inputPillEl.textContent, ipMaxCh))}}</text>`
@@ -8554,7 +10000,8 @@ function serializeGraphToSvg() {{
           `<g opacity="1">`
           + `<rect x="${{xmlEsc(x)}}" y="${{xmlEsc(y)}}" `
           + `width="${{xmlEsc(w)}}" height="${{xmlEsc(h)}}" `
-          + `rx="9" fill="#0b1326" stroke="#64748b" stroke-width="1"/>`
+          + `rx="9" fill="${{expTheme.edgeLabelBg}}" `
+          + `stroke="${{expTheme.edgeLabelBorder}}" stroke-width="1"/>`
           + `<text x="${{xmlEsc(tx)}}" y="${{xmlEsc(ty)}}" `
           + `text-anchor="middle" dominant-baseline="central" `
           + `class="svg-edge-label-txt">${{xmlEsc(txt.textContent || '')}}</text>`
@@ -8579,29 +10026,29 @@ function serializeGraphToSvg() {{
     + `<defs>${{defsParts}}</defs>`
     + `<style>`
     + `.svg-fn-title{{font:700 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#38bdf8;}}`
+    + `fill:${{expTheme.fnTitle}};}}`
     + `.svg-fn-count{{font:500 11px ui-sans-serif,system-ui,-apple-system,sans-serif;`
-    + `fill:#94a3b8;}}`
+    + `fill:${{expTheme.fnCount}};}}`
     + `.svg-strip-hdr{{font:700 10px ui-sans-serif,system-ui,-apple-system,sans-serif;`
-    + `fill:#94a3b8;letter-spacing:0.06em;text-transform:uppercase;}}`
+    + `fill:${{expTheme.stripHeader}};letter-spacing:0.06em;text-transform:uppercase;}}`
     + `.svg-chip-txt{{font:600 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#e2e8f0;}}`
+    + `fill:${{expTheme.chipText}};}}`
     + `.svg-node-cat{{font:700 9.5px ui-sans-serif,system-ui,-apple-system,sans-serif;`
-    + `fill:#f1f5f9;letter-spacing:0.05em;text-transform:uppercase;}}`
+    + `fill:${{expTheme.nodeCat}};letter-spacing:0.05em;text-transform:uppercase;}}`
     + `.svg-node-ssa{{font:700 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#f1f5f9;}}`
+    + `fill:${{expTheme.nodeSsa}};}}`
     + `.svg-node-op{{font:700 12.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#f8fafc;}}`
+    + `fill:${{expTheme.nodeOp}};}}`
     + `.svg-node-target{{font:600 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,`
-    + `monospace;fill:#bae6fd;}}`
+    + `monospace;fill:${{expTheme.nodeTargetText}};}}`
     + `.svg-node-ty{{font:400 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;`
-    + `fill:#94a3b8;}}`
+    + `fill:${{expTheme.nodeTy}};}}`
     + `.svg-node-input-pill{{font:500 11px ui-monospace,SFMono-Regular,Menlo,Consolas,`
-    + `monospace;fill:#cbd5e1;}}`
+    + `monospace;fill:${{expTheme.nodeInputText}};}}`
     + `.svg-edge-label-txt{{font:500 10.5px ui-monospace,SFMono-Regular,Menlo,Consolas,`
-    + `monospace;fill:#cbd5e1;}}`
+    + `monospace;fill:${{expTheme.edgeLabelText}};}}`
     + `</style>`
-    + `<rect width="100%" height="100%" fill="#0d1322"/>`
+    + `<rect width="100%" height="100%" fill="${{expTheme.canvasBg}}"/>`
     + parts.join('')
     + `</svg>`;
   return {{ svg, width: totalW, height: totalH, nodeCount, labelCount }};
@@ -8666,7 +10113,7 @@ function exportGraphPng() {{
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.scale(scale, scale);
-      ctx.fillStyle = '#0d1322';
+      ctx.fillStyle = getActiveExportTheme().canvasBg;
       ctx.fillRect(0, 0, payload.width, payload.height);
       ctx.drawImage(img, 0, 0, payload.width, payload.height);
       if (typeof canvas.toBlob === 'function') {{
@@ -8728,6 +10175,7 @@ function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
         </div>
       `;
       setClearBtnVisible(true);
+      setInspectorCopyBtnVisible(false);
     }}
     return;
   }}
@@ -8755,6 +10203,7 @@ function reconcileSelectionAfterGraphRender(f, nodes, edges, cardById) {{
       </div>
     `;
     setClearBtnVisible(true);
+    setInspectorCopyBtnVisible(false);
   }}
 }}
 
@@ -9313,6 +10762,7 @@ if (mlirCodeEl) {{
     activateMlirLine(lineEl);
   }});
 }}
+document.getElementById('copyNodeJsonBtn').onclick = () => copySelectedNodeJson();
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
 const layoutVerticalBtn = document.getElementById('layoutVerticalBtn');
 if (layoutVerticalBtn) {{
@@ -9413,6 +10863,7 @@ window.addEventListener('keydown', e => {{
       || active.id === 'graphViewport'
       || active.closest('#mlirCode')
       || active.closest('#graphViewport')
+      || active.closest('#graphViewportShell')
       || inTextInput
       || active.closest('[role="tablist"]')
     )
@@ -9442,6 +10893,7 @@ if (narrowViewportQuery) {{
   }}
 }}
 syncCompactTabpanelSemantics();
+setupThemeSwitcher();
 setupPaneSplitter();
 setupViewportPanZoom();
 setupMinimap();
@@ -9462,11 +10914,8 @@ setLayoutDirection(resolveInitialLayoutDirection(), {{
   announce: false
 }});
 selectStep(FRAMES.length - 1);
-if (isHorizontalLayoutActive()) {{
-  fitGraphToViewport();
-}} else {{
-  resetViewport();
-}}
+frameInitialViewport();
+themeInitialized = true;
 </script>
 </body>
 </html>"##
@@ -11625,5 +13074,453 @@ module @minimap_zoom_test {
                 "rendered HTML missing layout toggle invariant `{needle}`"
             );
         }
+    }
+
+    #[test]
+    fn build_graph_json_attaches_tensor_store_initializers_and_omits_when_empty() {
+        use crate::ir::{GgmlType, TensorType, encode_ggml_blocks};
+        use std::path::PathBuf;
+
+        let mlir = r#"
+module @weight_inspector_test {
+  func.func @main(%x: tensor<16xf32>) -> tensor<16xf32> {
+    %w_f32 = stablehlo.constant dense_resource<w_f32> : tensor<16xf32>
+    %w_splat = stablehlo.constant dense_resource<w_splat> : tensor<16xf32>
+    %w_q8 = stablehlo.constant dense_resource<w_q8> : tensor<16xf32>
+    %w_q4k = stablehlo.constant dense_resource<w_q4k> : tensor<256xf32>
+    %w_ext_q = stablehlo.constant dense_resource<w_ext_q> : tensor<256xf32>
+    %w_raw = stablehlo.constant dense_resource<w_raw> : tensor<16xf32>
+    %w_ext = stablehlo.constant dense_resource<w_ext> : tensor<16xf32>
+    %w_sym = stablehlo.constant dense_resource<w_sym> : tensor<16xf32>
+    %sum = stablehlo.add %x, %w_f32 : tensor<16xf32>
+    func.return %sum : tensor<16xf32>
+  }
+}
+"#;
+        let mut module = crate::ir::parse_mlir(mlir).expect("parse weight module");
+        let ty16 = TensorType::static_shape(&[16], DType::F32);
+        let ty256 = TensorType::static_shape(&[256], DType::F32);
+
+        let f32_vals: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
+        module
+            .tensor_store
+            .insert(TensorEntry::from_f32("w_f32", ty16.clone(), f32_vals));
+        module
+            .tensor_store
+            .insert(TensorEntry::from_splat_f32("w_splat", ty16.clone(), 0.25));
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q8".to_string(),
+            ty: ty16.clone(),
+            backing: TensorBacking::QuantizedI8 {
+                data: (0..16).map(|i| i - 4).collect(),
+                scale: 0.125,
+                zero_point: 2,
+            },
+        });
+        let q4k_vals: Vec<f32> = (0..256).map(|i| (i as f32 - 128.0) * 0.01).collect();
+        let q4k_bytes =
+            encode_ggml_blocks(&q4k_vals, GgmlType::Q4_K).expect("encode Q4_K test block");
+        module.tensor_store.insert(TensorEntry {
+            name: "w_q4k".to_string(),
+            ty: ty256.clone(),
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::InMemory(q4k_bytes),
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_ext_q".to_string(),
+            ty: ty256,
+            backing: TensorBacking::QuantizedBlocks {
+                ggml_type: GgmlType::Q4_K,
+                storage: GgmlBlockStorage::ExternalFile {
+                    path: PathBuf::from("/nonexistent/weights.gguf"),
+                    offset: 0x104000,
+                    length: 144,
+                },
+            },
+        });
+        let raw_bytes: Vec<u8> = (0..16u32)
+            .flat_map(|i| (i as f32 + 1.0).to_le_bytes())
+            .collect();
+        module.tensor_store.insert(TensorEntry {
+            name: "w_raw".to_string(),
+            ty: ty16.clone(),
+            backing: TensorBacking::InMemory(raw_bytes),
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_ext".to_string(),
+            ty: ty16.clone(),
+            backing: TensorBacking::ExternalFile {
+                path: PathBuf::from("/nonexistent/model.safetensors"),
+                offset: 64,
+                length: 64,
+            },
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "w_sym".to_string(),
+            ty: ty16,
+            backing: TensorBacking::Symbolic,
+        });
+
+        let graph = build_graph_json(&module);
+        let find_node = |ssa: &str| {
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.result_names.iter().any(|r| r == ssa))
+                .expect("expected graph node")
+        };
+
+        // Node without TensorStore entries omits `initializers` in JSON
+        let add_node = find_node("%sum");
+        assert!(add_node.initializers.is_empty());
+        let add_json = serde_json::to_string(add_node).expect("serialize add node");
+        assert!(!add_json.contains("\"initializers\""));
+
+        // F32Data caps sample values at 8
+        let f32_init = &find_node("%w_f32").initializers[0];
+        assert_eq!(f32_init.key, "w_f32");
+        assert_eq!(f32_init.backing, "F32Data");
+        assert_eq!(f32_init.storage_dtype, "f32");
+        assert_eq!(f32_init.storage_bytes, 64);
+        assert_eq!(f32_init.num_elements, Some(16));
+        assert_eq!(f32_init.sample_values.len(), 8);
+        assert_eq!(f32_init.sample_values[0], "0");
+        assert_eq!(f32_init.sample_values[1], "0.5");
+
+        // SplatF32
+        let splat_init = &find_node("%w_splat").initializers[0];
+        assert_eq!(splat_init.backing, "SplatF32");
+        assert_eq!(splat_init.sample_values.len(), 8);
+        assert!(splat_init.sample_values.iter().all(|v| v == "0.25"));
+
+        // QuantizedI8
+        let q8_init = &find_node("%w_q8").initializers[0];
+        assert_eq!(q8_init.backing, "QuantizedI8");
+        assert_eq!(q8_init.storage_dtype, "i8");
+        assert_eq!(q8_init.storage_bytes, 16);
+        assert_eq!(q8_init.scale.as_deref(), Some("0.125"));
+        assert_eq!(q8_init.zero_point, Some(2));
+        assert_eq!(q8_init.sample_values.len(), 8);
+        assert_eq!(q8_init.sample_values[0], "-0.75");
+
+        // QuantizedBlocks (InMemory)
+        let q4k_init = &find_node("%w_q4k").initializers[0];
+        assert_eq!(q4k_init.backing, "QuantizedBlocks");
+        assert_eq!(q4k_init.storage_dtype, "Q4_K");
+        assert_eq!(q4k_init.ggml_type.as_deref(), Some("Q4_K"));
+        assert_eq!(q4k_init.storage_bytes, 144);
+        assert_eq!(q4k_init.sample_values.len(), 8);
+        assert!(q4k_init.external_path.is_none());
+
+        // QuantizedBlocks (ExternalFile) skips decoding external file
+        let ext_q_init = &find_node("%w_ext_q").initializers[0];
+        assert_eq!(ext_q_init.backing, "QuantizedBlocks");
+        assert_eq!(ext_q_init.ggml_type.as_deref(), Some("Q4_K"));
+        assert_eq!(
+            ext_q_init.external_path.as_deref(),
+            Some("/nonexistent/weights.gguf")
+        );
+        assert_eq!(ext_q_init.external_offset, Some(0x104000));
+        assert_eq!(ext_q_init.external_length, Some(144));
+        assert!(ext_q_init.sample_values.is_empty());
+
+        // InMemory raw bytes
+        let raw_init = &find_node("%w_raw").initializers[0];
+        assert_eq!(raw_init.backing, "InMemory");
+        assert_eq!(raw_init.sample_values.len(), 8);
+        assert_eq!(raw_init.sample_values[0], "1");
+
+        // ExternalFile skips decoding external file
+        let ext_init = &find_node("%w_ext").initializers[0];
+        assert_eq!(ext_init.backing, "ExternalFile");
+        assert_eq!(
+            ext_init.external_path.as_deref(),
+            Some("/nonexistent/model.safetensors")
+        );
+        assert_eq!(ext_init.external_offset, Some(64));
+        assert_eq!(ext_init.external_length, Some(64));
+        assert!(ext_init.sample_values.is_empty());
+
+        // Symbolic
+        let sym_init = &find_node("%w_sym").initializers[0];
+        assert_eq!(sym_init.backing, "Symbolic");
+        assert!(sym_init.sample_values.is_empty());
+    }
+
+    #[test]
+    fn format_graph_attribute_includes_structured_dense_element_count() {
+        let vals = (0..128)
+            .map(|i| format!("{i}.0"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let attr = Attribute::DenseElements {
+            ty: crate::ir::TensorType::static_shape(&[8, 16], DType::F32),
+            raw_literal: Arc::from(format!("[{vals}]")),
+        };
+        let formatted = format_graph_attribute(&attr);
+        assert!(
+            formatted.contains("128 elems,"),
+            "expected structured element count in `{formatted}`"
+        );
+        assert!(
+            formatted.ends_with("bytes total)> : tensor<8x16xf32>"),
+            "expected tensor type summary in `{formatted}`"
+        );
+    }
+
+    #[test]
+    fn timeline_html_includes_weight_inspector_copy_json_and_attribute_search() {
+        let html = render_timeline_html(&[]);
+        for needle in [
+            r#"id="copyNodeJsonBtn""#,
+            "function renderInitializersHtml(initializers)",
+            "function buildSelectedNodeJsonPayload(node)",
+            "function copySelectedNodeJson()",
+            "function setInspectorCopyBtnVisible(visible)",
+            "document.getElementById('copyNodeJsonBtn').onclick = () => copySelectedNodeJson();",
+            "Object.entries(n.attributes).forEach(([k, v]) => {",
+            "if (Array.isArray(n.initializers)) {",
+            "if (e.tensor_type) hay.push(e.tensor_type);",
+            "background: var(--surface-subtle, var(--bg));",
+            "color: var(--accent-text-strong, var(--text));",
+            "border-color: var(--accent-border, rgba(56, 189, 248, 0.5));",
+            "background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing weight inspector / search / copy hook `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_html_decouples_hud_overlays_into_viewport_shell() {
+        let html = render_timeline_html(&[]);
+
+        let shell_css = html
+            .split(".graph-viewport-shell {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".graph-viewport-shell CSS rule must exist");
+        assert!(
+            shell_css.contains("position: relative;") && shell_css.contains("overflow: clip;"),
+            ".graph-viewport-shell must be a non-scrolling relative clip container"
+        );
+
+        let desktop_vp_css = html
+            .split(".graph-viewport {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("desktop .graph-viewport CSS rule must exist");
+        assert!(
+            desktop_vp_css.contains("overflow: clip;")
+                && !desktop_vp_css.contains("overflow: hidden;"),
+            "desktop .graph-viewport must use overflow: clip instead of overflow: hidden"
+        );
+
+        let shell_html = html
+            .split(r#"<div class="graph-viewport-shell" id="graphViewportShell">"#)
+            .nth(1)
+            .and_then(|rest| rest.split("</section>").next())
+            .expect("#graphViewportShell markup must exist");
+        let vp_open = shell_html
+            .find(r#"id="graphViewport""#)
+            .expect("#graphViewport must live inside #graphViewportShell");
+        let vp_overlay = shell_html
+            .find(r#"id="graphOverlay""#)
+            .expect("#graphOverlay must live inside #graphViewport");
+        let vp_close = shell_html[vp_overlay..]
+            .find("</div>")
+            .and_then(|o| {
+                shell_html[vp_overlay + o + 6..]
+                    .find("</div>")
+                    .map(|c| vp_overlay + o + 6 + c)
+            })
+            .expect("#graphViewport closing tag must exist");
+        let vp_inner = &shell_html[vp_open..vp_close];
+        for overlay_id in [
+            r#"id="searchZeroMatchBanner""#,
+            r#"id="exportToast""#,
+            r#"id="graphViewportHint""#,
+            r#"id="graphMinimap""#,
+        ] {
+            assert!(
+                shell_html.contains(overlay_id),
+                "#graphViewportShell must contain `{overlay_id}`"
+            );
+            assert!(
+                !vp_inner.contains(overlay_id),
+                "`{overlay_id}` must be a sibling outside #graphViewport"
+            );
+        }
+
+        let safe_area_fn = html
+            .split("function ensureRectInViewportSafeArea(vp, targetRect) {")
+            .nth(1)
+            .and_then(|rest| rest.split("function ensureCardInViewport(").next())
+            .expect("ensureRectInViewportSafeArea must exist");
+        assert!(
+            safe_area_fn.contains("vp.scrollLeft = 0;")
+                && safe_area_fn.contains("vp.scrollTop = 0;"),
+            "ensureRectInViewportSafeArea must reset desktop native scroll offsets"
+        );
+
+        for needle in [
+            ".graph-viewport-shell.minimap-collapsed .graph-viewport-hint,",
+            ".graph-viewport-shell.has-overlay .graph-viewport-hint,",
+            ".graph-viewport-shell.has-overlay .graph-minimap,",
+            ".graph-viewport-shell.has-search-banner .graph-stage,",
+            ".graph-viewport-shell.minimap-collapsed .export-toast,",
+            ".graph-viewport-shell.has-overlay .export-toast,",
+            "if (shell) shell.classList.toggle('has-search-banner', show);",
+            "if (shell) shell.classList.add('has-overlay');",
+            "if (shell) shell.classList.remove('has-overlay');",
+            "if (shell) shell.classList.toggle('minimap-collapsed', minimapCollapsed);",
+            "if (!isCompactViewport() && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {",
+            "|| active.closest('#graphViewportShell')",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing viewport shell invariant `{needle}`"
+            );
+        }
+
+        let compact_1024_block = html
+            .split("@media (max-width: 1024px) {")
+            .nth(1)
+            .and_then(|rest| rest.split("@media (max-height: 500px) {").next())
+            .expect("@media (max-width: 1024px) block must exist");
+        let compact_shell_css = compact_1024_block
+            .split(".graph-viewport-shell {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("compact .graph-viewport-shell rule must exist");
+        assert!(
+            compact_shell_css.contains("height: clamp(320px, 60vh, 620px);")
+                && compact_shell_css.contains("height: clamp(320px, 60dvh, 620px);")
+                && compact_shell_css.contains("border: 1px solid var(--border-interactive);")
+                && compact_shell_css.contains("overflow: clip;")
+                && !compact_shell_css.contains("rgba(7, 11, 20"),
+            "compact .graph-viewport-shell must use theme-safe clamp() height and overflow: clip"
+        );
+        let compact_vp_css = compact_1024_block
+            .split(".graph-viewport {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("compact .graph-viewport rule must exist");
+        assert!(
+            compact_vp_css.contains("height: 100%;")
+                && compact_vp_css.contains("overflow: auto;")
+                && compact_vp_css.contains("touch-action: pan-x pan-y;"),
+            "compact .graph-viewport must fill .graph-viewport-shell with bounded scrolling"
+        );
+        let phone_shell_css = compact_1024_block
+            .split("@media (max-width: 640px) {")
+            .nth(1)
+            .and_then(|rest| rest.split(".graph-viewport-shell {").nth(1))
+            .and_then(|rest| rest.split('}').next())
+            .expect("phone @media (max-width: 640px) .graph-viewport-shell rule must exist");
+        assert!(
+            phone_shell_css.contains("height: clamp(280px, 44vh, 420px);")
+                && phone_shell_css.contains("height: clamp(280px, 44dvh, 420px);"),
+            "phone .graph-viewport-shell must use compact clamp() height"
+        );
+    }
+
+    #[test]
+    fn timeline_html_constrains_stage_width_and_frames_by_content_bounds() {
+        let html = render_timeline_html(&[]);
+
+        let stage_rule = html
+            .split("  .graph-stage {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect(".graph-stage CSS rule must exist");
+        assert!(
+            stage_rule.contains("width: 100%;") && stage_rule.contains("min-width: 0;"),
+            ".graph-stage must constrain width to 100% with min-width: 0"
+        );
+        assert!(
+            !stage_rule.contains("width: max-content;"),
+            ".graph-stage must not inflate via width: max-content"
+        );
+
+        for needle in [
+            "function measureGraphContentBounds()",
+            "canvas.querySelectorAll('.fn-section, .node-card, .arg-chip')",
+            "function frameInitialViewport()",
+            "const bounds = measureGraphContentBounds();",
+            "minimapState.worldX = worldX;",
+            "minimapState.worldY = worldY;",
+            "selectStep(FRAMES.length - 1);\nframeInitialViewport();",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing content-bounds framing invariant `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn timeline_html_supports_light_dark_and_system_themes() {
+        let html = render_timeline_html(&[]);
+
+        for needle in [
+            r#":root[data-theme="light"] {"#,
+            "@media (prefers-color-scheme: light) {",
+            r#":root:not([data-theme="dark"]) {"#,
+            "color-scheme: dark;",
+            "color-scheme: light;",
+            "--header-bg: #ffffff;",
+            "--code-bg: #ffffff;",
+            "--accent-hover: #075985;",
+            "--diff-add-text: #166534;",
+            ".arg-chip:hover .arg-chip-ssa {",
+            "--cat-arg-bg: #e0f2fe;",
+            "--cat-constant-bg: #fef3c7;",
+            "--cat-shape-bg: #f3e8ff;",
+            "--cat-quant-bg: #fce7f3;",
+            "--cat-composite-bg: #d1fae5;",
+            "--cat-return-bg: #f1f5f9;",
+            "--cat-compute-bg: #dbeafe;",
+            r#"id="themeSwitcher""#,
+            r#"role="group""#,
+            r#"aria-label="Color theme""#,
+            r#"id="themeSystemBtn""#,
+            r#"id="themeLightBtn""#,
+            r#"id="themeDarkBtn""#,
+            r#"data-theme-mode="system""#,
+            r#"data-theme-mode="light""#,
+            r#"data-theme-mode="dark""#,
+            "const THEME_STORAGE_KEY = 'castforge-viz-theme';",
+            "window.matchMedia('(prefers-color-scheme: light)')",
+            "window.localStorage.getItem(THEME_STORAGE_KEY)",
+            "window.localStorage.setItem(THEME_STORAGE_KEY, mode)",
+            "function readStoredTheme()",
+            "function writeStoredTheme(mode)",
+            "function resolveEffectiveTheme(mode)",
+            "function applyTheme(mode, persist)",
+            "function setupThemeSwitcher()",
+            "applyTheme(readStoredTheme(), false);",
+            "const EXPORT_CAT_COLORS = {",
+            "const EXPORT_THEMES = {",
+            "function getActiveExportTheme()",
+            "const activeCats = getActiveExportTheme().cats;",
+            "const expTheme = getActiveExportTheme();",
+            "ctx.fillStyle = getActiveExportTheme().canvasBg;",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing theme support invariant `{needle}`"
+            );
+        }
+
+        // Verify no forbidden low-contrast #475569 was introduced in light theme tokens.
+        assert!(
+            !html.contains("#475569"),
+            "timeline HTML must not contain low-contrast #475569"
+        );
     }
 }

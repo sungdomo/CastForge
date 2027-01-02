@@ -11,9 +11,26 @@
 
 #define CASTFORGE_ABI_VERSION 1U
 
-#define CASTFORGE_OK 0
-#define CASTFORGE_ERR 1
-#define CASTFORGE_ERR_PANIC 2
+/**
+ * Status codes returned by CastForge FFI functions (and by `castforge_last_error_code`).
+ *
+ * `CASTFORGE_OK` (0), `CASTFORGE_ERR` (1), and `CASTFORGE_ERR_PANIC` (2) preserve ABI v1 values;
+ * typed error codes start at 3. Callers checking `rc != CASTFORGE_OK` continue to work unchanged.
+ */
+typedef enum CastForgeStatus {
+    CASTFORGE_OK = 0,
+    CASTFORGE_ERR = 1,
+    CASTFORGE_ERR_PANIC = 2,
+    CASTFORGE_ERR_INVALID_ARGUMENT = 3,
+    CASTFORGE_ERR_NOT_FOUND = 4,
+    CASTFORGE_ERR_INVALID_MODEL = 5,
+    CASTFORGE_ERR_UNSUPPORTED = 6,
+    CASTFORGE_ERR_IO = 7,
+    CASTFORGE_ERR_COMPILE = 8,
+    CASTFORGE_ERR_RUNTIME = 9,
+    CASTFORGE_ERR_DEVICE = 10,
+    CASTFORGE_ERR_INVALID_STATE = 11
+} CastForgeStatus;
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,6 +45,18 @@ uint32_t castforge_abi_version(void);
  * Returns the static NUL-terminated CastForge library version string (e.g., "1.0.0").
  */
 const char *castforge_version(void);
+
+/**
+ * Returns the thread-local `CastForgeStatus` code from the latest FFI call on the current thread
+ * (`CASTFORGE_OK` if the latest call succeeded or no FFI call has failed on this thread).
+ */
+int32_t castforge_last_error_code(void);
+
+/**
+ * Returns a static NUL-terminated ASCII name for `status_code` (e.g., `"CASTFORGE_OK"`,
+ * `"CASTFORGE_ERR_NOT_FOUND"`, or `"CASTFORGE_ERR_UNKNOWN"` for unrecognized codes).
+ */
+const char *castforge_status_name(int32_t status_code);
 
 /**
  * Frees a heap-allocated NUL-terminated string returned by CastForge FFI functions
@@ -217,9 +246,11 @@ typedef struct CastForgeTensor {
  * worker threads per compiled session, `"cache_dir"` (string path) to specify an explicit
  * persistent disk cache directory, `"no_cache"` (boolean) to disable persistent disk caching
  * for the session (`"no_cache": true` cannot be combined with a non-empty `"cache_dir"`),
- * `"enable_profiling"` (boolean, default `false`) to collect per-operator / execution spans, and
+ * `"enable_profiling"` (boolean, default `false`) to collect per-operator / execution spans,
  * `"profile_file_prefix"` (non-empty string, default `"castforge_profile"`) for the Chrome Trace
- * output path prefix written by `castforge_session_end_profiling`.
+ * output path prefix written by `castforge_session_end_profiling`, and `"providers"` (optional
+ * non-empty JSON array of provider names or `{"name": "...", "options": {...}}` objects tried in
+ * order with fallback; cannot be combined with a non-default `"execution_mode"`).
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_create(
@@ -325,10 +356,11 @@ int32_t castforge_session_end_profiling(
 );
 
 /**
- * Serializes session metadata (target function name, execution mode, and input/output tensor
- * names, integer `shape` arrays, `symbolic_shape` arrays with integer extents / symbolic names /
- * `null` for unnamed dynamic dimensions, `dim_params` arrays with symbolic names or `null`,
- * dtypes, and byte sizes) as JSON into `*out_metadata_json`.
+ * Serializes session metadata (target function name, execution mode, active `providers` list,
+ * `provider_options` map, and input/output tensor names, integer `shape` arrays, `symbolic_shape`
+ * arrays with integer extents / symbolic names / `null` for unnamed dynamic dimensions,
+ * `dim_params` arrays with symbolic names or `null`, dtypes, and byte sizes) as JSON into
+ * `*out_metadata_json`.
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_metadata(
@@ -386,6 +418,20 @@ void castforge_free_tensors(CastForgeTensor *tensors, size_t num_tensors);
  */
 int32_t castforge_list_devices(
     char **out_devices_json,
+    char **out_error
+);
+
+/**
+ * Enumerates available execution providers on this host and writes a JSON array of provider names
+ * (e.g. `["wgpu","compiled","interpreter"]`) into `*out_providers_json` (free with
+ * `castforge_free_string`). `"wgpu"` is included only when built with `--features gpu-wgpu` and
+ * at least one live adapter exists; `"compiled"` is included when native compilation is ready;
+ * `"interpreter"` is always included. Never fails with a missing-feature error when `gpu-wgpu` is
+ * disabled.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_available_providers(
+    char **out_providers_json,
     char **out_error
 );
 
