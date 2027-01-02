@@ -1921,6 +1921,7 @@ fn render_timeline_html_views(
     --toast-icon: #34d399;
     --toast-check-stroke: #0f172a;
     --banner-bg: rgba(15, 23, 42, 0.96);
+    --banner-dot-bg: #fbbf24;
     --jump-btn-bg: rgba(12, 29, 46, 0.92);
     --jump-btn-hover-bg: rgba(17, 41, 64, 0.96);
     --jump-btn-disabled-bg: rgba(15, 23, 42, 0.6);
@@ -1939,16 +1940,18 @@ fn render_timeline_html_views(
     --producer-hover-bg: #78350f;
     --producer-text: #fcd34d;
     --producer-border: rgba(245, 158, 11, 0.7);
+    --producer-outline: #f59e0b;
     --consumer-bg: #064e3b;
     --consumer-hover-bg: #065f46;
     --consumer-text: #6ee7b7;
     --consumer-border: rgba(16, 185, 129, 0.7);
+    --consumer-outline: #10b981;
     --delta-down-bg: rgba(6, 78, 59, 0.65);
     --delta-down-text: #34d399;
-    --delta-down-border: rgba(16, 185, 129, 0.45);
+    --delta-down-border: #10b981;
     --delta-up-bg: rgba(69, 26, 3, 0.65);
     --delta-up-text: #fbbf24;
-    --delta-up-border: rgba(245, 158, 11, 0.45);
+    --delta-up-border: #f59e0b;
     --notice-bg: rgba(245, 158, 11, 0.12);
     --notice-border: rgba(245, 158, 11, 0.55);
     --notice-text: #fde68a;
@@ -2042,6 +2045,7 @@ fn render_timeline_html_views(
     --toast-icon: #16a34a;
     --toast-check-stroke: #ffffff;
     --banner-bg: rgba(255, 255, 255, 0.98);
+    --banner-dot-bg: #b45309;
     --jump-btn-bg: #e0f2fe;
     --jump-btn-hover-bg: #bae6fd;
     --jump-btn-disabled-bg: #f1f5f9;
@@ -2060,16 +2064,18 @@ fn render_timeline_html_views(
     --producer-hover-bg: #fde68a;
     --producer-text: #92400e;
     --producer-border: #d97706;
+    --producer-outline: #b45309;
     --consumer-bg: #d1fae5;
     --consumer-hover-bg: #a7f3d0;
     --consumer-text: #065f46;
     --consumer-border: #059669;
+    --consumer-outline: #047857;
     --delta-down-bg: #d1fae5;
     --delta-down-text: #065f46;
-    --delta-down-border: #10b981;
+    --delta-down-border: #047857;
     --delta-up-bg: #fef3c7;
     --delta-up-text: #92400e;
-    --delta-up-border: #d97706;
+    --delta-up-border: #b45309;
     --notice-bg: #fef3c7;
     --notice-border: #d97706;
     --notice-text: #78350f;
@@ -2164,6 +2170,7 @@ fn render_timeline_html_views(
       --toast-icon: #16a34a;
       --toast-check-stroke: #ffffff;
       --banner-bg: rgba(255, 255, 255, 0.98);
+      --banner-dot-bg: #b45309;
       --jump-btn-bg: #e0f2fe;
       --jump-btn-hover-bg: #bae6fd;
       --jump-btn-disabled-bg: #f1f5f9;
@@ -2182,16 +2189,18 @@ fn render_timeline_html_views(
       --producer-hover-bg: #fde68a;
       --producer-text: #92400e;
       --producer-border: #d97706;
+      --producer-outline: #b45309;
       --consumer-bg: #d1fae5;
       --consumer-hover-bg: #a7f3d0;
       --consumer-text: #065f46;
       --consumer-border: #059669;
+      --consumer-outline: #047857;
       --delta-down-bg: #d1fae5;
       --delta-down-text: #065f46;
-      --delta-down-border: #10b981;
+      --delta-down-border: #047857;
       --delta-up-bg: #fef3c7;
       --delta-up-text: #92400e;
-      --delta-up-border: #d97706;
+      --delta-up-border: #b45309;
       --notice-bg: #fef3c7;
       --notice-border: #d97706;
       --notice-text: #78350f;
@@ -2304,10 +2313,15 @@ fn render_timeline_html_views(
     background: var(--hover-subtle);
   }}
   .theme-btn[aria-pressed="true"] {{
-    background: var(--panel);
-    color: var(--accent);
-    border-color: var(--border);
+    background: var(--accent);
+    color: var(--accent-on-solid);
+    border-color: var(--accent);
     font-weight: 600;
+  }}
+  .theme-btn[aria-pressed="true"]:hover:not(:disabled) {{
+    background: var(--accent-hover);
+    color: var(--accent-on-solid);
+    border-color: var(--accent-hover);
   }}
   .theme-btn-icon {{
     width: 13px;
@@ -3068,7 +3082,7 @@ fn render_timeline_html_views(
     border: 1px solid transparent;
     background:
       linear-gradient(var(--banner-bg), var(--banner-bg)) padding-box,
-      linear-gradient(90deg, var(--accent), #f59e0b) border-box;
+      linear-gradient(90deg, var(--accent), var(--producer-outline)) border-box;
     box-shadow: var(--shadow-float);
     display: flex;
     align-items: center;
@@ -3092,7 +3106,7 @@ fn render_timeline_html_views(
     width: 8px;
     height: 8px;
     border-radius: 999px;
-    background: #fbbf24;
+    background: var(--banner-dot-bg);
     flex-shrink: 0;
   }}
   .search-banner-query {{
@@ -3474,22 +3488,22 @@ fn render_timeline_html_views(
     box-shadow: 0 0 0 2px var(--accent), 0 4px 12px var(--accent-soft-bg-strong);
   }}
   .arg-chip.is-producer {{
-    outline: 2px dashed #f59e0b;
+    outline: 2px dashed var(--producer-outline);
     outline-offset: 2px;
   }}
   .arg-chip.is-consumer {{
-    outline: 2px dashed #10b981;
+    outline: 2px dashed var(--consumer-outline);
     outline-offset: 2px;
   }}
   .arg-chip.is-producer:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 4px;
-    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+    box-shadow: 0 0 0 2px var(--producer-outline), 0 4px 12px rgba(0,0,0,0.25);
   }}
   .arg-chip.is-consumer:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 4px;
-    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
+    box-shadow: 0 0 0 2px var(--consumer-outline), 0 4px 12px rgba(0,0,0,0.25);
   }}
   .arg-chip-ssa {{
     font-weight: 700;
@@ -4417,22 +4431,22 @@ fn render_timeline_html_views(
     z-index: 2;
   }}
   .node-card.is-producer {{
-    outline: 2px dashed #f59e0b;
+    outline: 2px dashed var(--producer-outline);
     outline-offset: 3px;
   }}
   .node-card.is-consumer {{
-    outline: 2px dashed #10b981;
+    outline: 2px dashed var(--consumer-outline);
     outline-offset: 3px;
   }}
   .node-card.is-producer:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 4px;
-    box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);
+    box-shadow: 0 0 0 2px var(--producer-outline), 0 4px 12px rgba(0,0,0,0.25);
   }}
   .node-card.is-consumer:focus-visible {{
     outline: 2px solid var(--accent);
     outline-offset: 4px;
-    box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);
+    box-shadow: 0 0 0 2px var(--consumer-outline), 0 4px 12px rgba(0,0,0,0.25);
   }}
   .rel-tag {{
     padding: 1px 6px;
@@ -12152,8 +12166,9 @@ mod tests {
             "producer :focus-visible rule must offset the focus outline outside the ring"
         );
         assert!(
-            producer_focus_block
-                .contains("box-shadow: 0 0 0 2px #f59e0b, 0 4px 12px rgba(0,0,0,0.25);"),
+            producer_focus_block.contains(
+                "box-shadow: 0 0 0 2px var(--producer-outline), 0 4px 12px rgba(0,0,0,0.25);"
+            ),
             "producer :focus-visible rule must preserve the amber producer highlight"
         );
 
@@ -12170,8 +12185,9 @@ mod tests {
             "consumer :focus-visible rule must offset the focus outline outside the ring"
         );
         assert!(
-            consumer_focus_block
-                .contains("box-shadow: 0 0 0 2px #10b981, 0 4px 12px rgba(0,0,0,0.25);"),
+            consumer_focus_block.contains(
+                "box-shadow: 0 0 0 2px var(--consumer-outline), 0 4px 12px rgba(0,0,0,0.25);"
+            ),
             "consumer :focus-visible rule must preserve the emerald consumer highlight"
         );
     }
@@ -12264,8 +12280,10 @@ mod tests {
         assert!(arg_prod_focus_pos > arg_consumer_pos && arg_cons_focus_pos > arg_consumer_pos);
         assert!(
             html[arg_prod_focus_pos..].contains("outline: 2px solid var(--accent);")
-                && html[arg_prod_focus_pos..].contains("box-shadow: 0 0 0 2px #f59e0b")
-                && html[arg_cons_focus_pos..].contains("box-shadow: 0 0 0 2px #10b981")
+                && html[arg_prod_focus_pos..]
+                    .contains("box-shadow: 0 0 0 2px var(--producer-outline)")
+                && html[arg_cons_focus_pos..]
+                    .contains("box-shadow: 0 0 0 2px var(--consumer-outline)")
         );
     }
 
@@ -14147,5 +14165,202 @@ module @weight_inspector_test {
             compact_block.contains(".inspector-expand-btn {\n      display: none;\n    }"),
             "compact layout must hide desktop .inspector-expand-btn"
         );
+    }
+
+    #[test]
+    fn timeline_html_non_text_indicator_tokens_meet_wcag_contrast() {
+        fn parse_hex_rgb(hex: &str) -> (f64, f64, f64) {
+            let trimmed = hex
+                .trim()
+                .strip_prefix('#')
+                .expect("hex color must start with #");
+            assert_eq!(trimmed.len(), 6, "expected 6-digit hex color, got `{hex}`");
+            let r = u8::from_str_radix(&trimmed[0..2], 16).expect("valid red hex byte");
+            let g = u8::from_str_radix(&trimmed[2..4], 16).expect("valid green hex byte");
+            let b = u8::from_str_radix(&trimmed[4..6], 16).expect("valid blue hex byte");
+            (
+                f64::from(r) / 255.0,
+                f64::from(g) / 255.0,
+                f64::from(b) / 255.0,
+            )
+        }
+
+        fn relative_luminance(hex: &str) -> f64 {
+            fn linearize(c: f64) -> f64 {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            }
+            let (r, g, b) = parse_hex_rgb(hex);
+            0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+        }
+
+        fn contrast_ratio(a: &str, b: &str) -> f64 {
+            let l1 = relative_luminance(a);
+            let l2 = relative_luminance(b);
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        fn extract_css_var<'a>(block: &'a str, name: &str) -> &'a str {
+            let needle = format!("{name}: ");
+            let start = block
+                .find(&needle)
+                .unwrap_or_else(|| panic!("CSS token `{name}` missing from block"));
+            block[start + needle.len()..]
+                .split(';')
+                .next()
+                .expect("CSS declaration must end with semicolon")
+                .trim()
+        }
+
+        let html = render_timeline_html(&[]);
+
+        let dark_block = html
+            .split("  :root {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect(":root dark theme block must exist");
+        let light_block = html
+            .split(r#"  :root[data-theme="light"] {"#)
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect(":root[data-theme=\"light\"] block must exist");
+        let media_light_block = html
+            .split(r#":root:not([data-theme="dark"]) {"#)
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("prefers-color-scheme: light block must exist");
+
+        // Verify explicit light and system light theme blocks stay in sync.
+        for token in [
+            "--accent",
+            "--accent-hover",
+            "--accent-on-solid",
+            "--control-bg",
+            "--bg",
+            "--panel",
+            "--strip-bg",
+            "--banner-dot-bg",
+            "--producer-outline",
+            "--consumer-outline",
+            "--delta-down-border",
+            "--delta-up-border",
+            "--delta-down-bg",
+            "--delta-up-bg",
+        ] {
+            assert_eq!(
+                extract_css_var(light_block, token),
+                extract_css_var(media_light_block, token),
+                "explicit light and prefers-color-scheme: light must define identical `{token}`"
+            );
+        }
+
+        // Verify active theme pill and semantic indicator CSS rules.
+        let theme_active_rule = html
+            .split(r#"  .theme-btn[aria-pressed="true"] {"#)
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect(".theme-btn[aria-pressed=\"true\"] rule must exist");
+        for decl in [
+            "background: var(--accent);",
+            "color: var(--accent-on-solid);",
+            "border-color: var(--accent);",
+        ] {
+            assert!(
+                theme_active_rule.contains(decl),
+                "active .theme-btn rule missing `{decl}`"
+            );
+        }
+        assert!(
+            html.contains(
+                ".theme-btn[aria-pressed=\"true\"]:hover:not(:disabled) {\n\
+                 \x20\x20\x20\x20background: var(--accent-hover);"
+            ),
+            "active .theme-btn hover rule must use var(--accent-hover)"
+        );
+        for needle in [
+            "linear-gradient(90deg, var(--accent), var(--producer-outline)) border-box;",
+            "background: var(--banner-dot-bg);",
+            "outline: 2px dashed var(--producer-outline);",
+            "outline: 2px dashed var(--consumer-outline);",
+        ] {
+            assert!(
+                html.contains(needle),
+                "rendered HTML missing semantic indicator CSS `{needle}`"
+            );
+        }
+
+        // Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) for non-text indicators and >= 4.5:1 for pill text.
+        for (theme_name, block) in [
+            ("dark", dark_block),
+            ("light", light_block),
+            ("system-light", media_light_block),
+        ] {
+            let accent = extract_css_var(block, "--accent");
+            let accent_on_solid = extract_css_var(block, "--accent-on-solid");
+            let control_bg = extract_css_var(block, "--control-bg");
+            let bg = extract_css_var(block, "--bg");
+            let panel = extract_css_var(block, "--panel");
+            let producer = extract_css_var(block, "--producer-outline");
+            let consumer = extract_css_var(block, "--consumer-outline");
+            let banner_dot = extract_css_var(block, "--banner-dot-bg");
+            let delta_down_border = extract_css_var(block, "--delta-down-border");
+            let delta_up_border = extract_css_var(block, "--delta-up-border");
+
+            let pill_fill_ratio = contrast_ratio(accent, control_bg);
+            assert!(
+                pill_fill_ratio >= 3.0,
+                "{theme_name} active theme pill fill contrast {pill_fill_ratio:.2}:1 < 3.0:1"
+            );
+            let pill_text_ratio = contrast_ratio(accent_on_solid, accent);
+            assert!(
+                pill_text_ratio >= 4.5,
+                "{theme_name} active theme pill text contrast {pill_text_ratio:.2}:1 < 4.5:1"
+            );
+
+            for (label, fg, surface) in [
+                ("producer-outline on bg", producer, bg),
+                ("consumer-outline on bg", consumer, bg),
+                ("banner-dot on panel", banner_dot, panel),
+                ("banner-dot on bg", banner_dot, bg),
+                ("delta-down-border on panel", delta_down_border, panel),
+                ("delta-up-border on panel", delta_up_border, panel),
+            ] {
+                let ratio = contrast_ratio(fg, surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme_name} {label} ({fg} on {surface}) contrast {ratio:.2}:1 < 3.0:1"
+                );
+            }
+
+            if theme_name != "dark" {
+                let strip_bg = extract_css_var(block, "--strip-bg");
+                let delta_down_bg = extract_css_var(block, "--delta-down-bg");
+                let delta_up_bg = extract_css_var(block, "--delta-up-bg");
+                for (label, fg, surface) in [
+                    ("producer-outline on strip-bg", producer, strip_bg),
+                    ("consumer-outline on strip-bg", consumer, strip_bg),
+                    (
+                        "delta-down-border on delta-down-bg",
+                        delta_down_border,
+                        delta_down_bg,
+                    ),
+                    (
+                        "delta-up-border on delta-up-bg",
+                        delta_up_border,
+                        delta_up_bg,
+                    ),
+                ] {
+                    let ratio = contrast_ratio(fg, surface);
+                    assert!(
+                        ratio >= 3.0,
+                        "{theme_name} {label} ({fg} on {surface}) contrast {ratio:.2}:1 < 3.0:1"
+                    );
+                }
+            }
+        }
     }
 }
