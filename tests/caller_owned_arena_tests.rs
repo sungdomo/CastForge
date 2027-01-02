@@ -830,7 +830,7 @@ int32_t probe__cf_session_entry(
 
     if (arena == NULL) return -10;
     if (((uintptr_t)arena % 64u) != 0u) return -11;
-    if (arena_elems < 1024u) return -2;
+    if (arena_elems < 70000u) return -2;
 
     uintptr_t addr = (uintptr_t)arena;
     uintptr_t prev = atomic_exchange(&g_last_arena_addr, addr);
@@ -864,7 +864,7 @@ int32_t probe__cf_session_entry(
     let so_bytes = fs::read(&so_path).expect("read probe_v5.so");
     let mut meta = build_artifact_metadata(&module, Some("probe"), None).expect("build meta");
     meta.session_abi_version = 5;
-    meta.arena_f32_len = 1024;
+    meta.arena_f32_len = 70_000;
     meta.lib_sha256 = sha256_hex(&so_bytes);
     let sidecar = sidecar_path_for_lib(&so_path);
     fs::write(
@@ -1071,7 +1071,7 @@ void add4__cf_session_entry(
     (void)intra_op_num_threads;
     const float* x = (const float*)inputs[0];
     float* y = (float*)outputs[0];
-    float bonus = (arena != NULL && arena_elems >= 64u) ? 1.0f : 0.0f;
+    float bonus = (arena != NULL && arena_elems >= 70000u) ? 1.0f : 0.0f;
     for (size_t i = 0; i < 4u; ++i) {
         y[i] = x[i] + bonus;
     }
@@ -1091,7 +1091,7 @@ void add4__cf_session_entry(
     let so_bytes = fs::read(&so_path).expect("read add4_v4.so");
     let mut meta = build_artifact_metadata(&module, Some("add4"), None).expect("build meta");
     meta.session_abi_version = 4;
-    meta.arena_f32_len = 64;
+    meta.arena_f32_len = 70_000;
     meta.lib_sha256 = sha256_hex(&so_bytes);
     let sidecar = sidecar_path_for_lib(&so_path);
     fs::write(

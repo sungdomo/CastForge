@@ -9,9 +9,10 @@ use super::{
 };
 use crate::codegen::{
     ArtifactMetadata, ArtifactTensorSpec, CompiledArtifact, DiskArtifactCache, OpProfileMeta,
-    OpProfiler, TargetConfig, TraceSpan, WgslBindingKind, WgslStorageType, create_secure_temp_dir,
-    current_host_triple, evaluate_function, evaluate_function_profiled, read_regular_file_bounded,
-    sanitize_ident, sidecar_path_for_lib, trace_spans_from_records, write_chrome_trace,
+    OpProfiler, STACK_ARENA_MAX_ELEMS, TargetConfig, TraceSpan, WgslBindingKind, WgslStorageType,
+    create_secure_temp_dir, current_host_triple, evaluate_function, evaluate_function_profiled,
+    read_regular_file_bounded, sanitize_ident, sidecar_path_for_lib, trace_spans_from_records,
+    write_chrome_trace,
 };
 use crate::ir::{DType, Dim, Module, OpId, Type, f16_bits_to_f32, f32_to_f16_bits};
 use crate::passes::{Pass, SpecializeShapesPass};
@@ -904,10 +905,16 @@ impl Drop for PooledArenaGuard<'_> {
         let Some(arena) = self.arena.take() else {
             return;
         };
-        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < self.max_retained {
-            pool.push(arena);
-        }
+        let excess = {
+            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < self.max_retained {
+                pool.push(arena);
+                None
+            } else {
+                Some(arena)
+            }
+        };
+        drop(excess);
     }
 }
 
@@ -915,7 +922,7 @@ fn default_arena_pool_cap() -> usize {
     std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(4)
-        .max(1)
+        .clamp(1, 8)
 }
 
 // SAFETY: Compiled native kernels are pure stateless C functions loaded from an immutable `.so`.
@@ -1146,8 +1153,12 @@ impl CompiledNativeLib {
         }
     }
 
+    fn needs_pooled_arena(&self) -> bool {
+        self.arena_f32_len > STACK_ARENA_MAX_ELEMS && self.session_abi_version >= 4
+    }
+
     fn checkout_arena(&self) -> Option<PooledArenaGuard<'_>> {
-        if self.arena_f32_len == 0 || self.session_abi_version < 4 {
+        if !self.needs_pooled_arena() {
             return None;
         }
         let popped = {
@@ -12420,5 +12431,164 @@ mod tests {
         assert_eq!(from_art_json["shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["symbolic_shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["dim_params"], serde_json::json!([null, null]));
+    }
+
+    fn dummy_compiled_lib(
+        session_abi_version: u32,
+        arena_f32_len: usize,
+        arena_pool_cap: usize,
+    ) -> CompiledNativeLib {
+        CompiledNativeLib {
+            handle: std::ptr::null_mut(),
+            fn_ptr: std::ptr::null_mut(),
+            session_abi_version,
+            arena_f32_len,
+            arena_pool: Mutex::new(Vec::new()),
+            arena_pool_cap,
+            temp_dir: None,
+            op_profiler: None,
+        }
+    }
+
+    #[test]
+    fn test_compiled_native_lib_arena_pool_gating_reuse_bounds_and_poison_recovery() {
+        // 0. Default cap is bounded to 1..=8.
+        let default_cap = default_arena_pool_cap();
+        assert!(
+            (1..=8).contains(&default_cap),
+            "default_arena_pool_cap must be clamped to 1..=8, got {default_cap}"
+        );
+
+        // 1. Gating: <= STACK_ARENA_MAX_ELEMS or ABI < 4 must not allocate pooled arenas.
+        for (abi, len) in [
+            (5, 0),
+            (5, STACK_ARENA_MAX_ELEMS),
+            (4, 0),
+            (4, STACK_ARENA_MAX_ELEMS),
+            (3, STACK_ARENA_MAX_ELEMS + 16),
+            (2, STACK_ARENA_MAX_ELEMS + 16),
+        ] {
+            let lib = dummy_compiled_lib(abi, len, 2);
+            assert!(!lib.needs_pooled_arena());
+            {
+                let guard = lib.checkout_arena();
+                assert!(guard.is_none());
+            }
+            assert_eq!(
+                lib.arena_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len(),
+                0
+            );
+        }
+
+        // 2. Pointer reuse & 64-byte alignment across consecutive checkouts.
+        let arena_len = STACK_ARENA_MAX_ELEMS + 64;
+        let cap = 2usize;
+        let lib = Arc::new(dummy_compiled_lib(5, arena_len, cap));
+        assert!(lib.needs_pooled_arena());
+
+        let ptr1 = {
+            let mut guard = lib.checkout_arena().expect("expected pooled arena");
+            let slice = guard.as_mut_slice();
+            assert_eq!(slice.len(), arena_len);
+            let addr = slice.as_ptr().addr();
+            assert!(
+                addr.is_multiple_of(64),
+                "arena must be 64-byte aligned, got 0x{addr:x}"
+            );
+            slice[0] = 42.5;
+            addr
+        };
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        let ptr2 = {
+            let mut guard = lib.checkout_arena().expect("expected reused arena");
+            let slice = guard.as_mut_slice();
+            assert_eq!(slice.len(), arena_len);
+            slice.as_ptr().addr()
+        };
+        assert_eq!(
+            ptr1, ptr2,
+            "consecutive checkout must reuse cached AlignedF32Arena pointer"
+        );
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+
+        // 3. Concurrency & bounded capacity: cap + 3 concurrent checkouts never alias and
+        //    excess arenas drop outside the mutex so pool len stays capped at `cap`.
+        let num_threads = cap + 3;
+        let barrier = Arc::new(std::sync::Barrier::new(num_threads));
+        let mut handles = Vec::with_capacity(num_threads);
+        for tid in 0..num_threads {
+            let lib_c = Arc::clone(&lib);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut guard = lib_c.checkout_arena().expect("concurrent pooled arena");
+                let slice = guard.as_mut_slice();
+                assert_eq!(slice.len(), arena_len);
+                let marker = (tid as f32) + 100.0;
+                slice[0] = marker;
+                let addr = slice.as_ptr().addr();
+                bar_c.wait();
+                assert_eq!(
+                    slice[0], marker,
+                    "arena slice must remain exclusive to thread {tid}"
+                );
+                addr
+            }));
+        }
+        let mut addrs = Vec::with_capacity(num_threads);
+        for h in handles {
+            addrs.push(h.join().expect("thread join"));
+        }
+        addrs.sort_unstable();
+        addrs.dedup();
+        assert_eq!(
+            addrs.len(),
+            num_threads,
+            "concurrent checkouts must never alias the same arena buffer"
+        );
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            cap,
+            "pool size must remain bounded at arena_pool_cap"
+        );
+
+        // 4. Poisoned mutex recovery in both checkout and drop.
+        let lib_poison = Arc::clone(&lib);
+        let poison_res = std::thread::spawn(move || {
+            let _guard = lib_poison.arena_pool.lock().expect("lock before poison");
+            panic!("intentional poison for recovery test");
+        })
+        .join();
+        assert!(poison_res.is_err());
+        assert!(lib.arena_pool.is_poisoned());
+        {
+            let mut guard = lib.checkout_arena().expect("checkout after poison");
+            assert_eq!(guard.as_mut_slice().len(), arena_len);
+        }
+        assert_eq!(
+            lib.arena_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            cap
+        );
     }
 }
