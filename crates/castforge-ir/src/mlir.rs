@@ -4718,8 +4718,10 @@ pub struct BlockRewriter {
     block: BlockId,
     initial_pos: SecondaryMap<OpId, usize>,
     member_ops: SecondaryMap<OpId, ()>,
-    insert_before: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
-    insert_after: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
+    insert_before: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    insert_after: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    move_after: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    move_gen: SecondaryMap<OpId, u32>,
     removed: SecondaryMap<OpId, ()>,
     inserted_count: usize,
     removed_count: usize,
@@ -4744,6 +4746,8 @@ impl BlockRewriter {
             member_ops,
             insert_before: SecondaryMap::new(),
             insert_after: SecondaryMap::new(),
+            move_after: SecondaryMap::new(),
+            move_gen: SecondaryMap::new(),
             removed: SecondaryMap::new(),
             inserted_count: 0,
             removed_count: 0,
@@ -4786,10 +4790,10 @@ impl BlockRewriter {
             "BlockRewriter::insert_before anchor must belong to this block"
         );
         if let Some(list) = self.insert_before.get_mut(anchor) {
-            list.push(new_op);
+            list.push((new_op, 0));
         } else {
             let mut list = SmallVec::new();
-            list.push(new_op);
+            list.push((new_op, 0));
             self.insert_before.insert(anchor, list);
         }
         self.member_ops.insert(new_op, ());
@@ -4808,14 +4812,77 @@ impl BlockRewriter {
             "BlockRewriter::insert_after anchor must belong to this block"
         );
         if let Some(list) = self.insert_after.get_mut(anchor) {
-            list.push(new_op);
+            list.push((new_op, 0));
         } else {
             let mut list = SmallVec::new();
-            list.push(new_op);
+            list.push((new_op, 0));
             self.insert_after.insert(anchor, list);
         }
         self.member_ops.insert(new_op, ());
         self.inserted_count += 1;
+        self.dirty = true;
+    }
+
+    /// Schedules an existing block operation `op_id` to be relocated immediately before `anchor`
+    /// when [`apply`](Self::apply) runs.
+    ///
+    /// Repeated moves of the same `op_id` supersede earlier moves so `op_id` is emitted once at
+    /// its final destination. Multiple ops moved before the same `anchor` are emitted in call
+    /// order, matching [`Module::move_op_before`].
+    pub fn move_before(&mut self, op_id: OpId, anchor: OpId) {
+        if op_id == anchor {
+            return;
+        }
+        debug_assert!(
+            self.contains_initial(op_id) || self.contains_op(op_id),
+            "BlockRewriter::move_before op_id must belong to this block"
+        );
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::move_before anchor must belong to this block"
+        );
+        let gen_id = self.move_gen.get(op_id).copied().unwrap_or(0) + 1;
+        self.move_gen.insert(op_id, gen_id);
+        if let Some(list) = self.insert_before.get_mut(anchor) {
+            list.push((op_id, gen_id));
+        } else {
+            let mut list = SmallVec::new();
+            list.push((op_id, gen_id));
+            self.insert_before.insert(anchor, list);
+        }
+        self.member_ops.insert(op_id, ());
+        self.dirty = true;
+    }
+
+    /// Schedules an existing block operation `op_id` to be relocated immediately after `anchor`
+    /// when [`apply`](Self::apply) runs.
+    ///
+    /// Repeated moves of the same `op_id` supersede earlier moves so `op_id` is emitted once at
+    /// its final destination. Multiple ops moved after the same `anchor` are placed immediately
+    /// after `anchor` in LIFO order (most recent move closest to `anchor`), matching
+    /// [`Module::move_op_after`].
+    pub fn move_after(&mut self, op_id: OpId, anchor: OpId) {
+        if op_id == anchor {
+            return;
+        }
+        debug_assert!(
+            self.contains_initial(op_id) || self.contains_op(op_id),
+            "BlockRewriter::move_after op_id must belong to this block"
+        );
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::move_after anchor must belong to this block"
+        );
+        let gen_id = self.move_gen.get(op_id).copied().unwrap_or(0) + 1;
+        self.move_gen.insert(op_id, gen_id);
+        if let Some(list) = self.move_after.get_mut(anchor) {
+            list.push((op_id, gen_id));
+        } else {
+            let mut list = SmallVec::new();
+            list.push((op_id, gen_id));
+            self.move_after.insert(anchor, list);
+        }
+        self.member_ops.insert(op_id, ());
         self.dirty = true;
     }
 
@@ -4876,17 +4943,21 @@ impl BlockRewriter {
             .saturating_add(self.inserted_count)
             .saturating_sub(self.removed_count);
         let mut new_ops = Vec::with_capacity(cap);
-        let mut stack: Vec<(OpId, u8)> = Vec::with_capacity(blk.ops.len());
+        let mut stack: Vec<(OpId, u8, u32)> = Vec::with_capacity(blk.ops.len());
         for &op_id in blk.ops.iter().rev() {
-            stack.push((op_id, 0));
+            stack.push((op_id, 0, 0));
         }
-        while let Some((op_id, phase)) = stack.pop() {
+        while let Some((op_id, phase, expected_gen)) = stack.pop() {
+            let current_gen = self.move_gen.get(op_id).copied().unwrap_or(0);
+            if expected_gen != current_gen {
+                continue;
+            }
             match phase {
                 0 => {
-                    stack.push((op_id, 1));
+                    stack.push((op_id, 1, expected_gen));
                     if let Some(before) = self.insert_before.get(op_id) {
-                        for &ins in before.iter().rev() {
-                            stack.push((ins, 0));
+                        for &(ins, g) in before.iter().rev() {
+                            stack.push((ins, 0, g));
                         }
                     }
                 }
@@ -4895,8 +4966,13 @@ impl BlockRewriter {
                         new_ops.push(op_id);
                     }
                     if let Some(after) = self.insert_after.get(op_id) {
-                        for &ins in after.iter().rev() {
-                            stack.push((ins, 0));
+                        for &(ins, g) in after.iter().rev() {
+                            stack.push((ins, 0, g));
+                        }
+                    }
+                    if let Some(moved_after) = self.move_after.get(op_id) {
+                        for &(mv, g) in moved_after {
+                            stack.push((mv, 0, g));
                         }
                     }
                 }
@@ -6421,6 +6497,48 @@ module @rewriter_test {
             vec![op_a, mid_pre, mid1, mid_post, op_ret]
         );
         m.verify().expect("nested rewrite module must verify");
+    }
+
+    #[test]
+    fn test_block_rewriter_move_after_before_repeated_and_erase() {
+        let src = concat!(
+            "module @move_rw {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %b = stablehlo.abs %x : tensor<4xf32>\n",
+            "    %c = stablehlo.negate %x : tensor<4xf32>\n",
+            "    %d = stablehlo.sqrt %x : tensor<4xf32>\n",
+            "    func.return %d : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let ops = m.block_ops(blk);
+        let (op_a, op_b, op_c, op_d, op_ret) = (ops[0], ops[1], ops[2], ops[3], ops[4]);
+
+        // Move op_a after op_b, then move op_a again after op_c; move op_b after op_c (LIFO ->
+        // op_b immediately after op_c, before op_a); move op_d before op_c; then erase op_b.
+        let mut rw = BlockRewriter::new(&m, blk);
+        rw.move_after(op_a, op_b);
+        rw.move_after(op_a, op_c);
+        rw.move_after(op_b, op_c);
+        rw.move_before(op_d, op_c);
+        rw.erase_op(&mut m, op_b);
+        rw.apply(&mut m);
+
+        assert_eq!(m.block_ops(blk), vec![op_d, op_c, op_a, op_ret]);
+        assert!(!m.ops.contains_key(op_b));
+        m.verify().expect("moved module must verify");
+
+        // Verify LIFO ordering when two ops are moved after the same anchor.
+        let mut rw2 = BlockRewriter::new(&m, blk);
+        rw2.move_after(op_d, op_c);
+        rw2.move_after(op_a, op_c);
+        rw2.apply(&mut m);
+        assert_eq!(m.block_ops(blk), vec![op_c, op_a, op_d, op_ret]);
+        m.verify().expect("lifo move_after module must verify");
     }
 
     #[test]

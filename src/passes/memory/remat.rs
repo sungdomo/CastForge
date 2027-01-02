@@ -2,7 +2,8 @@
 //! and Host-Device DRAM Offloading (`offload-activations`).
 
 use crate::ir::{
-    Attribute, BlockId, BlockPositionIndex, Module, OpDesc, OpId, OpName, Operation, ValueId,
+    Attribute, BlockId, BlockPositionIndex, BlockRewriter, Module, OpDesc, OpId, OpName, Operation,
+    ValueId,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
@@ -187,12 +188,11 @@ impl Pass for OffloadActivationsPass {
         for fn_id in module.functions() {
             let reg_id = module.ops[fn_id].regions[0];
             let block_id = module.regions[reg_id].blocks[0];
-            let ops = module.blocks[block_id].ops.clone();
 
             let mut def_idx: HashMap<ValueId, (usize, OpId)> = HashMap::new();
             let mut last_use_idx: HashMap<ValueId, usize> = HashMap::new();
 
-            for (idx, &op_id) in ops.iter().enumerate() {
+            for (idx, &op_id) in module.blocks[block_id].ops.iter().enumerate() {
                 let op = &module.ops[op_id];
                 for &opnd in &op.operands {
                     last_use_idx.insert(opnd, idx);
@@ -218,6 +218,11 @@ impl Pass for OffloadActivationsPass {
                 }
             }
 
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for (orig_res, prod_op, span) in candidates {
                 module.ops[prod_op]
                     .attributes
@@ -236,8 +241,9 @@ impl Pass for OffloadActivationsPass {
                 attrs.insert("live_span".to_string(), Attribute::Int(span as i64));
 
                 let loc = module.ops[prod_op].location.clone();
-                let offload_op_id = module.add_operation(
-                    block_id,
+                let offload_op_id = rewriter.create_and_insert_after(
+                    module,
+                    prod_op,
                     OpDesc {
                         operands: smallvec![orig_res],
                         result_types: vec![(Some(format!("{base_ssa}_offload")), res_ty)],
@@ -253,9 +259,9 @@ impl Pass for OffloadActivationsPass {
                     id != prod_op && id != offload_op_id
                 });
 
-                module.move_op_after(block_id, offload_op_id, prod_op);
                 created += 1;
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {

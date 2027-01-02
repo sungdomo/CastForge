@@ -1,7 +1,7 @@
 //! Spatial & Matrix Layout Conversion Pass (`convert-layout`).
 
 use super::fold_all_views_single_pass;
-use crate::ir::{Attribute, Module, OpDesc, OpName, TensorType, Type, ValueDef};
+use crate::ir::{Attribute, BlockRewriter, Module, OpDesc, OpName, TensorType, Type, ValueDef};
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
 use indexmap::IndexMap;
@@ -56,7 +56,8 @@ pub(crate) fn run_convert_layout(
         let Some(&block_id) = module.regions[reg_id].blocks.first() else {
             continue;
         };
-        let ops = module.blocks[block_id].ops.clone();
+        let ops = module.block_ops(block_id);
+        let mut rewriter = BlockRewriter::new(module, block_id);
 
         for op_id in ops {
             let Some(op) = module.ops.get(op_id) else {
@@ -101,8 +102,8 @@ pub(crate) fn run_convert_layout(
                     Attribute::DenseIntArray(vec![1, 0]),
                 );
 
-                let t1_id = module.insert_operation_before(
-                    block_id,
+                let t1_id = rewriter.create_and_insert_before(
+                    module,
                     op_id,
                     OpDesc {
                         operands: smallvec![in_val],
@@ -114,8 +115,8 @@ pub(crate) fn run_convert_layout(
                 );
                 let t1_res = module.ops[t1_id].results[0];
 
-                let t2_id = module.insert_operation_before(
-                    block_id,
+                let t2_id = rewriter.create_and_insert_before(
+                    module,
                     op_id,
                     OpDesc {
                         operands: smallvec![t1_res],
@@ -131,6 +132,8 @@ pub(crate) fn run_convert_layout(
                 created += 2;
             }
         }
+
+        rewriter.apply(module);
     }
 
     if propagate {
