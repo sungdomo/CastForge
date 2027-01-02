@@ -555,7 +555,7 @@ pub fn load_cli_config(
 }
 
 /// Returns `true` when the named environment variable is set to a non-empty, non-whitespace value.
-pub(crate) fn env_var_is_set_non_empty(name: &str) -> bool {
+fn env_var_is_set_non_empty(name: &str) -> bool {
     std::env::var(name)
         .ok()
         .is_some_and(|val| !val.trim().is_empty())
