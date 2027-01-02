@@ -10714,6 +10714,7 @@ mod tests {
             ],
             arena_elems: 0,
             non_arena_workspaces: vec![],
+            const_buffer_data: vec![],
             outputs: vec![],
             stages: vec![],
         };

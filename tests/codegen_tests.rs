@@ -3482,13 +3482,19 @@ module @single_wgsl {
     let loop_mod = try_lower_to_loop_ir(&multi_mod, &cfg).expect("lower wgsl_arena_chain");
     let wgsl = emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, 32).expect("emit wgsl arena");
 
-    // Total storage bindings: x (0), cf_arena (1), c_splat (2), c_dense (3), t7 (4) => 5 (<= 8).
-    // All 9 activation workspaces (s0, s1, t0..t6) collapse into the single cf_arena binding.
+    // Total storage bindings: x (0), cf_consts (1), cf_arena (2), t7 (3) => 4 (<= 8).
+    // All 9 activation workspaces (s0, s1, t0..t6) collapse into cf_arena, and both constants
+    // (c_splat, c_dense) hoist into the single read-only cf_consts binding.
     let binding_count = wgsl.matches("@binding(").count();
     assert_eq!(
-        binding_count, 5,
-        "expected 5 storage bindings (input, cf_arena, 2 consts, output), got {binding_count}:\n\
+        binding_count, 4,
+        "expected 4 storage bindings (input, cf_consts, cf_arena, output), got {binding_count}:\n\
          {wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches("var<storage, read> cf_consts: array<u32>;")
+            .count(),
+        1
     );
     assert_eq!(
         wgsl.matches("var<storage, read_write> cf_arena: array<f32>;")
@@ -3497,29 +3503,49 @@ module @single_wgsl {
     );
     let expected_arena = format!("cf_arena:{}xf32", loop_mod.kernels[0].arena_len);
     assert!(wgsl.contains(&format!(
-        "// Dispatch schedule for forward: workspaces=[{expected_arena}, \
-         c_splat:8xf32, c_dense:8xf32], workgroup_size=32"
+        "// Dispatch schedule for forward: workspaces=[{expected_arena}], workgroup_size=32"
     )));
     assert!(wgsl.contains("cf_arena[idx]"));
     assert!(wgsl.contains("cf_arena[8u + (idx)]"));
+    assert!(wgsl.contains("bitcast<f32>(cf_consts[idx])"));
+    assert!(wgsl.contains("bitcast<f32>(cf_consts[8u + (idx)])"));
     assert!(wgsl.contains("@compute @workgroup_size(32)"));
 
-    // 3. Direct LoopModule test verifying ConstFill (Splat at offset 0 & Dense at offset 8)
-    //    rewrites cleanly into cf_arena with u32 offsets.
-    let mut arena_const_kernel = loop_mod.kernels[0].clone();
-    arena_const_kernel.arena_offsets.insert("c_splat".into(), 0);
-    arena_const_kernel.arena_offsets.insert("c_dense".into(), 8);
-    let arena_const_mod = castforge::codegen::LoopModule {
-        name: "arena_const".into(),
-        kernels: vec![arena_const_kernel],
-    };
-    let wgsl_const_arena =
-        emit_wgsl_from_loop_ir_with_workgroup(&arena_const_mod, 32).expect("wgsl const arena");
-    assert_eq!(wgsl_const_arena.matches("@binding(").count(), 3);
-    assert!(wgsl_const_arena.contains("cf_arena[_ci] = 2.0;"));
-    assert!(wgsl_const_arena.contains("cf_arena[8u + _ci] = _cf_data[_ci];"));
+    // 3. Direct emit_wgsl_loop_stmt test verifying unhoisted ConstFill (Splat at offset 0 &
+    //    Dense at offset 8) rewrites cleanly into cf_arena with gid.x bounds guards.
+    let mut arena_map = std::collections::HashMap::new();
+    arena_map.insert("c_splat", 0usize);
+    arena_map.insert("c_dense", 8usize);
+    let mut unhoisted_arena_wgsl = String::new();
+    for stmt in &loop_mod.kernels[0].body {
+        if matches!(stmt, castforge::ir::LoopStmt::ConstFill { .. }) {
+            castforge::codegen::targets::loop_emit::emit_wgsl_loop_stmt(
+                stmt,
+                "t7",
+                1,
+                true,
+                &loop_mod.kernels[0].buffer_dtypes,
+                Some(("cf_arena", &arena_map)),
+                &mut unhoisted_arena_wgsl,
+            )
+            .expect("emit unhoisted arena ConstFill");
+        }
+    }
+    assert!(
+        unhoisted_arena_wgsl.contains("if (gid.x < 8u) { cf_arena[gid.x] = 2.0; }"),
+        "expected gid.x-guarded splat fill:\n{unhoisted_arena_wgsl}"
+    );
+    assert!(
+        unhoisted_arena_wgsl.contains("cf_arena[8u + gid.x] = _cf_data[gid.x];"),
+        "expected gid.x-guarded dense fill:\n{unhoisted_arena_wgsl}"
+    );
+    assert!(
+        !unhoisted_arena_wgsl.contains("for (var _ci"),
+        "unhoisted WGSL ConstFill must not emit unguarded per-thread loops:\n\
+         {unhoisted_arena_wgsl}"
+    );
 
-    // 4. Multi-kernel WGSL module disambiguates module-scope arena bindings per kernel group.
+    // 4. Multi-kernel WGSL module disambiguates module-scope arena and const bindings per group.
     let mut k0 = loop_mod.kernels[0].clone();
     k0.name = "kernel_a".into();
     let mut k1 = loop_mod.kernels[0].clone();
@@ -3530,6 +3556,20 @@ module @single_wgsl {
     };
     let wgsl_two =
         emit_wgsl_from_loop_ir_with_workgroup(&two_kernel_mod, 32).expect("emit two kernels");
+    assert_eq!(
+        wgsl_two
+            .matches("var<storage, read> cf_consts: array<u32>;")
+            .count(),
+        1,
+        "group 0 must declare cf_consts once:\n{wgsl_two}"
+    );
+    assert_eq!(
+        wgsl_two
+            .matches("var<storage, read> cf_consts_1: array<u32>;")
+            .count(),
+        1,
+        "group 1 must declare cf_consts_1 once:\n{wgsl_two}"
+    );
     assert_eq!(
         wgsl_two
             .matches("var<storage, read_write> cf_arena: array<f32>;")
@@ -3547,7 +3587,7 @@ module @single_wgsl {
     assert!(wgsl_two.contains("cf_arena_1[idx]"));
     assert!(wgsl_two.contains("cf_arena_1[8u + (idx)]"));
     assert!(wgsl_two.contains(&format!(
-        "// Dispatch schedule for kernel_b: workspaces=[cf_arena_1:{}xf32,",
+        "// Dispatch schedule for kernel_b: workspaces=[cf_arena_1:{}xf32]",
         loop_mod.kernels[0].arena_len
     )));
 }

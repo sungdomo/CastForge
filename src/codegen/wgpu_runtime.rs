@@ -777,6 +777,8 @@ mod imp {
         empty_bind_groups: Vec<wgpu::BindGroup>,
         bind_group: wgpu::BindGroup,
         input_buffers: Vec<(usize, WgslStorageType, usize, wgpu::Buffer)>,
+        #[allow(dead_code)]
+        const_buffers: Vec<wgpu::Buffer>,
         workspace_buffers: Vec<(bool, wgpu::Buffer)>,
         output_buffers: Vec<OutputBufferEntry>,
         state: Mutex<WgpuMutableState>,
@@ -898,6 +900,7 @@ mod imp {
             }
 
             let mut input_buffers = Vec::new();
+            let mut const_buffers = Vec::new();
             let mut workspace_buffers = Vec::new();
             let mut output_buffers = Vec::new();
             let mut binding_refs: Vec<(u32, wgpu::Buffer)> =
@@ -906,6 +909,9 @@ mod imp {
             for b in &plan.bindings {
                 let usage = match b.kind {
                     WgslBindingKind::Input { .. } => {
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                    }
+                    WgslBindingKind::Constants => {
                         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
                     }
                     WgslBindingKind::Arena | WgslBindingKind::Workspace => {
@@ -923,6 +929,19 @@ mod imp {
                     usage,
                     mapped_at_creation: false,
                 });
+                if matches!(b.kind, WgslBindingKind::Constants) {
+                    if plan.const_buffer_data.len() as u64 != b.byte_size {
+                        bail!(
+                            "WGSL kernel `{}` constant buffer `{}` byte size mismatch: \
+                             descriptor expects {} bytes, payload has {} bytes",
+                            plan.kernel_name,
+                            b.name,
+                            b.byte_size,
+                            plan.const_buffer_data.len()
+                        );
+                    }
+                    queue.write_buffer(&buf, 0, &plan.const_buffer_data);
+                }
                 binding_refs.push((b.binding, buf));
             }
 
@@ -943,6 +962,9 @@ mod imp {
                 match desc.kind {
                     WgslBindingKind::Input { param_index } => {
                         input_buffers.push((param_index, desc.storage_type, desc.elem_count, buf));
+                    }
+                    WgslBindingKind::Constants => {
+                        const_buffers.push(buf);
                     }
                     WgslBindingKind::Arena | WgslBindingKind::Workspace => {
                         workspace_buffers.push((desc.needs_zero_init, buf));
@@ -992,6 +1014,7 @@ mod imp {
                 empty_bind_groups,
                 bind_group,
                 input_buffers,
+                const_buffers,
                 workspace_buffers,
                 output_buffers,
                 state: Mutex::new(WgpuMutableState {
