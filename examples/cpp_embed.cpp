@@ -33,6 +33,16 @@ int main() {
         }
 
         const castforge::OptimizeResult opt = castforge::optimize_mlir(kSampleMlir, "O1");
+        const castforge::AllocatedString default_code = castforge::compile_mlir(
+            opt.mlir.view(),
+            std::nullopt,
+            "c"
+        );
+        if (default_code.view().find("void add(") == std::string_view::npos) {
+            std::cerr << "Unexpected default C code (missing `void add(`)\n";
+            return 1;
+        }
+
         const castforge::AllocatedString code = castforge::compile_mlir_with_config(
             opt.mlir.view(),
             std::nullopt,

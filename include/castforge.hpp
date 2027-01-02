@@ -624,7 +624,7 @@ inline AllocatedString compile_mlir(
     std::string_view target_name
 ) {
     std::string input_str(input_mlir);
-    detail::OptionalCString pipeline_str(pipeline_spec);
+    std::string pipeline_str(pipeline_spec.value_or(""));
     std::string target_str(target_name);
     char* raw_code = nullptr;
     char* raw_error = nullptr;
