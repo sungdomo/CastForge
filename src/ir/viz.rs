@@ -2790,9 +2790,13 @@ fn render_timeline_html_views(
     cursor: pointer;
     transition: background 0.15s, color 0.15s;
   }}
-  .layout-toggle-btn:hover {{
+  .layout-toggle-btn:hover:not(:disabled) {{
     color: var(--text);
     background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));
+  }}
+  .layout-toggle-btn:disabled {{
+    opacity: 0.45;
+    cursor: not-allowed;
   }}
   .layout-toggle-btn:focus-visible {{
     outline: 2px solid var(--accent);
@@ -3490,7 +3494,7 @@ fn render_timeline_html_views(
   #canvasContent[data-layout="lr"] .fn-body {{
     flex-direction: row;
     align-items: center;
-    gap: 88px;
+    gap: 124px;
     padding: 38px 24px 42px;
   }}
   #canvasContent[data-layout="lr"] .inputs-strip {{
@@ -3508,7 +3512,7 @@ fn render_timeline_html_views(
   #canvasContent[data-layout="lr"] .rank-rows {{
     flex-direction: row;
     align-items: center;
-    gap: 88px;
+    gap: 124px;
     width: auto;
   }}
   #canvasContent[data-layout="lr"] .rank-row {{
@@ -3522,8 +3526,9 @@ fn render_timeline_html_views(
   }}
   #canvasContent[data-layout="lr"] .rank-row .node-card {{
     flex: 0 0 auto;
-    width: 220px;
-    max-width: 240px;
+    min-width: 268px;
+    width: max-content;
+    max-width: 320px;
   }}
   .empty-state {{
     margin: 24px auto;
@@ -4555,6 +4560,7 @@ fn render_timeline_html_views(
     }}
     #canvasContent[data-layout="lr"] .rank-row .node-card {{
       flex: 1 1 100%;
+      min-width: 0;
       width: 100%;
       max-width: 100%;
     }}
@@ -5463,7 +5469,15 @@ const PAN_STEP_PX = 80;
 const PAN_SHIFT_STEP_PX = 240;
 const PAN_DRAG_THRESHOLD_PX = 5;
 const EDGE_LABEL_MIN_ZOOM = 0.65;
+const HORIZONTAL_INITIAL_MIN_ZOOM = 0.7;
 const EDGE_LABEL_MAX_CHARS = 24;
+const EDGE_LABELS_DEFAULT_TITLE = 'Toggle tensor shape labels on graph edges';
+const EDGE_LABELS_ZOOM_HIDDEN_TITLE =
+  'Edge labels hidden below 65% zoom (zoom in or select an edge/node to show)';
+const HORIZONTAL_LAYOUT_TITLE =
+  'Horizontal left-to-right layout (Ctrl/Cmd + Shift + L to toggle)';
+const HORIZONTAL_NARROW_TITLE =
+  'Horizontal layout requires a wider viewport (> 640px)';
 const MINIMAP_W = 184;
 const MINIMAP_H = 112;
 const MINIMAP_PAD = 6;
@@ -5542,9 +5556,31 @@ const narrowViewportQuery = window.matchMedia
   ? window.matchMedia('(max-width: 640px)')
   : null;
 
+function isNarrowViewport() {{
+  return Boolean(narrowViewportQuery && narrowViewportQuery.matches);
+}}
+
 function isHorizontalLayoutActive() {{
-  return layoutDirection === 'lr'
-    && !(narrowViewportQuery && narrowViewportQuery.matches);
+  return layoutDirection === 'lr' && !isNarrowViewport();
+}}
+
+function syncLayoutToggleState() {{
+  const narrow = isNarrowViewport();
+  const effectiveDir = !narrow && layoutDirection === 'lr' ? 'lr' : 'td';
+  const canvas = document.getElementById('canvasContent');
+  if (canvas) canvas.dataset.layout = effectiveDir;
+  const pane = document.getElementById('canvasPane');
+  if (pane) pane.dataset.layout = effectiveDir;
+  const vertBtn = document.getElementById('layoutVerticalBtn');
+  const horizBtn = document.getElementById('layoutHorizontalBtn');
+  if (vertBtn) {{
+    vertBtn.setAttribute('aria-pressed', effectiveDir === 'td' ? 'true' : 'false');
+  }}
+  if (horizBtn) {{
+    horizBtn.disabled = narrow;
+    horizBtn.setAttribute('aria-pressed', effectiveDir === 'lr' ? 'true' : 'false');
+    horizBtn.title = narrow ? HORIZONTAL_NARROW_TITLE : HORIZONTAL_LAYOUT_TITLE;
+  }}
 }}
 
 function resolveInitialLayoutDirection() {{
@@ -5560,16 +5596,13 @@ function resolveInitialLayoutDirection() {{
 
 function setLayoutDirection(dir, options = {{}}) {{
   const next = dir === 'lr' ? 'lr' : 'td';
-  const changed = layoutDirection !== next;
+  if (next === 'lr' && isNarrowViewport() && options.allowWhenNarrow !== true) {{
+    syncLayoutToggleState();
+    return;
+  }}
+  const wasHorizontal = isHorizontalLayoutActive();
   layoutDirection = next;
-  const canvas = document.getElementById('canvasContent');
-  if (canvas) canvas.dataset.layout = next;
-  const pane = document.getElementById('canvasPane');
-  if (pane) pane.dataset.layout = next;
-  const vertBtn = document.getElementById('layoutVerticalBtn');
-  const horizBtn = document.getElementById('layoutHorizontalBtn');
-  if (vertBtn) vertBtn.setAttribute('aria-pressed', next === 'td' ? 'true' : 'false');
-  if (horizBtn) horizBtn.setAttribute('aria-pressed', next === 'lr' ? 'true' : 'false');
+  syncLayoutToggleState();
   if (options.persist !== false) {{
     try {{
       if (window.localStorage) {{
@@ -5579,12 +5612,17 @@ function setLayoutDirection(dir, options = {{}}) {{
   }}
   if (options.relayout !== false) {{
     renderEdgeOverlays();
-    fitGraphToViewport();
+    if (isHorizontalLayoutActive()) {{
+      frameHorizontalViewport();
+    }} else {{
+      fitGraphToViewport();
+    }}
     scheduleEdgeOverlayUpdate();
   }}
-  if (options.announce && changed) {{
+  const isHorizontalNow = isHorizontalLayoutActive();
+  if (options.announce && wasHorizontal !== isHorizontalNow) {{
     announceStatus(
-      next === 'lr'
+      isHorizontalNow
         ? 'Switched graph layout to horizontal'
         : 'Switched graph layout to vertical'
     );
@@ -5592,6 +5630,10 @@ function setLayoutDirection(dir, options = {{}}) {{
 }}
 
 function toggleLayoutDirection() {{
+  if (isNarrowViewport()) {{
+    syncLayoutToggleState();
+    return;
+  }}
   setLayoutDirection(layoutDirection === 'lr' ? 'td' : 'lr', {{
     persist: true,
     relayout: true,
@@ -7969,6 +8011,7 @@ function applyViewportTransform() {{
     lbl.textContent = `${{Math.round(zoomScale * 100)}}%`;
   }}
   const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;
+  syncEdgeLabelsToggleTitle();
   if (showEdgeLabels && belowMinZoom !== lastEdgeLabelBelowMinZoom) {{
     updateEdgeLabelVisibility();
   }}
@@ -8089,9 +8132,21 @@ function resetViewport() {{
     const vpRect = vp.getBoundingClientRect();
     const bounds = measureGraphContentBounds();
     const pad = 16;
-    const centerX = bounds.x + bounds.width / 2;
-    panX = vpRect.width > 0 ? Math.round(vpRect.width / 2 - centerX) : 0;
-    panY = bounds.hasContent ? Math.round(pad - bounds.y) : 0;
+    if (isHorizontalLayoutActive() && bounds.hasContent) {{
+      const availW = Math.max(60, vpRect.width - pad * 2);
+      const availH = Math.max(60, vpRect.height - pad * 2);
+      panX = bounds.width > availW
+        ? Math.round(pad - bounds.x)
+        : Math.round((vpRect.width - bounds.width) / 2 - bounds.x);
+      const targetTop = bounds.height < availH
+        ? (vpRect.height - bounds.height) / 2
+        : pad;
+      panY = Math.round(targetTop - bounds.y);
+    }} else {{
+      const centerX = bounds.x + bounds.width / 2;
+      panX = vpRect.width > 0 ? Math.round(vpRect.width / 2 - centerX) : 0;
+      panY = bounds.hasContent ? Math.round(pad - bounds.y) : 0;
+    }}
   }} else {{
     panX = 0;
     panY = 0;
@@ -8099,10 +8154,43 @@ function resetViewport() {{
   applyViewportTransform();
 }}
 
+function frameHorizontalViewport() {{
+  if (isGraphOverlayActive()) return;
+  const vp = document.getElementById('graphViewport');
+  const stage = document.getElementById('graphStage');
+  if (!vp || !stage) {{
+    resetViewport();
+    return;
+  }}
+  vp.scrollLeft = 0;
+  vp.scrollTop = 0;
+  const vpRect = vp.getBoundingClientRect();
+  const bounds = measureGraphContentBounds();
+  const cw = Math.max(1, bounds.width);
+  const ch = Math.max(1, bounds.height);
+  const pad = 16;
+  const availW = Math.max(60, vpRect.width - pad * 2);
+  const availH = Math.max(60, vpRect.height - pad * 2);
+  const fitScale = clampZoom(Math.min(availW / cw, availH / ch, 1));
+  zoomScale = fitScale < EDGE_LABEL_MIN_ZOOM
+    ? clampZoom(Math.max(fitScale, HORIZONTAL_INITIAL_MIN_ZOOM))
+    : fitScale;
+  const scaledW = cw * zoomScale;
+  const scaledH = ch * zoomScale;
+  panX = scaledW > availW
+    ? Math.round(pad - bounds.x * zoomScale)
+    : Math.round((vpRect.width - scaledW) / 2 - bounds.x * zoomScale);
+  const targetTop = scaledH < availH
+    ? (vpRect.height - scaledH) / 2
+    : pad;
+  panY = Math.round(targetTop - bounds.y * zoomScale);
+  applyViewportTransform();
+}}
+
 function frameInitialViewport() {{
   if (isGraphOverlayActive()) return;
   if (isHorizontalLayoutActive()) {{
-    fitGraphToViewport();
+    frameHorizontalViewport();
     return;
   }}
   const vp = document.getElementById('graphViewport');
@@ -9377,9 +9465,19 @@ function rectsOverlap(a, b, pad) {{
     && a.y + a.h + pad > b.y;
 }}
 
+function syncEdgeLabelsToggleTitle() {{
+  const btn = document.getElementById('edgeLabelsToggleBtn');
+  if (!btn) return;
+  const hiddenByZoom = showEdgeLabels && zoomScale < EDGE_LABEL_MIN_ZOOM;
+  btn.title = hiddenByZoom
+    ? EDGE_LABELS_ZOOM_HIDDEN_TITLE
+    : EDGE_LABELS_DEFAULT_TITLE;
+}}
+
 function updateEdgeLabelVisibility() {{
   const belowMinZoom = zoomScale < EDGE_LABEL_MIN_ZOOM;
   lastEdgeLabelBelowMinZoom = showEdgeLabels ? belowMinZoom : null;
+  syncEdgeLabelsToggleTitle();
   const labelOverlays = document.querySelectorAll('#canvasContent svg.edge-label-overlay');
   labelOverlays.forEach(svg => {{
     const labels = Array.from(svg.querySelectorAll('g.edge-label'));
@@ -10888,7 +10986,11 @@ if (compactViewportQuery) {{
 }}
 if (narrowViewportQuery) {{
   const onNarrowChange = () => {{
+    syncLayoutToggleState();
     renderEdgeOverlays();
+    if (layoutDirection === 'lr') {{
+      frameInitialViewport();
+    }}
     scheduleEdgeOverlayUpdate();
   }};
   if (typeof narrowViewportQuery.addEventListener === 'function') {{
@@ -10916,7 +11018,8 @@ setActiveCompactPane('graph', false);
 setLayoutDirection(resolveInitialLayoutDirection(), {{
   persist: false,
   relayout: false,
-  announce: false
+  announce: false,
+  allowWhenNarrow: true
 }});
 selectStep(FRAMES.length - 1);
 frameInitialViewport();
@@ -13084,10 +13187,20 @@ module @minimap_zoom_test {
             "color: var(--accent-on-solid, #082f49);",
             "background: var(--accent-hover, #7dd3fc);",
             "const LAYOUT_STORAGE_KEY = 'castforge.viz.layoutDirection';",
+            "const HORIZONTAL_INITIAL_MIN_ZOOM = 0.7;",
+            "function isNarrowViewport()",
             "function isHorizontalLayoutActive()",
+            "function syncLayoutToggleState()",
             "function resolveInitialLayoutDirection()",
             "function setLayoutDirection(dir, options = {})",
             "function toggleLayoutDirection()",
+            "function frameHorizontalViewport()",
+            "function syncEdgeLabelsToggleTitle()",
+            "gap: 124px;",
+            "min-width: 268px;",
+            "max-width: 320px;",
+            "Horizontal layout requires a wider viewport (> 640px)",
+            "Edge labels hidden below 65% zoom (zoom in or select an edge/node to show)",
             "Switched graph layout to horizontal",
             "Switched graph layout to vertical",
             "isHorizontal = false",
