@@ -3232,6 +3232,10 @@ pub struct ArtifactMetadata {
     /// defaults to `0` for legacy sidecars or kernels without an activation arena).
     #[serde(default)]
     pub arena_f32_len: usize,
+    /// Optional per-operator static profiling metadata persisted when the shared library was
+    /// compiled with `profile_ops` enabled (omitted for legacy or unprofiled sidecars).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub op_profile_meta: Vec<super::profiler::OpProfileMeta>,
 }
 
 impl ArtifactMetadata {

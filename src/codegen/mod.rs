@@ -105,9 +105,10 @@ pub(crate) use op_helpers::{
 };
 pub use profiler::{
     OpProfileMeta, OpProfileRecord, OpProfiler, TIMING_SOURCE_GPU_TIMESTAMP,
-    TIMING_SOURCE_HOST_SYNC_FALLBACK, TraceSpan, finalize_op_profile_records,
-    format_op_profile_table, serialize_chrome_trace_json, trace_spans_from_records,
-    write_chrome_trace,
+    TIMING_SOURCE_HOST_SYNC_FALLBACK, TraceSpan, current_trace_tid, finalize_op_profile_records,
+    format_op_profile_table, serialize_chrome_trace_json,
+    serialize_chrome_trace_json_with_metadata, trace_spans_from_records, write_chrome_trace,
+    write_chrome_trace_with_metadata,
 };
 pub(crate) use profiler::{collect_module_profiled_ops, is_profiled_codegen_op};
 #[cfg(feature = "cli")]

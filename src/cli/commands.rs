@@ -1442,10 +1442,11 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         && let Some(out_path) = output.as_ref()
                     {
                         let sidecar_path = crate::codegen::sidecar_path_for_lib(out_path);
-                        let meta = crate::ffi::build_artifact_metadata(
+                        let meta = crate::ffi::build_artifact_metadata_with_config(
                             &module,
                             None,
                             compile_plan.target_triple.as_deref(),
+                            &cfg,
                         )
                         .map_err(|err| {
                             anyhow::anyhow!(
