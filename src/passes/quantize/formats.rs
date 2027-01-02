@@ -61,8 +61,12 @@ impl Pass for CalibrateQuantizePass {
         true
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -349,8 +353,12 @@ impl Pass for RotateHadamardPass {
         "Applies QuaRot/SpinQuant orthogonal Walsh-Hadamard rotation to suppress outliers"
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -723,8 +731,12 @@ impl Pass for QuantizeFp4Pass {
         "Quantizes weights to Blackwell NVFP4 / OCP MXFP4 E2M1 4-bit float microscaling blocks"
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -882,8 +894,12 @@ impl Pass for LowerMixedPrecisionPass {
         "Applies Automatic Mixed Precision (f16/bf16) casts to GEMM/Conv ops, keeping norms in f32"
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
@@ -1059,8 +1075,12 @@ impl Pass for InsertQatStePass {
         "Applies fake-quantization with Straight-Through Estimator (QAT-STE) for training"
     }
 
-    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
+    fn set_quantize_filter(&mut self, filter: &QuantizeFilter) -> bool {
+        if filter.is_empty() {
+            return false;
+        }
         self.filter.apply_cli_defaults(filter);
+        true
     }
 
     fn set_quiet(&mut self, quiet: bool) {
