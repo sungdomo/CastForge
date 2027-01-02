@@ -15,7 +15,8 @@ use crate::cli::chain::{
     parse_reg_tile_strict, parse_simd_isa_strict, parse_viz_format_strict, validate_arch_profile,
 };
 use crate::cli::config::{
-    LoadedConfig, ProjectConfig, load_cli_config, resolve_config_cache_dir, resolve_config_device,
+    ConfigSource, LoadedConfig, ProjectConfig, load_cli_config, resolve_config_cache_dir,
+    resolve_config_device,
 };
 use crate::cli::doctor::{DoctorOptions, run_doctor};
 use crate::cli::inspect::{run_inspect, run_list_devices, run_list_targets};
@@ -148,6 +149,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             return Err(err);
         }
     };
+    let loaded_project = loaded_config.loaded_project();
     let project_cfg: Option<&ProjectConfig> = loaded_config.project();
 
     match cli.command {
@@ -1192,14 +1194,15 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             let target_lower = target.trim().to_ascii_lowercase();
             let is_lib_target =
                 matches!(target_lower.as_str(), "lib" | "shared-lib" | "so" | "dylib");
-            let cache_dir = if let Some(cfg) = project_cfg
+            let cache_dir = if let Some(loaded) = loaded_project
                 && is_lib_target
             {
                 resolve_config_cache_dir(
                     cache_dir,
                     no_cache,
-                    cfg.codegen.cache_dir.as_ref(),
-                    cfg.cache_dir.as_ref(),
+                    loaded.source,
+                    loaded.config.codegen.cache_dir.as_ref(),
+                    loaded.config.cache_dir.as_ref(),
                 )
             } else {
                 cache_dir
@@ -1574,6 +1577,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         let cache_dir = resolve_config_cache_dir(
                             cache_dir,
                             no_cache,
+                            loaded_config.source().unwrap_or(ConfigSource::Discovered),
                             cfg.bench.cache_dir.as_ref(),
                             cfg.cache_dir.as_ref(),
                         );
@@ -2021,6 +2025,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                     let cache_dir = resolve_config_cache_dir(
                         cache_dir,
                         no_cache,
+                        loaded_config.source().unwrap_or(ConfigSource::Discovered),
                         cfg.autotune.cache_dir.as_ref(),
                         cfg.cache_dir.as_ref(),
                     );
@@ -2832,9 +2837,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
         }
 
         Commands::Cache(mut args) => {
-            if let Some(cfg) = project_cfg {
-                args.cache_dir =
-                    resolve_config_cache_dir(args.cache_dir, false, None, cfg.cache_dir.as_ref());
+            if let Some(loaded) = loaded_project {
+                args.cache_dir = resolve_config_cache_dir(
+                    args.cache_dir,
+                    false,
+                    loaded.source,
+                    None,
+                    loaded.config.cache_dir.as_ref(),
+                );
             }
             run_cache_command(args)?;
         }
