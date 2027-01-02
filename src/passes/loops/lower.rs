@@ -2,14 +2,15 @@
 //! `TensorToLoopTranslator`).
 
 use crate::codegen::{
-    MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan, compute_strides, conv2d_params,
-    matmul_dims_ex, sanitize_comment, sanitize_ident, sanitize_label, scatter_update_kind,
-    splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
+    GemmLoopOrder, MAX_INLINE_CONST_ELEMS, TargetConfig, build_memory_plan, compute_strides,
+    conv2d_params, matmul_dims_ex, sanitize_comment, sanitize_ident, sanitize_label,
+    scatter_update_kind, splat_f32_attr, tensor_len, tensor_shape_dims, value_ident,
 };
 use crate::ir::{
-    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, DType, IndexExpr, LoopCond, LoopDType,
-    LoopExpr, LoopKernel, LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload,
-    TensorBacking, Translator, UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
+    Attribute, BinaryLoopOp, CmpLoopOp, ConstFillValues, DType, GemmEpilogue, GemmEpilogueAct,
+    GemmRhsDequant, GemmTileOrder, IndexExpr, LoopCond, LoopDType, LoopExpr, LoopKernel,
+    LoopModule, LoopStmt, Module, Operation, ParsedDenseF32, Payload, TensorBacking, TiledGemmStmt,
+    Translator, UnaryLoopOp, ValueId, parse_dense_f32_literal_lazy,
 };
 use anyhow::{Result, bail};
 use indexmap::IndexMap;
@@ -379,22 +380,29 @@ fn push_op_metadata_comments(body: &mut Vec<LoopStmt>, op: &Operation) {
     }
 }
 
-fn apply_prologue_op(op: &Operation, expr: LoopExpr) -> LoopExpr {
+fn prologue_unary_op(op: &Operation) -> Option<UnaryLoopOp> {
     match op
         .attributes
         .get("castforge.prologue_op")
         .and_then(|a| a.as_str())
     {
-        Some("negate") => LoopExpr::unary(UnaryLoopOp::Neg, expr),
-        Some("abs") => LoopExpr::unary(UnaryLoopOp::Abs, expr),
-        Some("tanh") => LoopExpr::unary(UnaryLoopOp::Tanh, expr),
-        Some("exponential") => LoopExpr::unary(UnaryLoopOp::Exp, expr),
-        Some("log") => LoopExpr::unary(UnaryLoopOp::Log, expr),
-        Some("sqrt") => LoopExpr::unary(UnaryLoopOp::Sqrt, expr),
-        Some("rsqrt") => LoopExpr::unary(UnaryLoopOp::Rsqrt, expr),
-        Some("logistic") => LoopExpr::unary(UnaryLoopOp::Logistic, expr),
-        Some("round_nearest_even") => LoopExpr::unary(UnaryLoopOp::RoundNearestEven, expr),
-        _ => expr,
+        Some("negate") => Some(UnaryLoopOp::Neg),
+        Some("abs") => Some(UnaryLoopOp::Abs),
+        Some("tanh") => Some(UnaryLoopOp::Tanh),
+        Some("exponential") => Some(UnaryLoopOp::Exp),
+        Some("log") => Some(UnaryLoopOp::Log),
+        Some("sqrt") => Some(UnaryLoopOp::Sqrt),
+        Some("rsqrt") => Some(UnaryLoopOp::Rsqrt),
+        Some("logistic") => Some(UnaryLoopOp::Logistic),
+        Some("round_nearest_even") => Some(UnaryLoopOp::RoundNearestEven),
+        _ => None,
+    }
+}
+
+fn apply_prologue_op(op: &Operation, expr: LoopExpr) -> LoopExpr {
+    match prologue_unary_op(op) {
+        Some(unary) => LoopExpr::unary(unary, expr),
+        None => expr,
     }
 }
 
@@ -1425,80 +1433,60 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
             matmul_dims_ex(ctx.module, ctx.op.operands[0], ctx.op.operands[1], packed);
         (1, m_len.max(1), k_len.max(1), n_len.max(1), false, packed)
     };
-    let tm = ctx.cfg.tile_m.max(1).min(m);
-    let tn = ctx.cfg.tile_n.max(1).min(n);
-    let tk = ctx.cfg.tile_k.max(1).min(k);
+    const DEFAULT_GEMM_TILE: usize = 16;
+    let raw_tm = if ctx.cfg.tile_m == 0 {
+        DEFAULT_GEMM_TILE
+    } else {
+        ctx.cfg.tile_m
+    };
+    let raw_tn = if ctx.cfg.tile_n == 0 {
+        DEFAULT_GEMM_TILE
+    } else {
+        ctx.cfg.tile_n
+    };
+    let raw_tk = if ctx.cfg.tile_k == 0 {
+        DEFAULT_GEMM_TILE
+    } else {
+        ctx.cfg.tile_k
+    };
+    let tm = raw_tm.max(1).min(m);
+    let tn = raw_tn.max(1).min(n);
+    let tk = raw_tk.max(1).min(k);
+
+    let loop_order = match ctx.cfg.loop_order {
+        GemmLoopOrder::Mkn => GemmTileOrder::Mkn,
+        GemmLoopOrder::Nkm => GemmTileOrder::Nkm,
+        GemmLoopOrder::Mnk => {
+            if packed_rhs {
+                GemmTileOrder::Mnk
+            } else {
+                GemmTileOrder::Mkn
+            }
+        }
+    };
+
+    let _mn = checked_collapsed_extent("matmul", &[m, n])?;
+    if batched {
+        let _total_out = checked_collapsed_extent("batched matmul", &[batch, m, n])?;
+    }
+    if batched && batch > 1 {
+        let _mk = m.checked_mul(k).ok_or_else(|| {
+            anyhow::anyhow!("batched matmul lhs stride ({m} * {k}) overflows usize")
+        })?;
+        let _kn = k.checked_mul(n).ok_or_else(|| {
+            anyhow::anyhow!("batched matmul rhs stride ({k} * {n}) overflows usize")
+        })?;
+    }
 
     body.push(LoopStmt::Comment(format!(
         "GEMM {m}x{k}x{n} ({op_name}) tiles=({tm},{tn},{tk}) order={}",
-        ctx.cfg.loop_order.as_str()
+        loop_order.as_str()
     )));
 
-    let mn = checked_collapsed_extent("matmul", &[m, n])?;
-    let total_out = if batched {
-        checked_collapsed_extent("batched matmul", &[batch, m, n])?
-    } else {
-        mn
-    };
-    let (batch_off_lhs, batch_off_rhs) = if batched && batch > 1 {
-        let mk = m.checked_mul(k).ok_or_else(|| {
-            anyhow::anyhow!("batched matmul lhs stride ({m} * {k}) overflows usize")
-        })?;
-        let kn = k.checked_mul(n).ok_or_else(|| {
-            anyhow::anyhow!("batched matmul rhs stride ({k} * {n}) overflows usize")
-        })?;
-        let b_expr = IndexExpr::var("out_idx") / IndexExpr::u(mn);
-        (
-            Some(b_expr.clone() * IndexExpr::u(mk)),
-            Some(b_expr * IndexExpr::u(kn)),
-        )
-    } else {
-        (None, None)
-    };
-
-    let flat = IndexExpr::var("out_idx");
-    let i_expr = if m == 1 {
-        IndexExpr::u(0)
-    } else if batched {
-        (flat.clone() / IndexExpr::u(n)) % IndexExpr::u(m)
-    } else {
-        flat.clone() / IndexExpr::u(n)
-    };
-    let j_expr = if n == 1 {
-        IndexExpr::u(0)
-    } else {
-        flat.clone() % IndexExpr::u(n)
-    };
-    let out_idx = flat;
-
-    let lhs_coord = if lhs_transposed {
-        IndexExpr::var("p") * IndexExpr::u(m) + i_expr
-    } else {
-        i_expr * IndexExpr::u(k) + IndexExpr::var("p")
-    };
-    let lhs_idx = match &batch_off_lhs {
-        Some(bo) => bo.clone() + lhs_coord,
-        None => lhs_coord,
-    };
-
-    let rhs_coord = if packed_rhs {
-        j_expr.clone() * IndexExpr::u(k) + IndexExpr::var("p")
-    } else {
-        IndexExpr::var("p") * IndexExpr::u(n) + j_expr.clone()
-    };
-    let rhs_idx = match &batch_off_rhs {
-        Some(bo) => bo.clone() + rhs_coord,
-        None => rhs_coord,
-    };
-
-    let raw_rhs = LoopExpr::load(rhs, rhs_idx);
-    let rhs_term = if op_name == "fused_dequant_matmul" && ctx.op.operands.len() >= 3 {
-        let sc = ctx.ident(ctx.op.operands[2]);
-        LoopExpr::binary(
-            BinaryLoopOp::Mul,
-            raw_rhs,
-            LoopExpr::load(sc, j_expr.clone()),
-        )
+    let rhs_dequant = if op_name == "fused_dequant_matmul" && ctx.op.operands.len() >= 3 {
+        Some(GemmRhsDequant::PerColScale {
+            scale_buf: ctx.ident(ctx.op.operands[2]),
+        })
     } else if op_name == "fused_qmatmul" {
         let q_sc: f32 = ctx
             .op
@@ -1510,112 +1498,88 @@ fn lower_gemm(ctx: &mut LowerCtx<'_>, op_name: &str, body: &mut Vec<LoopStmt>) -
             Some(Attribute::Int(i)) => *i,
             _ => 0,
         };
-        if (q_sc - 1.0_f32).abs() > 1e-7 || q_zp != 0 {
-            LoopExpr::dequant_i8(raw_rhs, q_sc, q_zp)
-        } else {
-            raw_rhs
-        }
+        ((q_sc - 1.0_f32).abs() > 1e-7 || q_zp != 0).then_some(GemmRhsDequant::AffineI8 {
+            scale: q_sc,
+            zero_point: q_zp,
+        })
     } else {
-        raw_rhs
+        None
     };
 
-    let lhs_term = apply_prologue_op(ctx.op, LoopExpr::load(lhs, lhs_idx));
     let use_f32_acc = ctx
         .op
         .attributes
         .get("castforge.accumulator_dtype")
         .and_then(|a| a.as_str())
         == Some("f32");
-    let acc_s = ctx.fresh_scalar("gemm_acc");
-    if !use_f32_acc && (ctx.dst_dtype == LoopDType::F64 || ctx.dst_dtype.is_int()) {
-        ctx.buffer_dtypes.insert(acc_s.clone(), ctx.dst_dtype);
-    }
-    let p_acc_loop = LoopStmt::For {
-        var: "p".to_string(),
-        lower: 0,
-        upper: k,
-        step: 1,
-        parallel: false,
-        vectorized: false,
-        unroll: ctx.cfg.unroll_factor,
-        body: vec![LoopStmt::SetScalar {
-            name: acc_s.clone(),
-            expr: LoopExpr::binary(
-                BinaryLoopOp::Add,
-                LoopExpr::var(&acc_s),
-                LoopExpr::binary(BinaryLoopOp::Mul, lhs_term, rhs_term),
-            ),
-        }],
+    let acc_dtype = if !use_f32_acc && (ctx.dst_dtype == LoopDType::F64 || ctx.dst_dtype.is_int()) {
+        ctx.dst_dtype
+    } else {
+        LoopDType::F32
     };
 
-    let mut final_expr = LoopExpr::var(&acc_s);
-    if matches!(op_name, "fused_matmul_epilogue" | "fused_qmatmul") && ctx.op.operands.len() >= 3 {
-        let bias = ctx.ident(ctx.op.operands[2]);
-        let bias_len = tensor_len(ctx.module, ctx.op.operands[2]).max(1);
-        let bias_idx = if bias_len <= n {
-            j_expr.clone()
-        } else {
-            out_idx.clone()
-        };
-        let act = ctx
-            .op
-            .attributes
-            .get("epilogue")
-            .or_else(|| ctx.op.attributes.get("activation"))
-            .and_then(|a| a.as_str())
-            .unwrap_or("none");
-        let (base_act, has_res) = match act.strip_suffix("_residual") {
-            Some(stripped) => (stripped, true),
-            None => (act, false),
-        };
-        let base = LoopExpr::binary(
-            BinaryLoopOp::Add,
-            final_expr,
-            LoopExpr::load(bias, bias_idx),
-        );
-        let act_expr = match base_act {
-            "relu" | "bias_relu" => LoopExpr::binary(BinaryLoopOp::Max, base, LoopExpr::f32(0.0)),
-            "silu" | "bias_silu" => {
-                let sig = LoopExpr::unary(UnaryLoopOp::Logistic, base.clone());
-                LoopExpr::binary(BinaryLoopOp::Mul, base, sig)
+    let epilogue = (matches!(op_name, "fused_matmul_epilogue" | "fused_qmatmul")
+        && ctx.op.operands.len() >= 3)
+        .then(|| {
+            let bias = ctx.ident(ctx.op.operands[2]);
+            let bias_len = tensor_len(ctx.module, ctx.op.operands[2]).max(1);
+            let bias_broadcast_n = bias_len <= n;
+            let act = ctx
+                .op
+                .attributes
+                .get("epilogue")
+                .or_else(|| ctx.op.attributes.get("activation"))
+                .and_then(|a| a.as_str())
+                .unwrap_or("none");
+            let (base_act, has_res) = match act.strip_suffix("_residual") {
+                Some(stripped) => (stripped, true),
+                None => (act, false),
+            };
+            let activation = match base_act {
+                "relu" | "bias_relu" => GemmEpilogueAct::Relu,
+                "silu" | "bias_silu" => GemmEpilogueAct::Silu,
+                "gelu" | "bias_gelu" => GemmEpilogueAct::Gelu,
+                "tanh" | "bias_tanh" => GemmEpilogueAct::Tanh,
+                "bias_scale" if ctx.op.operands.len() >= 4 => GemmEpilogueAct::BiasScale {
+                    scale_buf: ctx.ident(ctx.op.operands[3]),
+                },
+                _ => GemmEpilogueAct::None,
+            };
+            let residual = if has_res {
+                ctx.op.operands.last().map(|&res_id| ctx.ident(res_id))
+            } else {
+                None
+            };
+            GemmEpilogue {
+                bias,
+                bias_broadcast_n,
+                activation,
+                residual,
             }
-            "gelu" | "bias_gelu" => gelu_expr(base),
-            "tanh" | "bias_tanh" => LoopExpr::unary(UnaryLoopOp::Tanh, base),
-            "bias_scale" if ctx.op.operands.len() >= 4 => {
-                let sc = ctx.ident(ctx.op.operands[3]);
-                LoopExpr::binary(BinaryLoopOp::Mul, base, LoopExpr::load(sc, j_expr))
-            }
-            _ => base,
-        };
-        final_expr = if has_res && let Some(&res_id) = ctx.op.operands.last() {
-            let res = ctx.ident(res_id);
-            LoopExpr::binary(
-                BinaryLoopOp::Add,
-                act_expr,
-                LoopExpr::load(res, out_idx.clone()),
-            )
-        } else {
-            act_expr
-        };
-    }
+        });
 
-    body.push(par_for(
-        "out_idx",
-        total_out,
-        ctx.cfg.parallel,
-        vec![
-            LoopStmt::LetScalar {
-                name: acc_s,
-                init: LoopExpr::f32(0.0),
-            },
-            p_acc_loop,
-            LoopStmt::Assign {
-                dst: ctx.dst.to_string(),
-                index: out_idx,
-                expr: final_expr,
-            },
-        ],
-    ));
+    body.push(LoopStmt::TiledGemm(Box::new(TiledGemmStmt {
+        dst: ctx.dst.to_string(),
+        lhs,
+        rhs,
+        batch,
+        m,
+        k,
+        n,
+        tile_m: tm,
+        tile_n: tn,
+        tile_k: tk,
+        lhs_transposed,
+        packed_rhs,
+        loop_order,
+        parallel: ctx.cfg.parallel,
+        vectorized: true,
+        unroll: ctx.cfg.unroll_factor.max(1),
+        acc_dtype,
+        lhs_prologue: prologue_unary_op(ctx.op),
+        rhs_dequant,
+        epilogue,
+    })));
     Ok(())
 }
 
@@ -3409,21 +3373,16 @@ module @gemm_unroll {
             ..TargetConfig::default()
         };
         let loop_mod = try_lower_to_loop_ir(&module, &cfg).expect("lower gemm_unroll");
-        let outer = loop_mod.kernels[0]
+        let tiled = loop_mod.kernels[0]
             .body
             .iter()
             .find_map(|stmt| match stmt {
-                LoopStmt::For { var, body, .. } if var == "out_idx" => Some(body),
+                LoopStmt::TiledGemm(g) => Some(g.as_ref()),
                 _ => None,
             })
-            .expect("collapsed out_idx loop");
-        let p_unroll = outer
-            .iter()
-            .find_map(|stmt| match stmt {
-                LoopStmt::For { var, unroll, .. } if var == "p" => Some(*unroll),
-                _ => None,
-            })
-            .expect("inner p loop");
-        assert_eq!(p_unroll, 4);
+            .expect("tiled GEMM statement");
+        assert_eq!(tiled.unroll, 4);
+        assert!(tiled.vectorized);
+        assert_eq!(tiled.loop_order, GemmTileOrder::Mkn);
     }
 }
