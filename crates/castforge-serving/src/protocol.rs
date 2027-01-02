@@ -529,6 +529,15 @@ impl TensorMetadata {
         let _ = i64::try_from(max_batch_size).map_err(|_| {
             ServingError::invalid_arg(format!("max_batch_size {max_batch_size} exceeds i64::MAX"))
         })?;
+        if self.shape.len() < 2 {
+            return Err(ServingError::invalid_arg(format!(
+                "tensor `{}` has shape {:?} (rank {}); dynamic batching requires rank >= 2 \
+                 (a leading batch dimension plus at least one inner dimension)",
+                self.name,
+                self.shape,
+                self.shape.len()
+            )));
+        }
         let dtype = KServeDataType::parse(&self.datatype)?;
         let per_sample_elems = self.per_sample_num_elements()?;
         let per_sample_bytes =
@@ -585,7 +594,9 @@ impl ModelConfigTensor {
     /// Converts a KServe v2 [`TensorMetadata`] into a Triton-compatible [`ModelConfigTensor`].
     ///
     /// When `strip_batch_dim` is `true`, the leading batch dimension is omitted from `dims` to
-    /// match Triton's `ModelConfig` contract for batched models (`max_batch_size > 0`).
+    /// match Triton's `ModelConfig` contract for batched models (`max_batch_size > 0`). For
+    /// rank-1 (or scalar) tensors where stripping the batch dimension would otherwise leave an
+    /// empty `dims: []`, `[1]` is preserved so Triton clients always receive non-empty `dims`.
     pub fn from_metadata(meta: &TensorMetadata, strip_batch_dim: bool) -> Self {
         let data_type = match KServeDataType::parse(&meta.datatype) {
             Ok(dtype) => dtype.as_triton_type().to_string(),
@@ -598,7 +609,11 @@ impl ModelConfigTensor {
             }
         };
         let dims = if strip_batch_dim {
-            meta.shape.get(1..).unwrap_or_default().to_vec()
+            if meta.shape.len() > 1 {
+                meta.shape[1..].to_vec()
+            } else {
+                vec![1]
+            }
         } else {
             meta.shape.clone()
         };
@@ -3480,6 +3495,23 @@ mod tests {
         assert!(rank0.per_sample_num_elements().is_err());
         assert!(rank0.validate_dynamic_batch_spec(8).is_err());
 
+        for rank1_shape in [vec![1], vec![-1]] {
+            let rank1 = TensorMetadata {
+                name: "flag".to_string(),
+                datatype: "FP32".to_string(),
+                shape: rank1_shape,
+            };
+            let err = rank1
+                .validate_dynamic_batch_spec(8)
+                .expect_err("rank-1 tensor must be rejected for dynamic batching");
+            assert!(
+                err.message().contains("rank >= 2"),
+                "unexpected rank-1 error message: {}",
+                err.message()
+            );
+        }
+        assert!(dyn_spec.validate_dynamic_batch_spec(8).is_ok());
+
         let neg_trailing = TensorMetadata {
             name: "bad_tail".to_string(),
             datatype: "FP32".to_string(),
@@ -3673,7 +3705,7 @@ mod tests {
                 "max_batch_size": 8,
                 "input": [
                     { "name": "a", "data_type": "TYPE_FP32", "dims": [4] },
-                    { "name": "flag", "data_type": "TYPE_BOOL", "dims": [] }
+                    { "name": "flag", "data_type": "TYPE_BOOL", "dims": [1] }
                 ],
                 "output": [
                     { "name": "out", "data_type": "TYPE_INT64", "dims": [4] }
@@ -3687,6 +3719,38 @@ mod tests {
         let decoded_batched: ModelConfigResponse =
             serde_json::from_value(batched_json).expect("deserialize batched config");
         assert_eq!(decoded_batched, batched);
+
+        // Stripping batch dim must never emit empty `dims: []` for rank-1 or rank-0 tensors.
+        let rank1_one = ModelConfigTensor::from_metadata(
+            &TensorMetadata {
+                name: "scalar_batched".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1],
+            },
+            true,
+        );
+        assert_eq!(rank1_one.dims, vec![1]);
+
+        let rank0_batched = ModelConfigTensor::from_metadata(
+            &TensorMetadata {
+                name: "empty_shape".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![],
+            },
+            true,
+        );
+        assert_eq!(rank0_batched.dims, vec![1]);
+
+        // Non-batched tensors preserve their full original shapes.
+        let rank1_unbatched = ModelConfigTensor::from_metadata(
+            &TensorMetadata {
+                name: "vec1".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1],
+            },
+            false,
+        );
+        assert_eq!(rank1_unbatched.dims, vec![1]);
 
         // Custom/unrecognized datatype fallback avoids panicking or duplicating TYPE_ prefix.
         let custom = ModelConfigTensor::from_metadata(

@@ -2475,3 +2475,128 @@ fn test_castforge_serve_model_version_policy_default_latest_and_poll_unload() {
         ])
     );
 }
+
+#[test]
+fn test_castforge_serve_stats_multi_version_zero_traffic_and_unload() {
+    let repo = fresh_temp_dir("repo_stats_visibility");
+    let _cleanup = DirCleanup(repo.clone());
+
+    compile_mlir_artifact(&repo.join("arith/1"), ADD_MLIR, "libarith.so");
+    compile_mlir_artifact(&repo.join("arith/2"), SUB_MLIR, "libarith.so");
+    compile_mlir_artifact(&repo.join("mul_vec/1"), MUL_MLIR, "libmul_vec.so");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--model-control-mode",
+            "explicit",
+            "--model-version-policy",
+            "all",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve for stats visibility test");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // Load both models explicitly, then check /v2/models/stats before any inference traffic.
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/arith/load HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/mul_vec/load HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+
+    let (st, startup_stats) = send_http(
+        addr,
+        b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let entries = startup_stats["model_stats"]
+        .as_array()
+        .expect("model_stats array");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["name"], "arith");
+    assert_eq!(entries[0]["version"], "1");
+    assert_eq!(entries[0]["inference_count"], 0);
+    assert_eq!(entries[1]["name"], "arith");
+    assert_eq!(entries[1]["version"], "2");
+    assert_eq!(entries[1]["inference_count"], 0);
+    assert_eq!(entries[2]["name"], "mul_vec");
+    assert_eq!(entries[2]["version"], "1");
+    assert_eq!(entries[2]["inference_count"], 0);
+
+    // Send traffic only to older version 1 of `arith`.
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": "a", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]},
+            {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+        ]
+    }))
+    .expect("serialize payload");
+    let req_v1 = format!(
+        "POST /v2/models/arith/versions/1/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st, _) = send_http(addr, req_v1.as_bytes());
+    assert_eq!(st, 200);
+
+    // Unversioned GET /v2/models/arith/stats returns both version 1 (with traffic) and version 2
+    // (zero traffic) in deterministic order.
+    let (st, arith_stats) = send_http(
+        addr,
+        b"GET /v2/models/arith/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let arith_entries = arith_stats["model_stats"]
+        .as_array()
+        .expect("arith model_stats array");
+    assert_eq!(arith_entries.len(), 2);
+    assert_eq!(arith_entries[0]["version"], "1");
+    assert_eq!(arith_entries[0]["inference_count"], 1);
+    assert_eq!(arith_entries[1]["version"], "2");
+    assert_eq!(arith_entries[1]["inference_count"], 0);
+
+    // Unload `mul_vec` and verify GET /v2/models/stats excludes the unloaded model.
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/mul_vec/unload HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+
+    let (st, after_unload) = send_http(
+        addr,
+        b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let remaining = after_unload["model_stats"]
+        .as_array()
+        .expect("remaining model_stats array");
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|e| e["name"] == "arith"));
+}

@@ -996,13 +996,18 @@ pub struct ServeOptions<'a> {
 fn validate_session_dynamic_batching(metadata: &ModelMetadataResponse) -> Result<()> {
     for (kind, specs) in [("input", &metadata.inputs), ("output", &metadata.outputs)] {
         for spec in specs {
-            let Some(&leading) = spec.shape.first() else {
+            if spec.shape.len() < 2 {
                 anyhow::bail!(
-                    "dynamic batching requires rank >= 1, but {kind} tensor `{}` has rank 0",
-                    spec.name
+                    "dynamic batching requires rank >= 2 (a leading batch dimension of 1 plus at \
+                     least one inner dimension), but {kind} tensor `{}` has shape {:?} (rank {}); \
+                     reshape the tensor to include an inner dimension such as [1, 1] or disable \
+                     --max-batch-size",
+                    spec.name,
+                    spec.shape,
+                    spec.shape.len()
                 );
-            };
-            if leading != 1 {
+            }
+            if spec.shape[0] != 1 {
                 anyhow::bail!(
                     "dynamic batching with precompiled static artifact `{}` requires leading \
                      batch dimension 1, but {kind} tensor `{}` has shape {:?}",
@@ -1816,9 +1821,37 @@ mod tests {
                 datatype: "FP32".to_string(),
                 shape: vec![],
             }],
+            ..ok_meta.clone()
+        };
+        let rank0_err = validate_session_dynamic_batching(&rank0).expect_err("rank 0 must fail");
+        assert!(rank0_err.to_string().contains("rank >= 2"));
+
+        let rank1_input = ModelMetadataResponse {
+            inputs: vec![TensorMetadata {
+                name: "x".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1],
+            }],
+            ..ok_meta.clone()
+        };
+        let rank1_err =
+            validate_session_dynamic_batching(&rank1_input).expect_err("rank-1 [1] must fail");
+        let rank1_msg = rank1_err.to_string();
+        assert!(
+            rank1_msg.contains("rank >= 2"),
+            "unexpected msg: {rank1_msg}"
+        );
+        assert!(rank1_msg.contains("[1, 1]"), "unexpected msg: {rank1_msg}");
+
+        let rank1_output = ModelMetadataResponse {
+            outputs: vec![TensorMetadata {
+                name: "y".to_string(),
+                datatype: "FP32".to_string(),
+                shape: vec![1],
+            }],
             ..ok_meta
         };
-        assert!(validate_session_dynamic_batching(&rank0).is_err());
+        assert!(validate_session_dynamic_batching(&rank1_output).is_err());
     }
 
     #[test]
