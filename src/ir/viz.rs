@@ -2033,7 +2033,7 @@ fn render_timeline_html_views(
     align-items: center;
     border-radius: 6px;
     border: 1px solid var(--border-interactive);
-    background: #0b1120;
+    background: var(--control-bg, #0b1120);
     padding: 2px;
     gap: 2px;
     flex-shrink: 0;
@@ -2052,7 +2052,7 @@ fn render_timeline_html_views(
   }}
   .layout-toggle-btn:hover {{
     color: var(--text);
-    background: rgba(56, 189, 248, 0.12);
+    background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));
   }}
   .layout-toggle-btn:focus-visible {{
     outline: 2px solid var(--accent);
@@ -2060,11 +2060,11 @@ fn render_timeline_html_views(
   }}
   .layout-toggle-btn[aria-pressed="true"] {{
     background: var(--accent);
-    color: #082f49;
+    color: var(--accent-on-solid, #082f49);
   }}
   .layout-toggle-btn[aria-pressed="true"]:hover {{
-    background: #7dd3fc;
-    color: #082f49;
+    background: var(--accent-hover, #7dd3fc);
+    color: var(--accent-on-solid, #082f49);
   }}
   .edge-labels-btn {{
     min-height: 28px;
@@ -11607,6 +11607,10 @@ module @minimap_zoom_test {
             r#"#canvasContent[data-layout="lr"] .inputs-strip {"#,
             r#"#canvasContent[data-layout="lr"] .rank-rows {"#,
             r#"#canvasContent[data-layout="lr"] .rank-row {"#,
+            "background: var(--control-bg, #0b1120);",
+            "background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));",
+            "color: var(--accent-on-solid, #082f49);",
+            "background: var(--accent-hover, #7dd3fc);",
             "const LAYOUT_STORAGE_KEY = 'castforge.viz.layoutDirection';",
             "function isHorizontalLayoutActive()",
             "function resolveInitialLayoutDirection()",
