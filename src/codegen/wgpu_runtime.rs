@@ -784,6 +784,8 @@ mod imp {
         empty_bind_groups: Vec<wgpu::BindGroup>,
         bind_group: wgpu::BindGroup,
         input_buffers: Vec<(usize, WgslStorageType, usize, wgpu::Buffer)>,
+        #[allow(dead_code)]
+        const_buffers: Vec<wgpu::Buffer>,
         workspace_buffers: Vec<(bool, wgpu::Buffer)>,
         output_buffers: Vec<OutputBufferEntry>,
         state: Mutex<WgpuMutableState>,
@@ -905,6 +907,7 @@ mod imp {
             }
 
             let mut input_buffers = Vec::new();
+            let mut const_buffers = Vec::new();
             let mut workspace_buffers = Vec::new();
             let mut output_buffers = Vec::new();
             let mut binding_refs: Vec<(u32, wgpu::Buffer)> =
@@ -913,6 +916,9 @@ mod imp {
             for b in &plan.bindings {
                 let usage = match b.kind {
                     WgslBindingKind::Input { .. } => {
+                        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                    }
+                    WgslBindingKind::Constants => {
                         wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
                     }
                     WgslBindingKind::Arena | WgslBindingKind::Workspace => {
@@ -930,6 +936,19 @@ mod imp {
                     usage,
                     mapped_at_creation: false,
                 });
+                if matches!(b.kind, WgslBindingKind::Constants) {
+                    if plan.const_buffer_data.len() as u64 != b.byte_size {
+                        bail!(
+                            "WGSL kernel `{}` constant buffer `{}` byte size mismatch: \
+                             descriptor expects {} bytes, payload has {} bytes",
+                            plan.kernel_name,
+                            b.name,
+                            b.byte_size,
+                            plan.const_buffer_data.len()
+                        );
+                    }
+                    queue.write_buffer(&buf, 0, &plan.const_buffer_data);
+                }
                 binding_refs.push((b.binding, buf));
             }
 
@@ -950,6 +969,9 @@ mod imp {
                 match desc.kind {
                     WgslBindingKind::Input { param_index } => {
                         input_buffers.push((param_index, desc.storage_type, desc.elem_count, buf));
+                    }
+                    WgslBindingKind::Constants => {
+                        const_buffers.push(buf);
                     }
                     WgslBindingKind::Arena | WgslBindingKind::Workspace => {
                         workspace_buffers.push((desc.needs_zero_init, buf));
@@ -999,6 +1021,7 @@ mod imp {
                 empty_bind_groups,
                 bind_group,
                 input_buffers,
+                const_buffers,
                 workspace_buffers,
                 output_buffers,
                 state: Mutex::new(WgpuMutableState {
@@ -1047,9 +1070,7 @@ mod imp {
                     label: Some("castforge_wgsl_encoder"),
                 });
             let _ = self.encode_compute_stages(&mut encoder)?;
-            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
-            }
+            self.encode_staging_copies(&mut encoder, &state.staging_buffers);
             self.queue.submit(std::iter::once(encoder.finish()));
 
             self.map_and_decode_staging_all(&state.staging_buffers)
@@ -1082,9 +1103,7 @@ mod imp {
                     label: Some("castforge_wgsl_raw_encoder"),
                 });
             let _ = self.encode_compute_stages(&mut encoder)?;
-            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
-            }
+            self.encode_staging_copies(&mut encoder, &state.staging_buffers);
             self.queue.submit(std::iter::once(encoder.finish()));
 
             self.map_and_read_staging_raw_all(&state.staging_buffers)
@@ -1093,7 +1112,7 @@ mod imp {
         /// Uploads pre-encoded little-endian storage byte slices, dispatches all ordered WGSL
         /// compute stages, and passes each mapped output staging slice directly to `on_output`
         /// without allocating intermediate `Vec<u8>` host buffers.
-        pub fn execute_raw_bytes_with<F>(&self, inputs: &[&[u8]], mut on_output: F) -> Result<()>
+        pub fn execute_raw_bytes_with<F>(&self, inputs: &[&[u8]], on_output: F) -> Result<()>
         where
             F: FnMut(usize, &[u8], WgslStorageType) -> Result<()>,
         {
@@ -1107,22 +1126,10 @@ mod imp {
                     label: Some("castforge_wgsl_raw_into_encoder"),
                 });
             let _ = self.encode_compute_stages(&mut encoder)?;
-            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
-            }
+            self.encode_staging_copies(&mut encoder, &state.staging_buffers);
             self.queue.submit(std::iter::once(encoder.finish()));
 
-            let mut idx = 0usize;
-            self.with_mapped_staging_all(
-                &state.staging_buffers,
-                |mapped, elem_count, storage_type| {
-                    let out_idx = idx;
-                    idx += 1;
-                    let slice = slice_raw_output_bytes(mapped, elem_count, storage_type)?;
-                    on_output(out_idx, slice, storage_type)
-                },
-            )?;
-            Ok(())
+            self.with_mapped_staging_raw_all(&state.staging_buffers, on_output)
         }
 
         /// Uploads pre-encoded little-endian storage byte slices matching each input binding's
@@ -1327,15 +1334,7 @@ mod imp {
         fn readback_outputs_all(&self) -> Result<Vec<Vec<f32>>> {
             let state = self.lock_state();
             let _cpu_guard = self.lock_cpu_adapter();
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("castforge_wgsl_readback_encoder"),
-                });
-            for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
-            }
-            self.queue.submit(std::iter::once(encoder.finish()));
+            self.submit_staging_copies(&state.staging_buffers, "castforge_wgsl_readback_encoder");
 
             self.map_and_decode_staging_all(&state.staging_buffers)
         }
@@ -1442,7 +1441,7 @@ mod imp {
                 &mut state,
                 self.supports_timestamp_query,
                 |mapped, elem_count, storage_type| {
-                    Ok(slice_raw_output_bytes(mapped, elem_count, storage_type)?.to_vec())
+                    Ok(validated_mapped_staging_slice(mapped, elem_count, storage_type)?.to_vec())
                 },
             )?;
             let calls = vec![1u64; stage_ns.len()];
@@ -1478,7 +1477,7 @@ mod imp {
                 |mapped, elem_count, storage_type| {
                     let out_idx = idx;
                     idx += 1;
-                    let slice = slice_raw_output_bytes(mapped, elem_count, storage_type)?;
+                    let slice = validated_mapped_staging_slice(mapped, elem_count, storage_type)?;
                     on_output(out_idx, slice, storage_type)
                 },
             )?;
@@ -1520,17 +1519,12 @@ mod imp {
                 Ok((outputs, stage_ns, TIMING_SOURCE_GPU_TIMESTAMP))
             } else {
                 let stage_ns = self.execute_with_host_stage_timings_locked()?;
-                let mut copy_encoder =
-                    self.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("castforge_wgsl_readback_encoder"),
-                        });
-                for (out, staging) in self.output_buffers.iter().zip(state.staging_buffers.iter()) {
-                    copy_encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
-                }
                 #[cfg(test)]
                 PROFILED_SUBMIT_COUNT.fetch_add(1, Ordering::SeqCst);
-                self.queue.submit(std::iter::once(copy_encoder.finish()));
+                self.submit_staging_copies(
+                    &state.staging_buffers,
+                    "castforge_wgsl_readback_encoder",
+                );
 
                 let outputs = self.with_mapped_staging_all(&state.staging_buffers, decode)?;
                 Ok((outputs, stage_ns, TIMING_SOURCE_HOST_SYNC_FALLBACK))
@@ -1855,6 +1849,42 @@ mod imp {
             Ok(outputs)
         }
 
+        fn encode_staging_copies(
+            &self,
+            encoder: &mut wgpu::CommandEncoder,
+            staging_buffers: &[wgpu::Buffer],
+        ) {
+            for (out, staging) in self.output_buffers.iter().zip(staging_buffers.iter()) {
+                encoder.copy_buffer_to_buffer(&out.buffer, 0, staging, 0, out.byte_size);
+            }
+        }
+
+        fn submit_staging_copies(&self, staging_buffers: &[wgpu::Buffer], label: &str) {
+            let mut copy_encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+            self.encode_staging_copies(&mut copy_encoder, staging_buffers);
+            self.queue.submit(std::iter::once(copy_encoder.finish()));
+        }
+
+        fn with_mapped_staging_raw_all<F>(
+            &self,
+            staging_buffers: &[wgpu::Buffer],
+            mut on_output: F,
+        ) -> Result<()>
+        where
+            F: FnMut(usize, &[u8], WgslStorageType) -> Result<()>,
+        {
+            let mut idx = 0usize;
+            self.with_mapped_staging_all(staging_buffers, |mapped, elem_count, storage_type| {
+                let out_idx = idx;
+                idx += 1;
+                let slice = validated_mapped_staging_slice(mapped, elem_count, storage_type)?;
+                on_output(out_idx, slice, storage_type)
+            })?;
+            Ok(())
+        }
+
         fn map_and_decode_staging_all(
             &self,
             staging_buffers: &[wgpu::Buffer],
@@ -1867,7 +1897,7 @@ mod imp {
             staging_buffers: &[wgpu::Buffer],
         ) -> Result<Vec<Vec<u8>>> {
             self.with_mapped_staging_all(staging_buffers, |mapped, elem_count, storage_type| {
-                Ok(slice_raw_output_bytes(mapped, elem_count, storage_type)?.to_vec())
+                Ok(validated_mapped_staging_slice(mapped, elem_count, storage_type)?.to_vec())
             })
         }
 
@@ -1920,26 +1950,6 @@ mod imp {
 
             Ok(stage_ns)
         }
-    }
-
-    fn slice_raw_output_bytes(
-        mapped: &[u8],
-        elem_count: usize,
-        storage_type: WgslStorageType,
-    ) -> Result<&[u8]> {
-        if elem_count == 0 {
-            return Ok(&[]);
-        }
-        let needed = elem_count
-            .checked_mul(storage_type.byte_size())
-            .ok_or_else(|| anyhow!("Output element count {elem_count} overflows byte size"))?;
-        if mapped.len() < needed {
-            bail!(
-                "wgpu readback buffer too small: expected at least {needed} bytes, got {}",
-                mapped.len()
-            );
-        }
-        Ok(&mapped[..needed])
     }
 
     fn storage_type_label(storage_type: WgslStorageType) -> &'static str {
@@ -2144,6 +2154,26 @@ mod imp {
             }
         }
         scratch.as_slice()
+    }
+
+    fn validated_mapped_staging_slice(
+        mapped: &[u8],
+        elem_count: usize,
+        storage_type: WgslStorageType,
+    ) -> Result<&[u8]> {
+        if elem_count == 0 {
+            return Ok(&[][..]);
+        }
+        let needed = elem_count
+            .checked_mul(storage_type.byte_size())
+            .ok_or_else(|| anyhow!("Output element count {elem_count} overflows byte size"))?;
+        if mapped.len() < needed {
+            bail!(
+                "wgpu readback buffer too small: expected at least {needed} bytes, got {}",
+                mapped.len()
+            );
+        }
+        Ok(&mapped[..needed])
     }
 
     fn decode_storage_bytes_to_f32(
@@ -2382,6 +2412,53 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn validated_mapped_staging_slice_handles_empty_exact_padded_overflow_and_short() {
+            let empty: &[u8] = &[];
+            // Zero-element outputs return an empty slice regardless of mapped buffer contents.
+            assert_eq!(
+                validated_mapped_staging_slice(&[], 0, WgslStorageType::F32)
+                    .expect("empty zero-element slice"),
+                empty
+            );
+            assert_eq!(
+                validated_mapped_staging_slice(&[1, 2, 3, 4], 0, WgslStorageType::I32)
+                    .expect("padded zero-element slice"),
+                empty
+            );
+
+            // Exact-size and oversized (padded) mapped buffers truncate to needed bytes.
+            let exact = [10u8, 20, 30, 40, 50, 60, 70, 80];
+            assert_eq!(
+                validated_mapped_staging_slice(&exact, 2, WgslStorageType::F32)
+                    .expect("exact slice"),
+                &exact[..8]
+            );
+            let padded = [1u8, 2, 3, 4, 5, 6, 7, 8, 99, 100, 101, 102];
+            assert_eq!(
+                validated_mapped_staging_slice(&padded, 2, WgslStorageType::U32)
+                    .expect("truncated slice"),
+                &padded[..8]
+            );
+
+            // Element-count overflow is rejected with the exact overflow diagnostic.
+            let overflow_err =
+                validated_mapped_staging_slice(&padded, usize::MAX, WgslStorageType::F32)
+                    .expect_err("overflow must fail");
+            assert_eq!(
+                overflow_err.to_string(),
+                format!("Output element count {} overflows byte size", usize::MAX)
+            );
+
+            // Undersized mapped buffers are rejected with expected/actual byte counts.
+            let short_err = validated_mapped_staging_slice(&[0u8; 7], 2, WgslStorageType::I32)
+                .expect_err("undersized buffer must fail");
+            assert_eq!(
+                short_err.to_string(),
+                "wgpu readback buffer too small: expected at least 8 bytes, got 7"
+            );
+        }
 
         #[test]
         fn encode_f32_borrows_directly_on_le_and_reuses_scratch_for_ints() {
