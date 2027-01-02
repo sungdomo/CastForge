@@ -3,7 +3,10 @@
 //! Consolidates `quantize-weights`, `quantize-groupwise`, `quantize-fp8`, `calibrate-quantize`,
 //! **SmoothQuant** (`scheme=smoothquant`), and `rotate-hadamard`.
 
-use super::calibration::{CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed};
+use super::calibration::{
+    CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed,
+    collect_block_func_names, format_func_names, record_unobserved_func,
+};
 use super::filter::QuantizeFilter;
 use super::formats::*;
 use crate::ir::{
@@ -72,6 +75,22 @@ impl Default for QuantizePass {
     }
 }
 
+impl QuantizePass {
+    /// Returns `true` if `scheme` routes to a calibration-aware quantization pass
+    /// (`w8a8`, `calibrate`, `static`, `smoothquant`, or `smooth`).
+    pub fn is_calibrating_scheme(scheme: &str) -> bool {
+        matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "w8a8" | "calibrate" | "static" | "smoothquant" | "smooth"
+        )
+    }
+
+    /// Returns `true` if this `QuantizePass` configuration consumes calibration data.
+    pub fn uses_calibration(&self) -> bool {
+        Self::is_calibrating_scheme(&self.scheme)
+    }
+}
+
 impl Pass for QuantizePass {
     fn name(&self) -> &'static str {
         "quantize"
@@ -95,10 +114,17 @@ impl Pass for QuantizePass {
         ]
     }
 
-    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
-        if self.calibration_data.is_empty() && !paths.is_empty() {
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) -> bool {
+        if !self.uses_calibration() {
+            return false;
+        }
+        if paths.is_empty() {
+            return !self.calibration_data.is_empty();
+        }
+        if self.calibration_data.is_empty() {
             self.calibration_data = paths.to_vec();
         }
+        true
     }
 
     fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
@@ -248,10 +274,14 @@ impl Pass for SmoothQuantizePass {
         "Migrates activation outlier difficulty into weights via SmoothQuant alpha scaling"
     }
 
-    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
-        if self.calibration_data.is_empty() && !paths.is_empty() {
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return !self.calibration_data.is_empty();
+        }
+        if self.calibration_data.is_empty() {
             self.calibration_data = paths.to_vec();
         }
+        true
     }
 
     fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
@@ -296,7 +326,8 @@ fn run_smoothquant(
         alpha.clamp(0.05, 0.95)
     };
     let (bits, qmin, qmax) = symmetric_int_quant_bounds(bits);
-    let (ranges, observed_samples, observer_label) = if !calibration_data.is_empty() {
+    let synthetic_samples = num_samples.max(1);
+    let (observed, fallback_ranges) = if !calibration_data.is_empty() {
         let obs = calibrate_value_ranges_observed(
             module,
             &CalibrationConfig {
@@ -306,7 +337,8 @@ fn run_smoothquant(
                 bits,
             },
         )?;
-        (obs.ranges, obs.batch_count, observer.as_str())
+        let fallback = calibrate_value_ranges(module, synthetic_samples);
+        (Some(obs), fallback)
     } else {
         if !quiet {
             eprintln!(
@@ -314,13 +346,14 @@ fn run_smoothquant(
                  falling back to synthetic heuristic activation ranges"
             );
         }
-        let samples = num_samples.max(1);
-        (
-            calibrate_value_ranges(module, samples),
-            samples,
-            "synthetic",
-        )
+        (None, calibrate_value_ranges(module, synthetic_samples))
     };
+    let block_func_names = if observed.is_some() {
+        collect_block_func_names(module)
+    } else {
+        HashMap::new()
+    };
+    let mut unobserved_funcs: Vec<String> = Vec::new();
     let mut modified = 0usize;
     let mut tracker = filter.tracker();
     let blocks: Vec<BlockId> = module.blocks.keys().collect();
@@ -381,14 +414,56 @@ fn run_smoothquant(
                 }
             }
             dot_consumers.sort_unstable_by_key(|&(pos, _, _)| pos);
-            let act_max = dot_consumers
-                .iter()
-                .filter_map(|&(_, _, act_id)| ranges.get(&act_id).copied())
-                .fold(0.0_f64, f64::max) as f32;
-            let eff_act_max = if act_max > 0.0 {
-                act_max
+            let (eff_act_max, op_samples, op_observer) = if let Some(obs) = &observed {
+                let in_observed_block = obs.observed_blocks.contains(&block_id);
+                let is_observed = if !dot_consumers.is_empty() {
+                    in_observed_block
+                        && dot_consumers
+                            .iter()
+                            .all(|&(_, _, act_id)| obs.ranges.contains_key(&act_id))
+                } else {
+                    in_observed_block && obs.ranges.contains_key(&res_id)
+                };
+                if is_observed {
+                    let act_max = dot_consumers
+                        .iter()
+                        .filter_map(|&(_, _, act_id)| obs.ranges.get(&act_id).copied())
+                        .fold(0.0_f64, f64::max) as f32;
+                    let eff = if act_max > 0.0 {
+                        act_max
+                    } else {
+                        obs.ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                    };
+                    (eff, obs.batch_count as i64, observer.as_str())
+                } else {
+                    record_unobserved_func(&mut unobserved_funcs, &block_func_names, block_id);
+                    let act_max = dot_consumers
+                        .iter()
+                        .filter_map(|&(_, _, act_id)| {
+                            in_observed_block
+                                .then(|| obs.ranges.get(&act_id).copied())
+                                .flatten()
+                                .or_else(|| fallback_ranges.get(&act_id).copied())
+                        })
+                        .fold(0.0_f64, f64::max) as f32;
+                    let eff = if act_max > 0.0 {
+                        act_max
+                    } else {
+                        fallback_ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                    };
+                    (eff, 0_i64, "unobserved_fallback")
+                }
             } else {
-                ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                let act_max = dot_consumers
+                    .iter()
+                    .filter_map(|&(_, _, act_id)| fallback_ranges.get(&act_id).copied())
+                    .fold(0.0_f64, f64::max) as f32;
+                let eff = if act_max > 0.0 {
+                    act_max
+                } else {
+                    fallback_ranges.get(&res_id).copied().unwrap_or(1.0) as f32
+                };
+                (eff, synthetic_samples as i64, "synthetic")
             };
             let w_max = raw_f32
                 .iter()
@@ -480,11 +555,11 @@ fn run_smoothquant(
             );
             op_mut.attributes.insert(
                 "castforge.calibration_observer".to_string(),
-                Attribute::String(observer_label.to_string()),
+                Attribute::String(op_observer.to_string()),
             );
             op_mut.attributes.insert(
                 "castforge.calibration_samples".to_string(),
-                Attribute::Int(observed_samples as i64),
+                Attribute::Int(op_samples),
             );
 
             for user_id in users {
@@ -503,11 +578,11 @@ fn run_smoothquant(
                     );
                     user_op.attributes.insert(
                         "castforge.calibration_observer".to_string(),
-                        Attribute::String(observer_label.to_string()),
+                        Attribute::String(op_observer.to_string()),
                     );
                     user_op.attributes.insert(
                         "castforge.calibration_samples".to_string(),
-                        Attribute::Int(observed_samples as i64),
+                        Attribute::Int(op_samples),
                     );
                 }
             }
@@ -527,6 +602,18 @@ fn run_smoothquant(
     }
 
     tracker.warn_unmatched("smooth-quantize", quiet);
+    if let Some(obs) = &observed
+        && !quiet
+        && !unobserved_funcs.is_empty()
+    {
+        let omitted = format_func_names(&unobserved_funcs);
+        eprintln!(
+            "[castforge:warn] smooth-quantize: calibration observed only `@{}`; \
+             using heuristic fallback (`unobserved_fallback`) for unobserved function(s): \
+             {omitted}",
+            obs.observed_func_name
+        );
+    }
 
     Ok(PassResult {
         pass_name: "quantize".to_string(),

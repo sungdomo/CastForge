@@ -1,6 +1,9 @@
 //! Submodule `formats` of `quantize`.
 
-use super::calibration::{CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed};
+use super::calibration::{
+    CalibrationConfig, CalibrationObserver, calibrate_value_ranges_observed,
+    collect_block_func_names, format_func_names, record_unobserved_func,
+};
 use super::filter::QuantizeFilter;
 use crate::ir::{
     Attribute, BlockId, BlockRewriter, ConstantWriteOptions, DType, Dim, Module, OpDesc, OpId,
@@ -48,10 +51,14 @@ impl Pass for CalibrateQuantizePass {
         "Calibrates activation dynamic ranges and inserts static W8A8 quantization scales"
     }
 
-    fn set_calibration_data(&mut self, paths: &[PathBuf]) {
-        if self.calibration_data.is_empty() && !paths.is_empty() {
+    fn set_calibration_data(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return !self.calibration_data.is_empty();
+        }
+        if self.calibration_data.is_empty() {
             self.calibration_data = paths.to_vec();
         }
+        true
     }
 
     fn set_quantize_filter(&mut self, filter: &QuantizeFilter) {
@@ -65,7 +72,8 @@ impl Pass for CalibrateQuantizePass {
     fn run(&mut self, module: &mut Module) -> Result<PassResult> {
         let (eff_bits, _qmin, qmax_f32) = symmetric_int_quant_bounds(self.bits);
         let qmax = f64::from(qmax_f32);
-        let (ranges, observed_samples, observer_label) = if !self.calibration_data.is_empty() {
+        let synthetic_samples = self.num_samples.max(1);
+        let (observed, fallback_ranges) = if !self.calibration_data.is_empty() {
             let obs = calibrate_value_ranges_observed(
                 module,
                 &CalibrationConfig {
@@ -75,7 +83,8 @@ impl Pass for CalibrateQuantizePass {
                     bits: eff_bits,
                 },
             )?;
-            (obs.ranges, obs.batch_count, self.observer.as_str())
+            let fallback = calibrate_value_ranges(module, synthetic_samples);
+            (Some(obs), fallback)
         } else {
             if !self.quiet {
                 eprintln!(
@@ -83,13 +92,14 @@ impl Pass for CalibrateQuantizePass {
                      falling back to synthetic heuristic activation ranges"
                 );
             }
-            let samples = self.num_samples.max(1);
-            (
-                calibrate_value_ranges(module, samples),
-                samples,
-                "synthetic",
-            )
+            (None, calibrate_value_ranges(module, synthetic_samples))
         };
+        let block_func_names = if observed.is_some() {
+            collect_block_func_names(module)
+        } else {
+            HashMap::new()
+        };
+        let mut unobserved_funcs: Vec<String> = Vec::new();
         let mut created = 0usize;
         let mut modified = 0usize;
         let mut tracker = self.filter.tracker();
@@ -116,8 +126,38 @@ impl Pass for CalibrateQuantizePass {
                     continue;
                 }
 
-                let lhs_max = ranges.get(&lhs).copied().unwrap_or(1.0).max(1e-5);
-                let rhs_max = ranges.get(&rhs).copied().unwrap_or(1.0).max(1e-5);
+                let (lhs_max, rhs_max, op_samples, op_observer) = if let Some(obs) = &observed {
+                    let in_observed_block = obs.observed_blocks.contains(&block_id);
+                    let lhs_obs = in_observed_block
+                        .then(|| obs.ranges.get(&lhs).copied())
+                        .flatten();
+                    let rhs_obs = in_observed_block
+                        .then(|| obs.ranges.get(&rhs).copied())
+                        .flatten();
+                    if let (Some(l), Some(r)) = (lhs_obs, rhs_obs) {
+                        (
+                            l.max(1e-5),
+                            r.max(1e-5),
+                            obs.batch_count as i64,
+                            self.observer.as_str(),
+                        )
+                    } else {
+                        record_unobserved_func(&mut unobserved_funcs, &block_func_names, block_id);
+                        let l = lhs_obs
+                            .or_else(|| fallback_ranges.get(&lhs).copied())
+                            .unwrap_or(1.0)
+                            .max(1e-5);
+                        let r = rhs_obs
+                            .or_else(|| fallback_ranges.get(&rhs).copied())
+                            .unwrap_or(1.0)
+                            .max(1e-5);
+                        (l, r, 0_i64, "unobserved_fallback")
+                    }
+                } else {
+                    let l = fallback_ranges.get(&lhs).copied().unwrap_or(1.0).max(1e-5);
+                    let r = fallback_ranges.get(&rhs).copied().unwrap_or(1.0).max(1e-5);
+                    (l, r, synthetic_samples as i64, "synthetic")
+                };
                 let lhs_scale = lhs_max / qmax;
                 let rhs_scale = rhs_max / qmax;
 
@@ -143,11 +183,11 @@ impl Pass for CalibrateQuantizePass {
                     .insert("rhs_scale".to_string(), Attribute::Float(rhs_scale));
                 op_mut.attributes.insert(
                     "calibration_samples".to_string(),
-                    Attribute::Int(observed_samples as i64),
+                    Attribute::Int(op_samples),
                 );
                 op_mut.attributes.insert(
                     "calibration_observer".to_string(),
-                    Attribute::String(observer_label.to_string()),
+                    Attribute::String(op_observer.to_string()),
                 );
                 created += 1;
                 modified += 1;
@@ -155,6 +195,18 @@ impl Pass for CalibrateQuantizePass {
         }
 
         tracker.warn_unmatched(self.name(), self.quiet);
+        if let Some(obs) = &observed
+            && !self.quiet
+            && !unobserved_funcs.is_empty()
+        {
+            let omitted = format_func_names(&unobserved_funcs);
+            eprintln!(
+                "[castforge:warn] calibrate-quantize: calibration observed only `@{}`; \
+                 using heuristic fallback (`unobserved_fallback`) for unobserved function(s): \
+                 {omitted}",
+                obs.observed_func_name
+            );
+        }
 
         Ok(PassResult {
             pass_name: self.name().to_string(),

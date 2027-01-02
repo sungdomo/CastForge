@@ -67,6 +67,27 @@ pub struct ProjectConfig {
     /// Per-subcommand overrides for `castforge parse`.
     #[serde(default)]
     pub parse: ParseProjectConfig,
+    /// Per-subcommand overrides for `castforge inspect`.
+    #[serde(default)]
+    pub inspect: InspectProjectConfig,
+    /// Per-subcommand overrides for `castforge import`.
+    #[serde(default)]
+    pub import: ImportProjectConfig,
+    /// Per-subcommand overrides for `castforge export`.
+    #[serde(default)]
+    pub export: ExportProjectConfig,
+    /// Per-subcommand overrides for `castforge diff`.
+    #[serde(default)]
+    pub diff: DiffProjectConfig,
+    /// Per-subcommand overrides for `castforge link`.
+    #[serde(default)]
+    pub link: LinkProjectConfig,
+    /// Per-subcommand overrides for `castforge chain`.
+    #[serde(default)]
+    pub chain: ChainProjectConfig,
+    /// Per-subcommand overrides for `castforge reduce`.
+    #[serde(default)]
+    pub reduce: ReduceProjectConfig,
 }
 
 /// Per-subcommand project configuration overrides for `castforge opt`.
@@ -189,11 +210,88 @@ pub struct ParseProjectConfig {
     pub verify_shapes: Option<bool>,
 }
 
-/// A parsed [`ProjectConfig`] together with the file path it was loaded from.
+/// Per-subcommand project configuration overrides for `castforge inspect`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InspectProjectConfig {
+    /// Default pass pipeline for `inspect`.
+    pub passes: Option<String>,
+    /// Default weights file path for `inspect`.
+    pub weights: Option<PathBuf>,
+}
+
+/// Per-subcommand project configuration overrides for `castforge import`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportProjectConfig {
+    /// Default pass pipeline for `import`.
+    pub passes: Option<String>,
+}
+
+/// Per-subcommand project configuration overrides for `castforge export`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportProjectConfig {
+    /// Default pass pipeline for `export`.
+    pub passes: Option<String>,
+    /// Default weights file path for `export`.
+    pub weights: Option<PathBuf>,
+}
+
+/// Per-subcommand project configuration overrides for `castforge diff`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffProjectConfig {
+    /// Default pass pipeline for `diff` when comparing a single input before vs. after passes.
+    pub passes: Option<String>,
+    /// Default weights file path for `diff`.
+    pub weights: Option<PathBuf>,
+}
+
+/// Per-subcommand project configuration overrides for `castforge link`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkProjectConfig {
+    /// Default pass pipeline for `link`.
+    pub passes: Option<String>,
+    /// Default weights file path for `link`.
+    pub weights: Option<PathBuf>,
+}
+
+/// Per-subcommand project configuration overrides for `castforge chain`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainProjectConfig {
+    /// Default weights file path for `chain`.
+    pub weights: Option<PathBuf>,
+}
+
+/// Per-subcommand project configuration overrides for `castforge reduce`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReduceProjectConfig {
+    /// Default weights file path for `reduce`.
+    pub weights: Option<PathBuf>,
+    /// Default `--verify-shapes` toggle for `reduce`.
+    pub verify_shapes: Option<bool>,
+}
+
+/// Provenance of a loaded [`ProjectConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSource {
+    /// Auto-discovered by walking upward from the working directory.
+    Discovered,
+    /// Explicitly specified by the user via `--config <PATH>`.
+    Explicit,
+}
+
+/// A parsed [`ProjectConfig`] together with its file path and provenance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedProjectConfig {
     /// Path to the loaded configuration file.
     pub path: PathBuf,
+    /// Whether this config was auto-discovered or explicitly passed via `--config`.
+    pub source: ConfigSource,
     /// Parsed configuration with relative `weights` and `cache_dir` paths resolved against
     /// `path`'s parent directory.
     pub config: ProjectConfig,
@@ -216,16 +314,42 @@ pub enum LoadedConfig {
 }
 
 impl LoadedConfig {
-    /// Returns the loaded [`ProjectConfig`] when [`LoadedConfig::Project`] is active.
-    pub fn project(&self) -> Option<&ProjectConfig> {
+    /// Returns the loaded [`LoadedProjectConfig`] when [`LoadedConfig::Project`] is active.
+    pub fn loaded_project(&self) -> Option<&LoadedProjectConfig> {
         match self {
-            Self::Project(loaded) => Some(&loaded.config),
+            Self::Project(loaded) => Some(loaded.as_ref()),
             Self::None | Self::LegacyPipeline { .. } => None,
         }
+    }
+
+    /// Returns the loaded [`ProjectConfig`] when [`LoadedConfig::Project`] is active.
+    pub fn project(&self) -> Option<&ProjectConfig> {
+        self.loaded_project().map(|loaded| &loaded.config)
+    }
+
+    /// Returns the [`ConfigSource`] when [`LoadedConfig::Project`] is active.
+    pub fn source(&self) -> Option<ConfigSource> {
+        self.loaded_project().map(|loaded| loaded.source)
     }
 }
 
 impl ProjectConfig {
+    /// Returns the first configured `cache_dir` key name (`"cache_dir"`, `"codegen.cache_dir"`,
+    /// `"bench.cache_dir"`, or `"autotune.cache_dir"`), if any is set.
+    fn configured_cache_dir_key(&self) -> Option<&'static str> {
+        if self.cache_dir.is_some() {
+            Some("cache_dir")
+        } else if self.codegen.cache_dir.is_some() {
+            Some("codegen.cache_dir")
+        } else if self.bench.cache_dir.is_some() {
+            Some("bench.cache_dir")
+        } else if self.autotune.cache_dir.is_some() {
+            Some("autotune.cache_dir")
+        } else {
+            None
+        }
+    }
+
     /// Resolves all relative `weights` and `cache_dir` paths against `base_dir`.
     fn resolve_relative_paths(&mut self, base_dir: &Path) {
         resolve_opt_path(&mut self.weights, base_dir);
@@ -241,6 +365,12 @@ impl ProjectConfig {
         resolve_opt_path(&mut self.autotune.weights, base_dir);
         resolve_opt_path(&mut self.autotune.cache_dir, base_dir);
         resolve_opt_path(&mut self.viz.weights, base_dir);
+        resolve_opt_path(&mut self.inspect.weights, base_dir);
+        resolve_opt_path(&mut self.export.weights, base_dir);
+        resolve_opt_path(&mut self.diff.weights, base_dir);
+        resolve_opt_path(&mut self.link.weights, base_dir);
+        resolve_opt_path(&mut self.chain.weights, base_dir);
+        resolve_opt_path(&mut self.reduce.weights, base_dir);
     }
 }
 
@@ -363,14 +493,27 @@ fn read_explicit_config_bounded(path: &Path) -> Result<String> {
         .with_context(|| format!("Config `{}` is not valid UTF-8 text", path.display()))
 }
 
+fn validate_discovered_config(path: &Path, config: &ProjectConfig) -> Result<()> {
+    if let Some(key) = config.configured_cache_dir_key() {
+        bail!(
+            "Refusing to load `{key}` from auto-discovered project config `{}`: \
+             `cache_dir` is disallowed in auto-discovered configs for security \
+             (pass `--cache-dir <DIR>` with `--no-config`, set `{CACHE_DIR_ENV}`, \
+             or pass `--config <PATH>` explicitly)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// Walks upward from `start_dir`, checking `castforge.toml`, `.castforge.toml`, and
 /// `pyproject.toml` (only when `[tool.castforge]` exists) in that priority order within each
 /// directory.
 ///
 /// Upward traversal stops at repository (`.git`) boundaries as well as Unix filesystem mount
 /// (`dev`) and owner (`uid`) boundaries. Discovered candidates must be regular files (symlinks and
-/// special files are skipped via `symlink_metadata` / `O_NOFOLLOW`) and must not exceed
-/// [`MAX_PROJECT_CONFIG_BYTES`].
+/// special files are skipped via `symlink_metadata` / `O_NOFOLLOW`), must not exceed
+/// [`MAX_PROJECT_CONFIG_BYTES`], and must not specify `cache_dir` (top-level or subcommand-level).
 pub fn discover_project_config(start_dir: &Path) -> Result<Option<LoadedProjectConfig>> {
     #[cfg(unix)]
     let start_boundary = {
@@ -410,16 +553,20 @@ pub fn discover_project_config(start_dir: &Path) -> Result<Option<LoadedProjectC
             let content = read_discovered_config_bounded(&candidate, &lmeta)?;
             if filename == "pyproject.toml" {
                 if let Some(config) = parse_pyproject_castforge_table(&candidate, &content, dir)? {
+                    validate_discovered_config(&candidate, &config)?;
                     return Ok(Some(LoadedProjectConfig {
                         path: candidate,
+                        source: ConfigSource::Discovered,
                         config,
                     }));
                 }
                 continue;
             }
             let config = parse_project_config_from_str(&candidate, &content, dir)?;
+            validate_discovered_config(&candidate, &config)?;
             return Ok(Some(LoadedProjectConfig {
                 path: candidate,
+                source: ConfigSource::Discovered,
                 config,
             }));
         }
@@ -453,6 +600,7 @@ pub fn load_explicit_config(
         };
         return Ok(LoadedConfig::Project(Box::new(LoadedProjectConfig {
             path: path.to_path_buf(),
+            source: ConfigSource::Explicit,
             config,
         })));
     }
@@ -471,6 +619,7 @@ pub fn load_explicit_config(
     let config = parse_project_config_from_str(path, &content, &base_dir)?;
     Ok(LoadedConfig::Project(Box::new(LoadedProjectConfig {
         path: path.to_path_buf(),
+        source: ConfigSource::Explicit,
         config,
     })))
 }
@@ -499,7 +648,7 @@ pub fn load_cli_config(
 }
 
 /// Returns `true` when the named environment variable is set to a non-empty, non-whitespace value.
-pub(crate) fn env_var_is_set_non_empty(name: &str) -> bool {
+fn env_var_is_set_non_empty(name: &str) -> bool {
     std::env::var(name)
         .ok()
         .is_some_and(|val| !val.trim().is_empty())
@@ -507,10 +656,15 @@ pub(crate) fn env_var_is_set_non_empty(name: &str) -> bool {
 
 /// Resolves an optional `cache_dir` respecting strict precedence:
 /// explicit CLI `--cache-dir`/`--no-cache` > `CASTFORGE_NO_CACHE`/`CASTFORGE_CACHE_DIR` >
-/// subcommand config > shared project config > platform default (`None`).
+/// explicit `--config` subcommand config > explicit `--config` shared project config >
+/// platform default (`None`).
+///
+/// Config-provided `cache_dir` values are only honored when `source` is
+/// [`ConfigSource::Explicit`] (defense in depth against untrusted auto-discovered configs).
 pub(crate) fn resolve_config_cache_dir(
     cli_cache_dir: Option<PathBuf>,
     cli_no_cache: bool,
+    source: ConfigSource,
     sub_cache_dir: Option<&PathBuf>,
     top_cache_dir: Option<&PathBuf>,
 ) -> Option<PathBuf> {
@@ -521,6 +675,9 @@ pub(crate) fn resolve_config_cache_dir(
         return cli_cache_dir;
     }
     if is_cache_disabled_by_env() || env_var_is_set_non_empty(CACHE_DIR_ENV) {
+        return None;
+    }
+    if source != ConfigSource::Explicit {
         return None;
     }
     sub_cache_dir.or(top_cache_dir).cloned()
@@ -544,6 +701,78 @@ pub(crate) fn resolve_config_device(
         return None;
     }
     sub_device.or(top_device).cloned()
+}
+
+fn normalize_optional_passes(raw: &str) -> Option<String> {
+    if raw.trim().is_empty() {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+/// Resolves an optional pass pipeline string respecting strict precedence:
+/// explicit CLI `-p`/`--passes` > subcommand config > shared project config.
+///
+/// Empty or whitespace-only values (such as `-p ""` on the CLI or `passes = ""` in a
+/// subcommand table) normalize to `None` and explicitly clear any inherited pipeline.
+pub(crate) fn resolve_config_passes(
+    cli_passes: Option<String>,
+    sub_passes: Option<&String>,
+    top_passes: Option<&String>,
+) -> Option<String> {
+    if let Some(cli) = cli_passes {
+        return normalize_optional_passes(&cli);
+    }
+    if let Some(sub) = sub_passes {
+        return normalize_optional_passes(sub);
+    }
+    top_passes.and_then(|top| normalize_optional_passes(top))
+}
+
+/// Resolves an optional `.safetensors` weights path respecting strict precedence:
+/// explicit CLI `-w`/`--weights` > subcommand config > shared project config.
+pub(crate) fn resolve_config_weights(
+    cli_weights: Option<PathBuf>,
+    sub_weights: Option<&PathBuf>,
+    top_weights: Option<&PathBuf>,
+) -> Option<PathBuf> {
+    cli_weights.or_else(|| sub_weights.or(top_weights).cloned())
+}
+
+/// Resolves `--verify-shapes` respecting strict precedence:
+/// explicit CLI `--verify-shapes[=BOOL]` > subcommand config > shared project config > `false`.
+pub(crate) fn resolve_config_verify_shapes(
+    cli_verify_shapes: Option<bool>,
+    sub_verify_shapes: Option<bool>,
+    top_verify_shapes: Option<bool>,
+) -> bool {
+    cli_verify_shapes
+        .or(sub_verify_shapes)
+        .or(top_verify_shapes)
+        .unwrap_or(false)
+}
+
+/// Resolves `codegen` worker `threads` with provenance awareness for `--parallel=false`.
+///
+/// Explicit CLI `--threads` always takes precedence (preserving conflict validation with
+/// `--parallel=false`). When `--parallel=false` is explicitly set without CLI `--threads`,
+/// config-sourced thread counts (`[codegen].threads` / top-level `threads`) are suppressed so
+/// single-threaded codegen succeeds without error.
+pub(crate) fn resolve_config_codegen_threads(
+    cli_threads: Option<usize>,
+    cli_threads_explicit: bool,
+    cli_parallel: Option<bool>,
+    sub_threads: Option<usize>,
+    top_threads: Option<usize>,
+) -> Option<usize> {
+    if cli_threads_explicit {
+        return cli_threads;
+    }
+    if cli_parallel == Some(false) {
+        return None;
+    }
+    cli_threads.or(sub_threads).or(top_threads)
 }
 
 #[cfg(test)]
@@ -589,6 +818,7 @@ mod tests {
             .expect("discover pyproject")
             .expect("expected pyproject config");
         assert_eq!(from_py.path, root.join("pyproject.toml"));
+        assert_eq!(from_py.source, ConfigSource::Discovered);
         assert_eq!(from_py.config.target.as_deref(), Some("wgsl"));
         assert_eq!(
             from_py.config.weights,
@@ -598,15 +828,16 @@ mod tests {
         // 3. Add .castforge.toml in same dir -> beats pyproject.toml.
         fs::write(
             root.join(".castforge.toml"),
-            "target = \"c\"\ncache_dir = \".cf-cache\"\n",
+            "target = \"c\"\narch = \"x86_64-avx2\"\n",
         )
         .expect("write .castforge.toml");
         let from_dot = discover_project_config(&nested)
             .expect("discover dot")
             .expect("expected .castforge.toml");
         assert_eq!(from_dot.path, root.join(".castforge.toml"));
+        assert_eq!(from_dot.source, ConfigSource::Discovered);
         assert_eq!(from_dot.config.target.as_deref(), Some("c"));
-        assert_eq!(from_dot.config.cache_dir, Some(root.join(".cf-cache")));
+        assert_eq!(from_dot.config.arch.as_deref(), Some("x86_64-avx2"));
 
         // 4. Add castforge.toml in same dir -> beats .castforge.toml.
         fs::write(root.join("castforge.toml"), "target = \"rust\"\n")
@@ -615,6 +846,7 @@ mod tests {
             .expect("discover plain")
             .expect("expected castforge.toml");
         assert_eq!(from_plain.path, root.join("castforge.toml"));
+        assert_eq!(from_plain.source, ConfigSource::Discovered);
         assert_eq!(from_plain.config.target.as_deref(), Some("rust"));
 
         // 5. Unrelated pyproject.toml in child dir does NOT shadow ancestor castforge.toml.
@@ -652,19 +884,41 @@ mod tests {
         )
         .expect("write config");
 
-        let loaded = discover_project_config(&nested)
-            .expect("discover")
-            .expect("config");
+        // Explicit --config honors both `weights` and `cache_dir` relative to config dir.
+        let explicit = load_explicit_config(&cfg_path, &nested, false).expect("explicit load");
+        let loaded = explicit.loaded_project().expect("project config");
+        assert_eq!(loaded.source, ConfigSource::Explicit);
         assert_eq!(
             loaded.config.weights,
             Some(cfg_dir.join("rel/w.safetensors"))
         );
         assert_eq!(loaded.config.cache_dir, Some(cfg_dir.join(".cache/cf")));
-        assert_eq!(loaded.config.codegen.weights, Some(abs_weights));
+        assert_eq!(loaded.config.codegen.weights, Some(abs_weights.clone()));
         assert_eq!(
             loaded.config.codegen.cache_dir,
             Some(cfg_dir.join("cg_cache"))
         );
+
+        // Auto-discovery resolves `weights` when `cache_dir` is omitted.
+        fs::write(
+            &cfg_path,
+            format!(
+                "weights = \"rel/w.safetensors\"\n\
+                 [codegen]\n\
+                 weights = \"{}\"\n",
+                abs_weights.display()
+            ),
+        )
+        .expect("write config without cache_dir");
+        let discovered = discover_project_config(&nested)
+            .expect("discover")
+            .expect("config");
+        assert_eq!(discovered.source, ConfigSource::Discovered);
+        assert_eq!(
+            discovered.config.weights,
+            Some(cfg_dir.join("rel/w.safetensors"))
+        );
+        assert_eq!(discovered.config.codegen.weights, Some(abs_weights));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -845,5 +1099,285 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_new_subcommand_tables_parse_resolve_paths_and_reject_unknown_keys() {
+        let root = make_temp_dir("new_subcommands");
+        let cfg_path = root.join("castforge.toml");
+        fs::write(
+            &cfg_path,
+            concat!(
+                "passes = \"O2\"\n",
+                "weights = \"top.safetensors\"\n",
+                "verify_shapes = true\n\n",
+                "[inspect]\n",
+                "passes = \"\"\n",
+                "weights = \"w/inspect.safetensors\"\n\n",
+                "[import]\n",
+                "passes = \"dce\"\n\n",
+                "[export]\n",
+                "passes = \"\"\n",
+                "weights = \"w/export.safetensors\"\n\n",
+                "[diff]\n",
+                "passes = \"cse\"\n",
+                "weights = \"w/diff.safetensors\"\n\n",
+                "[link]\n",
+                "passes = \"canonicalize\"\n",
+                "weights = \"w/link.safetensors\"\n\n",
+                "[chain]\n",
+                "weights = \"w/chain.safetensors\"\n\n",
+                "[reduce]\n",
+                "weights = \"w/reduce.safetensors\"\n",
+                "verify_shapes = false\n",
+            ),
+        )
+        .expect("write castforge.toml");
+
+        let loaded = load_explicit_config(&cfg_path, &root, false).expect("load config");
+        let cfg = loaded.project().expect("expected project config");
+        assert_eq!(cfg.inspect.passes.as_deref(), Some(""));
+        assert_eq!(
+            cfg.inspect.weights,
+            Some(root.join("w/inspect.safetensors"))
+        );
+        assert_eq!(cfg.import.passes.as_deref(), Some("dce"));
+        assert_eq!(cfg.export.passes.as_deref(), Some(""));
+        assert_eq!(cfg.export.weights, Some(root.join("w/export.safetensors")));
+        assert_eq!(cfg.diff.passes.as_deref(), Some("cse"));
+        assert_eq!(cfg.diff.weights, Some(root.join("w/diff.safetensors")));
+        assert_eq!(cfg.link.passes.as_deref(), Some("canonicalize"));
+        assert_eq!(cfg.link.weights, Some(root.join("w/link.safetensors")));
+        assert_eq!(cfg.chain.weights, Some(root.join("w/chain.safetensors")));
+        assert_eq!(cfg.reduce.weights, Some(root.join("w/reduce.safetensors")));
+        assert_eq!(cfg.reduce.verify_shapes, Some(false));
+
+        for table in [
+            "inspect", "import", "export", "diff", "link", "chain", "reduce",
+        ] {
+            let bad_path = root.join(format!("bad_{table}.toml"));
+            fs::write(&bad_path, format!("[{table}]\nbogus_key = true\n"))
+                .expect("write bad subcommand table");
+            let err = load_explicit_config(&bad_path, &root, false)
+                .expect_err("unknown field in new subcommand table must error");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("bogus_key"), "missing key for {table}: {msg}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_centralized_config_resolvers() {
+        let top_p = "O2".to_string();
+        let sub_p = "dce".to_string();
+        let empty = String::new();
+        let spaces = "   ".to_string();
+
+        // passes: CLI > subcommand > top-level, with empty/whitespace clearing to None.
+        assert_eq!(
+            resolve_config_passes(None, None, Some(&top_p)),
+            Some("O2".to_string())
+        );
+        assert_eq!(
+            resolve_config_passes(None, Some(&sub_p), Some(&top_p)),
+            Some("dce".to_string())
+        );
+        assert_eq!(
+            resolve_config_passes(Some("cse".to_string()), Some(&sub_p), Some(&top_p)),
+            Some("cse".to_string())
+        );
+        assert_eq!(
+            resolve_config_passes(Some(String::new()), Some(&sub_p), Some(&top_p)),
+            None
+        );
+        assert_eq!(
+            resolve_config_passes(Some("  \t ".to_string()), Some(&sub_p), Some(&top_p)),
+            None
+        );
+        assert_eq!(
+            resolve_config_passes(None, Some(&empty), Some(&top_p)),
+            None
+        );
+        assert_eq!(
+            resolve_config_passes(None, Some(&spaces), Some(&top_p)),
+            None
+        );
+        assert_eq!(resolve_config_passes(None, None, Some(&empty)), None);
+
+        // weights: CLI > subcommand > top-level.
+        let top_w = PathBuf::from("top.safetensors");
+        let sub_w = PathBuf::from("sub.safetensors");
+        let cli_w = PathBuf::from("cli.safetensors");
+        assert_eq!(
+            resolve_config_weights(None, None, Some(&top_w)),
+            Some(top_w.clone())
+        );
+        assert_eq!(
+            resolve_config_weights(None, Some(&sub_w), Some(&top_w)),
+            Some(sub_w.clone())
+        );
+        assert_eq!(
+            resolve_config_weights(Some(cli_w.clone()), Some(&sub_w), Some(&top_w)),
+            Some(cli_w)
+        );
+
+        // verify_shapes: CLI > subcommand > top-level > false.
+        assert!(!resolve_config_verify_shapes(None, None, None));
+        assert!(resolve_config_verify_shapes(None, None, Some(true)));
+        assert!(!resolve_config_verify_shapes(None, Some(false), Some(true)));
+        assert!(!resolve_config_verify_shapes(
+            Some(false),
+            Some(true),
+            Some(true)
+        ));
+        assert!(resolve_config_verify_shapes(
+            Some(true),
+            Some(false),
+            Some(false)
+        ));
+
+        // codegen threads: suppress config threads on --parallel=false unless CLI --threads given.
+        assert_eq!(
+            resolve_config_codegen_threads(None, false, Some(false), Some(8), Some(4)),
+            None
+        );
+        assert_eq!(
+            resolve_config_codegen_threads(Some(8), true, Some(false), Some(4), Some(2)),
+            Some(8)
+        );
+        assert_eq!(
+            resolve_config_codegen_threads(None, false, None, Some(8), Some(4)),
+            Some(8)
+        );
+        assert_eq!(
+            resolve_config_codegen_threads(None, false, Some(true), None, Some(4)),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn test_discovered_config_rejects_cache_dir_for_all_files_and_scopes() {
+        let scopes: [(&str, &str, &str); 4] = [
+            ("cache_dir", "cache_dir = \".cf-cache\"\n", ""),
+            (
+                "codegen.cache_dir",
+                "[codegen]\ncache_dir = \".cf-cache\"\n",
+                "[tool.castforge.codegen]\ncache_dir = \".cf-cache\"\n",
+            ),
+            (
+                "bench.cache_dir",
+                "[bench]\ncache_dir = \".cf-cache\"\n",
+                "[tool.castforge.bench]\ncache_dir = \".cf-cache\"\n",
+            ),
+            (
+                "autotune.cache_dir",
+                "[autotune]\ncache_dir = \".cf-cache\"\n",
+                "[tool.castforge.autotune]\ncache_dir = \".cf-cache\"\n",
+            ),
+        ];
+
+        for filename in PROJECT_CONFIG_FILENAMES {
+            for (expected_key, standard_toml, pyproject_sub_toml) in scopes {
+                let root = make_temp_dir("reject_cache_dir");
+                let nested = root.join("sub");
+                fs::create_dir_all(&nested).expect("create nested dir");
+
+                let content = if filename == "pyproject.toml" {
+                    if pyproject_sub_toml.is_empty() {
+                        "[tool.castforge]\ncache_dir = \".cf-cache\"\n".to_string()
+                    } else {
+                        format!("[tool.castforge]\n{pyproject_sub_toml}")
+                    }
+                } else {
+                    standard_toml.to_string()
+                };
+                let cfg_path = root.join(filename);
+                fs::write(&cfg_path, content).expect("write config");
+
+                // 1. Auto-discovery rejects `cache_dir` with actionable error message.
+                let err = discover_project_config(&nested)
+                    .expect_err("discovered config with cache_dir must fail");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(filename), "missing filename: {msg}");
+                assert!(msg.contains(expected_key), "missing key: {msg}");
+                assert!(msg.contains("--cache-dir"), "missing --cache-dir: {msg}");
+                assert!(msg.contains(CACHE_DIR_ENV), "missing env var hint: {msg}");
+                assert!(msg.contains("--config"), "missing --config hint: {msg}");
+                assert!(
+                    !root.join(".cf-cache").exists(),
+                    "must not create cache dir"
+                );
+
+                // 2. `load_cli_config` without explicit path also rejects it.
+                let cli_err = load_cli_config(None, false, &nested, false)
+                    .expect_err("load_cli_config discovery must reject cache_dir");
+                assert!(format!("{cli_err:#}").contains(expected_key));
+
+                // 3. `--no-config` bypasses discovery cleanly.
+                let no_cfg = load_cli_config(None, true, &nested, false).expect("no-config");
+                assert_eq!(no_cfg, LoadedConfig::None);
+
+                // 4. Explicit `--config <PATH>` honors `cache_dir` with Explicit provenance.
+                let explicit = load_cli_config(Some(&cfg_path), false, &nested, false)
+                    .expect("explicit --config must allow cache_dir");
+                let loaded = explicit.loaded_project().expect("expected project config");
+                assert_eq!(loaded.source, ConfigSource::Explicit);
+                assert_eq!(loaded.config.configured_cache_dir_key(), Some(expected_key));
+
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+    }
+
+    #[test]
+    fn test_resolve_config_cache_dir_defense_in_depth_requires_explicit_source() {
+        let sub_dir = PathBuf::from("/tmp/sub_cache");
+        let top_dir = PathBuf::from("/tmp/top_cache");
+        let cli_dir = PathBuf::from("/tmp/cli_cache");
+
+        // Defense in depth: even if a Discovered config somehow reached resolve_config_cache_dir,
+        // its `cache_dir` fields are ignored.
+        assert_eq!(
+            resolve_config_cache_dir(
+                None,
+                false,
+                ConfigSource::Discovered,
+                Some(&sub_dir),
+                Some(&top_dir),
+            ),
+            None
+        );
+
+        // Explicit CLI `--cache-dir` still wins even when config source is Discovered.
+        assert_eq!(
+            resolve_config_cache_dir(
+                Some(cli_dir.clone()),
+                false,
+                ConfigSource::Discovered,
+                Some(&sub_dir),
+                Some(&top_dir),
+            ),
+            Some(cli_dir)
+        );
+
+        // Explicit `--config` honors subcommand `cache_dir` over top-level `cache_dir`
+        // (unless env overrides are set in the process environment).
+        if !is_cache_disabled_by_env() && !env_var_is_set_non_empty(CACHE_DIR_ENV) {
+            assert_eq!(
+                resolve_config_cache_dir(
+                    None,
+                    false,
+                    ConfigSource::Explicit,
+                    Some(&sub_dir),
+                    Some(&top_dir),
+                ),
+                Some(sub_dir)
+            );
+            assert_eq!(
+                resolve_config_cache_dir(None, false, ConfigSource::Explicit, None, Some(&top_dir)),
+                Some(top_dir)
+            );
+        }
     }
 }

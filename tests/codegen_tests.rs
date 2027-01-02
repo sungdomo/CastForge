@@ -1777,7 +1777,9 @@ module @simd_gemm {
     assert!(!wgsl_o3.contains("var norm: array<f32, 8>;"));
     assert!(wgsl_o3.contains("@compute @workgroup_size("));
     assert!(wgsl_o3.contains("forward_stage_0_wgsl"));
-    assert!(wgsl_o3.contains("(qi * 2u) + kj"));
+    assert!(!wgsl_o3.contains("attn_scores_"));
+    assert!(wgsl_o3.contains("attn_stile_"));
+    assert!(wgsl_o3.contains("(kj * 4u) + dv"));
     assert!(wgsl_o3.contains("fused_gated_mlp"));
 }
 
@@ -3482,13 +3484,19 @@ module @single_wgsl {
     let loop_mod = try_lower_to_loop_ir(&multi_mod, &cfg).expect("lower wgsl_arena_chain");
     let wgsl = emit_wgsl_from_loop_ir_with_workgroup(&loop_mod, 32).expect("emit wgsl arena");
 
-    // Total storage bindings: x (0), cf_arena (1), c_splat (2), c_dense (3), t7 (4) => 5 (<= 8).
-    // All 9 activation workspaces (s0, s1, t0..t6) collapse into the single cf_arena binding.
+    // Total storage bindings: x (0), cf_consts (1), cf_arena (2), t7 (3) => 4 (<= 8).
+    // All 9 activation workspaces (s0, s1, t0..t6) collapse into cf_arena, and both constants
+    // (c_splat, c_dense) hoist into the single read-only cf_consts binding.
     let binding_count = wgsl.matches("@binding(").count();
     assert_eq!(
-        binding_count, 5,
-        "expected 5 storage bindings (input, cf_arena, 2 consts, output), got {binding_count}:\n\
+        binding_count, 4,
+        "expected 4 storage bindings (input, cf_consts, cf_arena, output), got {binding_count}:\n\
          {wgsl}"
+    );
+    assert_eq!(
+        wgsl.matches("var<storage, read> cf_consts: array<u32>;")
+            .count(),
+        1
     );
     assert_eq!(
         wgsl.matches("var<storage, read_write> cf_arena: array<f32>;")
@@ -3497,29 +3505,49 @@ module @single_wgsl {
     );
     let expected_arena = format!("cf_arena:{}xf32", loop_mod.kernels[0].arena_len);
     assert!(wgsl.contains(&format!(
-        "// Dispatch schedule for forward: workspaces=[{expected_arena}, \
-         c_splat:8xf32, c_dense:8xf32], workgroup_size=32"
+        "// Dispatch schedule for forward: workspaces=[{expected_arena}], workgroup_size=32"
     )));
     assert!(wgsl.contains("cf_arena[idx]"));
     assert!(wgsl.contains("cf_arena[8u + (idx)]"));
+    assert!(wgsl.contains("bitcast<f32>(cf_consts[idx])"));
+    assert!(wgsl.contains("bitcast<f32>(cf_consts[8u + (idx)])"));
     assert!(wgsl.contains("@compute @workgroup_size(32)"));
 
-    // 3. Direct LoopModule test verifying ConstFill (Splat at offset 0 & Dense at offset 8)
-    //    rewrites cleanly into cf_arena with u32 offsets.
-    let mut arena_const_kernel = loop_mod.kernels[0].clone();
-    arena_const_kernel.arena_offsets.insert("c_splat".into(), 0);
-    arena_const_kernel.arena_offsets.insert("c_dense".into(), 8);
-    let arena_const_mod = castforge::codegen::LoopModule {
-        name: "arena_const".into(),
-        kernels: vec![arena_const_kernel],
-    };
-    let wgsl_const_arena =
-        emit_wgsl_from_loop_ir_with_workgroup(&arena_const_mod, 32).expect("wgsl const arena");
-    assert_eq!(wgsl_const_arena.matches("@binding(").count(), 3);
-    assert!(wgsl_const_arena.contains("cf_arena[_ci] = 2.0;"));
-    assert!(wgsl_const_arena.contains("cf_arena[8u + _ci] = _cf_data[_ci];"));
+    // 3. Direct emit_wgsl_loop_stmt test verifying unhoisted ConstFill (Splat at offset 0 &
+    //    Dense at offset 8) rewrites cleanly into cf_arena with gid.x bounds guards.
+    let mut arena_map = std::collections::HashMap::new();
+    arena_map.insert("c_splat", 0usize);
+    arena_map.insert("c_dense", 8usize);
+    let mut unhoisted_arena_wgsl = String::new();
+    for stmt in &loop_mod.kernels[0].body {
+        if matches!(stmt, castforge::ir::LoopStmt::ConstFill { .. }) {
+            castforge::codegen::targets::loop_emit::emit_wgsl_loop_stmt(
+                stmt,
+                "t7",
+                1,
+                true,
+                &loop_mod.kernels[0].buffer_dtypes,
+                Some(("cf_arena", &arena_map)),
+                &mut unhoisted_arena_wgsl,
+            )
+            .expect("emit unhoisted arena ConstFill");
+        }
+    }
+    assert!(
+        unhoisted_arena_wgsl.contains("if (gid.x < 8u) { cf_arena[gid.x] = 2.0; }"),
+        "expected gid.x-guarded splat fill:\n{unhoisted_arena_wgsl}"
+    );
+    assert!(
+        unhoisted_arena_wgsl.contains("cf_arena[8u + gid.x] = _cf_data[gid.x];"),
+        "expected gid.x-guarded dense fill:\n{unhoisted_arena_wgsl}"
+    );
+    assert!(
+        !unhoisted_arena_wgsl.contains("for (var _ci"),
+        "unhoisted WGSL ConstFill must not emit unguarded per-thread loops:\n\
+         {unhoisted_arena_wgsl}"
+    );
 
-    // 4. Multi-kernel WGSL module disambiguates module-scope arena bindings per kernel group.
+    // 4. Multi-kernel WGSL module disambiguates module-scope arena and const bindings per group.
     let mut k0 = loop_mod.kernels[0].clone();
     k0.name = "kernel_a".into();
     let mut k1 = loop_mod.kernels[0].clone();
@@ -3530,6 +3558,20 @@ module @single_wgsl {
     };
     let wgsl_two =
         emit_wgsl_from_loop_ir_with_workgroup(&two_kernel_mod, 32).expect("emit two kernels");
+    assert_eq!(
+        wgsl_two
+            .matches("var<storage, read> cf_consts: array<u32>;")
+            .count(),
+        1,
+        "group 0 must declare cf_consts once:\n{wgsl_two}"
+    );
+    assert_eq!(
+        wgsl_two
+            .matches("var<storage, read> cf_consts_1: array<u32>;")
+            .count(),
+        1,
+        "group 1 must declare cf_consts_1 once:\n{wgsl_two}"
+    );
     assert_eq!(
         wgsl_two
             .matches("var<storage, read_write> cf_arena: array<f32>;")
@@ -3547,7 +3589,7 @@ module @single_wgsl {
     assert!(wgsl_two.contains("cf_arena_1[idx]"));
     assert!(wgsl_two.contains("cf_arena_1[8u + (idx)]"));
     assert!(wgsl_two.contains(&format!(
-        "// Dispatch schedule for kernel_b: workspaces=[cf_arena_1:{}xf32,",
+        "// Dispatch schedule for kernel_b: workspaces=[cf_arena_1:{}xf32]",
         loop_mod.kernels[0].arena_len
     )));
 }
@@ -4380,19 +4422,19 @@ module @gemv_epilogue {
         );
     }
 
-    // 3. Persistent GPU handles with cf_arena, cf_consts, and attn_scores non-arena workspace.
+    // 3. Persistent GPU handles with cf_arena, cf_consts, and split-KV non-arena workspaces.
     let attn_mlir = r#"
 module @persistent_handle_attn {
   func.func @forward(
-    %q: tensor<4x8xf32>,
-    %k: tensor<4x8xf32>,
-    %v: tensor<4x8xf32>
-  ) -> tensor<4x8xf32> {
-    %c = stablehlo.constant dense<0.25> : tensor<4x8xf32>
-    %qs = stablehlo.add %q, %c : tensor<4x8xf32>
+    %q: tensor<1x8xf32>,
+    %k: tensor<8x80xf32>,
+    %v: tensor<80x8xf32>
+  ) -> tensor<1x8xf32> {
+    %c = stablehlo.constant dense<0.25> : tensor<1x8xf32>
+    %qs = stablehlo.add %q, %c : tensor<1x8xf32>
     %a = castforge.fused_attention %qs, %k, %v {scale = 0.35355339}
-      : (tensor<4x8xf32>, tensor<4x8xf32>, tensor<4x8xf32>) -> tensor<4x8xf32>
-    func.return %a : tensor<4x8xf32>
+      : (tensor<1x8xf32>, tensor<8x80xf32>, tensor<80x8xf32>) -> tensor<1x8xf32>
+    func.return %a : tensor<1x8xf32>
   }
 }
 "#;
@@ -4441,8 +4483,9 @@ module @persistent_handle_attn {
         assert!(
             handle_def.contains("cf_arena")
                 && handle_def.contains("cf_consts")
-                && handle_def.contains("attn_scores_"),
-            "{label} handle must own cf_arena, cf_consts, and attn_scores:\n{handle_def}"
+                && handle_def.contains("attn_pacc_")
+                && !handle_def.contains("attn_scores_"),
+            "{label} handle must own cf_arena, cf_consts, and split-KV workspaces:\n{handle_def}"
         );
         assert!(
             create_def.contains(malloc_fn) && create_def.contains(memcpy_fn),
@@ -4461,7 +4504,7 @@ module @persistent_handle_attn {
         assert!(
             run_def.contains("if (!cf_arena)")
                 && run_def.contains("if (!cf_consts)")
-                && run_def.contains("if (!attn_scores_")
+                && run_def.contains("if (!attn_pacc_")
                 && run_def.matches(&format!("return {invalid_val};")).count() >= 4,
             "{label} _run must validate handle and every device pointer before launch:\n{run_def}"
         );
@@ -5000,4 +5043,357 @@ fn test_c99_fused_attention_openmp_per_thread_heap_o_acc() {
             );
         }
     }
+}
+
+#[test]
+fn test_rust_composites_and_conv2d_cache_tiling_and_blocked_softmax() {
+    use castforge::codegen::{
+        CodegenTarget, TargetConfig, generate_code_with_config, jit_execute_and_benchmark,
+    };
+    use std::process::Command;
+
+    let tiled_cfg = TargetConfig {
+        tile_m: 4,
+        tile_n: 8,
+        tile_k: 4,
+        ..Default::default()
+    };
+    let untiled_cfg = TargetConfig::default();
+
+    // 1. fused_attention (seq_kv = 80 > 64 -> 2 KV tiles, mask, k_transposed = true)
+    let attn_mlir = r#"
+module @rust_attn_blocked {
+  func.func @forward(
+    %q: tensor<6x8xf32>,
+    %k: tensor<80x8xf32>,
+    %v: tensor<80x10xf32>,
+    %m: tensor<6x80xf32>
+  ) -> tensor<6x10xf32> {
+    %o = stablehlo.composite %q, %k, %v, %m
+      {name = "castforge.fused_attention", scale = 0.25 : f32, k_transposed = true}
+      : (tensor<6x8xf32>, tensor<80x8xf32>, tensor<80x10xf32>, tensor<6x80xf32>)
+      -> tensor<6x10xf32>
+    func.return %o : tensor<6x10xf32>
+  }
+}
+"#;
+    let attn_mod = parse_mlir(attn_mlir).expect("parse rust_attn_blocked");
+    let attn_rs = generate_code_with_config(&attn_mod, CodegenTarget::Rust, &untiled_cfg)
+        .expect("emit rust attn");
+    assert!(attn_rs.contains("kv_tile=64"));
+    assert!(attn_rs.contains("let mut s_tile = [0.0_f32; 64];"));
+    assert!(attn_rs.contains("for c0 in (0..80).step_by(64)"));
+    assert!(attn_rs.contains("if c0 > 0 {"));
+    assert!(attn_rs.contains("o_acc[d] *= alpha;"));
+    assert!(!attn_rs.contains("unsafe "));
+    assert!(!attn_rs.contains(".unwrap()"));
+    let res = jit_execute_and_benchmark(&attn_mod, CodegenTarget::Rust, &untiled_cfg, 1, 2)
+        .expect("jit rust attn_blocked");
+    assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+
+    // Large d_v > STACK_ARENA_MAX_ELEMS must not stack-allocate o_acc.
+    let large_attn_mlir = r#"
+module @rust_large_attn {
+  func.func @forward(
+    %q: tensor<2x4xf32>, %k: tensor<4x4xf32>, %v: tensor<4x70000xf32>
+  ) -> tensor<2x70000xf32> {
+    %o = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", scale = 0.5 : f32, k_transposed = true}
+      : (tensor<2x4xf32>, tensor<4x4xf32>, tensor<4x70000xf32>) -> tensor<2x70000xf32>
+    func.return %o : tensor<2x70000xf32>
+  }
+}
+"#;
+    let large_attn_mod = parse_mlir(large_attn_mlir).expect("parse rust_large_attn");
+    let large_attn_rs =
+        generate_code_with_config(&large_attn_mod, CodegenTarget::Rust, &untiled_cfg)
+            .expect("emit rust large attn");
+    assert!(!large_attn_rs.contains("let mut o_acc = [0.0_f32; 70000];"));
+    assert!(large_attn_rs.contains("let mut s_tile = [0.0_f32; 4];"));
+    assert!(!large_attn_rs.contains("unsafe "));
+    assert!(!large_attn_rs.contains(".unwrap()"));
+
+    // 2. fused_qmatmul (unpacked m->k->n vs packed_rhs m->n->k, tiled and untiled)
+    let qmm_unpacked_mlir = r#"
+module @rust_qmm_unpacked {
+  func.func @forward(
+    %a: tensor<7x9xf32>, %w: tensor<9x11xf32>, %b: tensor<11xf32>
+  ) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %a, %w, %b
+      {name = "castforge.fused_qmatmul", scale = 0.25 : f32,
+       zero_point = 1 : i64, epilogue = "bias_gelu"}
+      : (tensor<7x9xf32>, tensor<9x11xf32>, tensor<11xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let qmm_u_mod = parse_mlir(qmm_unpacked_mlir).expect("parse rust_qmm_unpacked");
+    let qmm_u_tiled = generate_code_with_config(&qmm_u_mod, CodegenTarget::Rust, &tiled_cfg)
+        .expect("emit rust qmm_u tiled");
+    assert!(qmm_u_tiled.contains("for m0 in (0..7).step_by(4)"));
+    assert!(qmm_u_tiled.contains("for n0 in (0..11).step_by(8)"));
+    assert!(qmm_u_tiled.contains("for k0 in (0..9).step_by(4)"));
+    let k_pos = qmm_u_tiled.find("for k in k0..k_end").expect("k loop");
+    let n_pos = qmm_u_tiled[k_pos..]
+        .find("for n in n0..n_end")
+        .expect("inner n loop");
+    assert!(n_pos > 0 && qmm_u_tiled.contains("[k * 11 + n]"));
+    assert!(!qmm_u_tiled.contains("unsafe ") && !qmm_u_tiled.contains(".unwrap()"));
+
+    for (label, cfg) in [("untiled", &untiled_cfg), ("tiled", &tiled_cfg)] {
+        let code =
+            generate_code_with_config(&qmm_u_mod, CodegenTarget::Rust, cfg).expect("emit qmm_u");
+        let pid = std::process::id();
+        let harness = format!(
+            "{code}\n\
+             fn main() {{\n\
+               let mut a = [0.0_f32; 63];\n\
+               let mut w = [0.0_f32; 99];\n\
+               let mut b = [0.0_f32; 11];\n\
+               for i in 0..63 {{ a[i] = ((i % 7) as i32 - 3) as f32 * 0.25; }}\n\
+               for i in 0..99 {{ w[i] = ((i % 9) as i32 - 4) as f32; }}\n\
+               for i in 0..11 {{ b[i] = (i as i32 - 5) as f32 * 0.1; }}\n\
+               let o = forward(&a, &w, &b);\n\
+               for v in o {{ print!(\"{{v:.6}} \"); }}\n\
+             }}\n"
+        );
+        let rs_file = std::env::temp_dir().join(format!("cf_rust_qmm_u_{label}_{pid}.rs"));
+        let bin_file = std::env::temp_dir().join(format!("cf_rust_qmm_u_{label}_{pid}.out"));
+        std::fs::write(&rs_file, harness).expect("write qmm_u rs");
+        let comp = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "-C",
+                "opt-level=2",
+                "-o",
+                bin_file.to_str().expect("bin"),
+                rs_file.to_str().expect("rs"),
+            ])
+            .output()
+            .expect("rustc qmm_u");
+        let _ = std::fs::remove_file(&rs_file);
+        assert!(
+            comp.status.success(),
+            "rust qmm_u {label} rustc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run qmm_u");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "rust qmm_u {label} run failed");
+        let actual: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse qmm_u float"))
+            .collect();
+        assert_eq!(actual.len(), 77);
+        for m in 0..7 {
+            for n in 0..11 {
+                let mut acc = 0.0_f32;
+                for k in 0..9 {
+                    let av = ((m * 9 + k) % 7) as f32 * 0.25 - 0.75;
+                    let wv = (((k * 11 + n) % 9) as i32 - 4 - 1) as f32 * 0.25;
+                    acc += av * wv;
+                }
+                let q = acc + (n as f32 - 5.0) * 0.1;
+                let exp =
+                    0.5 * q * (1.0 + (0.797_884_6_f32 * (q + 0.044715_f32 * q * q * q)).tanh());
+                assert!(
+                    (actual[m * 11 + n] - exp).abs() < 1e-4,
+                    "rust qmm_u {label} [{m},{n}]: actual={} exp={exp}",
+                    actual[m * 11 + n]
+                );
+            }
+        }
+    }
+
+    let qmm_packed_mlir = r#"
+module @rust_qmm_packed {
+  func.func @forward(
+    %a: tensor<7x9xf32>, %w: tensor<11x9xf32>, %b: tensor<11xf32>
+  ) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %a, %w, %b
+      {name = "castforge.fused_qmatmul", scale = 0.25 : f32,
+       zero_point = 1 : i64, packed_rhs = true, epilogue = "bias_relu"}
+      : (tensor<7x9xf32>, tensor<11x9xf32>, tensor<11xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let qmm_p_mod = parse_mlir(qmm_packed_mlir).expect("parse rust_qmm_packed");
+    let qmm_p_tiled = generate_code_with_config(&qmm_p_mod, CodegenTarget::Rust, &tiled_cfg)
+        .expect("emit rust qmm_p tiled");
+    let p_n_pos = qmm_p_tiled.find("for n in n0..n_end").expect("n loop");
+    assert!(
+        qmm_p_tiled[p_n_pos..].contains("for k in k0..k_end")
+            && qmm_p_tiled.contains("[n * 9 + k]")
+    );
+    for (label, cfg) in [("untiled", &untiled_cfg), ("tiled", &tiled_cfg)] {
+        let code =
+            generate_code_with_config(&qmm_p_mod, CodegenTarget::Rust, cfg).expect("emit qmm_p");
+        let pid = std::process::id();
+        let harness = format!(
+            "{code}\n\
+             fn main() {{\n\
+               let mut a = [0.0_f32; 63];\n\
+               let mut w = [0.0_f32; 99];\n\
+               let mut b = [0.0_f32; 11];\n\
+               for i in 0..63 {{ a[i] = ((i % 7) as i32 - 3) as f32 * 0.25; }}\n\
+               for i in 0..99 {{ w[i] = ((i % 9) as i32 - 4) as f32; }}\n\
+               for i in 0..11 {{ b[i] = (i as i32 - 5) as f32 * 0.1; }}\n\
+               let o = forward(&a, &w, &b);\n\
+               for v in o {{ print!(\"{{v:.6}} \"); }}\n\
+             }}\n"
+        );
+        let rs_file = std::env::temp_dir().join(format!("cf_rust_qmm_p_{label}_{pid}.rs"));
+        let bin_file = std::env::temp_dir().join(format!("cf_rust_qmm_p_{label}_{pid}.out"));
+        std::fs::write(&rs_file, harness).expect("write qmm_p rs");
+        let comp = Command::new("rustc")
+            .args([
+                "--edition=2024",
+                "-C",
+                "opt-level=2",
+                "-o",
+                bin_file.to_str().expect("bin"),
+                rs_file.to_str().expect("rs"),
+            ])
+            .output()
+            .expect("rustc qmm_p");
+        let _ = std::fs::remove_file(&rs_file);
+        assert!(
+            comp.status.success(),
+            "rust qmm_p {label} rustc failed: {}",
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = Command::new(&bin_file).output().expect("run qmm_p");
+        let _ = std::fs::remove_file(&bin_file);
+        assert!(run.status.success(), "rust qmm_p {label} run failed");
+        let actual: Vec<f32> = String::from_utf8_lossy(&run.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().expect("parse qmm_p float"))
+            .collect();
+        assert_eq!(actual.len(), 77);
+        for m in 0..7 {
+            for n in 0..11 {
+                let mut acc = 0.0_f32;
+                for k in 0..9 {
+                    let av = ((m * 9 + k) % 7) as f32 * 0.25 - 0.75;
+                    let wv = (((n * 9 + k) % 9) as i32 - 4 - 1) as f32 * 0.25;
+                    acc += av * wv;
+                }
+                let exp = (acc + (n as f32 - 5.0) * 0.1).max(0.0);
+                assert!(
+                    (actual[m * 11 + n] - exp).abs() < 1e-4,
+                    "rust qmm_p {label} [{m},{n}]: actual={} exp={exp}",
+                    actual[m * 11 + n]
+                );
+            }
+        }
+    }
+
+    // 3. fused_gated_mlp (unpacked m->k->n vs packed_rhs m->n->k, swiglu and geglu)
+    let mlp_unpacked_mlir = r#"
+module @rust_mlp_unpacked {
+  func.func @forward(%x: tensor<7x9xf32>, %w: tensor<9x22xf32>) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %x, %w
+      {name = "castforge.fused_gated_mlp", activation = "swiglu"}
+      : (tensor<7x9xf32>, tensor<9x22xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let mlp_u_mod = parse_mlir(mlp_unpacked_mlir).expect("parse rust_mlp_unpacked");
+    let mlp_u_tiled = generate_code_with_config(&mlp_u_mod, CodegenTarget::Rust, &tiled_cfg)
+        .expect("emit rust mlp_u tiled");
+    assert!(mlp_u_tiled.contains("for m0 in (0..7).step_by(4)"));
+    assert!(mlp_u_tiled.contains("for n0 in (0..11).step_by(8)"));
+    assert!(mlp_u_tiled.contains("let mut gate_tile = [0.0_f32; 32];"));
+    assert!(mlp_u_tiled.contains("let mut up_tile = [0.0_f32; 32];"));
+    let mk_pos = mlp_u_tiled.find("for k in k0..k_end").expect("mlp k loop");
+    assert!(
+        mlp_u_tiled[mk_pos..].contains("for n in n0..n_end")
+            && mlp_u_tiled.contains("[k * 22 + n]")
+    );
+    assert!(!mlp_u_tiled.contains("unsafe ") && !mlp_u_tiled.contains(".unwrap()"));
+    for cfg in [&untiled_cfg, &tiled_cfg] {
+        let res = jit_execute_and_benchmark(&mlp_u_mod, CodegenTarget::Rust, cfg, 1, 2)
+            .expect("jit rust mlp_unpacked");
+        assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+    }
+
+    let mlp_packed_mlir = r#"
+module @rust_mlp_packed {
+  func.func @forward(%x: tensor<7x9xf32>, %w: tensor<22x9xf32>) -> tensor<7x11xf32> {
+    %o = stablehlo.composite %x, %w
+      {name = "castforge.fused_gated_mlp", activation = "geglu", packed_rhs = true}
+      : (tensor<7x9xf32>, tensor<22x9xf32>) -> tensor<7x11xf32>
+    func.return %o : tensor<7x11xf32>
+  }
+}
+"#;
+    let mlp_p_mod = parse_mlir(mlp_packed_mlir).expect("parse rust_mlp_packed");
+    let mlp_p_tiled = generate_code_with_config(&mlp_p_mod, CodegenTarget::Rust, &tiled_cfg)
+        .expect("emit rust mlp_p tiled");
+    let mp_n_pos = mlp_p_tiled.find("for n in n0..n_end").expect("mlp n loop");
+    assert!(
+        mlp_p_tiled[mp_n_pos..].contains("for k in k0..k_end")
+            && mlp_p_tiled.contains("[n * 9 + k]")
+    );
+    for cfg in [&untiled_cfg, &tiled_cfg] {
+        let res = jit_execute_and_benchmark(&mlp_p_mod, CodegenTarget::Rust, cfg, 1, 2)
+            .expect("jit rust mlp_packed");
+        assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+    }
+
+    // 4. 4D NHWC stablehlo.convolution (standard and grouped, unit-stride co innermost)
+    let conv_std_mlir = r#"
+module @rust_conv_std {
+  func.func @forward(
+    %x: tensor<2x6x6x5xf32>, %w: tensor<3x3x5x13xf32>
+  ) -> tensor<2x4x4x13xf32> {
+    %y = "stablehlo.convolution"(%x, %w) {
+      window_strides = array<i64: 1, 1>,
+      padding = array<i64: 0, 0, 0, 0>
+    } : (tensor<2x6x6x5xf32>, tensor<3x3x5x13xf32>) -> tensor<2x4x4x13xf32>
+    func.return %y : tensor<2x4x4x13xf32>
+  }
+}
+"#;
+    let conv_std_mod = parse_mlir(conv_std_mlir).expect("parse rust_conv_std");
+    let conv_std_rs = generate_code_with_config(&conv_std_mod, CodegenTarget::Rust, &untiled_cfg)
+        .expect("emit rust conv_std");
+    let ci_pos = conv_std_rs.find("for ci in 0..5").expect("conv ci loop");
+    assert!(conv_std_rs[ci_pos..].contains("for co in 0..13"));
+    assert!(conv_std_rs.contains("[w_base + co]"));
+    assert!(conv_std_rs.contains("[out_base + co] += in_val *"));
+    assert!(!conv_std_rs.contains("unsafe ") && !conv_std_rs.contains(".unwrap()"));
+    let res = jit_execute_and_benchmark(&conv_std_mod, CodegenTarget::Rust, &untiled_cfg, 1, 2)
+        .expect("jit rust conv_std");
+    assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
+
+    let conv_grp_mlir = r#"
+module @rust_conv_grp {
+  func.func @forward(
+    %x: tensor<2x5x5x6xf32>, %w: tensor<3x3x3x10xf32>
+  ) -> tensor<2x5x5x10xf32> {
+    %y = "stablehlo.convolution"(%x, %w) {
+      window_strides = array<i64: 1, 1>,
+      padding = array<i64: 1, 1, 1, 1>,
+      feature_group_count = 2 : i64
+    } : (tensor<2x5x5x6xf32>, tensor<3x3x3x10xf32>) -> tensor<2x5x5x10xf32>
+    func.return %y : tensor<2x5x5x10xf32>
+  }
+}
+"#;
+    let conv_grp_mod = parse_mlir(conv_grp_mlir).expect("parse rust_conv_grp");
+    let conv_grp_rs = generate_code_with_config(&conv_grp_mod, CodegenTarget::Rust, &untiled_cfg)
+        .expect("emit rust conv_grp");
+    let g_ci_pos = conv_grp_rs
+        .find("for ci in 0..3")
+        .expect("grouped conv ci loop");
+    assert!(conv_grp_rs.contains("for grp in 0..2"));
+    assert!(conv_grp_rs[g_ci_pos..].contains("for co in co_start..co_end"));
+    assert!(conv_grp_rs.contains("[w_base + co]"));
+    assert!(conv_grp_rs.contains("[out_base + co] += in_val *"));
+    let res = jit_execute_and_benchmark(&conv_grp_mod, CodegenTarget::Rust, &untiled_cfg, 1, 2)
+        .expect("jit rust conv_grp");
+    assert!(res.numerics_verified && res.max_abs_diff < 1e-3);
 }
