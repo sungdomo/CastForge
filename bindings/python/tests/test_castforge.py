@@ -1142,7 +1142,7 @@ module @py_gguf_quant {
             sidecar_path = Path(f"{so_file}.castforge.json")
             meta_obj = {
                 "abi_version": SUPPORTED_ABI_VERSION,
-                "session_abi_version": 3,
+                "session_abi_version": 5,
                 "host_triple": _current_test_host_triple(),
                 "function": sess1.function_name,
                 "symbol": sess1.function_name,
@@ -1224,7 +1224,7 @@ module @py_gguf_quant {
             sidecar_path = Path(f"{so_file}.castforge.json")
             meta_obj = {
                 "abi_version": SUPPORTED_ABI_VERSION,
-                "session_abi_version": 3,
+                "session_abi_version": 5,
                 "host_triple": _current_test_host_triple(),
                 "function": fn_name,
                 "symbol": fn_name,

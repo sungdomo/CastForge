@@ -5,7 +5,7 @@ pub use super::c_composites::{
     CHeaderTranslator, CompiledNativeOutput, NativeCompileOptions, NativeEmitFormat,
     SharedLibTranslator, compile_native_artifact, compile_native_artifact_detailed,
     compile_shared_lib, compile_shared_lib_cached, emit_c_from_loop_ir,
-    emit_c_from_loop_ir_with_config, emit_c_header,
+    emit_c_from_loop_ir_with_config, emit_c_header, emit_c_header_with_config,
 };
 use super::c_composites::{
     emit_c_fused_attention, emit_c_fused_loop_chain, emit_c_gated_mlp, emit_c_layernorm,
@@ -1219,7 +1219,7 @@ pub(crate) fn emit_c_module_with_config_verified(
                 impl_proto_params.push("size_t cf_ext_arena_elems".to_string());
                 writeln!(
                     out,
-                    "static void {fn_name}__cf_impl({});",
+                    "static int32_t {fn_name}__cf_impl({});",
                     impl_proto_params.join(", ")
                 )?;
                 writeln!(out, "void {fn_name}({});", proto_params.join(", "))?;
@@ -1420,7 +1420,7 @@ fn emit_c_func(
         kernel_params.push("float* arena".to_string());
         writeln!(
             out,
-            "static void {fn_name}__cf_kernel({}) {{",
+            "static int32_t {fn_name}__cf_kernel({}) {{",
             kernel_params.join(", ")
         )?;
         writeln!(
@@ -1432,7 +1432,7 @@ fn emit_c_func(
     } else {
         writeln!(
             out,
-            "static void {fn_name}__cf_impl({}) {{",
+            "static int32_t {fn_name}__cf_impl({}) {{",
             impl_params.join(", ")
         )?;
         writeln!(
@@ -1447,9 +1447,10 @@ fn emit_c_func(
     if heap_arena {
         writeln!(out, "    int cf_arena_owned = 0;")?;
         writeln!(out, "    float* arena = NULL;")?;
+        writeln!(out, "    if (cf_ext_arena != NULL) {{")?;
         writeln!(
             out,
-            "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){arena_elems}ULL) {{"
+            "        if (cf_ext_arena_elems < (size_t){arena_elems}ULL) return -2;"
         )?;
         writeln!(out, "        arena = cf_ext_arena;")?;
         writeln!(out, "    }} else {{")?;
@@ -1459,7 +1460,7 @@ fn emit_c_func(
              /* {} B heap activation workspace */",
             layout.total_workspace_bytes
         )?;
-        writeln!(out, "        if (!arena) return;")?;
+        writeln!(out, "        if (!arena) return -1;")?;
         writeln!(out, "        cf_arena_owned = 1;")?;
         writeln!(out, "    }}")?;
     }
@@ -1712,7 +1713,20 @@ fn emit_c_func(
                 call_args.push("cf_requested_threads".to_string());
                 call_args.push("NULL".to_string());
                 call_args.push("0".to_string());
-                writeln!(out, "    {callee}__cf_impl({});", call_args.join(", "))?;
+                writeln!(
+                    out,
+                    "    {{ int32_t cf_rc = {callee}__cf_impl({});",
+                    call_args.join(", ")
+                )?;
+                writeln!(out, "      if (cf_rc != 0) {{")?;
+                for temp in heap_temps.iter().rev() {
+                    writeln!(out, "          free({temp});")?;
+                }
+                if heap_arena {
+                    writeln!(out, "          if (cf_arena_owned) free(arena);")?;
+                }
+                writeln!(out, "          return cf_rc;")?;
+                writeln!(out, "      }} }}")?;
             } else {
                 writeln!(out, "    {callee}({});", call_args.join(", "))?;
             }
@@ -1752,6 +1766,7 @@ fn emit_c_func(
     if heap_arena {
         writeln!(out, "    if (cf_arena_owned) free(arena);")?;
     }
+    writeln!(out, "    return 0;")?;
     writeln!(out, "}}")?;
     if stack_arena {
         let mut fallback_params = params.clone();
@@ -1764,7 +1779,7 @@ fn emit_c_func(
         writeln!(out, "#endif")?;
         writeln!(
             out,
-            "static void {fn_name}__cf_stack_fallback({}) {{",
+            "static int32_t {fn_name}__cf_stack_fallback({}) {{",
             fallback_params.join(", ")
         )?;
         writeln!(
@@ -1774,7 +1789,7 @@ fn emit_c_func(
         )?;
         writeln!(
             out,
-            "    {fn_name}__cf_kernel({});",
+            "    return {fn_name}__cf_kernel({});",
             fallback_call_args.join(", ")
         )?;
         writeln!(out, "}}")?;
@@ -1786,23 +1801,23 @@ fn emit_c_func(
         fb_args.push("cf_requested_threads".to_string());
         writeln!(
             out,
-            "\nstatic void {fn_name}__cf_impl({}) {{",
+            "\nstatic int32_t {fn_name}__cf_impl({}) {{",
             impl_params.join(", ")
         )?;
+        writeln!(out, "    if (cf_ext_arena != NULL) {{")?;
         writeln!(
             out,
-            "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){arena_elems}ULL) {{"
+            "        if (cf_ext_arena_elems < (size_t){arena_elems}ULL) return -2;"
         )?;
         writeln!(
             out,
-            "        {fn_name}__cf_kernel({});",
+            "        return {fn_name}__cf_kernel({});",
             ext_call_args.join(", ")
         )?;
-        writeln!(out, "        return;")?;
         writeln!(out, "    }}")?;
         writeln!(
             out,
-            "    {fn_name}__cf_stack_fallback({});",
+            "    return {fn_name}__cf_stack_fallback({});",
             fb_args.join(", ")
         )?;
         writeln!(out, "}}")?;
@@ -1814,7 +1829,7 @@ fn emit_c_func(
     writeln!(out, "\nvoid {fn_name}({}) {{", params.join(", "))?;
     writeln!(
         out,
-        "    {fn_name}__cf_impl({});",
+        "    (void){fn_name}__cf_impl({});",
         wrapper_call_args.join(", ")
     )?;
     writeln!(out, "}}")?;
@@ -1830,10 +1845,14 @@ fn emit_c_func(
         ws_call_args.push("arena_elems".to_string());
         writeln!(
             out,
-            "\nvoid {fn_name}_with_workspace({}) {{",
+            "\nint32_t {fn_name}_with_workspace({}) {{",
             ws_params.join(", ")
         )?;
-        writeln!(out, "    {fn_name}__cf_impl({});", ws_call_args.join(", "))?;
+        writeln!(
+            out,
+            "    return {fn_name}__cf_impl({});",
+            ws_call_args.join(", ")
+        )?;
         writeln!(out, "}}")?;
         let mut call_args = Vec::with_capacity(block.arguments.len() + num_outputs + 3);
         for i in 0..block.arguments.len() {
@@ -1847,13 +1866,17 @@ fn emit_c_func(
         call_args.push("arena_elems".to_string());
         writeln!(
             out,
-            "\nvoid {fn_name}__cf_session_entry(\
+            "\nint32_t {fn_name}__cf_session_entry(\
              const void* const* inputs, void* const* outputs, \
              int32_t intra_op_num_threads, float* arena, size_t arena_elems) {{"
         )?;
         writeln!(out, "    (void)inputs;")?;
         writeln!(out, "    (void)outputs;")?;
-        writeln!(out, "    {fn_name}__cf_impl({});", call_args.join(", "))?;
+        writeln!(
+            out,
+            "    return {fn_name}__cf_impl({});",
+            call_args.join(", ")
+        )?;
         writeln!(out, "}}")?;
     }
     Ok(())

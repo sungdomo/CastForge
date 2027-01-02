@@ -104,7 +104,7 @@ pub(super) fn emit_c_fused_attention(
             "{ind}float* o_acc = (float*)calloc({d_v}, sizeof(float));"
         )?;
         if heap_temps.is_empty() && !heap_arena {
-            writeln!(out, "{ind}if (!o_acc) return;")?;
+            writeln!(out, "{ind}if (!o_acc) return -1;")?;
         } else {
             writeln!(out, "{ind}if (!o_acc) {{")?;
             for prev in heap_temps.iter().rev() {
@@ -113,7 +113,7 @@ pub(super) fn emit_c_fused_attention(
             if heap_arena {
                 writeln!(out, "{ind}    if (cf_arena_owned) free(arena);")?;
             }
-            writeln!(out, "{ind}    return;")?;
+            writeln!(out, "{ind}    return -1;")?;
             writeln!(out, "{ind}}}")?;
         }
     }
@@ -914,10 +914,17 @@ pub(super) fn emit_c_gated_mlp(
     Ok(())
 }
 
-/// Generates a C/C++ FFI header (`.h`) matching the C99 symbols emitted by `codegen-c`.
+/// Generates a C/C++ FFI header (`.h`) matching the C99 symbols emitted by `codegen-c`
+/// using default [`TargetConfig`] settings.
 pub fn emit_c_header(module: &Module) -> Result<String> {
+    emit_c_header_with_config(module, &TargetConfig::default())
+}
+
+/// Generates a C/C++ FFI header (`.h`) matching the C99 symbols and workspace sizes emitted
+/// by `codegen-c` under `config`.
+pub fn emit_c_header_with_config(module: &Module, config: &TargetConfig) -> Result<String> {
     crate::codegen::ensure_static_tensor_shapes(module, "C header")?;
-    let loop_mod = lower_to_loop_ir(module, &TargetConfig::default());
+    let loop_mod = lower_to_loop_ir(module, config);
     let guard = format!(
         "CASTFORGE_{}_H",
         sanitize_ident(&loop_mod.name).to_uppercase()
@@ -927,7 +934,11 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
     writeln!(out, "#ifndef {guard}")?;
     writeln!(out, "#define {guard}\n")?;
     writeln!(out, "#include <stddef.h>")?;
-    if loop_mod.kernels.iter().any(|k| k.uses_int_or_half_types()) {
+    if loop_mod
+        .kernels
+        .iter()
+        .any(|k| k.uses_int_or_half_types() || !k.is_private)
+    {
         writeln!(out, "#include <stdint.h>")?;
     }
     if loop_mod
@@ -969,10 +980,7 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
                             .unwrap_or("forward"),
                     ) == kernel.name
                 })
-                .and_then(|fid| {
-                    super::c::required_function_arena_f32_len(module, fid, &TargetConfig::default())
-                        .ok()
-                })
+                .and_then(|fid| super::c::required_function_arena_f32_len(module, fid, config).ok())
                 .unwrap_or_else(|| {
                     if kernel.arena_len > 0 && !kernel.arena_offsets.is_empty() {
                         kernel.arena_len
@@ -987,7 +995,7 @@ pub fn emit_c_header(module: &Module) -> Result<String> {
             ws_args.push("size_t arena_elems".to_string());
             writeln!(
                 out,
-                "void {}_with_workspace({});",
+                "int32_t {}_with_workspace({});",
                 kernel.name,
                 ws_args.join(", ")
             )?;
@@ -2299,7 +2307,7 @@ pub fn emit_c_from_loop_ir_with_config(
             kernel_sig.push("float* cf_arena_ptr".to_string());
             writeln!(
                 out,
-                "static void {}__cf_kernel({}) {{",
+                "static int32_t {}__cf_kernel({}) {{",
                 kernel.name,
                 kernel_sig.join(", ")
             )?;
@@ -2312,7 +2320,7 @@ pub fn emit_c_from_loop_ir_with_config(
         } else {
             writeln!(
                 out,
-                "static void {}__cf_impl({}) {{",
+                "static int32_t {}__cf_impl({}) {{",
                 kernel.name,
                 impl_sig.join(", ")
             )?;
@@ -2327,9 +2335,10 @@ pub fn emit_c_from_loop_ir_with_config(
         if heap_arena {
             writeln!(out, "    int cf_arena_owned = 0;")?;
             writeln!(out, "    float* cf_arena_ptr = NULL;")?;
+            writeln!(out, "    if (cf_ext_arena != NULL) {{")?;
             writeln!(
                 out,
-                "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) {{",
+                "        if (cf_ext_arena_elems < (size_t){}ULL) return -2;",
                 kernel.arena_len
             )?;
             writeln!(out, "        cf_arena_ptr = cf_ext_arena;")?;
@@ -2339,7 +2348,7 @@ pub fn emit_c_from_loop_ir_with_config(
                 "        cf_arena_ptr = (float*)calloc({}u, sizeof(float));",
                 kernel.arena_len
             )?;
-            writeln!(out, "        if (!cf_arena_ptr) return;")?;
+            writeln!(out, "        if (!cf_arena_ptr) return -1;")?;
             writeln!(out, "        cf_arena_owned = 1;")?;
             writeln!(out, "    }}")?;
         }
@@ -2373,6 +2382,7 @@ pub fn emit_c_from_loop_ir_with_config(
         if heap_arena {
             writeln!(out, "    if (cf_arena_owned) free(cf_arena_ptr);")?;
         }
+        writeln!(out, "    return 0;")?;
         writeln!(out, "}}\n")?;
 
         if stack_arena {
@@ -2386,14 +2396,14 @@ pub fn emit_c_from_loop_ir_with_config(
             writeln!(out, "#endif")?;
             writeln!(
                 out,
-                "static void {}__cf_stack_fallback({}) {{",
+                "static int32_t {}__cf_stack_fallback({}) {{",
                 kernel.name,
                 fallback_params.join(", ")
             )?;
             writeln!(out, "    float cf_arena[{}];", kernel.arena_len)?;
             writeln!(
                 out,
-                "    {}__cf_kernel({});",
+                "    return {}__cf_kernel({});",
                 kernel.name,
                 fallback_call.join(", ")
             )?;
@@ -2406,26 +2416,26 @@ pub fn emit_c_from_loop_ir_with_config(
             fallback_invoke.push("cf_requested_threads".to_string());
             writeln!(
                 out,
-                "static void {}__cf_impl({}) {{",
+                "static int32_t {}__cf_impl({}) {{",
                 kernel.name,
                 impl_sig.join(", ")
             )?;
+            writeln!(out, "    if (cf_ext_arena != NULL) {{")?;
             writeln!(
                 out,
-                "    if (cf_ext_arena != NULL && cf_ext_arena_elems >= (size_t){}ULL) {{",
+                "        if (cf_ext_arena_elems < (size_t){}ULL) return -2;",
                 kernel.arena_len
             )?;
             writeln!(
                 out,
-                "        {}__cf_kernel({});",
+                "        return {}__cf_kernel({});",
                 kernel.name,
                 ext_call.join(", ")
             )?;
-            writeln!(out, "        return;")?;
             writeln!(out, "    }}")?;
             writeln!(
                 out,
-                "    {}__cf_stack_fallback({});",
+                "    return {}__cf_stack_fallback({});",
                 kernel.name,
                 fallback_invoke.join(", ")
             )?;
@@ -2439,7 +2449,7 @@ pub fn emit_c_from_loop_ir_with_config(
         writeln!(out, "{prefix}void {}({}) {{", kernel.name, sig.join(", "))?;
         writeln!(
             out,
-            "    {}__cf_impl({});",
+            "    (void){}__cf_impl({});",
             kernel.name,
             legacy_call.join(", ")
         )?;
@@ -2457,11 +2467,16 @@ pub fn emit_c_from_loop_ir_with_config(
             ws_call.push("arena_elems".to_string());
             writeln!(
                 out,
-                "void {}_with_workspace({}) {{",
+                "int32_t {}_with_workspace({}) {{",
                 kernel.name,
                 ws_sig.join(", ")
             )?;
-            writeln!(out, "    {}__cf_impl({});", kernel.name, ws_call.join(", "))?;
+            writeln!(
+                out,
+                "    return {}__cf_impl({});",
+                kernel.name,
+                ws_call.join(", ")
+            )?;
             writeln!(out, "}}\n")?;
 
             let mut call_args = Vec::with_capacity(kernel.params.len() + kernel.outputs.len() + 3);
@@ -2478,7 +2493,7 @@ pub fn emit_c_from_loop_ir_with_config(
             call_args.push("arena_elems".to_string());
             writeln!(
                 out,
-                "void {}__cf_session_entry(\
+                "int32_t {}__cf_session_entry(\
                  const void* const* inputs, void* const* outputs, \
                  int32_t intra_op_num_threads, float* arena, size_t arena_elems) {{",
                 kernel.name
@@ -2487,7 +2502,7 @@ pub fn emit_c_from_loop_ir_with_config(
             writeln!(out, "    (void)outputs;")?;
             writeln!(
                 out,
-                "    {}__cf_impl({});",
+                "    return {}__cf_impl({});",
                 kernel.name,
                 call_args.join(", ")
             )?;

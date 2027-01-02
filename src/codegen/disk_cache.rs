@@ -3193,7 +3193,7 @@ pub struct ArtifactTensorSpec {
 
 /// Compiled-kernel session entry-point ABI version (`__cf_session_entry`) recorded in
 /// [`ArtifactMetadata::session_abi_version`].
-pub const ARTIFACT_SESSION_ABI_VERSION: u32 = 4;
+pub const ARTIFACT_SESSION_ABI_VERSION: u32 = 5;
 
 fn default_legacy_session_abi_version() -> u32 {
     1
@@ -3248,11 +3248,11 @@ impl ArtifactMetadata {
         }
         if !matches!(
             self.session_abi_version,
-            2 | 3 | ARTIFACT_SESSION_ABI_VERSION
+            2 | 3 | 4 | ARTIFACT_SESSION_ABI_VERSION
         ) {
             return Err(format!(
                 "Unsupported compiled session ABI version `{}` \
-                 (runtime supports session ABI versions `2`, `3`, and \
+                 (runtime supports session ABI versions `2`, `3`, `4`, and \
                  `{ARTIFACT_SESSION_ABI_VERSION}`); \
                  rebuild the artifact with `castforge codegen -t lib`",
                 self.session_abi_version

@@ -879,8 +879,43 @@ struct CompiledNativeLib {
     fn_ptr: *mut c_void,
     session_abi_version: u32,
     arena_f32_len: usize,
+    arena_pool: Mutex<Vec<AlignedF32Arena>>,
+    arena_pool_cap: usize,
     temp_dir: Option<PathBuf>,
     op_profiler: Option<CompiledOpProfiler>,
+}
+
+struct PooledArenaGuard<'a> {
+    pool: &'a Mutex<Vec<AlignedF32Arena>>,
+    max_retained: usize,
+    arena: Option<AlignedF32Arena>,
+}
+
+impl PooledArenaGuard<'_> {
+    fn as_mut_slice(&mut self) -> &mut [f32] {
+        self.arena
+            .as_mut()
+            .map_or(&mut [], AlignedF32Arena::as_mut_slice)
+    }
+}
+
+impl Drop for PooledArenaGuard<'_> {
+    fn drop(&mut self) {
+        let Some(arena) = self.arena.take() else {
+            return;
+        };
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < self.max_retained {
+            pool.push(arena);
+        }
+    }
+}
+
+fn default_arena_pool_cap() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .max(1)
 }
 
 // SAFETY: Compiled native kernels are pure stateless C functions loaded from an immutable `.so`.
@@ -1012,6 +1047,8 @@ impl CompiledNativeLib {
             fn_ptr,
             session_abi_version,
             arena_f32_len,
+            arena_pool: Mutex::new(Vec::new()),
+            arena_pool_cap: default_arena_pool_cap(),
             temp_dir,
             op_profiler,
         })
@@ -1109,13 +1146,32 @@ impl CompiledNativeLib {
         }
     }
 
+    fn checkout_arena(&self) -> Option<PooledArenaGuard<'_>> {
+        if self.arena_f32_len == 0 || self.session_abi_version < 4 {
+            return None;
+        }
+        let popped = {
+            let mut pool = self.arena_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        let arena = match popped {
+            Some(buf) if buf.len() >= self.arena_f32_len => buf,
+            _ => AlignedF32Arena::new(self.arena_f32_len),
+        };
+        Some(PooledArenaGuard {
+            pool: &self.arena_pool,
+            max_retained: self.arena_pool_cap,
+            arena: Some(arena),
+        })
+    }
+
     unsafe fn invoke(
         &self,
         input_ptrs: &[*const c_void],
         output_ptrs: &[*mut c_void],
         intra_op_num_threads: i32,
         arena: Option<&mut [f32]>,
-    ) {
+    ) -> Result<(), String> {
         // Hold a shared read lock on the DSO's C99 profiler lock whenever this `.so` was
         // compiled with `profile_ops` and this thread is not already holding the exclusive write
         // lock inside `invoke_profiled_with`. Concurrent unprofiled calls run in parallel while
@@ -1141,13 +1197,15 @@ impl CompiledNativeLib {
                 let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void) =
                     unsafe { std::mem::transmute(self.fn_ptr) };
                 unsafe { f(in_ptr, out_ptr) };
+                Ok(())
             }
             3 => {
                 let f: unsafe extern "C" fn(*const *const c_void, *const *mut c_void, i32) =
                     unsafe { std::mem::transmute(self.fn_ptr) };
                 unsafe { f(in_ptr, out_ptr, intra_op_num_threads) };
+                Ok(())
             }
-            _ => {
+            4 => {
                 let (arena_ptr, arena_elems) = match arena {
                     Some(buf) if !buf.is_empty() => (buf.as_mut_ptr(), buf.len()),
                     _ => (std::ptr::null_mut(), 0usize),
@@ -1168,6 +1226,42 @@ impl CompiledNativeLib {
                         arena_elems,
                     )
                 };
+                Ok(())
+            }
+            _ => {
+                let (arena_ptr, arena_elems) = match arena {
+                    Some(buf) if !buf.is_empty() => (buf.as_mut_ptr(), buf.len()),
+                    _ => (std::ptr::null_mut(), 0usize),
+                };
+                let f: unsafe extern "C" fn(
+                    *const *const c_void,
+                    *const *mut c_void,
+                    i32,
+                    *mut f32,
+                    usize,
+                ) -> i32 = unsafe { std::mem::transmute(self.fn_ptr) };
+                let status = unsafe {
+                    f(
+                        in_ptr,
+                        out_ptr,
+                        intra_op_num_threads,
+                        arena_ptr,
+                        arena_elems,
+                    )
+                };
+                match status {
+                    0 => Ok(()),
+                    -1 => Err(
+                        "Compiled kernel failed: out of memory allocating activation workspace"
+                            .to_string(),
+                    ),
+                    -2 => Err(format!(
+                        "Compiled kernel failed: caller-provided activation workspace is \
+                         undersized (provided {arena_elems} f32 elements, required {})",
+                        self.arena_f32_len
+                    )),
+                    code => Err(format!("Compiled kernel failed with status code {code}")),
+                }
             }
         }
     }
@@ -1820,7 +1914,7 @@ impl CastForgeSession {
                 &ptr_guard.workspace.output_ptrs,
                 self.effective_runtime_num_threads_i32(),
                 Some(ptr_guard.workspace.activation_arena.as_mut_slice()),
-            );
+            )?;
         }
         drop(ptr_guard);
 
@@ -2079,34 +2173,44 @@ impl CastForgeSession {
         } else {
             out_f32.as_mut_ptr().cast::<c_void>()
         };
+        let mut pooled_arena = lib.checkout_arena();
         unsafe {
             lib.invoke(
                 &input_ptrs,
                 &[out_ptr],
                 self.effective_runtime_num_threads_i32(),
-                None,
-            );
+                pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+            )?;
         }
         Ok(out_f32)
     }
 }
 
-/// Builds companion [`ArtifactMetadata`] for a module's target function suitable for emitting
-/// `<lib_path>.castforge.json` alongside `castforge codegen -t lib`.
+/// Builds companion [`ArtifactMetadata`] for a module's target function using default
+/// [`TargetConfig`] settings, suitable for emitting `<lib_path>.castforge.json` alongside
+/// `castforge codegen -t lib`.
 pub fn build_artifact_metadata(
     module: &Module,
     fn_opt: Option<&str>,
     target_triple: Option<&str>,
 ) -> Result<ArtifactMetadata, String> {
+    build_artifact_metadata_with_config(module, fn_opt, target_triple, &TargetConfig::default())
+}
+
+/// Builds companion [`ArtifactMetadata`] for a module's target function using `config` so
+/// `arena_f32_len` matches the shared library compiled under `config`.
+pub fn build_artifact_metadata_with_config(
+    module: &Module,
+    fn_opt: Option<&str>,
+    target_triple: Option<&str>,
+    config: &TargetConfig,
+) -> Result<ArtifactMetadata, String> {
     let (fn_id, function_name) = resolve_target_func(module, fn_opt)?;
     let (inputs, outputs) = extract_function_specs(module, fn_id)?;
     validate_compiled_specs(&inputs, &outputs)?;
-    let arena_f32_len = crate::codegen::targets::required_function_arena_f32_len(
-        module,
-        fn_id,
-        &TargetConfig::default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let arena_f32_len =
+        crate::codegen::targets::required_function_arena_f32_len(module, fn_id, config)
+            .map_err(|e| e.to_string())?;
     let host_triple = target_triple
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2184,11 +2288,17 @@ fn invoke_compiled_raw_with_lib(
         .map(|(out, dummy)| out.as_kernel_ptr(dummy))
         .collect();
 
-    // SAFETY: `input_ptrs` and `output_ptrs` point to aligned, non-overlapping buffers whose
-    // byte lengths match the compiled kernel signature validated against `validated_inputs` and
-    // `outputs`.
+    // SAFETY: `input_ptrs`, `output_ptrs`, and any checked-out `pooled_arena` point to aligned,
+    // non-overlapping buffers whose lengths match the compiled kernel signature validated against
+    // `validated_inputs`, `outputs`, and `lib.arena_f32_len`.
+    let mut pooled_arena = lib.checkout_arena();
     unsafe {
-        lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads, None);
+        lib.invoke(
+            &input_ptrs,
+            &output_ptrs,
+            intra_op_num_threads,
+            pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+        )?;
     }
 
     Ok(prepared_outputs
@@ -4236,15 +4346,16 @@ fn invoke_compiled_into_with_lib(
             &mut staged_outputs,
         );
 
-        // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
-        // match the validated compiled kernel signature.
+        // SAFETY: All `input_ptrs`, `output_ptrs`, and any checked-out `pooled_arena` are aligned,
+        // non-overlapping, and sized to match the validated compiled kernel signature.
+        let mut pooled_arena = lib.checkout_arena();
         unsafe {
             lib.invoke(
                 &input_ptrs[..num_inputs],
                 &output_ptrs[..num_outputs],
                 intra_op_num_threads,
-                None,
-            );
+                pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+            )?;
         }
     } else {
         let dummy_ins = vec![0u64; num_inputs];
@@ -4293,10 +4404,16 @@ fn invoke_compiled_into_with_lib(
             &mut staged_outputs,
         );
 
-        // SAFETY: All `input_ptrs` and `output_ptrs` are aligned, non-overlapping, and sized to
-        // match the validated compiled kernel signature.
+        // SAFETY: All `input_ptrs`, `output_ptrs`, and any checked-out `pooled_arena` are aligned,
+        // non-overlapping, and sized to match the validated compiled kernel signature.
+        let mut pooled_arena = lib.checkout_arena();
         unsafe {
-            lib.invoke(&input_ptrs, &output_ptrs, intra_op_num_threads, None);
+            lib.invoke(
+                &input_ptrs,
+                &output_ptrs,
+                intra_op_num_threads,
+                pooled_arena.as_mut().map(PooledArenaGuard::as_mut_slice),
+            )?;
         }
     }
 

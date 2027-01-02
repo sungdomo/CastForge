@@ -1346,7 +1346,7 @@ fn test_loop_ir_c99_target_config_pragmas_and_restrict_across_dtypes() {
             "missing cf_resolve_num_threads for {mlir_ty}"
         );
         assert!(
-            c_par.contains("static void forward__cf_impl(")
+            c_par.contains("static int32_t forward__cf_impl(")
                 && c_par.contains(
                     "int32_t cf_requested_threads, float* cf_ext_arena, size_t cf_ext_arena_elems)"
                 ),
@@ -1358,7 +1358,7 @@ fn test_loop_ir_c99_target_config_pragmas_and_restrict_across_dtypes() {
         );
         assert!(
             c_par.contains(
-                "void forward__cf_session_entry(\
+                "int32_t forward__cf_session_entry(\
                  const void* const* inputs, void* const* outputs, \
                  int32_t intra_op_num_threads, float* arena, size_t arena_elems)"
             ),
