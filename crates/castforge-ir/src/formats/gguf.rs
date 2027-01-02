@@ -37,6 +37,20 @@ const MAX_GGUF_OVERRIDE_REGEX_DFA_SIZE_BYTES: usize = 64 * 1024;
 const QK_K: usize = 256;
 const GGUF_SPLIT_METADATA_KEYS: [&str; 3] = ["split.no", "split.count", "split.tensors.count"];
 
+const fn is_imatrix_k_quant(ty: GgmlType) -> bool {
+    matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q6_K)
+}
+
+const fn preset_can_encode_imatrix_k_quant(preset: GgufExportPreset) -> bool {
+    match preset {
+        GgufExportPreset::Uniform(ty) => is_imatrix_k_quant(ty),
+        GgufExportPreset::Q4_K_S
+        | GgufExportPreset::Q4_K_M
+        | GgufExportPreset::Q5_K_S
+        | GgufExportPreset::Q5_K_M => true,
+    }
+}
+
 /// Supported GGUF export target type names accepted by [`GgmlType::parse_export_target`].
 pub const SUPPORTED_GGUF_EXPORT_TYPES: [&str; 9] = [
     "f32", "f16", "bf16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k", "q8_k",
@@ -318,6 +332,26 @@ impl GgufExportOptions {
                  `{preset:?}`: pure mode enforces uniform quantization across all tensors"
             );
         }
+        if let Some(imatrix_path) = &self.imatrix {
+            if imatrix_path.as_os_str().is_empty() {
+                bail!("`--imatrix` path cannot be empty");
+            }
+            let can_produce_k_quant = effective_preset
+                .is_some_and(preset_can_encode_imatrix_k_quant)
+                || self.output_tensor_type.is_some_and(is_imatrix_k_quant)
+                || self.token_embedding_type.is_some_and(is_imatrix_k_quant)
+                || self
+                    .tensor_type_overrides
+                    .iter()
+                    .any(|rule| is_imatrix_k_quant(rule.target_type));
+            if !can_produce_k_quant {
+                bail!(
+                    "`--imatrix` requires at least one `Q4_K`, `Q5_K`, or `Q6_K` target or preset \
+                     (via `--gguf-type`, `--gguf-output-tensor-type`, \
+                     `--gguf-token-embedding-type`, or `--gguf-tensor-type`)"
+                );
+            }
+        }
         Ok(compiled)
     }
 }
@@ -399,6 +433,9 @@ pub struct GgufExportReport {
     pub imatrix_fallback_tensors: usize,
     /// Diagnostic details for K-quantized tensors that fell back from importance-matrix weighting.
     pub imatrix_fallbacks: Vec<GgufImatrixFallback>,
+    /// `--gguf-tensor-type` override patterns that matched zero tensors during export.
+    #[serde(default)]
+    pub unmatched_tensor_type_overrides: Vec<String>,
 }
 
 impl GgufExportReport {
@@ -1761,13 +1798,20 @@ fn resolve_tensor_gguf_target(
     static_dims: &[u64],
     options: &GgufExportOptions,
     compiled_overrides: &[(Regex, GgmlType)],
+    override_hits: &mut [bool],
     layout: GgufModelLayout,
 ) -> Result<ResolvedGgufTarget> {
     let effective_preset = options.effective_preset();
     let matched_override = compiled_overrides
         .iter()
-        .find(|(re, _)| re.is_match(name))
-        .map(|(_, ty)| *ty);
+        .enumerate()
+        .find(|(_, (re, _))| re.is_match(name))
+        .map(|(idx, (_, ty))| {
+            if let Some(hit) = override_hits.get_mut(idx) {
+                *hit = true;
+            }
+            *ty
+        });
     let is_output = is_output_tensor_name(name);
     let output_disposition = if is_output {
         if matched_override.is_some() {
@@ -2190,6 +2234,7 @@ fn plan_gguf_export<'a>(
 
     let mut tensors: Vec<GgufTensorPlan<'a>> = Vec::with_capacity(view.len());
     let mut current_offset = 0usize;
+    let mut override_hits = vec![false; compiled_overrides.len()];
     let mut report = GgufExportReport {
         total_tensors: view.len(),
         imatrix_entries: loaded_imatrix.as_ref().map_or(0, ImportanceMatrix::len),
@@ -2229,6 +2274,7 @@ fn plan_gguf_export<'a>(
             &static_dims,
             options,
             &compiled_overrides,
+            &mut override_hits,
             layout,
         )?;
         let resolved_target = resolved.target;
@@ -2518,6 +2564,14 @@ fn plan_gguf_export<'a>(
             mode,
             use_imatrix,
         });
+    }
+
+    for (rule, &hit) in options.tensor_type_overrides.iter().zip(&override_hits) {
+        if !hit {
+            report
+                .unmatched_tensor_type_overrides
+                .push(rule.pattern.clone());
+        }
     }
 
     let aligned_header = header_bytes
@@ -2819,6 +2873,19 @@ pub struct GgufExportTranslator {
     pub options: GgufExportOptions,
 }
 
+impl GgufExportTranslator {
+    /// Translates `input` (`Payload::Ir`) into `Payload::Bytes` (GGUF v3) and returns the
+    /// accompanying [`GgufExportReport`].
+    pub fn translate_with_report(
+        &mut self,
+        input: crate::Payload,
+    ) -> Result<(crate::Payload, GgufExportReport)> {
+        let module = input.into_ir()?;
+        let (bytes, report) = export_gguf_bytes_with_report(&module, &self.options)?;
+        Ok((crate::Payload::Bytes(bytes), report))
+    }
+}
+
 impl crate::Translator for GgufExportTranslator {
     fn name(&self) -> &str {
         "export-gguf"
@@ -2833,11 +2900,8 @@ impl crate::Translator for GgufExportTranslator {
     }
 
     fn translate(&mut self, input: crate::Payload) -> Result<crate::Payload> {
-        let module = input.into_ir()?;
-        Ok(crate::Payload::Bytes(export_gguf_bytes_with_options(
-            &module,
-            &self.options,
-        )?))
+        let (payload, _report) = self.translate_with_report(input)?;
+        Ok(payload)
     }
 }
 
@@ -5811,5 +5875,147 @@ mod tests {
         assert_eq!(roundtrip.tensor_store.len(), NUM_SHARDS * TENSORS_PER_SHARD);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imatrix_validation_requires_k_quant_and_rejects_before_loading_file() {
+        let missing_path = PathBuf::from("/nonexistent/path/should_not_be_loaded.imatrix.gguf");
+
+        // 1. Omitted target/preset and non-K-quant uniform targets fail fast during validate().
+        for preset in [
+            None,
+            Some(GgufExportPreset::Uniform(GgmlType::F16)),
+            Some(GgufExportPreset::Uniform(GgmlType::Q4_0)),
+            Some(GgufExportPreset::Uniform(GgmlType::Q8_0)),
+            Some(GgufExportPreset::Uniform(GgmlType::Q8_K)),
+        ] {
+            let opts = GgufExportOptions {
+                preset,
+                imatrix: Some(missing_path.clone()),
+                ..GgufExportOptions::default()
+            };
+            let err = opts
+                .validate()
+                .expect_err("imatrix without K-quant target must fail validate");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("--imatrix")
+                    && msg.contains("Q4_K")
+                    && msg.contains("Q5_K")
+                    && msg.contains("Q6_K"),
+                "unexpected validate error for preset {preset:?}: {msg}"
+            );
+
+            // plan_gguf_export / export_gguf_bytes_with_report must also fail before reading file.
+            let module = Module::new(Some("empty_im".to_string()));
+            let export_err = export_gguf_bytes_with_report(&module, &opts)
+                .expect_err("export must reject incompatible imatrix before reading file");
+            let export_msg = format!("{export_err:#}");
+            assert!(
+                export_msg.contains("Q4_K") && !export_msg.contains("should_not_be_loaded"),
+                "expected static K-quant error before file I/O, got: {export_msg}"
+            );
+        }
+
+        // 2. Empty imatrix path is rejected.
+        let empty_err = GgufExportOptions {
+            preset: Some(GgufExportPreset::Q4_K_M),
+            imatrix: Some(PathBuf::new()),
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect_err("empty imatrix path must fail validate");
+        assert!(empty_err.to_string().contains("--imatrix"));
+
+        // 3. Valid K-quant presets and mixed recipes pass static validation.
+        for preset in [
+            GgufExportPreset::Uniform(GgmlType::Q4_K),
+            GgufExportPreset::Uniform(GgmlType::Q5_K),
+            GgufExportPreset::Uniform(GgmlType::Q6_K),
+            GgufExportPreset::Q4_K_S,
+            GgufExportPreset::Q4_K_M,
+            GgufExportPreset::Q5_K_S,
+            GgufExportPreset::Q5_K_M,
+        ] {
+            GgufExportOptions {
+                preset: Some(preset),
+                imatrix: Some(missing_path.clone()),
+                ..GgufExportOptions::default()
+            }
+            .validate()
+            .expect("K-quant preset with imatrix should pass static validate");
+        }
+
+        // 4. Non-K-quant base preset with K-quant override/output/embedding opt-in passes.
+        GgufExportOptions {
+            preset: Some(GgufExportPreset::Uniform(GgmlType::Q4_0)),
+            tensor_type_overrides: vec![
+                GgufTensorTypeOverride::parse(".*attn_v.*=q6_k").expect("parse override"),
+            ],
+            imatrix: Some(missing_path.clone()),
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect("tensor_type_overrides targeting Q6_K should satisfy imatrix validation");
+
+        GgufExportOptions {
+            preset: Some(GgufExportPreset::Uniform(GgmlType::Q4_0)),
+            output_tensor_type: Some(GgmlType::Q6_K),
+            imatrix: Some(missing_path.clone()),
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect("output_tensor_type targeting Q6_K should satisfy imatrix validation");
+
+        GgufExportOptions {
+            preset: Some(GgufExportPreset::Uniform(GgmlType::Q4_0)),
+            token_embedding_type: Some(GgmlType::Q5_K),
+            imatrix: Some(missing_path),
+            ..GgufExportOptions::default()
+        }
+        .validate()
+        .expect("token_embedding_type targeting Q5_K should satisfy imatrix validation");
+    }
+
+    #[test]
+    fn gguf_export_tracks_unmatched_tensor_type_overrides_and_translator_report() {
+        let mut module = Module::new(Some("unmatched_overrides".to_string()));
+        module.tensor_store.insert(TensorEntry {
+            name: "blk.0.attn_q.weight".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+            backing: TensorBacking::F32Data(vec![0.25f32; 512]),
+        });
+        module.tensor_store.insert(TensorEntry {
+            name: "blk.0.ffn_gate.weight".to_string(),
+            ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+            backing: TensorBacking::F32Data(vec![0.5f32; 512]),
+        });
+
+        let opts = GgufExportOptions {
+            preset: Some(GgufExportPreset::Uniform(GgmlType::Q4_K)),
+            tensor_type_overrides: vec![
+                GgufTensorTypeOverride::parse(".*attn_q.*=q6_k").expect("matched rule"),
+                GgufTensorTypeOverride::parse(".*ffn_gat_inp.*=f32").expect("typo rule"),
+                GgufTensorTypeOverride::parse(".*nonexistent_layer.*=f16").expect("missing rule"),
+            ],
+            ..GgufExportOptions::default()
+        };
+
+        let (_, report) =
+            export_gguf_bytes_with_report(&module, &opts).expect("export with overrides");
+        assert_eq!(
+            report.unmatched_tensor_type_overrides,
+            vec![
+                ".*ffn_gat_inp.*".to_string(),
+                ".*nonexistent_layer.*".to_string(),
+            ]
+        );
+
+        let mut translator = GgufExportTranslator { options: opts };
+        let (payload, tr_report) = translator
+            .translate_with_report(crate::Payload::from_ir(module))
+            .expect("translator with report");
+        assert_eq!(payload.kind(), "bytes");
+        assert_eq!(tr_report, report);
     }
 }

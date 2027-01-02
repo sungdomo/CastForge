@@ -12626,6 +12626,261 @@ fn cli_export_gguf_imatrix_supports_gguf_dat_json_and_validates_errors() {
 }
 
 #[test]
+fn cli_gguf_imatrix_fail_fast_override_warnings_and_chain_parity() {
+    use castforge::ir::{
+        DType, Dim, GgmlType, TensorBacking, TensorEntry, TensorStore, TensorType,
+    };
+
+    let dir = unique_tmp_path("cli_gguf_imatrix_warn_chain", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Build a 2-tensor SafeTensors model with K-quant-aligned shapes.
+    let mut store = TensorStore::new();
+    let q_vals: Vec<f32> = (0..512).map(|i| ((i % 29) as f32 - 14.0) * 0.125).collect();
+    let v_vals: Vec<f32> = (0..512).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+    store.insert(TensorEntry {
+        name: "blk.0.attn_q.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        backing: TensorBacking::F32Data(q_vals),
+    });
+    store.insert(TensorEntry {
+        name: "blk.0.attn_v.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(2), Dim::Static(256)], DType::F32),
+        backing: TensorBacking::F32Data(v_vals),
+    });
+    let st_path = dir.join("model.safetensors");
+    store
+        .save_safetensors_file(&st_path)
+        .expect("write model safetensors");
+    let st_s = st_path.to_str().expect("st utf8");
+
+    // Write a valid JSON imatrix matching both tensors.
+    let im_path = dir.join("calib.imatrix.json");
+    let im_weights: Vec<f32> = (0..256).map(|i| 1.0 + (i % 16) as f32).collect();
+    let im_json = serde_json::json!({
+        "blk.0.attn_q.weight": im_weights,
+        "blk.0.attn_v.weight": im_weights,
+    });
+    fs::write(
+        &im_path,
+        serde_json::to_vec(&im_json).expect("serialize imatrix"),
+    )
+    .expect("write imatrix");
+    let im_s = im_path.to_str().expect("im utf8");
+
+    // 1. Fail-fast static rejection before loading nonexistent imatrix file.
+    let missing_im = dir.join("does_not_exist.imatrix.gguf");
+    let missing_im_s = missing_im.to_str().expect("missing im utf8");
+    let out_reject = dir.join("reject.gguf");
+    let out_reject_s = out_reject.to_str().expect("reject out utf8");
+
+    for extra_args in [&[][..], &["--gguf-type", "q4_0"][..]] {
+        let mut args = vec![
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--imatrix",
+            missing_im_s,
+            "-o",
+            out_reject_s,
+        ];
+        args.extend_from_slice(extra_args);
+        let res = run_cli(&args, None);
+        assert!(
+            !res.status.success(),
+            "expected failure for args {extra_args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("--imatrix")
+                && stderr.contains("Q4_K")
+                && !stderr.contains("does_not_exist"),
+            "expected fail-fast K-quant error before file load, got:\n{stderr}"
+        );
+        assert!(!out_reject.exists());
+    }
+
+    // 2. Override K-quant opt-in (--gguf-type q4_0 + --gguf-tensor-type '.*attn_v.*=q6_k').
+    let out_optin = dir.join("optin.gguf");
+    let res_optin = run_cli(
+        &[
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_0",
+            "--gguf-tensor-type",
+            ".*attn_v.*=q6_k",
+            "--imatrix",
+            im_s,
+            "-o",
+            out_optin.to_str().expect("optin utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_optin.status.success(),
+        "override K-quant opt-in failed: {}",
+        String::from_utf8_lossy(&res_optin.stderr)
+    );
+    let imp_optin = castforge::ir::import_gguf_bytes(&fs::read(&out_optin).expect("read optin"))
+        .expect("import optin");
+    assert!(matches!(
+        imp_optin
+            .tensor_store
+            .get("blk.0.attn_v.weight")
+            .expect("v")
+            .backing,
+        TensorBacking::QuantizedBlocks {
+            ggml_type: GgmlType::Q6_K,
+            ..
+        }
+    ));
+
+    // 3. Unmatched --gguf-tensor-type emits [castforge:warn] (and -q suppresses it).
+    let out_unmatched = dir.join("unmatched.gguf");
+    let res_unmatched = run_cli(
+        &[
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--gguf-tensor-type",
+            ".*ffn_gat_inp.*=f32",
+            "-o",
+            out_unmatched.to_str().expect("unmatched utf8"),
+        ],
+        None,
+    );
+    assert!(res_unmatched.status.success());
+    let stderr_unmatched = String::from_utf8_lossy(&res_unmatched.stderr);
+    assert!(
+        stderr_unmatched.contains("[castforge:warn]")
+            && stderr_unmatched.contains(".*ffn_gat_inp.*"),
+        "expected unmatched override warning, got:\n{stderr_unmatched}"
+    );
+
+    let res_unmatched_q = run_cli(
+        &[
+            "-q",
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--gguf-tensor-type",
+            ".*ffn_gat_inp.*=f32",
+            "-o",
+            out_unmatched.to_str().expect("unmatched utf8"),
+        ],
+        None,
+    );
+    assert!(res_unmatched_q.status.success());
+    assert!(
+        !String::from_utf8_lossy(&res_unmatched_q.stderr).contains("[castforge:warn]"),
+        "expected -q to suppress [castforge:warn]"
+    );
+
+    // 4. Runtime zero-K-quant fallback emits [castforge:warn] instead of neutral 0/0 note.
+    let mut low_rank_store = TensorStore::new();
+    low_rank_store.insert(TensorEntry {
+        name: "blk.0.attn_norm.weight".to_string(),
+        ty: TensorType::new(vec![Dim::Static(256)], DType::F32),
+        backing: TensorBacking::F32Data(vec![1.0f32; 256]),
+    });
+    let lr_st_path = dir.join("low_rank.safetensors");
+    low_rank_store
+        .save_safetensors_file(&lr_st_path)
+        .expect("write low_rank safetensors");
+    let out_lr = dir.join("low_rank.gguf");
+    let res_lr = run_cli(
+        &[
+            "export",
+            lr_st_path.to_str().expect("lr st utf8"),
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--imatrix",
+            im_s,
+            "-o",
+            out_lr.to_str().expect("lr out utf8"),
+        ],
+        None,
+    );
+    assert!(res_lr.status.success());
+    let stderr_lr = String::from_utf8_lossy(&res_lr.stderr);
+    assert!(
+        stderr_lr.contains("[castforge:warn]")
+            && stderr_lr.contains("zero K-quant")
+            && !stderr_lr.contains("0/0 K-quant tensor(s)"),
+        "expected [castforge:warn] for zero K-quant imatrix, got:\n{stderr_lr}"
+    );
+
+    // 5. castforge chain export-gguf(type=q4_k_m,imatrix=...) matches export byte-for-byte
+    //    and surfaces unmatched override warnings.
+    let out_export = dir.join("export_q4km.gguf");
+    let res_export = run_cli(
+        &[
+            "export",
+            st_s,
+            "--format",
+            "gguf",
+            "--gguf-type",
+            "q4_k_m",
+            "--imatrix",
+            im_s,
+            "-o",
+            out_export.to_str().expect("export out utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_export.status.success(),
+        "export q4_k_m failed: {}",
+        String::from_utf8_lossy(&res_export.stderr)
+    );
+
+    let out_chain = dir.join("chain_q4km.gguf");
+    let chain_spec = format!(
+        "import-safetensors | export-gguf(type=q4_k_m,imatrix={im_s},tensor_type=.*typo.*=f32)"
+    );
+    let res_chain = run_cli(
+        &[
+            "chain",
+            st_s,
+            "-s",
+            &chain_spec,
+            "-o",
+            out_chain.to_str().expect("chain out utf8"),
+        ],
+        None,
+    );
+    assert!(
+        res_chain.status.success(),
+        "chain export-gguf failed: {}",
+        String::from_utf8_lossy(&res_chain.stderr)
+    );
+    let stderr_chain = String::from_utf8_lossy(&res_chain.stderr);
+    assert!(
+        stderr_chain.contains("[castforge:warn]") && stderr_chain.contains(".*typo.*"),
+        "expected chain export-gguf unmatched override warning, got:\n{stderr_chain}"
+    );
+    assert_eq!(
+        fs::read(&out_export).expect("read export bytes"),
+        fs::read(&out_chain).expect("read chain bytes"),
+        "chain export-gguf with imatrix must match export byte-for-byte"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_cli_opt_quantize_filter_flags_override_and_warnings() {
     let dir = unique_tmp_path("quantize_filter_cli_e2e", "dir");
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -13532,4 +13787,237 @@ fn test_project_config_new_subcommand_tables_and_empty_passes_clear() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_cli_quantize_filter_fail_fast_direct_pass_parity_and_quiet() {
+    let dir = unique_tmp_path("quantize_filter_parity", "dir");
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let mlir_src = r#"
+module @cli_quantize_parity {
+  func.func @main(
+      %x: tensor<2x4xf32>,
+      %img: tensor<1x2x2x2xf32>) -> (tensor<2x4xf32>, tensor<1x2x2x2xf32>) {
+    %decoder_0_w = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+    %lm_head = stablehlo.constant dense<2.0> : tensor<4x4xf32>
+    %w_conv = stablehlo.constant dense<0.5> : tensor<2x2x1x1xf32>
+    %h = stablehlo.dot_general %x, %decoder_0_w, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %y = stablehlo.dot_general %h, %lm_head, contracting_dims = [1] x [0]
+      : (tensor<2x4xf32>, tensor<4x4xf32>) -> tensor<2x4xf32>
+    %c = stablehlo.convolution %img, %w_conv
+      {window_strides = [1, 1], padding = [[0, 0], [0, 0]]}
+      : (tensor<1x2x2x2xf32>, tensor<2x2x1x1xf32>) -> tensor<1x2x2x2xf32>
+    func.return %y, %c : tensor<2x4xf32>, tensor<1x2x2x2xf32>
+  }
+}
+"#;
+    let mlir_path = dir.join("model.mlir");
+    fs::write(&mlir_path, mlir_src).expect("write mlir");
+    let mlir_s = mlir_path.to_str().expect("utf8");
+
+    // 1. `castforge opt` with default `canonicalize` pipeline fails fast with actionable error.
+    let (ok_def, _out_def, err_def) =
+        run_cli_capture(&["opt", "--quantize-exclude-nodes", "foo", mlir_s]);
+    assert!(
+        !ok_def,
+        "opt with default canonicalize must fail fast when filter is unconsumed"
+    );
+    assert!(
+        err_def.contains("canonicalize")
+            && err_def.contains("--quantize-exclude-nodes")
+            && err_def.contains("quantize-weights"),
+        "expected pipeline name and compatible passes in error, got: {err_def}"
+    );
+
+    // 2. `castforge opt -p O2 --quantize-op-types dot_general` fails fast naming O2.
+    let (ok_o2, _out_o2, err_o2) = run_cli_capture(&[
+        "opt",
+        "-p",
+        "O2",
+        "--quantize-op-types",
+        "dot_general",
+        mlir_s,
+    ]);
+    assert!(!ok_o2, "opt -p O2 must fail fast when filter is unconsumed");
+    assert!(
+        err_o2.contains("O2")
+            && err_o2.contains("--quantize-op-types")
+            && err_o2.contains("quantize-fp8"),
+        "expected O2 and compatible passes in error, got: {err_o2}"
+    );
+
+    // 3. Empty or whitespace/semicolon-only filter values fail fast in opt and direct passes.
+    for args in [
+        vec!["opt", "--quantize-exclude-nodes=", "-p", "quantize", mlir_s],
+        vec![
+            "opt",
+            "--quantize-exclude-nodes",
+            " ; ",
+            "-p",
+            "quantize",
+            mlir_s,
+        ],
+        vec![
+            "opt",
+            "--quantize-include-nodes",
+            "   ",
+            "-p",
+            "quantize",
+            mlir_s,
+        ],
+        vec!["opt", "--quantize-op-types", ";;", "-p", "quantize", mlir_s],
+        vec!["quantize", "--quantize-exclude-nodes=", mlir_s],
+        vec!["quantize", "--quantize-exclude-nodes", " ; ", mlir_s],
+        vec!["quantize", "--quantize-include-nodes=", mlir_s],
+        vec!["quantize", "--quantize-op-types=", mlir_s],
+    ] {
+        let (ok, _out, err) = run_cli_capture(&args);
+        assert!(!ok, "empty/whitespace filter {args:?} must fail fast");
+        assert!(
+            err.contains("Empty or whitespace-only") || err.contains("Missing"),
+            "expected actionable empty-pattern error for {args:?}, got: {err}"
+        );
+    }
+
+    // 4. Direct pass `castforge quantize --quantize-exclude-nodes lm_head` matches `opt -p`.
+    let (ok_opt_q, out_opt_q, err_opt_q) = run_cli_capture(&[
+        "opt",
+        "-p",
+        "quantize",
+        "--quantize-exclude-nodes",
+        "lm_head",
+        "--quantize-op-types",
+        "dot_general",
+        mlir_s,
+    ]);
+    assert!(ok_opt_q, "opt -p quantize failed: {err_opt_q}");
+    let (ok_dir_q, out_dir_q, err_dir_q) = run_cli_capture(&[
+        "quantize",
+        "--quantize-exclude-nodes",
+        "lm_head",
+        "--quantize-op-types=dot_general",
+        mlir_s,
+    ]);
+    assert!(ok_dir_q, "direct quantize failed: {err_dir_q}");
+    assert_eq!(
+        out_dir_q, out_opt_q,
+        "direct `quantize` must match `opt -p quantize` output"
+    );
+
+    // 5. Direct pass `castforge quantize-fp8 --quantize-op-types=dot_general` matches `opt -p`.
+    let (ok_opt_fp8, out_opt_fp8, err_opt_fp8) = run_cli_capture(&[
+        "opt",
+        "-p",
+        "quantize-fp8",
+        "--quantize-op-types=dot_general",
+        "--quantize-include-nodes",
+        "decoder_0_w",
+        mlir_s,
+    ]);
+    assert!(ok_opt_fp8, "opt -p quantize-fp8 failed: {err_opt_fp8}");
+    let (ok_dir_fp8, out_dir_fp8, err_dir_fp8) = run_cli_capture(&[
+        "quantize-fp8",
+        "--quantize-op-types=dot_general",
+        "--quantize-include-nodes",
+        "decoder_0_w",
+        mlir_s,
+    ]);
+    assert!(ok_dir_fp8, "direct quantize-fp8 failed: {err_dir_fp8}");
+    assert_eq!(
+        out_dir_fp8, out_opt_fp8,
+        "direct `quantize-fp8` must match `opt -p quantize-fp8` output"
+    );
+
+    // 6. Repeatable filter flags work in direct pass.
+    let (ok_rep, out_rep, err_rep) = run_cli_capture(&[
+        "quantize-weights",
+        "--quantize-exclude-nodes",
+        "lm_head",
+        "--quantize-exclude-nodes=w_conv",
+        mlir_s,
+    ]);
+    assert!(ok_rep, "repeatable direct-pass filter failed: {err_rep}");
+    assert_eq!(
+        out_rep.matches("stablehlo.uniform_dequantize").count(),
+        1,
+        "only decoder_0_w should be quantized: {out_rep}"
+    );
+
+    // 7. Non-quantizing direct pass fails fast with unconsumed filter error (not unrecognized arg).
+    let (ok_canon, _out_canon, err_canon) =
+        run_cli_capture(&["canonicalize", "--quantize-exclude-nodes", "foo", mlir_s]);
+    assert!(
+        !ok_canon,
+        "canonicalize direct pass must fail fast when filter is unconsumed"
+    );
+    assert!(
+        !err_canon.contains("Unrecognized argument")
+            && err_canon.contains("canonicalize")
+            && err_canon.contains("consumes quantization filters"),
+        "expected unconsumed filter error for direct canonicalize, got: {err_canon}"
+    );
+
+    // 8. `castforge quantize --help` lists all three flags under `Direct-Pass Flags`.
+    let (ok_help, out_help, err_help) = run_cli_capture(&["quantize", "--help"]);
+    assert!(ok_help, "quantize --help failed: {err_help}");
+    let flags_section = out_help
+        .split("Direct-Pass Flags:")
+        .nth(1)
+        .expect("Direct-Pass Flags section in help output");
+    assert!(
+        flags_section.contains("--quantize-exclude-nodes")
+            && flags_section.contains("--quantize-include-nodes")
+            && flags_section.contains("--quantize-op-types"),
+        "missing quantize filter flags in Direct-Pass Flags:\n{flags_section}"
+    );
+
+    // 9. Unmatched filter warning on direct pass and global `-q` suppression via warn_eprintln!.
+    let (ok_warn, _out_warn, err_warn) = run_cli_capture(&[
+        "quantize",
+        "--quantize-exclude-nodes",
+        "does_not_exist*",
+        mlir_s,
+    ]);
+    assert!(
+        ok_warn,
+        "direct quantize unmatched pattern failed: {err_warn}"
+    );
+    assert!(
+        err_warn.contains("[castforge:warn]") && err_warn.contains("does_not_exist*"),
+        "expected unmatched pattern warning on direct pass stderr: {err_warn}"
+    );
+
+    let (ok_quiet_dir, _out_quiet_dir, err_quiet_dir) = run_cli_capture(&[
+        "-q",
+        "quantize",
+        "--quantize-exclude-nodes",
+        "does_not_exist*",
+        mlir_s,
+    ]);
+    assert!(
+        ok_quiet_dir,
+        "quiet direct quantize failed: {err_quiet_dir}"
+    );
+    assert!(
+        !err_quiet_dir.contains("[castforge:warn]"),
+        "global -q must suppress direct-pass unmatched filter warning: {err_quiet_dir}"
+    );
+
+    // Global `-q` also suppresses unmatched filter warnings via diagnostics::warn_eprintln!
+    // in commands like `inspect` that run passes with pass-local options.
+    let (ok_insp_quiet, _out_insp_quiet, err_insp_quiet) = run_cli_capture(&[
+        "-q",
+        "inspect",
+        mlir_s,
+        "-p",
+        "quantize-weights(exclude_nodes=does_not_exist*)",
+    ]);
+    assert!(ok_insp_quiet, "quiet inspect failed: {err_insp_quiet}");
+    assert!(
+        !err_insp_quiet.contains("[castforge:warn]"),
+        "global -q must suppress unmatched filter warning in inspect: {err_insp_quiet}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

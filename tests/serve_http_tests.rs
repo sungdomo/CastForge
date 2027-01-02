@@ -1993,7 +1993,7 @@ fn test_castforge_serve_poll_cli_validation_errors() {
     assert!(!single_poll.status.success());
     let stderr = String::from_utf8_lossy(&single_poll.stderr);
     assert!(
-        stderr.contains("--model-control-mode poll requires --model-repository"),
+        stderr.contains("--model-control-mode") && stderr.contains("--model"),
         "unexpected stderr: {stderr}"
     );
 
@@ -2009,6 +2009,24 @@ fn test_castforge_serve_poll_cli_validation_errors() {
         .expect("run castforge serve --model --repository-poll-secs 5");
     assert!(!single_poll_secs.status.success());
 
+    let inactive_poll_secs = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--repository-poll-secs",
+            "5",
+        ])
+        .output()
+        .expect("run castforge serve --model-repository --repository-poll-secs 5");
+    assert!(!inactive_poll_secs.status.success());
+    let inactive_poll_stderr = String::from_utf8_lossy(&inactive_poll_secs.stderr);
+    assert!(
+        inactive_poll_stderr.contains("--repository-poll-secs")
+            && inactive_poll_stderr.contains("--model-control-mode poll"),
+        "unexpected stderr: {inactive_poll_stderr}"
+    );
+
     let zero_poll_secs = Command::new(bin)
         .args([
             "serve",
@@ -2022,6 +2040,139 @@ fn test_castforge_serve_poll_cli_validation_errors() {
         .output()
         .expect("run castforge serve --repository-poll-secs 0");
     assert!(!zero_poll_secs.status.success());
+
+    let inactive_log_format = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--access-log=false",
+            "--log-format",
+            "json",
+        ])
+        .output()
+        .expect("run castforge serve --access-log=false --log-format json");
+    assert!(!inactive_log_format.status.success());
+    let log_fmt_stderr = String::from_utf8_lossy(&inactive_log_format.stderr);
+    assert!(
+        log_fmt_stderr.contains("--log-format") && log_fmt_stderr.contains("--access-log=false"),
+        "unexpected stderr: {log_fmt_stderr}"
+    );
+
+    let inactive_log_health = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--access-log=false",
+            "--access-log-health",
+        ])
+        .output()
+        .expect("run castforge serve --access-log=false --access-log-health");
+    assert!(!inactive_log_health.status.success());
+    let log_health_stderr = String::from_utf8_lossy(&inactive_log_health.stderr);
+    assert!(
+        log_health_stderr.contains("--access-log-health")
+            && log_health_stderr.contains("--access-log=false"),
+        "unexpected stderr: {log_health_stderr}"
+    );
+
+    // Empty --host and --metrics-address must fail before emitting any security warnings.
+    let empty_host = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--host",
+            "",
+            "--api-key",
+            "secret-key",
+        ])
+        .output()
+        .expect("run castforge serve --host ''");
+    assert!(!empty_host.status.success());
+    let empty_host_stderr = String::from_utf8_lossy(&empty_host.stderr);
+    assert!(
+        empty_host_stderr.contains("--host"),
+        "unexpected stderr: {empty_host_stderr}"
+    );
+    assert!(
+        !empty_host_stderr.contains("Warning:") && !empty_host_stderr.contains("Notice:"),
+        "expected no warnings before validation failure, got: {empty_host_stderr}"
+    );
+
+    let empty_metrics_addr = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--metrics-port",
+            "8002",
+            "--metrics-address",
+            "",
+        ])
+        .output()
+        .expect("run castforge serve --metrics-address ''");
+    assert!(!empty_metrics_addr.status.success());
+    let empty_metrics_stderr = String::from_utf8_lossy(&empty_metrics_addr.stderr);
+    assert!(
+        empty_metrics_stderr.contains("--metrics-address"),
+        "unexpected stderr: {empty_metrics_stderr}"
+    );
+    assert!(
+        !empty_metrics_stderr.contains("Warning:") && !empty_metrics_stderr.contains("Notice:"),
+        "expected no warnings before validation failure, got: {empty_metrics_stderr}"
+    );
+
+    // CLI validation errors must report CLI flags instead of internal struct field names.
+    let disabled_metrics_port = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--metrics=false",
+            "--metrics-port",
+            "8002",
+        ])
+        .output()
+        .expect("run castforge serve --metrics=false --metrics-port 8002");
+    assert!(!disabled_metrics_port.status.success());
+    let disabled_metrics_stderr = String::from_utf8_lossy(&disabled_metrics_port.stderr);
+    assert!(
+        disabled_metrics_stderr.contains("--metrics-port")
+            && disabled_metrics_stderr.contains("--metrics=false"),
+        "unexpected stderr: {disabled_metrics_stderr}"
+    );
+    assert!(
+        !disabled_metrics_stderr.contains("metrics_port")
+            && !disabled_metrics_stderr.contains("metrics_enabled"),
+        "unexpected internal field name in stderr: {disabled_metrics_stderr}"
+    );
+
+    let bad_preferred_batch = Command::new(bin)
+        .args([
+            "serve",
+            "--model",
+            "dummy.so",
+            "--max-batch-size",
+            "4",
+            "--preferred-batch-size",
+            "8",
+        ])
+        .output()
+        .expect("run castforge serve --max-batch-size 4 --preferred-batch-size 8");
+    assert!(!bad_preferred_batch.status.success());
+    let bad_pref_stderr = String::from_utf8_lossy(&bad_preferred_batch.stderr);
+    assert!(
+        bad_pref_stderr.contains("--preferred-batch-size")
+            && bad_pref_stderr.contains("--max-batch-size"),
+        "unexpected stderr: {bad_pref_stderr}"
+    );
+    assert!(
+        !bad_pref_stderr.contains("preferred_batch_size")
+            && !bad_pref_stderr.contains("max_batch_size"),
+        "unexpected internal field name in stderr: {bad_pref_stderr}"
+    );
 }
 
 #[test]

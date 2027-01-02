@@ -382,14 +382,12 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
 
             pm.set_quiet(crate::cli::output::is_quiet());
             apply_cli_calibration_data(&mut pm, &calibration_data)?;
-            let quantize_filter = crate::passes::QuantizeFilter::from_cli_args(
+            apply_cli_quantize_filter(
+                &mut pm,
                 &quantize_exclude_nodes,
                 &quantize_include_nodes,
                 &quantize_op_types,
-            );
-            if !quantize_filter.is_empty() {
-                pm.set_quantize_filter(&quantize_filter);
-            }
+            )?;
 
             if let Some(verify) = verify_each {
                 pm.verify_after_each_pass = verify;
@@ -3078,14 +3076,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
-                let log_format = match args.log_format {
+                let log_format = args.log_format.map(|fmt| match fmt {
                     crate::cli::args::LogFormatArg::Text => {
                         castforge_serving::AccessLogFormat::Text
                     }
                     crate::cli::args::LogFormatArg::Json => {
                         castforge_serving::AccessLogFormat::Json
                     }
-                };
+                });
                 let model_version_policy = match args.model_version_policy {
                     crate::cli::args::ModelVersionPolicyArg::Latest { num_versions } => {
                         castforge_serving::ModelVersionPolicy::Latest { num_versions }
@@ -3316,6 +3314,21 @@ fn print_direct_pass_help(registry: &PassRegistry, pass_name: &str) -> Result<()
     );
     let _ = writeln!(
         out,
+        "      --quantize-exclude-nodes <PATTERN>  Glob pattern(s) to exclude from quantization \
+         (repeatable)"
+    );
+    let _ = writeln!(
+        out,
+        "      --quantize-include-nodes <PATTERN>  Glob pattern(s) to include in quantization \
+         (repeatable)"
+    );
+    let _ = writeln!(
+        out,
+        "      --quantize-op-types <OP_TYPE>  Operator type glob pattern(s) to quantize \
+         (repeatable)"
+    );
+    let _ = writeln!(
+        out,
         "      --generic              Emit canonical MLIR Generic Form"
     );
     let _ = writeln!(
@@ -3381,6 +3394,56 @@ fn apply_cli_calibration_data(pm: &mut PassManager, calibration_data: &[PathBuf]
         );
     }
     crate::passes::expand_calibration_paths(calibration_data)?;
+    Ok(())
+}
+
+fn validate_cli_quantize_filter_values(flag: &str, values: &[String]) -> Result<()> {
+    for raw in values {
+        if crate::passes::parse_filter_list_option(raw).is_empty() {
+            anyhow::bail!(
+                "Empty or whitespace-only pattern `{raw}` for `{flag}` \
+                 (provide at least one non-empty glob pattern)"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_cli_quantize_filter(
+    pm: &mut PassManager,
+    exclude_nodes: &[String],
+    include_nodes: &[String],
+    op_types: &[String],
+) -> Result<()> {
+    validate_cli_quantize_filter_values("--quantize-exclude-nodes", exclude_nodes)?;
+    validate_cli_quantize_filter_values("--quantize-include-nodes", include_nodes)?;
+    validate_cli_quantize_filter_values("--quantize-op-types", op_types)?;
+    let filter =
+        crate::passes::QuantizeFilter::from_cli_args(exclude_nodes, include_nodes, op_types);
+    if filter.is_empty() {
+        return Ok(());
+    }
+    if pm.set_quantize_filter(&filter) == 0 {
+        let scheduled = pm.canonical_pipeline_spec();
+        let mut supplied = Vec::new();
+        if !exclude_nodes.is_empty() {
+            supplied.push("`--quantize-exclude-nodes`");
+        }
+        if !include_nodes.is_empty() {
+            supplied.push("`--quantize-include-nodes`");
+        }
+        if !op_types.is_empty() {
+            supplied.push("`--quantize-op-types`");
+        }
+        let flags = supplied.join(", ");
+        anyhow::bail!(
+            "Quantization filter flag(s) {flags} supplied, but no scheduled pass in \
+             `{scheduled}` consumes quantization filters. Schedule a quantization pass \
+             such as `quantize`, `quantize-weights`, `quantize-groupwise`, `quantize-fp8`, \
+             `quantize-fp4`, `calibrate-quantize`, `smooth-quantize`, `rotate-hadamard`, \
+             `lower-mixed-precision`, or `insert-qat-ste`."
+        );
+    }
     Ok(())
 }
 
@@ -3494,6 +3557,9 @@ fn run_direct_pass(
     let mut raw_inputs: Option<String> = None;
     let mut input_files: Vec<PathBuf> = Vec::new();
     let mut calibration_data: Vec<PathBuf> = Vec::new();
+    let mut quantize_exclude_nodes: Vec<String> = Vec::new();
+    let mut quantize_include_nodes: Vec<String> = Vec::new();
+    let mut quantize_op_types: Vec<String> = Vec::new();
 
     let mut idx = 1usize;
     while idx < args.len() {
@@ -3570,6 +3636,48 @@ fn run_direct_pass(
                     anyhow::bail!("Missing file or directory path after `--calibration-data=`");
                 }
                 calibration_data.push(PathBuf::from(val));
+            }
+            "--quantize-exclude-nodes" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing pattern after `--quantize-exclude-nodes`")
+                })?;
+                quantize_exclude_nodes.push(val.clone());
+            }
+            arg if arg.starts_with("--quantize-exclude-nodes=") => {
+                let val = arg.strip_prefix("--quantize-exclude-nodes=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing pattern after `--quantize-exclude-nodes=`");
+                }
+                quantize_exclude_nodes.push(val.to_string());
+            }
+            "--quantize-include-nodes" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing pattern after `--quantize-include-nodes`")
+                })?;
+                quantize_include_nodes.push(val.clone());
+            }
+            arg if arg.starts_with("--quantize-include-nodes=") => {
+                let val = arg.strip_prefix("--quantize-include-nodes=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing pattern after `--quantize-include-nodes=`");
+                }
+                quantize_include_nodes.push(val.to_string());
+            }
+            "--quantize-op-types" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    anyhow::anyhow!("Missing op type pattern after `--quantize-op-types`")
+                })?;
+                quantize_op_types.push(val.clone());
+            }
+            arg if arg.starts_with("--quantize-op-types=") => {
+                let val = arg.strip_prefix("--quantize-op-types=").unwrap_or("");
+                if val.is_empty() {
+                    anyhow::bail!("Missing op type pattern after `--quantize-op-types=`");
+                }
+                quantize_op_types.push(val.to_string());
             }
             "--tolerance" => {
                 idx += 1;
@@ -3842,6 +3950,12 @@ fn run_direct_pass(
     let mut pm = PassManager::from_pipeline_str(registry, &full_spec)?;
     pm.set_quiet(quiet);
     apply_cli_calibration_data(&mut pm, &calibration_data)?;
+    apply_cli_quantize_filter(
+        &mut pm,
+        &quantize_exclude_nodes,
+        &quantize_include_nodes,
+        &quantize_op_types,
+    )?;
     if bisect {
         let numeric_baseline = baseline_eval
             .as_ref()
@@ -6538,12 +6652,16 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
                 report.imatrix_fallback_tensors,
                 preview.join(", ")
             ));
-        } else {
+        } else if total_k > 0 {
             sections.push(format!(
                 "imatrix matched {}/{total_k} K-quant tensor(s) ({} loaded)",
                 report.imatrix_matched_tensors, report.imatrix_entries
             ));
         }
+    }
+
+    if sections.is_empty() {
+        return None;
     }
 
     Some(format!(
@@ -6554,9 +6672,33 @@ fn format_gguf_export_summary(report: &GgufExportReport) -> Option<String> {
     ))
 }
 
-fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
+fn format_gguf_export_warnings(report: &GgufExportReport) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for pattern in &report.unmatched_tensor_type_overrides {
+        warnings.push(format!(
+            "[castforge:warn] export-gguf: `--gguf-tensor-type` pattern `{pattern}` \
+             matched zero tensors in model"
+        ));
+    }
+    if report.imatrix_entries > 0
+        && report.imatrix_matched_tensors + report.imatrix_fallback_tensors == 0
+    {
+        warnings.push(format!(
+            "[castforge:warn] export-gguf: importance matrix loaded ({} entries) \
+             but zero K-quant (`Q4_K`, `Q5_K`, `Q6_K`) tensors were encoded; \
+             importance weighting had no effect",
+            report.imatrix_entries
+        ));
+    }
+    warnings
+}
+
+pub(crate) fn warn_gguf_export_fallbacks(report: &GgufExportReport) {
     if let Some(msg) = format_gguf_export_summary(report) {
         status_eprintln!("{msg}");
+    }
+    for warn in format_gguf_export_warnings(report) {
+        status_eprintln!("{warn}");
     }
 }
 
@@ -8171,6 +8313,32 @@ mod tests {
         assert!(
             im_msg
                 .contains("blk.0.attn_v.weight (imatrix length 128 does not divide inner dim 300)")
+        );
+        assert!(super::format_gguf_export_warnings(&imatrix_report).is_empty());
+
+        let zero_k_and_unmatched = GgufExportReport {
+            total_tensors: 2,
+            quantized_tensors: 0,
+            imatrix_entries: 4,
+            imatrix_matched_tensors: 0,
+            imatrix_fallback_tensors: 0,
+            unmatched_tensor_type_overrides: vec![".*ffn_gat_inp.*".to_string()],
+            ..GgufExportReport::default()
+        };
+        assert_eq!(format_gguf_export_summary(&zero_k_and_unmatched), None);
+        let warnings = super::format_gguf_export_warnings(&zero_k_and_unmatched);
+        assert_eq!(warnings.len(), 2, "expected 2 warnings: {warnings:?}");
+        assert!(
+            warnings[0].starts_with("[castforge:warn]") && warnings[0].contains(".*ffn_gat_inp.*"),
+            "unexpected unmatched override warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].starts_with("[castforge:warn]")
+                && warnings[1].contains("4 entries")
+                && warnings[1].contains("zero K-quant"),
+            "unexpected zero-K-quant warning: {}",
+            warnings[1]
         );
     }
 
