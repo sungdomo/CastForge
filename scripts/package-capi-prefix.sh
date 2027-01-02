@@ -9,6 +9,7 @@ Usage: scripts/package-capi-prefix.sh --build-dir <dir> --prefix <dir>
 Stages a relocatable CastForge prefix directory containing:
   bin/castforge                                    (when present or --require-bin)
   include/castforge.h
+  include/castforge.hpp
   lib/libcastforge.so
   lib/libcastforge.a
   lib/pkgconfig/castforge.pc
@@ -122,6 +123,7 @@ if [ -f "$build_dir/castforge" ]; then
 fi
 
 cp "$repo_root/include/castforge.h" "$prefix/include/castforge.h"
+cp "$repo_root/include/castforge.hpp" "$prefix/include/castforge.hpp"
 cp "$build_dir/libcastforge.so" "$prefix/lib/libcastforge.so"
 cp "$build_dir/libcastforge.a" "$prefix/lib/libcastforge.a"
 

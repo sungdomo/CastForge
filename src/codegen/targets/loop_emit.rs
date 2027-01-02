@@ -374,6 +374,7 @@ fn stmts_use_round_nearest_even(stmts: &[LoopStmt]) -> bool {
                 || stmts_use_round_nearest_even(then_body)
                 || stmts_use_round_nearest_even(else_body)
         }
+        LoopStmt::TiledGemm(g) => g.lhs_prologue == Some(UnaryLoopOp::RoundNearestEven),
         LoopStmt::Comment(_)
         | LoopStmt::Alloc { .. }
         | LoopStmt::ConstFill { .. }
@@ -457,7 +458,7 @@ pub(crate) fn emit_round_ties_even_helpers(
 
 const INDENT_SPACES: &str = "                                                                ";
 
-fn write_indent(out: &mut String, indent: usize) {
+pub(super) fn write_indent(out: &mut String, indent: usize) {
     let mut remaining = indent.saturating_mul(4);
     while remaining > 0 {
         let chunk = remaining.min(INDENT_SPACES.len());
@@ -593,7 +594,7 @@ pub(crate) struct WgslBufferRemap<'a> {
     pub(crate) consts: Option<(&'a str, &'a HashMap<&'a str, WgslConstRef>)>,
 }
 
-fn write_wgsl_buf_access(
+pub(super) fn write_wgsl_buf_access(
     out: &mut String,
     buf: &str,
     arena_offsets: Option<&WgslBufferRemap<'_>>,
@@ -2209,7 +2210,7 @@ fn write_expr_mode(
     Ok(())
 }
 
-fn write_top_loop_expr_for_dst(
+pub(super) fn write_top_loop_expr_for_dst(
     out: &mut String,
     expr: &LoopExpr,
     dst_dt: LoopDType,
@@ -2820,7 +2821,7 @@ pub(crate) struct C99LoopEmitOptions {
 
 fn stmts_contain_for(stmts: &[LoopStmt]) -> bool {
     stmts.iter().any(|s| match s {
-        LoopStmt::For { .. } => true,
+        LoopStmt::For { .. } | LoopStmt::TiledGemm(_) => true,
         LoopStmt::If {
             then_body,
             else_body,
@@ -2838,7 +2839,7 @@ fn is_c99_loop_body_pragma_safe(body: &[LoopStmt], ret_names: &[&str]) -> bool {
     ) -> bool {
         for stmt in stmts {
             match stmt {
-                LoopStmt::Call { .. } => return false,
+                LoopStmt::Call { .. } | LoopStmt::TiledGemm(_) => return false,
                 LoopStmt::Alloc { name, len } => {
                     if !ret_names.contains(&name.as_str()) && (*len).max(1) > STACK_ARENA_MAX_ELEMS
                     {
@@ -2893,7 +2894,7 @@ fn write_c99_unroll_pragma(out: &mut String, indent: usize, unroll: usize) -> Re
     Ok(())
 }
 
-fn write_c99_omp_or_unroll_pragma(
+pub(super) fn write_c99_omp_or_unroll_pragma(
     out: &mut String,
     indent: usize,
     omp_pragma: &str,
@@ -3148,6 +3149,22 @@ impl CFamilyLoopEmitter<'_> {
                 }
                 writeln!(out, "{dst});")?;
             }
+            LoopStmt::TiledGemm(g) => {
+                if matches!(dialect, LoopDialect::C99) {
+                    super::loop_gemm::emit_c99_tiled_gemm(
+                        out,
+                        g,
+                        indent,
+                        buf_dtypes,
+                        self.c99_opts,
+                        self.in_parallel_region,
+                    )?;
+                } else {
+                    super::loop_gemm::emit_gpu_c_tiled_gemm(
+                        out, g, dialect, 64, indent, buf_dtypes,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -3385,6 +3402,9 @@ pub(crate) fn emit_rust_loop_stmt_with_threshold(
             }
             writeln!(out, ");")?;
         }
+        LoopStmt::TiledGemm(g) => {
+            super::loop_gemm::emit_rust_tiled_gemm(out, g, indent, buf_dtypes, None)?;
+        }
     }
     Ok(())
 }
@@ -3578,6 +3598,18 @@ impl WgslLoopEmitter<'_> {
                     out.push_str(arg);
                 }
                 writeln!(out, ") -> {dst}")?;
+            }
+            LoopStmt::TiledGemm(g) => {
+                super::loop_gemm::emit_wgsl_tiled_gemm(
+                    out,
+                    g,
+                    64,
+                    "cf_sh_lhs",
+                    "cf_sh_rhs",
+                    indent,
+                    buf_dtypes,
+                    arena_offsets,
+                )?;
             }
         }
         Ok(())

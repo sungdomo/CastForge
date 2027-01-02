@@ -141,9 +141,11 @@ print(f"ABI v{cf.abi_version()} | ops: {report['total_ops']} | emitted {len(c_co
 <summary><strong>C / C++ Embedding Example (CMake &amp; pkg-config)</strong></summary>
 
 Linux release archives ship a relocatable prefix layout (`bin/castforge`, `include/castforge.h`,
-`lib/libcastforge.so`, `lib/libcastforge.a`, `lib/pkgconfig/castforge.pc`, and
-`lib/cmake/CastForge/CastForgeConfig*.cmake`). Unpack a release tarball to any directory
-`PREFIX`, or stage a local prefix from source:
+`include/castforge.hpp`, `lib/libcastforge.so`, `lib/libcastforge.a`,
+`lib/pkgconfig/castforge.pc`, and `lib/cmake/CastForge/CastForgeConfig*.cmake`). Use
+`include/castforge.h` for C99 (`examples/c_embed.c`) or the header-only C++17 RAII wrapper
+`include/castforge.hpp` (`examples/cpp_embed.cpp`) for exception-safe resource cleanup. Unpack a
+release tarball to any directory `PREFIX`, or stage a local prefix from source:
 
 ```bash
 # Optional: build and stage a local relocatable prefix from source
@@ -156,18 +158,23 @@ export PREFIX=/tmp/castforge
 
 ```cmake
 cmake_minimum_required(VERSION 3.16)
-project(my_app C)
+project(my_app C CXX)
 find_package(CastForge 1.0 REQUIRED)
 
-add_executable(my_app examples/c_embed.c)
+add_executable(my_c_app examples/c_embed.c)
 # Link shared (`CastForge::castforge`) or static (`CastForge::castforge_static`)
-target_link_libraries(my_app PRIVATE CastForge::castforge)
+target_link_libraries(my_c_app PRIVATE CastForge::castforge)
+
+add_executable(my_cpp_app examples/cpp_embed.cpp)
+target_compile_features(my_cpp_app PRIVATE cxx_std_17)
+target_link_libraries(my_cpp_app PRIVATE CastForge::castforge)
 ```
 
 ```bash
 cmake -S . -B build -DCMAKE_PREFIX_PATH="$PREFIX"
 cmake --build build
-./build/my_app
+./build/my_c_app
+./build/my_cpp_app
 ```
 
 **`pkg-config` (`PKG_CONFIG_PATH`)**:
@@ -178,6 +185,11 @@ cc -std=c99 -Wall -Wextra -Werror examples/c_embed.c \
   $(PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --cflags --libs castforge) \
   -Wl,-rpath,"$PREFIX/lib" -o c_embed_pc
 ./c_embed_pc
+
+c++ -std=c++17 -Wall -Wextra -Werror examples/cpp_embed.cpp \
+  $(PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --cflags --libs castforge) \
+  -Wl,-rpath,"$PREFIX/lib" -o cpp_embed_pc
+./cpp_embed_pc
 ```
 
 </details>

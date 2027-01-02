@@ -4,10 +4,12 @@
 //! binary elementwise ops, and right-aligned `stablehlo.broadcast_in_dim` operations.
 
 use crate::ir::{
-    Attribute, Location, Module, OpId, Operation, TensorType, Type, Value, ValueDef, ValueId,
+    Attribute, BlockRewriter, Location, Module, OpId, Operation, TensorType, Type, Value, ValueDef,
+    ValueId,
 };
 use crate::passes::{Pass, PassResult};
 use anyhow::Result;
+use std::collections::{HashSet, VecDeque};
 
 fn def_op_of(module: &Module, val: ValueId) -> Option<&Operation> {
     let v_info = module.values.get(val)?;
@@ -179,269 +181,291 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
     let block_ids: Vec<_> = module.blocks.keys().collect();
 
     for block_id in block_ids {
-        loop {
-            let mut changed_in_pass = false;
-            let op_ids = module.blocks[block_id].ops.clone();
+        let initial_ops = module.block_ops(block_id);
+        let mut rewriter = BlockRewriter::new(module, block_id);
+        let mut worklist: VecDeque<OpId> = initial_ops.iter().copied().collect();
+        let mut in_worklist: HashSet<OpId> = initial_ops.into_iter().collect();
 
-            for &op_id in &op_ids {
-                let Some(op) = module.ops.get(op_id) else {
+        while let Some(op_id) = worklist.pop_front() {
+            in_worklist.remove(&op_id);
+            if !rewriter.contains_op(op_id) {
+                continue;
+            }
+            let Some(op) = module.ops.get(op_id) else {
+                continue;
+            };
+            if op.results.len() != 1 {
+                continue;
+            }
+            let orig_res_val = op.results[0];
+            let is_unary = is_sinkable_unary_elementwise(op);
+            let is_binary = !is_unary && is_sinkable_binary_elementwise(op);
+            let is_broadcast = !is_unary && !is_binary && is_sinkable_broadcast_op(op);
+            if !is_unary && !is_binary && !is_broadcast {
+                continue;
+            }
+            let Some(orig_res_tt) = module
+                .values
+                .get(orig_res_val)
+                .and_then(|v| v.ty.as_tensor())
+                .cloned()
+            else {
+                continue;
+            };
+
+            if is_unary {
+                let trans_val = op.operands[0];
+                if module.use_count(trans_val) != 1 {
+                    continue;
+                }
+                let Some(trans_op) = def_op_of(module, trans_val) else {
                     continue;
                 };
-                if op.results.len() != 1 {
+                if extract_transpose_perm(trans_op).is_none() {
                     continue;
                 }
-                let orig_res_val = op.results[0];
-                let is_unary = is_sinkable_unary_elementwise(op);
-                let is_binary = !is_unary && is_sinkable_binary_elementwise(op);
-                let is_broadcast = !is_unary && !is_binary && is_sinkable_broadcast_op(op);
-                if !is_unary && !is_binary && !is_broadcast {
+                if trans_op.attributes.get("castforge.device")
+                    != op.attributes.get("castforge.device")
+                {
                     continue;
                 }
-                let Some(orig_res_tt) = module
+                let trans_op_id = trans_op.id;
+                let raw_in = trans_op.operands[0];
+                let Some(raw_in_tt) = module
                     .values
-                    .get(orig_res_val)
+                    .get(raw_in)
                     .and_then(|v| v.ty.as_tensor())
                     .cloned()
                 else {
                     continue;
                 };
-
-                if is_unary {
-                    let trans_val = op.operands[0];
-                    if module.use_count(trans_val) != 1 {
-                        continue;
-                    }
-                    let Some(trans_op) = def_op_of(module, trans_val) else {
-                        continue;
-                    };
-                    if extract_transpose_perm(trans_op).is_none() {
-                        continue;
-                    }
-                    if trans_op.attributes.get("castforge.device")
-                        != op.attributes.get("castforge.device")
-                    {
-                        continue;
-                    }
-                    let trans_op_id = trans_op.id;
-                    let raw_in = trans_op.operands[0];
-                    let Some(raw_in_tt) = module
-                        .values
-                        .get(raw_in)
-                        .and_then(|v| v.ty.as_tensor())
-                        .cloned()
-                    else {
-                        continue;
-                    };
-                    let inter_tt = TensorType {
-                        shape: raw_in_tt.shape,
-                        dtype: orig_res_tt.dtype.clone(),
-                        encoding: orig_res_tt.encoding,
-                    };
-                    let inter_val = module.values.insert_with_key(|vid| Value {
-                        id: vid,
-                        ssa_name: None,
-                        ty: Type::Tensor(inter_tt),
-                        def: ValueDef::OpResult {
-                            op: op_id,
-                            index: 0,
-                        },
-                    });
-                    rewrite_unary_sink(
-                        module,
-                        block_id,
-                        op_id,
-                        trans_op_id,
-                        trans_val,
-                        raw_in,
-                        inter_val,
-                        orig_res_val,
-                    );
-                    sunk_count += 1;
-                    changed_in_pass = true;
-                    break;
-                }
-
-                if is_binary {
-                    let lhs_val = op.operands[0];
-                    let rhs_val = op.operands[1];
-                    if lhs_val == rhs_val
-                        || module.use_count(lhs_val) != 1
-                        || module.use_count(rhs_val) != 1
-                    {
-                        continue;
-                    }
-                    let (Some(t1_op), Some(t2_op)) =
-                        (def_op_of(module, lhs_val), def_op_of(module, rhs_val))
-                    else {
-                        continue;
-                    };
-                    let (Some(perm1), Some(perm2)) =
-                        (extract_transpose_perm(t1_op), extract_transpose_perm(t2_op))
-                    else {
-                        continue;
-                    };
-                    if perm1 != perm2 {
-                        continue;
-                    }
-                    let dev = op.attributes.get("castforge.device");
-                    if t1_op.attributes.get("castforge.device") != dev
-                        || t2_op.attributes.get("castforge.device") != dev
-                    {
-                        continue;
-                    }
-                    let t1_id = t1_op.id;
-                    let in1 = t1_op.operands[0];
-                    let in2 = t2_op.operands[0];
-                    let t2_id = t2_op.id;
-                    let locs = vec![t1_op.location.clone(), t2_op.location.clone()];
-                    let (Some(in1_tt), Some(in2_tt)) = (
-                        module
-                            .values
-                            .get(in1)
-                            .and_then(|v| v.ty.as_tensor())
-                            .cloned(),
-                        module
-                            .values
-                            .get(in2)
-                            .and_then(|v| v.ty.as_tensor())
-                            .cloned(),
-                    ) else {
-                        continue;
-                    };
-                    if in1_tt.shape != in2_tt.shape {
-                        continue;
-                    }
-                    let inter_tt = TensorType {
-                        shape: in1_tt.shape,
-                        dtype: orig_res_tt.dtype.clone(),
-                        encoding: orig_res_tt.encoding,
-                    };
-                    let inter_val = module.values.insert_with_key(|vid| Value {
-                        id: vid,
-                        ssa_name: None,
-                        ty: Type::Tensor(inter_tt),
-                        def: ValueDef::OpResult {
-                            op: op_id,
-                            index: 0,
-                        },
-                    });
-                    module.set_operand(op_id, 0, in1);
-                    module.set_operand(op_id, 1, in2);
-                    if let Some(b_mut) = module.ops.get_mut(op_id) {
-                        b_mut.results[0] = inter_val;
-                    }
-                    module.set_operand(t1_id, 0, inter_val);
-                    if let Some(t1_mut) = module.ops.get_mut(t1_id) {
-                        t1_mut.results[0] = orig_res_val;
-                        stamp_fused_provenance(t1_mut, &locs);
-                    }
-                    if let Some(v_mut) = module.values.get_mut(orig_res_val) {
-                        v_mut.def = ValueDef::OpResult {
-                            op: t1_id,
-                            index: 0,
-                        };
-                    }
-                    module.values.remove(lhs_val);
-                    module.remove_op(block_id, t2_id);
-                    move_op_after(module, block_id, t1_id, op_id);
-                    sunk_count += 1;
-                    changed_in_pass = true;
-                    break;
-                }
-
-                if is_broadcast {
-                    let trans_val = op.operands[0];
-                    if module.use_count(trans_val) != 1 {
-                        continue;
-                    }
-                    let Some(trans_op) = def_op_of(module, trans_val).cloned() else {
-                        continue;
-                    };
-                    let Some(perm) = extract_transpose_perm(&trans_op) else {
-                        continue;
-                    };
-                    if trans_op.attributes.get("castforge.device")
-                        != op.attributes.get("castforge.device")
-                    {
-                        continue;
-                    }
-                    let raw_in = trans_op.operands[0];
-                    let Some(trans_tt) = module
-                        .values
-                        .get(trans_val)
-                        .and_then(|v| v.ty.as_tensor())
-                        .cloned()
-                    else {
-                        continue;
-                    };
-                    if orig_res_tt.shape.len() < trans_tt.shape.len() {
-                        continue;
-                    }
-                    let extra_dims = orig_res_tt.shape.len() - trans_tt.shape.len();
-                    if let Some(bcast_dims) = extract_int_list_attr(op, "broadcast_dimensions") {
-                        let expected: Vec<i64> =
-                            (extra_dims as i64..orig_res_tt.shape.len() as i64).collect();
-                        if bcast_dims != expected {
-                            continue;
-                        }
-                    }
-                    let mut padded_perm: Vec<usize> = (0..extra_dims).collect();
-                    for p in perm {
-                        padded_perm.push(p + extra_dims);
-                    }
-                    let Some(new_bcast_shape) = unpermute_slice(&orig_res_tt.shape, &padded_perm)
-                    else {
-                        continue;
-                    };
-                    let inter_tt = TensorType {
-                        shape: new_bcast_shape,
-                        dtype: orig_res_tt.dtype.clone(),
-                        encoding: orig_res_tt.encoding,
-                    };
-                    let inter_val = module.values.insert_with_key(|vid| Value {
-                        id: vid,
-                        ssa_name: None,
-                        ty: Type::Tensor(inter_tt),
-                        def: ValueDef::OpResult {
-                            op: op_id,
-                            index: 0,
-                        },
-                    });
-                    module.set_operand(op_id, 0, raw_in);
-                    if let Some(b_mut) = module.ops.get_mut(op_id) {
-                        b_mut.results[0] = inter_val;
-                    }
-                    let new_perm_i64: Vec<i64> = padded_perm.iter().map(|&p| p as i64).collect();
-                    module.set_operand(trans_op.id, 0, inter_val);
-                    if let Some(t_mut) = module.ops.get_mut(trans_op.id) {
-                        t_mut.results[0] = orig_res_val;
-                        let key = if t_mut.attributes.contains_key("perm") {
-                            "perm"
-                        } else {
-                            "permutation"
-                        };
-                        t_mut
-                            .attributes
-                            .insert(key.to_string(), Attribute::DenseIntArray(new_perm_i64));
-                    }
-                    if let Some(v_mut) = module.values.get_mut(orig_res_val) {
-                        v_mut.def = ValueDef::OpResult {
-                            op: trans_op.id,
-                            index: 0,
-                        };
-                    }
-                    module.values.remove(trans_val);
-                    move_op_after(module, block_id, trans_op.id, op_id);
-                    sunk_count += 1;
-                    changed_in_pass = true;
-                    break;
-                }
+                let inter_tt = TensorType {
+                    shape: raw_in_tt.shape,
+                    dtype: orig_res_tt.dtype.clone(),
+                    encoding: orig_res_tt.encoding,
+                };
+                let inter_val = module.values.insert_with_key(|vid| Value {
+                    id: vid,
+                    ssa_name: None,
+                    ty: Type::Tensor(inter_tt),
+                    def: ValueDef::OpResult {
+                        op: op_id,
+                        index: 0,
+                    },
+                });
+                rewrite_unary_sink(
+                    module,
+                    &mut rewriter,
+                    op_id,
+                    trans_op_id,
+                    trans_val,
+                    raw_in,
+                    inter_val,
+                    orig_res_val,
+                );
+                sunk_count += 1;
+                enqueue_affected_ops(
+                    module,
+                    &rewriter,
+                    op_id,
+                    orig_res_val,
+                    &mut worklist,
+                    &mut in_worklist,
+                );
+                continue;
             }
 
-            if !changed_in_pass {
-                break;
+            if is_binary {
+                let lhs_val = op.operands[0];
+                let rhs_val = op.operands[1];
+                if lhs_val == rhs_val
+                    || module.use_count(lhs_val) != 1
+                    || module.use_count(rhs_val) != 1
+                {
+                    continue;
+                }
+                let (Some(t1_op), Some(t2_op)) =
+                    (def_op_of(module, lhs_val), def_op_of(module, rhs_val))
+                else {
+                    continue;
+                };
+                let (Some(perm1), Some(perm2)) =
+                    (extract_transpose_perm(t1_op), extract_transpose_perm(t2_op))
+                else {
+                    continue;
+                };
+                if perm1 != perm2 {
+                    continue;
+                }
+                let dev = op.attributes.get("castforge.device");
+                if t1_op.attributes.get("castforge.device") != dev
+                    || t2_op.attributes.get("castforge.device") != dev
+                {
+                    continue;
+                }
+                let t1_id = t1_op.id;
+                let in1 = t1_op.operands[0];
+                let in2 = t2_op.operands[0];
+                let t2_id = t2_op.id;
+                let locs = vec![t1_op.location.clone(), t2_op.location.clone()];
+                let (Some(in1_tt), Some(in2_tt)) = (
+                    module
+                        .values
+                        .get(in1)
+                        .and_then(|v| v.ty.as_tensor())
+                        .cloned(),
+                    module
+                        .values
+                        .get(in2)
+                        .and_then(|v| v.ty.as_tensor())
+                        .cloned(),
+                ) else {
+                    continue;
+                };
+                if in1_tt.shape != in2_tt.shape {
+                    continue;
+                }
+                let inter_tt = TensorType {
+                    shape: in1_tt.shape,
+                    dtype: orig_res_tt.dtype.clone(),
+                    encoding: orig_res_tt.encoding,
+                };
+                let inter_val = module.values.insert_with_key(|vid| Value {
+                    id: vid,
+                    ssa_name: None,
+                    ty: Type::Tensor(inter_tt),
+                    def: ValueDef::OpResult {
+                        op: op_id,
+                        index: 0,
+                    },
+                });
+                module.set_operand(op_id, 0, in1);
+                module.set_operand(op_id, 1, in2);
+                if let Some(b_mut) = module.ops.get_mut(op_id) {
+                    b_mut.results[0] = inter_val;
+                }
+                module.set_operand(t1_id, 0, inter_val);
+                if let Some(t1_mut) = module.ops.get_mut(t1_id) {
+                    t1_mut.results[0] = orig_res_val;
+                    stamp_fused_provenance(t1_mut, &locs);
+                }
+                if let Some(v_mut) = module.values.get_mut(orig_res_val) {
+                    v_mut.def = ValueDef::OpResult {
+                        op: t1_id,
+                        index: 0,
+                    };
+                }
+                module.values.remove(lhs_val);
+                schedule_erase_op(module, &mut rewriter, t2_id);
+                schedule_move_after(module, &mut rewriter, t1_id, op_id);
+                sunk_count += 1;
+                enqueue_affected_ops(
+                    module,
+                    &rewriter,
+                    op_id,
+                    orig_res_val,
+                    &mut worklist,
+                    &mut in_worklist,
+                );
+                continue;
+            }
+
+            if is_broadcast {
+                let trans_val = op.operands[0];
+                if module.use_count(trans_val) != 1 {
+                    continue;
+                }
+                let Some(trans_op) = def_op_of(module, trans_val).cloned() else {
+                    continue;
+                };
+                let Some(perm) = extract_transpose_perm(&trans_op) else {
+                    continue;
+                };
+                if trans_op.attributes.get("castforge.device")
+                    != op.attributes.get("castforge.device")
+                {
+                    continue;
+                }
+                let raw_in = trans_op.operands[0];
+                let Some(trans_tt) = module
+                    .values
+                    .get(trans_val)
+                    .and_then(|v| v.ty.as_tensor())
+                    .cloned()
+                else {
+                    continue;
+                };
+                if orig_res_tt.shape.len() < trans_tt.shape.len() {
+                    continue;
+                }
+                let extra_dims = orig_res_tt.shape.len() - trans_tt.shape.len();
+                if let Some(bcast_dims) = extract_int_list_attr(op, "broadcast_dimensions") {
+                    let expected: Vec<i64> =
+                        (extra_dims as i64..orig_res_tt.shape.len() as i64).collect();
+                    if bcast_dims != expected {
+                        continue;
+                    }
+                }
+                let mut padded_perm: Vec<usize> = (0..extra_dims).collect();
+                for p in perm {
+                    padded_perm.push(p + extra_dims);
+                }
+                let Some(new_bcast_shape) = unpermute_slice(&orig_res_tt.shape, &padded_perm)
+                else {
+                    continue;
+                };
+                let inter_tt = TensorType {
+                    shape: new_bcast_shape,
+                    dtype: orig_res_tt.dtype.clone(),
+                    encoding: orig_res_tt.encoding,
+                };
+                let inter_val = module.values.insert_with_key(|vid| Value {
+                    id: vid,
+                    ssa_name: None,
+                    ty: Type::Tensor(inter_tt),
+                    def: ValueDef::OpResult {
+                        op: op_id,
+                        index: 0,
+                    },
+                });
+                module.set_operand(op_id, 0, raw_in);
+                if let Some(b_mut) = module.ops.get_mut(op_id) {
+                    b_mut.results[0] = inter_val;
+                }
+                let new_perm_i64: Vec<i64> = padded_perm.iter().map(|&p| p as i64).collect();
+                module.set_operand(trans_op.id, 0, inter_val);
+                if let Some(t_mut) = module.ops.get_mut(trans_op.id) {
+                    t_mut.results[0] = orig_res_val;
+                    let key = if t_mut.attributes.contains_key("perm") {
+                        "perm"
+                    } else {
+                        "permutation"
+                    };
+                    t_mut
+                        .attributes
+                        .insert(key.to_string(), Attribute::DenseIntArray(new_perm_i64));
+                }
+                if let Some(v_mut) = module.values.get_mut(orig_res_val) {
+                    v_mut.def = ValueDef::OpResult {
+                        op: trans_op.id,
+                        index: 0,
+                    };
+                }
+                module.values.remove(trans_val);
+                schedule_move_after(module, &mut rewriter, trans_op.id, op_id);
+                sunk_count += 1;
+                enqueue_affected_ops(
+                    module,
+                    &rewriter,
+                    op_id,
+                    orig_res_val,
+                    &mut worklist,
+                    &mut in_worklist,
+                );
             }
         }
+
+        rewriter.apply(module);
     }
 
     sunk_count
@@ -450,7 +474,7 @@ pub fn sink_transpose_through_elementwise_and_broadcast(module: &mut Module) -> 
 #[allow(clippy::too_many_arguments)]
 fn rewrite_unary_sink(
     module: &mut Module,
-    block_id: crate::ir::BlockId,
+    rewriter: &mut BlockRewriter,
     op_id: OpId,
     trans_id: OpId,
     trans_val: ValueId,
@@ -473,16 +497,50 @@ fn rewrite_unary_sink(
         };
     }
     module.values.remove(trans_val);
-    move_op_after(module, block_id, trans_id, op_id);
+    schedule_move_after(module, rewriter, trans_id, op_id);
 }
 
-fn move_op_after(
+fn schedule_move_after(
     module: &mut Module,
-    block_id: crate::ir::BlockId,
+    rewriter: &mut BlockRewriter,
     move_id: OpId,
     anchor_id: OpId,
 ) {
-    module.move_op_after(block_id, move_id, anchor_id);
+    if !rewriter.contains_op(move_id)
+        && let Some(owner) = module.parent_block(move_id)
+        && owner != rewriter.block()
+    {
+        module.retain_block_ops(owner, |id| id != move_id);
+    }
+    rewriter.move_after(move_id, anchor_id);
+}
+
+fn schedule_erase_op(module: &mut Module, rewriter: &mut BlockRewriter, op_id: OpId) {
+    if rewriter.contains_op(op_id) {
+        rewriter.erase_op(module, op_id);
+    } else if let Some(owner) = module.parent_block(op_id) {
+        module.remove_op(owner, op_id);
+    } else {
+        module.remove_op_unlinked(op_id);
+    }
+}
+
+fn enqueue_affected_ops(
+    module: &Module,
+    rewriter: &BlockRewriter,
+    op_id: OpId,
+    orig_res_val: ValueId,
+    worklist: &mut VecDeque<OpId>,
+    in_worklist: &mut HashSet<OpId>,
+) {
+    if rewriter.contains_op(op_id) && in_worklist.insert(op_id) {
+        worklist.push_back(op_id);
+    }
+    for user_id in module.users_of(orig_res_val) {
+        if rewriter.contains_op(user_id) && in_worklist.insert(user_id) {
+            worklist.push_back(user_id);
+        }
+    }
 }
 
 /// Pass wrapper for [`sink_transpose_through_elementwise_and_broadcast`] (`sink-transposes`).

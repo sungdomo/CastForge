@@ -2585,10 +2585,11 @@ fn dispatch_request(
                     "expected GET for /v2/models/stats",
                 ));
             }
+            let loaded = registry.loaded_summary();
             return DispatchOutcome::response(HttpResponse::json(
                 200,
                 "OK",
-                &metrics.kserve_all_models_stats(),
+                &metrics.kserve_loaded_models_stats(&loaded),
             ));
         }
         if let Some(route) = parse_model_route(rest) {
@@ -2655,21 +2656,37 @@ fn dispatch_request(
                         Ok(name) => name,
                         Err(resp) => return DispatchOutcome::response(resp),
                     };
-                    let (resolved_version, _) =
-                        match resolve_model_and_version(registry, &model_name, version) {
-                            Ok(resolved) => resolved,
-                            Err(resp) => return DispatchOutcome::response(resp),
-                        };
-                    let resp = HttpResponse::json(
-                        200,
-                        "OK",
-                        &metrics.kserve_model_stats(&model_name, Some(&resolved_version)),
-                    );
+                    let (stats, log_version) = match version {
+                        Some(ver) => {
+                            let (resolved_version, _) =
+                                match resolve_model_and_version(registry, &model_name, Some(ver)) {
+                                    Ok(resolved) => resolved,
+                                    Err(resp) => return DispatchOutcome::response(resp),
+                                };
+                            let stats =
+                                metrics.kserve_model_stats(&model_name, Some(&resolved_version));
+                            let log_version =
+                                (!resolved_version.is_empty()).then_some(resolved_version);
+                            (stats, log_version)
+                        }
+                        None => {
+                            let Some(versions) = registry.loaded_versions(&model_name) else {
+                                return DispatchOutcome::response(
+                                    missing_model_or_version_response(registry, &model_name, None),
+                                );
+                            };
+                            (
+                                metrics.kserve_model_versions_stats(&model_name, &versions),
+                                None,
+                            )
+                        }
+                    };
+                    let resp = HttpResponse::json(200, "OK", &stats);
                     DispatchOutcome::response_with_meta(
                         resp,
                         AccessLogMeta {
                             model: Some(model_name),
-                            version: (!resolved_version.is_empty()).then_some(resolved_version),
+                            version: log_version,
                             ..AccessLogMeta::default()
                         },
                     )
@@ -8272,7 +8289,35 @@ mod tests {
             max_batch_size: Some(4),
             ..HttpServerConfig::default()
         };
-        assert!(HttpServer::bind(bad_bind_cfg, rank0).is_err());
+        assert!(HttpServer::bind(bad_bind_cfg.clone(), rank0).is_err());
+
+        for rank1_shape in [vec![1], vec![-1]] {
+            let rank1 = Arc::new(RankZeroBackend {
+                meta: ModelMetadataResponse {
+                    name: "rank1_batched".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape.clone(),
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape,
+                    }],
+                },
+            });
+            let err = HttpServer::bind(bad_bind_cfg.clone(), rank1)
+                .err()
+                .expect("HttpServer::bind must reject rank-1 batched tensors");
+            assert!(
+                err.message().contains("rank >= 2"),
+                "expected rank >= 2 error from HttpServer::bind, got: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]
@@ -8892,9 +8937,16 @@ mod tests {
                 format!("GET /v2/models/{encoded}/stats HTTP/1.1\r\nHost: localhost\r\n\r\n");
             let (st, stats_resp) = send_raw_http(addr, stats_req.as_bytes());
             assert_eq!(st, 200, "stats failed for `{encoded}`");
-            assert_eq!(stats_resp["model_stats"][0]["name"], decoded);
-            assert_eq!(stats_resp["model_stats"][0]["version"], "2");
-            assert_eq!(stats_resp["model_stats"][0]["inference_count"], json!(1));
+            let model_stats = stats_resp["model_stats"]
+                .as_array()
+                .expect("model_stats array");
+            assert_eq!(model_stats.len(), 2);
+            assert_eq!(model_stats[0]["name"], decoded);
+            assert_eq!(model_stats[0]["version"], "1");
+            assert_eq!(model_stats[0]["inference_count"], json!(1));
+            assert_eq!(model_stats[1]["name"], decoded);
+            assert_eq!(model_stats[1]["version"], "2");
+            assert_eq!(model_stats[1]["inference_count"], json!(1));
 
             let stats_v1_req = format!(
                 "GET /v2/models/{encoded}/versions/1/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"
@@ -12728,5 +12780,133 @@ mod tests {
             assert_eq!(header_value(head, "Vary"), Some("Accept-Encoding"));
             assert_eq!(&wire[hdr_end + 4..], random_bytes.as_slice());
         }
+    }
+
+    #[test]
+    fn test_unversioned_and_all_models_stats_include_older_and_zero_traffic_versions() {
+        let loader = Arc::new(InMemoryRepoLoader::new());
+        loader.add(
+            "canary",
+            vec![
+                ("1".to_string(), 2.0),
+                ("2".to_string(), 4.0),
+                ("10".to_string(), 10.0),
+            ],
+        );
+        loader.add("idle_model", vec![("1".to_string(), 1.0)]);
+
+        let registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&loader) as Arc<dyn crate::registry::ModelLoader>,
+        ));
+        registry.load_model("canary").expect("load canary");
+        registry.load_model("idle_model").expect("load idle_model");
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config, registry).expect("bind_registry");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // 1. Right after startup (zero traffic), /v2/models/stats lists every loaded (model, ver).
+        let (st, startup_all) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let startup_entries = startup_all["model_stats"]
+            .as_array()
+            .expect("model_stats array");
+        assert_eq!(startup_entries.len(), 4);
+        assert_eq!(startup_entries[0]["name"], "canary");
+        assert_eq!(startup_entries[0]["version"], "1");
+        assert_eq!(startup_entries[0]["inference_count"], 0);
+        assert_eq!(startup_entries[1]["name"], "canary");
+        assert_eq!(startup_entries[1]["version"], "2");
+        assert_eq!(startup_entries[1]["inference_count"], 0);
+        assert_eq!(startup_entries[2]["name"], "canary");
+        assert_eq!(startup_entries[2]["version"], "10");
+        assert_eq!(startup_entries[2]["inference_count"], 0);
+        assert_eq!(startup_entries[3]["name"], "idle_model");
+        assert_eq!(startup_entries[3]["version"], "1");
+        assert_eq!(startup_entries[3]["inference_count"], 0);
+
+        // 2. Send traffic only to older version 1 of `canary` and to `idle_model`.
+        let infer_body =
+            r#"{"inputs":[{"name":"x","shape":[2],"datatype":"FP32","data":[1.0,2.0]}]}"#;
+        let req_v1 = format!(
+            "POST /v2/models/canary/versions/1/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, _) = send_raw_http(addr, req_v1.as_bytes());
+        assert_eq!(st, 200);
+
+        let req_idle = format!(
+            "POST /v2/models/idle_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: {}\r\n\r\n{infer_body}",
+            infer_body.len()
+        );
+        let (st, _) = send_raw_http(addr, req_idle.as_bytes());
+        assert_eq!(st, 200);
+
+        // 3. Unversioned GET /v2/models/canary/stats returns all 3 loaded versions in numeric
+        //    order, including traffic on older v1 and zero-traffic v2 and v10.
+        let (st, canary_stats) = send_raw_http(
+            addr,
+            b"GET /v2/models/canary/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let canary_entries = canary_stats["model_stats"]
+            .as_array()
+            .expect("canary model_stats array");
+        assert_eq!(canary_entries.len(), 3);
+        assert_eq!(canary_entries[0]["version"], "1");
+        assert_eq!(canary_entries[0]["inference_count"], 1);
+        assert_eq!(canary_entries[1]["version"], "2");
+        assert_eq!(canary_entries[1]["inference_count"], 0);
+        assert_eq!(canary_entries[2]["version"], "10");
+        assert_eq!(canary_entries[2]["inference_count"], 0);
+
+        // 4. Versioned GET /v2/models/canary/versions/2/stats still returns only version 2.
+        let (st, v2_only) = send_raw_http(
+            addr,
+            b"GET /v2/models/canary/versions/2/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let v2_entries = v2_only["model_stats"]
+            .as_array()
+            .expect("v2 model_stats array");
+        assert_eq!(v2_entries.len(), 1);
+        assert_eq!(v2_entries[0]["version"], "2");
+        assert_eq!(v2_entries[0]["inference_count"], 0);
+
+        // 5. Unloading `idle_model` removes it from GET /v2/models/stats despite prior traffic.
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/idle_model/unload HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+
+        let (st, after_unload) = send_raw_http(
+            addr,
+            b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+        let after_entries = after_unload["model_stats"]
+            .as_array()
+            .expect("after unload model_stats array");
+        assert_eq!(after_entries.len(), 3);
+        assert!(after_entries.iter().all(|e| e["name"] == "canary"));
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
     }
 }
