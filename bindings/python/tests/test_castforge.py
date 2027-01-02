@@ -3236,14 +3236,33 @@ module @i64_id_mod {
                 outs_after = sess.run([a, b])
                 self.assertEqual([float(v) for v in outs_after[0]], [11.0, 22.0, 33.0, 44.0])
 
-            # Compiled session profiling (both default whole-run and profile_ops=True).
+            # Compiled session profiling: default (omitted profile_ops -> per-op spans) and
+            # explicit TargetConfig(profile_ops=False / True).
+            default_prefix = Path(tmpdir) / "py_compiled_default"
+            with self.cf.create_session(
+                ADD_MLIR,
+                execution_mode="compiled",
+                no_cache=True,
+                enable_profiling=True,
+                profile_file_prefix=default_prefix,
+            ) as default_sess:
+                outs = default_sess.run([a, b])
+                self.assertEqual([float(v) for v in outs[0]], [11.0, 22.0, 33.0, 44.0])
+                default_trace = default_sess.end_profiling()
+                doc = json.loads(Path(default_trace).read_text(encoding="utf-8"))
+                names = [ev["name"] for ev in doc["traceEvents"]]
+                self.assertIn("add", names)
+                self.assertIn("stablehlo.add", names)
+
             for profile_ops in (False, True):
                 comp_prefix = Path(tmpdir) / f"py_compiled_{int(profile_ops)}"
+                cfg = TargetConfig(profile_ops=profile_ops)
+                self.assertEqual(cfg.to_dict(), {"profile_ops": profile_ops})
                 with self.cf.create_session(
                     ADD_MLIR,
                     execution_mode="compiled",
                     no_cache=True,
-                    config={"profile_ops": profile_ops},
+                    config=cfg,
                     enable_profiling=True,
                     profile_file_prefix=comp_prefix,
                 ) as comp_sess:
@@ -3255,6 +3274,8 @@ module @i64_id_mod {
                     self.assertIn("add", names)
                     if profile_ops:
                         self.assertIn("stablehlo.add", names)
+                    else:
+                        self.assertNotIn("stablehlo.add", names)
 
         # Unprofiled session must reject end_profiling().
         with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as unprof:

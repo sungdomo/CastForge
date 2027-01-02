@@ -240,10 +240,7 @@ fn emit_warning_once(
 
 /// Formats the stderr warning emitted when an implicit default disk cache directory fails and
 /// compilation falls back to uncached execution.
-pub(crate) fn format_implicit_cache_fallback_warning(
-    cache_root: &Path,
-    err: &anyhow::Error,
-) -> String {
+fn format_implicit_cache_fallback_warning(cache_root: &Path, err: &anyhow::Error) -> String {
     format!(
         "warning: default disk cache at `{}` is unavailable ({err}); \
          continuing without disk caching \
@@ -3183,6 +3180,10 @@ pub struct ArtifactMetadata {
     /// defaults to `0` for legacy sidecars or kernels without an activation arena).
     #[serde(default)]
     pub arena_f32_len: usize,
+    /// Optional per-operator static profiling metadata persisted when the shared library was
+    /// compiled with `profile_ops` enabled (omitted for legacy or unprofiled sidecars).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub op_profile_meta: Vec<super::profiler::OpProfileMeta>,
 }
 
 impl ArtifactMetadata {

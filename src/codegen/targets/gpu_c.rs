@@ -416,7 +416,7 @@ pub(crate) fn split_gpu_stages_with_options(
     }
 }
 
-pub(crate) fn stage_kernel_name(base: &str, suffix: &str, idx: usize, total: usize) -> String {
+fn stage_kernel_name(base: &str, suffix: &str, idx: usize, total: usize) -> String {
     if idx + 1 >= total {
         format!("{base}_{suffix}_kernel")
     } else {

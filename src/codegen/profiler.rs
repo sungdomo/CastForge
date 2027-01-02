@@ -68,6 +68,16 @@ pub struct OpProfileRecord {
     pub timing_source: Option<String>,
 }
 
+/// Returns a stable, unique non-zero numeric thread ID for the calling thread.
+pub fn current_trace_tid() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+    thread_local! {
+        static THREAD_TID: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    THREAD_TID.with(|&id| id)
+}
+
 /// Single Chrome Trace Event Format complete (`"X"`) span in microseconds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceSpan {
@@ -90,13 +100,19 @@ pub struct TraceSpan {
     /// Optional timing source provenance (e.g., `"gpu_timestamp"` or `"host_sync_fallback"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing_source: Option<String>,
+    /// Optional OS process ID (`pid`) recorded when the span was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Optional stable numeric thread ID (`tid`) recorded when the span was captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid: Option<u64>,
 }
 
 /// Returns `true` if `op` is a non-metadata compute operation eligible for per-op timing.
 ///
 /// Skips `func.return`, `stablehlo.return`, and `stablehlo.constant`. Also skips `func.call`
 /// wrappers targeting an internal function in `module` to avoid double-counting callee ops.
-pub(crate) fn is_profiled_op(module: &Module, op: &Operation) -> bool {
+fn is_profiled_op(module: &Module, op: &Operation) -> bool {
     if op.is_op("func", "return")
         || op.is_op("stablehlo", "return")
         || op.is_op("stablehlo", "constant")
@@ -128,7 +144,7 @@ pub(crate) fn is_profiled_codegen_op(module: &Module, op: &Operation) -> bool {
 }
 
 /// Extracts formatted [`OpProfileMeta`] for `op_id` at sequential index `op_index`.
-pub(crate) fn op_profile_metadata(module: &Module, op_id: OpId, op_index: usize) -> OpProfileMeta {
+fn op_profile_metadata(module: &Module, op_id: OpId, op_index: usize) -> OpProfileMeta {
     let op = &module.ops[op_id];
     let (op_name, dialect) = if op.name.name == "composite" {
         if let Some(Attribute::String(comp_name)) = op.attributes.get("name") {
@@ -242,6 +258,8 @@ struct RawSpan {
     slot: usize,
     ts_us: f64,
     dur_us: f64,
+    pid: u32,
+    tid: u64,
 }
 
 /// Opt-in per-operator runtime profiler for the reference IR interpreter (`eval.rs`).
@@ -312,6 +330,8 @@ impl OpProfiler {
                 slot,
                 ts_us,
                 dur_us: dur_ns / 1e3,
+                pid: std::process::id(),
+                tid: current_trace_tid(),
             });
         }
     }
@@ -366,6 +386,8 @@ impl OpProfiler {
                     dtype: acc.meta.dtype.clone(),
                     calls: acc.calls,
                     timing_source: None,
+                    pid: Some(raw.pid),
+                    tid: Some(raw.tid),
                 }
             })
             .collect()
@@ -397,6 +419,8 @@ pub fn trace_spans_from_records(records: &[OpProfileRecord], target: &str) -> Ve
             dtype: rec.dtype.clone(),
             calls: rec.calls,
             timing_source: rec.timing_source.clone(),
+            pid: None,
+            tid: None,
         });
         cursor_us += dur_us;
     }
@@ -509,6 +533,8 @@ struct ChromeTraceDoc<'a> {
     trace_events: Vec<ChromeTraceEvent<'a>>,
     #[serde(rename = "displayTimeUnit")]
     display_time_unit: &'static str,
+    #[serde(rename = "otherData", skip_serializing_if = "Option::is_none")]
+    other_data: Option<&'a serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -519,7 +545,7 @@ struct ChromeTraceEvent<'a> {
     ts: f64,
     dur: f64,
     pid: u32,
-    tid: u32,
+    tid: u64,
     args: ChromeTraceArgs<'a>,
 }
 
@@ -533,7 +559,11 @@ struct ChromeTraceArgs<'a> {
     timing_source: Option<&'a str>,
 }
 
-fn build_chrome_trace_doc<'a>(spans: &'a [TraceSpan], target: &'a str) -> ChromeTraceDoc<'a> {
+fn build_chrome_trace_doc<'a>(
+    spans: &'a [TraceSpan],
+    target: &'a str,
+    other_data: Option<&'a serde_json::Value>,
+) -> ChromeTraceDoc<'a> {
     let trace_events = spans
         .iter()
         .map(|s| ChromeTraceEvent {
@@ -546,8 +576,8 @@ fn build_chrome_trace_doc<'a>(spans: &'a [TraceSpan], target: &'a str) -> Chrome
             ph: "X",
             ts: s.ts_us,
             dur: s.dur_us,
-            pid: 1,
-            tid: 1,
+            pid: s.pid.unwrap_or(1),
+            tid: s.tid.unwrap_or(1),
             args: ChromeTraceArgs {
                 result: s.result_name.as_str(),
                 shape: s.shape.as_str(),
@@ -560,18 +590,39 @@ fn build_chrome_trace_doc<'a>(spans: &'a [TraceSpan], target: &'a str) -> Chrome
     ChromeTraceDoc {
         trace_events,
         display_time_unit: "ns",
+        other_data,
     }
 }
 
 /// Serializes `spans` into Perfetto / `chrome://tracing` Chrome Trace Event Format JSON.
 pub fn serialize_chrome_trace_json(spans: &[TraceSpan], target: &str) -> Result<String> {
-    let doc = build_chrome_trace_doc(spans, target);
+    serialize_chrome_trace_json_with_metadata(spans, target, None)
+}
+
+/// Serializes `spans` into Perfetto / `chrome://tracing` Chrome Trace Event Format JSON,
+/// optionally attaching a top-level `"otherData"` metadata object (e.g., span truncation stats).
+pub fn serialize_chrome_trace_json_with_metadata(
+    spans: &[TraceSpan],
+    target: &str,
+    other_data: Option<&serde_json::Value>,
+) -> Result<String> {
+    let doc = build_chrome_trace_doc(spans, target, other_data);
     serde_json::to_string_pretty(&doc).context("Failed to serialize Chrome Trace JSON")
 }
 
 /// Writes Chrome Trace Event Format JSON for `spans` to `path`.
 pub fn write_chrome_trace(path: &Path, spans: &[TraceSpan], target: &str) -> Result<()> {
-    let doc = build_chrome_trace_doc(spans, target);
+    write_chrome_trace_with_metadata(path, spans, target, None)
+}
+
+/// Writes Chrome Trace Event Format JSON for `spans` and optional `"otherData"` metadata to `path`.
+pub fn write_chrome_trace_with_metadata(
+    path: &Path,
+    spans: &[TraceSpan],
+    target: &str,
+    other_data: Option<&serde_json::Value>,
+) -> Result<()> {
+    let doc = build_chrome_trace_doc(spans, target, other_data);
     let file = File::create(path)
         .with_context(|| format!("Failed to create Chrome Trace JSON file {}", path.display()))?;
     let mut writer = BufWriter::new(file);
@@ -708,6 +759,60 @@ mod tests {
     }
 
     #[test]
+    fn test_serialize_chrome_trace_pid_tid_and_other_data() {
+        let main_tid = current_trace_tid();
+        assert_eq!(main_tid, current_trace_tid());
+        let worker_tid = std::thread::spawn(current_trace_tid)
+            .join()
+            .expect("worker thread");
+        assert_ne!(main_tid, worker_tid);
+
+        let spans = vec![
+            TraceSpan {
+                name: "op_a".to_string(),
+                cat: "compiled".to_string(),
+                ts_us: 1.0,
+                dur_us: 2.0,
+                result_name: "%0".to_string(),
+                shape: "4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 1,
+                timing_source: None,
+                pid: Some(4242),
+                tid: Some(worker_tid),
+            },
+            TraceSpan {
+                name: "op_b".to_string(),
+                cat: "compiled".to_string(),
+                ts_us: 3.0,
+                dur_us: 1.0,
+                result_name: "%1".to_string(),
+                shape: "4".to_string(),
+                dtype: "f32".to_string(),
+                calls: 1,
+                timing_source: None,
+                pid: None,
+                tid: None,
+            },
+        ];
+        let meta = serde_json::json!({
+            "truncated": true,
+            "dropped_spans": 5,
+            "max_spans": 2,
+        });
+        let raw = serialize_chrome_trace_json_with_metadata(&spans, "compiled", Some(&meta))
+            .expect("serialize with metadata");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse json");
+        assert_eq!(parsed["traceEvents"][0]["pid"], 4242);
+        assert_eq!(parsed["traceEvents"][0]["tid"], worker_tid);
+        assert_eq!(parsed["traceEvents"][1]["pid"], 1);
+        assert_eq!(parsed["traceEvents"][1]["tid"], 1);
+        assert_eq!(parsed["otherData"]["truncated"], true);
+        assert_eq!(parsed["otherData"]["dropped_spans"], 5);
+        assert_eq!(parsed["otherData"]["max_spans"], 2);
+    }
+
+    #[test]
     fn test_op_profiler_span_collection_opt_in_and_compact_spans() {
         let mlir = concat!(
             "module @prof_unit {\n",
@@ -761,6 +866,8 @@ mod tests {
         assert_eq!(spans[0].calls, 3);
         assert!((spans[0].dur_us - 1.5).abs() < 1e-9);
         assert_eq!(spans[0].timing_source, None);
+        assert_eq!(spans[0].pid, Some(std::process::id()));
+        assert_eq!(spans[0].tid, Some(current_trace_tid()));
         assert_eq!(spans[1].name, "stablehlo.add");
         assert_eq!(spans[1].calls, 3);
         assert!((spans[1].dur_us - 0.5).abs() < 1e-9);
@@ -781,6 +888,8 @@ mod tests {
                 dtype: "f32".to_string(),
                 calls: 2,
                 timing_source: None,
+                pid: None,
+                tid: None,
             },
             TraceSpan {
                 name: "stablehlo.dot_general".to_string(),
@@ -792,6 +901,8 @@ mod tests {
                 dtype: "f32".to_string(),
                 calls: 2,
                 timing_source: Some(TIMING_SOURCE_GPU_TIMESTAMP.to_string()),
+                pid: None,
+                tid: None,
             },
         ];
 

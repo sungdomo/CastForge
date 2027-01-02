@@ -876,6 +876,7 @@ class TargetConfig:
     loop_skew: bool | None = None
     double_buffer: bool | None = None
     simd_isa: str | None = None
+    profile_ops: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize only explicitly configured (non-None) fields to a JSON-ready dict."""
@@ -901,6 +902,7 @@ class TargetConfig:
             "loop_skew",
             "double_buffer",
             "simd_isa",
+            "profile_ops",
         ):
             value = getattr(self, field_name)
             if value is not None:
