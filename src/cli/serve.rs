@@ -979,6 +979,10 @@ pub struct ServeOptions<'a> {
     pub api_key_file: Option<&'a Path>,
     /// Whether to expose Prometheus `/metrics` and KServe v2 `/v2/models/*/stats` endpoints.
     pub metrics_enabled: bool,
+    /// Optional dedicated TCP port for Prometheus `/metrics` scraping.
+    pub metrics_port: Option<u16>,
+    /// Optional bind host address for the dedicated Prometheus `/metrics` listener.
+    pub metrics_address: Option<&'a str>,
     /// Optional maximum combined batch size for opt-in dynamic batching (`None` disables batching).
     pub max_batch_size: Option<usize>,
     /// Optional maximum queue delay in microseconds before dispatching a partial batch.
@@ -1036,6 +1040,8 @@ fn build_http_server_config(
         cors_allow_origin: opts.cors_allow_origin.map(str::to_owned),
         api_key_verifier,
         metrics_enabled: opts.metrics_enabled,
+        metrics_host: opts.metrics_address.map(str::to_owned),
+        metrics_port: opts.metrics_port,
         max_batch_size: opts.max_batch_size,
         max_batch_delay: opts.max_batch_delay_us.map(Duration::from_micros),
         preferred_batch_sizes: opts.preferred_batch_sizes.to_vec(),
@@ -1065,6 +1071,14 @@ fn is_loopback_host(host: &str) -> bool {
         return true;
     }
     trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn effective_metrics_host<'a>(opts: &'a ServeOptions<'a>) -> &'a str {
+    if opts.metrics_port.is_some() {
+        opts.metrics_address.unwrap_or(opts.host)
+    } else {
+        opts.host
+    }
 }
 
 fn zeroize_string(s: &mut String) {
@@ -1180,28 +1194,39 @@ fn format_auth_clause(auth: Option<&LoadedApiKeyAuth>) -> String {
     }
 }
 
+fn format_metrics_clause(metrics_addr: Option<std::net::SocketAddr>) -> String {
+    match metrics_addr {
+        Some(addr) => format!(", metrics: http://{addr}/metrics"),
+        None => String::new(),
+    }
+}
+
 fn format_startup_banner(
     model_name: &str,
     addr: std::net::SocketAddr,
+    metrics_addr: Option<std::net::SocketAddr>,
     worker_count: usize,
     auth: Option<&LoadedApiKeyAuth>,
 ) -> String {
     let auth_clause = format_auth_clause(auth);
+    let metrics_clause = format_metrics_clause(metrics_addr);
     format!(
         "CastForge serving model `{model_name}` on http://{addr} \
-         (workers: {worker_count}, {auth_clause})"
+         (workers: {worker_count}{metrics_clause}, {auth_clause})"
     )
 }
 
 fn format_repository_startup_banner(
     loaded: &[(String, Vec<String>)],
     addr: std::net::SocketAddr,
+    metrics_addr: Option<std::net::SocketAddr>,
     worker_count: usize,
     control_mode: ModelControlMode,
     poll_interval_secs: Option<u64>,
     auth: Option<&LoadedApiKeyAuth>,
 ) -> String {
     let auth_clause = format_auth_clause(auth);
+    let metrics_clause = format_metrics_clause(metrics_addr);
     let model_list = if loaded.is_empty() {
         "none".to_string()
     } else {
@@ -1219,7 +1244,7 @@ fn format_repository_startup_banner(
     };
     format!(
         "CastForge serving {} model(s) ({model_list}) on http://{addr} \
-         (workers: {worker_count}, control-mode: {}{poll_clause}, {auth_clause})",
+         (workers: {worker_count}, control-mode: {}{poll_clause}{metrics_clause}, {auth_clause})",
         loaded.len(),
         control_mode.as_str(),
     )
@@ -1371,11 +1396,12 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             opts.host
         );
     }
-    if opts.metrics_enabled && !is_loopback_host(opts.host) {
+    let metrics_bind_host = effective_metrics_host(opts);
+    if opts.metrics_enabled && !is_loopback_host(metrics_bind_host) {
         status_eprintln!(
             "Notice: Prometheus /metrics is exposed without authentication on non-loopback host \
-             `{}`; restrict access via firewall/reverse proxy or pass --metrics=false.",
-            opts.host
+             `{metrics_bind_host}`; bind --metrics-port/--metrics-address to a loopback \
+             interface, restrict access via firewall/reverse proxy, or pass --metrics=false."
         );
     }
 
@@ -1483,6 +1509,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         let banner = format_repository_startup_banner(
             &summary,
             server.local_addr(),
+            server.metrics_local_addr(),
             worker_count,
             opts.model_control_mode,
             Some(opts.repository_poll_secs),
@@ -1515,6 +1542,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         let banner = format_startup_banner(
             &model_name,
             server.local_addr(),
+            server.metrics_local_addr(),
             worker_count,
             loaded_auth.as_ref(),
         );
@@ -1694,18 +1722,26 @@ mod tests {
     #[test]
     fn test_format_startup_banner_with_and_without_auth() {
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().expect("parse addr");
+        let metrics_addr: std::net::SocketAddr = "127.0.0.1:8002".parse().expect("parse metrics");
 
-        let disabled = format_startup_banner("demo_model", addr, 2, None);
+        let disabled = format_startup_banner("demo_model", addr, None, 2, None);
         assert_eq!(
             disabled,
             "CastForge serving model `demo_model` on http://127.0.0.1:8080 \
              (workers: 2, auth: disabled)"
         );
 
+        let with_metrics = format_startup_banner("demo_model", addr, Some(metrics_addr), 2, None);
+        assert_eq!(
+            with_metrics,
+            "CastForge serving model `demo_model` on http://127.0.0.1:8080 \
+             (workers: 2, metrics: http://127.0.0.1:8002/metrics, auth: disabled)"
+        );
+
         let single_auth = load_api_key_auth(&[], None, Some("sk-env-secret"))
             .expect("load env auth")
             .expect("auth enabled");
-        let single_banner = format_startup_banner("demo_model", addr, 1, Some(&single_auth));
+        let single_banner = format_startup_banner("demo_model", addr, None, 1, Some(&single_auth));
         assert!(
             single_banner.contains("auth: enabled; 1 key from CASTFORGE_API_KEY"),
             "unexpected single-key banner: {single_banner}"
@@ -1719,7 +1755,7 @@ mod tests {
         )
         .expect("load multi auth")
         .expect("auth enabled");
-        let multi_banner = format_startup_banner("demo_model", addr, 4, Some(&multi_auth));
+        let multi_banner = format_startup_banner("demo_model", addr, None, 4, Some(&multi_auth));
         assert!(
             multi_banner.contains("auth: enabled; 3 keys from --api-key, CASTFORGE_API_KEY"),
             "unexpected multi-key banner: {multi_banner}"
@@ -1749,6 +1785,8 @@ mod tests {
             api_keys: &[],
             api_key_file: None,
             metrics_enabled: true,
+            metrics_port: None,
+            metrics_address: None,
             max_batch_size: Some(8),
             max_batch_delay_us: Some(2000),
             preferred_batch_sizes: &[2, 4],
@@ -1874,6 +1912,8 @@ mod tests {
             api_keys: &[],
             api_key_file: None,
             metrics_enabled: true,
+            metrics_port: None,
+            metrics_address: None,
             max_batch_size: None,
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
@@ -2072,22 +2112,27 @@ mod tests {
     #[test]
     fn test_poll_mode_validation_banner_and_filesystem_fingerprints() {
         let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().expect("parse addr");
+        let metrics_addr: std::net::SocketAddr = "127.0.0.1:8002".parse().expect("parse metrics");
         let loaded = vec![("alpha".to_string(), vec!["1".to_string()])];
         let poll_banner = format_repository_startup_banner(
             &loaded,
             addr,
+            Some(metrics_addr),
             2,
             ModelControlMode::Poll,
             Some(15),
             None,
         );
         assert!(
-            poll_banner.contains("control-mode: poll, poll-interval: 15s"),
-            "expected poll interval in banner, got: {poll_banner}"
+            poll_banner.contains(
+                "control-mode: poll, poll-interval: 15s, metrics: http://127.0.0.1:8002/metrics"
+            ),
+            "expected poll interval and metrics addr in banner, got: {poll_banner}"
         );
         let none_banner = format_repository_startup_banner(
             &loaded,
             addr,
+            None,
             2,
             ModelControlMode::None,
             Some(15),
@@ -2096,6 +2141,10 @@ mod tests {
         assert!(
             !none_banner.contains("poll-interval"),
             "unexpected poll interval in none banner: {none_banner}"
+        );
+        assert!(
+            !none_banner.contains("metrics:"),
+            "unexpected metrics addr in none banner: {none_banner}"
         );
 
         // --model with poll control mode must be rejected.
@@ -2117,6 +2166,8 @@ mod tests {
             api_keys: &[],
             api_key_file: None,
             metrics_enabled: false,
+            metrics_port: None,
+            metrics_address: None,
             max_batch_size: None,
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
@@ -2170,6 +2221,67 @@ mod tests {
         assert_ne!(fp1.get("demo"), fp2.get("demo"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_http_server_config_dedicated_metrics_and_effective_host() {
+        let base_opts = ServeOptions {
+            model: Some(Path::new("dummy.so")),
+            model_repository: None,
+            model_control_mode: ModelControlMode::None,
+            repository_poll_secs: 15,
+            model_version_policy: ModelVersionPolicy::default(),
+            exit_on_error: false,
+            metadata: None,
+            host: "0.0.0.0",
+            port: 8080,
+            workers: Some(2),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: true,
+            metrics_port: Some(8002),
+            metrics_address: Some("127.0.0.1"),
+            max_batch_size: None,
+            max_batch_delay_us: None,
+            preferred_batch_sizes: &[],
+            access_log: true,
+            log_format: AccessLogFormat::Text,
+            access_log_health: false,
+        };
+
+        let cfg = build_http_server_config(&base_opts, None).expect("valid dedicated metrics");
+        assert_eq!(cfg.metrics_port, Some(8002));
+        assert_eq!(cfg.metrics_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(effective_metrics_host(&base_opts), "127.0.0.1");
+        assert!(is_loopback_host(effective_metrics_host(&base_opts)));
+
+        let inherited_host_opts = ServeOptions {
+            metrics_address: None,
+            ..base_opts.clone()
+        };
+        assert_eq!(effective_metrics_host(&inherited_host_opts), "0.0.0.0");
+        assert!(!is_loopback_host(effective_metrics_host(
+            &inherited_host_opts
+        )));
+
+        let disabled_metrics_opts = ServeOptions {
+            metrics_enabled: false,
+            ..base_opts.clone()
+        };
+        assert!(build_http_server_config(&disabled_metrics_opts, None).is_err());
+
+        let same_addr_opts = ServeOptions {
+            host: "127.0.0.1",
+            port: 8080,
+            metrics_port: Some(8080),
+            metrics_address: None,
+            ..base_opts
+        };
+        assert!(build_http_server_config(&same_addr_opts, None).is_err());
     }
 
     #[test]
@@ -2560,6 +2672,8 @@ mod tests {
             api_keys: &[],
             api_key_file: None,
             metrics_enabled: false,
+            metrics_port: None,
+            metrics_address: None,
             max_batch_size: None,
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
