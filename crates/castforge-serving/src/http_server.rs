@@ -13624,4 +13624,358 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
     }
+
+    #[test]
+    fn test_http_repository_index_surfaces_reload_failure_reasons_on_ready_entries() {
+        use crate::registry::{
+            ModelFingerprint, ModelLoadOutcome, ModelLoader, VersionFingerprint,
+        };
+        use std::collections::BTreeMap;
+
+        type ReloadStateEntry = (
+            ModelFingerprint,
+            Result<(Vec<(String, f32)>, Vec<(String, String)>), String>,
+        );
+
+        struct ReloadableTestLoader {
+            state: Mutex<HashMap<String, ReloadStateEntry>>,
+        }
+
+        impl ReloadableTestLoader {
+            fn new() -> Self {
+                Self {
+                    state: Mutex::new(HashMap::new()),
+                }
+            }
+
+            fn version_fp(version: &str, artifact_len: u64) -> VersionFingerprint {
+                VersionFingerprint {
+                    version: version.to_string(),
+                    artifact_name: format!("lib{version}.so"),
+                    artifact_len: Some(artifact_len),
+                    artifact_modified: None,
+                    sidecar_len: None,
+                    sidecar_modified: None,
+                    artifacts: Vec::new(),
+                }
+            }
+
+            fn set_partial(
+                &self,
+                name: &str,
+                fp: ModelFingerprint,
+                loaded: Vec<(&str, f32)>,
+                failed: Vec<(&str, &str)>,
+            ) {
+                self.state.lock().expect("lock state").insert(
+                    name.to_string(),
+                    (
+                        fp,
+                        Ok((
+                            loaded
+                                .into_iter()
+                                .map(|(v, s)| (v.to_string(), s))
+                                .collect(),
+                            failed
+                                .into_iter()
+                                .map(|(v, r)| (v.to_string(), r.to_string()))
+                                .collect(),
+                        )),
+                    ),
+                );
+            }
+
+            fn set_model_err(&self, name: &str, fp: ModelFingerprint, err: &str) {
+                self.state
+                    .lock()
+                    .expect("lock state")
+                    .insert(name.to_string(), (fp, Err(err.to_string())));
+            }
+        }
+
+        impl ModelLoader for ReloadableTestLoader {
+            fn list_repository_models(&self) -> ServingResult<Vec<(String, String)>> {
+                let guard = self.state.lock().expect("lock state");
+                let mut out = Vec::new();
+                for (name, (fp, _)) in guard.iter() {
+                    for ver in &fp.versions {
+                        out.push((name.clone(), ver.version.clone()));
+                    }
+                }
+                Ok(out)
+            }
+
+            fn load_model(
+                &self,
+                model_name: &str,
+            ) -> ServingResult<Vec<crate::registry::LoadedModelVersion>> {
+                Ok(self.load_model_versions(model_name)?.loaded)
+            }
+
+            fn load_model_versions(&self, model_name: &str) -> ServingResult<ModelLoadOutcome> {
+                let guard = self.state.lock().expect("lock state");
+                let Some((_, result)) = guard.get(model_name) else {
+                    return Err(ServingError::not_found(format!(
+                        "model `{model_name}` not found"
+                    )));
+                };
+                match result {
+                    Ok((loaded, failed)) => {
+                        let loaded_vers = loaded
+                            .iter()
+                            .map(|(ver, scale)| crate::registry::LoadedModelVersion {
+                                version: ver.clone(),
+                                backend: Arc::new(TaggedScaleBackend::new(model_name, ver, *scale)),
+                            })
+                            .collect();
+                        let failed_versions: BTreeMap<String, String> =
+                            failed.iter().cloned().collect();
+                        Ok(ModelLoadOutcome {
+                            loaded: loaded_vers,
+                            failed_versions,
+                        })
+                    }
+                    Err(msg) => Err(ServingError::invalid_arg(msg.clone())),
+                }
+            }
+
+            fn discover_model_fingerprints(
+                &self,
+            ) -> ServingResult<BTreeMap<String, ModelFingerprint>> {
+                let guard = self.state.lock().expect("lock state");
+                Ok(guard
+                    .iter()
+                    .map(|(name, (fp, _))| (name.clone(), fp.clone()))
+                    .collect())
+            }
+        }
+
+        let query_index = |addr: SocketAddr, ready_only: bool| -> Vec<Value> {
+            let (st, body) = if ready_only {
+                let payload = r#"{"ready":true}"#;
+                let req = format!(
+                    "POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\n\
+                     Content-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                );
+                send_raw_http(addr, req.as_bytes())
+            } else {
+                send_raw_http(
+                    addr,
+                    b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\n\
+                      Content-Length: 0\r\n\r\n",
+                )
+            };
+            assert_eq!(st, 200);
+            body.as_array().expect("index JSON array").clone()
+        };
+
+        // --- Part 1: Explicit mode partial, zero-valid, model-level failures & recovery ---
+        let exp_loader = Arc::new(ReloadableTestLoader::new());
+        let fp_init = ModelFingerprint {
+            versions: vec![
+                ReloadableTestLoader::version_fp("1", 100),
+                ReloadableTestLoader::version_fp("2", 200),
+            ],
+        };
+        exp_loader.set_partial("scaler", fp_init, vec![("1", 1.0), ("2", 2.0)], vec![]);
+
+        let exp_registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Explicit,
+            Arc::clone(&exp_loader) as Arc<dyn ModelLoader>,
+        ));
+        exp_registry.load_model("scaler").expect("initial load");
+
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind_registry(config.clone(), Arc::clone(&exp_registry))
+            .expect("bind explicit server");
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(stop));
+
+        // Partial reload failure: v1 updates cleanly, v2 fails and is preserved.
+        let fp_partial = ModelFingerprint {
+            versions: vec![
+                ReloadableTestLoader::version_fp("1", 150),
+                ReloadableTestLoader::version_fp("2", 250),
+            ],
+        };
+        exp_loader.set_partial(
+            "scaler",
+            fp_partial,
+            vec![("1", 1.5)],
+            vec![("2", "corrupt_so on v2")],
+        );
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/scaler/load HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 400);
+
+        for ready_only in [false, true] {
+            let entries = query_index(addr, ready_only);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0]["version"], "1");
+            assert_eq!(entries[0]["state"], "READY");
+            assert!(entries[0].get("reason").is_none());
+            assert_eq!(entries[1]["version"], "2");
+            assert_eq!(entries[1]["state"], "READY");
+            let reason = entries[1]["reason"]
+                .as_str()
+                .expect("READY v2 must include serialized reason");
+            assert!(reason.contains("reload failed"));
+            assert!(reason.contains("preserving active version"));
+            assert!(reason.contains("corrupt_so on v2"));
+        }
+
+        // Model-level reload error on active model surfaces on all preserved READY versions.
+        let fp_model_err = ModelFingerprint {
+            versions: vec![
+                ReloadableTestLoader::version_fp("1", 160),
+                ReloadableTestLoader::version_fp("2", 260),
+            ],
+        };
+        exp_loader.set_model_err("scaler", fp_model_err, "repo_read_failed");
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/scaler/load HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 400);
+
+        for ready_only in [false, true] {
+            let entries = query_index(addr, ready_only);
+            assert_eq!(entries.len(), 2);
+            for entry in &entries {
+                assert_eq!(entry["state"], "READY");
+                let reason = entry["reason"]
+                    .as_str()
+                    .expect("preserved READY version must include model-level reason");
+                assert!(reason.contains("reload failed"));
+                assert!(reason.contains("repo_read_failed"));
+            }
+        }
+
+        // Healthy reload clears reason to omitted in JSON.
+        let fp_recovered = ModelFingerprint {
+            versions: vec![
+                ReloadableTestLoader::version_fp("1", 170),
+                ReloadableTestLoader::version_fp("2", 270),
+            ],
+        };
+        exp_loader.set_partial("scaler", fp_recovered, vec![("1", 1.5), ("2", 2.5)], vec![]);
+        let (st, _) = send_raw_http(
+            addr,
+            b"POST /v2/repository/models/scaler/load HTTP/1.1\r\nHost: localhost\r\n\
+              Content-Length: 0\r\n\r\n",
+        );
+        assert_eq!(st, 200);
+
+        for ready_only in [false, true] {
+            let entries = query_index(addr, ready_only);
+            assert_eq!(entries.len(), 2);
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| e["state"] == "READY" && e.get("reason").is_none())
+            );
+        }
+
+        shutdown.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("join explicit server")
+            .expect("clean exit");
+
+        // --- Part 2: Poll mode partial reload failure, cached tick, and rollback ---
+        let poll_loader = Arc::new(ReloadableTestLoader::new());
+        let fp_poll_init = ModelFingerprint {
+            versions: vec![
+                ReloadableTestLoader::version_fp("1", 100),
+                ReloadableTestLoader::version_fp("2", 200),
+            ],
+        };
+        poll_loader.set_partial(
+            "scaler",
+            fp_poll_init.clone(),
+            vec![("1", 1.0), ("2", 2.0)],
+            vec![],
+        );
+
+        let poll_registry = Arc::new(ModelRegistry::with_repository(
+            ModelControlMode::Poll,
+            Arc::clone(&poll_loader) as Arc<dyn ModelLoader>,
+        ));
+        poll_registry.reconcile_repository().expect("initial poll");
+
+        let poll_server = HttpServer::bind_registry(config, Arc::clone(&poll_registry))
+            .expect("bind poll server");
+        let poll_addr = poll_server.local_addr();
+        let poll_shutdown = Arc::new(AtomicBool::new(false));
+        let poll_stop = Arc::clone(&poll_shutdown);
+        let poll_handle = thread::spawn(move || poll_server.serve(poll_stop));
+
+        // Break v2 while keeping v1 healthy.
+        let fp_poll_broken = ModelFingerprint {
+            versions: vec![
+                ReloadableTestLoader::version_fp("1", 100),
+                ReloadableTestLoader::version_fp("2", 250),
+            ],
+        };
+        poll_loader.set_partial(
+            "scaler",
+            fp_poll_broken,
+            vec![("1", 1.0)],
+            vec![("2", "bad_checksum on v2")],
+        );
+        let r_fail = poll_registry.reconcile_repository().expect("poll fail");
+        assert_eq!(r_fail.failed.len(), 1);
+
+        // Subsequent unchanged poll tick caches failed fingerprint but preserves index reason.
+        let r_cached = poll_registry.reconcile_repository().expect("poll cached");
+        assert_eq!(r_cached.unchanged, vec!["scaler"]);
+        assert!(r_cached.failed.is_empty());
+
+        for ready_only in [false, true] {
+            let entries = query_index(poll_addr, ready_only);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0]["version"], "1");
+            assert_eq!(entries[0]["state"], "READY");
+            assert!(entries[0].get("reason").is_none());
+            assert_eq!(entries[1]["version"], "2");
+            assert_eq!(entries[1]["state"], "READY");
+            let reason = entries[1]["reason"]
+                .as_str()
+                .expect("preserved READY v2 must expose poll reload failure reason");
+            assert!(reason.contains("reload failed"));
+            assert!(reason.contains("bad_checksum on v2"));
+        }
+
+        // Rollback v2 to its prior healthy fingerprint clears reason on HTTP index.
+        poll_loader.set_partial("scaler", fp_poll_init, vec![("1", 1.0), ("2", 2.0)], vec![]);
+        let r_rollback = poll_registry.reconcile_repository().expect("poll rollback");
+        assert_eq!(r_rollback.unchanged, vec!["scaler"]);
+        for ready_only in [false, true] {
+            let entries = query_index(poll_addr, ready_only);
+            assert_eq!(entries.len(), 2);
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| e["state"] == "READY" && e.get("reason").is_none())
+            );
+        }
+
+        poll_shutdown.store(true, Ordering::Release);
+        poll_handle
+            .join()
+            .expect("join poll server")
+            .expect("clean exit");
+    }
 }
