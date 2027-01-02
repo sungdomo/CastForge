@@ -4718,8 +4718,10 @@ pub struct BlockRewriter {
     block: BlockId,
     initial_pos: SecondaryMap<OpId, usize>,
     member_ops: SecondaryMap<OpId, ()>,
-    insert_before: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
-    insert_after: SecondaryMap<OpId, SmallVec<[OpId; 2]>>,
+    insert_before: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    insert_after: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    move_after: SecondaryMap<OpId, SmallVec<[(OpId, u32); 2]>>,
+    move_gen: SecondaryMap<OpId, u32>,
     removed: SecondaryMap<OpId, ()>,
     inserted_count: usize,
     removed_count: usize,
@@ -4744,6 +4746,8 @@ impl BlockRewriter {
             member_ops,
             insert_before: SecondaryMap::new(),
             insert_after: SecondaryMap::new(),
+            move_after: SecondaryMap::new(),
+            move_gen: SecondaryMap::new(),
             removed: SecondaryMap::new(),
             inserted_count: 0,
             removed_count: 0,
@@ -4786,10 +4790,10 @@ impl BlockRewriter {
             "BlockRewriter::insert_before anchor must belong to this block"
         );
         if let Some(list) = self.insert_before.get_mut(anchor) {
-            list.push(new_op);
+            list.push((new_op, 0));
         } else {
             let mut list = SmallVec::new();
-            list.push(new_op);
+            list.push((new_op, 0));
             self.insert_before.insert(anchor, list);
         }
         self.member_ops.insert(new_op, ());
@@ -4808,14 +4812,103 @@ impl BlockRewriter {
             "BlockRewriter::insert_after anchor must belong to this block"
         );
         if let Some(list) = self.insert_after.get_mut(anchor) {
-            list.push(new_op);
+            list.push((new_op, 0));
         } else {
             let mut list = SmallVec::new();
-            list.push(new_op);
+            list.push((new_op, 0));
             self.insert_after.insert(anchor, list);
         }
         self.member_ops.insert(new_op, ());
         self.inserted_count += 1;
+        self.dirty = true;
+    }
+
+    /// Schedules an operation `op_id` to be relocated immediately before `anchor` when
+    /// [`apply`](Self::apply) runs.
+    ///
+    /// `op_id` may either already belong to this block or be an already-unlinked op being moved
+    /// in from another block. Repeated moves of the same `op_id` supersede earlier moves so
+    /// `op_id` is emitted once at its final destination. Multiple ops moved before the same
+    /// `anchor` are emitted in call order, matching [`Module::move_op_before`].
+    ///
+    /// **Chained moves & acyclicity:** Moves attach `op_id` to `anchor` in the deferred rewrite
+    /// graph, so if `op_a` is moved relative to `op_b` and `op_b` is later moved relative to
+    /// `op_c`, `op_a` stays attached to `op_b` and moves with it (unlike eager
+    /// [`Module::move_op_before`], which leaves `op_a` behind). Active move dependencies must
+    /// remain acyclic when [`apply`](Self::apply) runs; cyclic moves panic rather than silently
+    /// dropping live ops.
+    pub fn move_before(&mut self, op_id: OpId, anchor: OpId) {
+        if op_id == anchor {
+            return;
+        }
+        debug_assert!(
+            !self.removed.contains_key(op_id),
+            "BlockRewriter::move_before cannot move a removed op"
+        );
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::move_before anchor must belong to this block"
+        );
+        if !self.contains_initial(op_id) && !self.contains_op(op_id) {
+            self.inserted_count += 1;
+        }
+        let gen_id = self.move_gen.get(op_id).copied().unwrap_or(0) + 1;
+        self.move_gen.insert(op_id, gen_id);
+        if let Some(list) = self.insert_before.get_mut(anchor) {
+            list.push((op_id, gen_id));
+        } else {
+            let mut list = SmallVec::new();
+            list.push((op_id, gen_id));
+            self.insert_before.insert(anchor, list);
+        }
+        if !self.removed.contains_key(op_id) {
+            self.member_ops.insert(op_id, ());
+        }
+        self.dirty = true;
+    }
+
+    /// Schedules an operation `op_id` to be relocated immediately after `anchor` when
+    /// [`apply`](Self::apply) runs.
+    ///
+    /// `op_id` may either already belong to this block or be an already-unlinked op being moved
+    /// in from another block. Repeated moves of the same `op_id` supersede earlier moves so
+    /// `op_id` is emitted once at its final destination. Multiple ops moved after the same
+    /// `anchor` are placed immediately after `anchor` in LIFO order (most recent move closest to
+    /// `anchor`), matching [`Module::move_op_after`].
+    ///
+    /// **Chained moves & acyclicity:** Moves attach `op_id` to `anchor` in the deferred rewrite
+    /// graph, so if `op_a` is moved relative to `op_b` and `op_b` is later moved relative to
+    /// `op_c`, `op_a` stays attached to `op_b` and moves with it (unlike eager
+    /// [`Module::move_op_after`], which leaves `op_a` behind). Active move dependencies must
+    /// remain acyclic when [`apply`](Self::apply) runs; cyclic moves panic rather than silently
+    /// dropping live ops.
+    pub fn move_after(&mut self, op_id: OpId, anchor: OpId) {
+        if op_id == anchor {
+            return;
+        }
+        debug_assert!(
+            !self.removed.contains_key(op_id),
+            "BlockRewriter::move_after cannot move a removed op"
+        );
+        debug_assert!(
+            self.contains_initial(anchor) || self.contains_op(anchor),
+            "BlockRewriter::move_after anchor must belong to this block"
+        );
+        if !self.contains_initial(op_id) && !self.contains_op(op_id) {
+            self.inserted_count += 1;
+        }
+        let gen_id = self.move_gen.get(op_id).copied().unwrap_or(0) + 1;
+        self.move_gen.insert(op_id, gen_id);
+        if let Some(list) = self.move_after.get_mut(anchor) {
+            list.push((op_id, gen_id));
+        } else {
+            let mut list = SmallVec::new();
+            list.push((op_id, gen_id));
+            self.move_after.insert(anchor, list);
+        }
+        if !self.removed.contains_key(op_id) {
+            self.member_ops.insert(op_id, ());
+        }
         self.dirty = true;
     }
 
@@ -4863,6 +4956,11 @@ impl BlockRewriter {
 
     /// Rebuilds `block.ops` in a single $O(N)$ pass, refreshes block position indices, and
     /// deletes any remaining marked-removed operations from `module` arenas.
+    ///
+    /// # Panics
+    ///
+    /// Panics before mutating `module` if active move dependencies form a cycle or reference an
+    /// unreachable anchor such that one or more live operations would be dropped.
     pub fn apply(self, module: &mut Module) {
         if !self.dirty {
             return;
@@ -4876,17 +4974,21 @@ impl BlockRewriter {
             .saturating_add(self.inserted_count)
             .saturating_sub(self.removed_count);
         let mut new_ops = Vec::with_capacity(cap);
-        let mut stack: Vec<(OpId, u8)> = Vec::with_capacity(blk.ops.len());
+        let mut stack: Vec<(OpId, u8, u32)> = Vec::with_capacity(blk.ops.len());
         for &op_id in blk.ops.iter().rev() {
-            stack.push((op_id, 0));
+            stack.push((op_id, 0, 0));
         }
-        while let Some((op_id, phase)) = stack.pop() {
+        while let Some((op_id, phase, expected_gen)) = stack.pop() {
+            let current_gen = self.move_gen.get(op_id).copied().unwrap_or(0);
+            if expected_gen != current_gen {
+                continue;
+            }
             match phase {
                 0 => {
-                    stack.push((op_id, 1));
+                    stack.push((op_id, 1, expected_gen));
                     if let Some(before) = self.insert_before.get(op_id) {
-                        for &ins in before.iter().rev() {
-                            stack.push((ins, 0));
+                        for &(ins, g) in before.iter().rev() {
+                            stack.push((ins, 0, g));
                         }
                     }
                 }
@@ -4895,14 +4997,27 @@ impl BlockRewriter {
                         new_ops.push(op_id);
                     }
                     if let Some(after) = self.insert_after.get(op_id) {
-                        for &ins in after.iter().rev() {
-                            stack.push((ins, 0));
+                        for &(ins, g) in after.iter().rev() {
+                            stack.push((ins, 0, g));
+                        }
+                    }
+                    if let Some(moved_after) = self.move_after.get(op_id) {
+                        for &(mv, g) in moved_after {
+                            stack.push((mv, 0, g));
                         }
                     }
                 }
                 _ => {}
             }
         }
+        assert_eq!(
+            new_ops.len(),
+            self.member_ops.len(),
+            "BlockRewriter::apply detected cyclic or unreachable move dependencies \
+             (emitted {} of {} live ops)",
+            new_ops.len(),
+            self.member_ops.len(),
+        );
         module.set_block_ops(self.block, new_ops);
         for (op_id, ()) in self.removed {
             if module.ops.contains_key(op_id) {
@@ -6421,6 +6536,166 @@ module @rewriter_test {
             vec![op_a, mid_pre, mid1, mid_post, op_ret]
         );
         m.verify().expect("nested rewrite module must verify");
+    }
+
+    #[test]
+    fn test_block_rewriter_move_after_before_repeated_and_erase() {
+        let src = concat!(
+            "module @move_rw {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %b = stablehlo.abs %x : tensor<4xf32>\n",
+            "    %c = stablehlo.negate %x : tensor<4xf32>\n",
+            "    %d = stablehlo.sqrt %x : tensor<4xf32>\n",
+            "    func.return %d : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let ops = m.block_ops(blk);
+        let (op_a, op_b, op_c, op_d, op_ret) = (ops[0], ops[1], ops[2], ops[3], ops[4]);
+
+        // Move op_a after op_b, then move op_a again after op_c; move op_b after op_c (LIFO ->
+        // op_b immediately after op_c, before op_a); move op_d before op_c; then erase op_b.
+        let mut rw = BlockRewriter::new(&m, blk);
+        rw.move_after(op_a, op_b);
+        rw.move_after(op_a, op_c);
+        rw.move_after(op_b, op_c);
+        rw.move_before(op_d, op_c);
+        rw.erase_op(&mut m, op_b);
+        rw.apply(&mut m);
+
+        assert_eq!(m.block_ops(blk), vec![op_d, op_c, op_a, op_ret]);
+        assert!(!m.ops.contains_key(op_b));
+        m.verify().expect("moved module must verify");
+
+        // Verify LIFO ordering when two ops are moved after the same anchor.
+        let mut rw2 = BlockRewriter::new(&m, blk);
+        rw2.move_after(op_d, op_c);
+        rw2.move_after(op_a, op_c);
+        rw2.apply(&mut m);
+        assert_eq!(m.block_ops(blk), vec![op_c, op_a, op_d, op_ret]);
+        m.verify().expect("lifo move_after module must verify");
+
+        // Verify temporary move cycles broken by a superseding move succeed cleanly.
+        let mut rw3 = BlockRewriter::new(&m, blk);
+        rw3.move_after(op_a, op_d);
+        rw3.move_after(op_d, op_a);
+        rw3.move_after(op_a, op_c);
+        rw3.apply(&mut m);
+        assert_eq!(m.block_ops(blk), vec![op_c, op_a, op_d, op_ret]);
+        m.verify().expect("broken move cycle module must verify");
+    }
+
+    #[test]
+    fn test_block_rewriter_cross_block_move_after_is_lifo() {
+        let mut m = Module::new(Some("cross_block_lifo".into()));
+        let f32_4 = Type::Tensor(TensorType::new(vec![Dim::Static(4)], DType::F32));
+        let fn_blk = m.create_block(None);
+        let arg_x = m.add_block_argument(fn_blk, Some("x".into()), f32_4.clone());
+        let fn_reg = m.create_region(vec![fn_blk]);
+        let root = m.body_block();
+        m.add_operation(
+            root,
+            OpDesc {
+                attributes: [("sym_name".into(), Attribute::String("f".into()))]
+                    .into_iter()
+                    .collect(),
+                regions: vec![fn_reg],
+                ..OpDesc::new(OpName::new("func", "func"))
+            },
+        );
+        let t1 = m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("t1".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "abs"))
+            },
+        );
+        let t2 = m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("t2".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "negate"))
+            },
+        );
+        let inner_blk = m.create_block(None);
+        let inner_reg = m.create_region(vec![inner_blk]);
+        let anchor = m.add_operation(
+            inner_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("u".into()), f32_4.clone())],
+                ..OpDesc::new(OpName::new("stablehlo", "tanh"))
+            },
+        );
+        let u_val = m.ops[anchor].results[0];
+        let yld = m.add_operation(
+            inner_blk,
+            OpDesc {
+                operands: smallvec::smallvec![u_val],
+                ..OpDesc::new(OpName::new("scf", "yield"))
+            },
+        );
+        let if_op = m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![arg_x],
+                result_types: vec![(Some("r".into()), f32_4)],
+                regions: vec![inner_reg],
+                ..OpDesc::new(OpName::new("scf", "if"))
+            },
+        );
+        let r_val = m.ops[if_op].results[0];
+        m.add_operation(
+            fn_blk,
+            OpDesc {
+                operands: smallvec::smallvec![r_val],
+                ..OpDesc::new(OpName::new("func", "return"))
+            },
+        );
+
+        let mut rw = BlockRewriter::new(&m, inner_blk);
+        m.retain_block_ops(fn_blk, |id| id != t2);
+        rw.move_after(t2, anchor);
+        m.retain_block_ops(fn_blk, |id| id != t1);
+        rw.move_after(t1, anchor);
+        rw.apply(&mut m);
+
+        // LIFO order: most recently moved cross-block op (t1) sits closest to anchor.
+        assert_eq!(m.block_ops(inner_blk), vec![anchor, t1, t2, yld]);
+        assert_eq!(m.parent_block(t1), Some(inner_blk));
+        assert_eq!(m.parent_block(t2), Some(inner_blk));
+        m.verify_strict()
+            .expect("cross-block LIFO move_after must verify_strict");
+    }
+
+    #[test]
+    #[should_panic(expected = "cyclic or unreachable move dependencies")]
+    fn test_block_rewriter_rejects_move_cycle() {
+        let src = concat!(
+            "module @move_cycle {\n",
+            "  func.func @f(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %a = stablehlo.tanh %x : tensor<4xf32>\n",
+            "    %b = stablehlo.abs %x : tensor<4xf32>\n",
+            "    func.return %b : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut m = parse_mlir(src).expect("parse");
+        let fn_id = m.functions()[0];
+        let blk = m.regions[m.ops[fn_id].regions[0]].blocks[0];
+        let ops = m.block_ops(blk);
+        let (op_a, op_b) = (ops[0], ops[1]);
+
+        let mut rw = BlockRewriter::new(&m, blk);
+        rw.move_after(op_a, op_b);
+        rw.move_after(op_b, op_a);
+        rw.apply(&mut m);
     }
 
     #[test]

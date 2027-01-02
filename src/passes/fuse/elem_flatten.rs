@@ -9,6 +9,7 @@ use crate::passes::canonicalize::transpose_sink::stamp_fused_provenance;
 use crate::passes::{FuseMatmulEpiloguePass, Pass, PassResult};
 use anyhow::Result;
 use smallvec::SmallVec;
+use std::collections::{HashSet, VecDeque};
 
 fn is_flattenable_elemwise_op(op: &Operation) -> bool {
     if op.name.dialect != "stablehlo" || op.results.len() != 1 {
@@ -216,129 +217,148 @@ where
             continue;
         };
 
-        loop {
-            let mut commuted_in_iter = false;
-            let ops = module.blocks[block_id].ops.clone();
+        let initial_ops = module.block_ops(block_id);
+        let mut rewriter = BlockRewriter::new(module, block_id);
+        let mut worklist: VecDeque<OpId> = initial_ops.iter().copied().collect();
+        let mut in_worklist: HashSet<OpId> = initial_ops.into_iter().collect();
 
-            for &cons_id in &ops {
-                let Some(cons_op) = module.ops.get(cons_id) else {
-                    continue;
-                };
-                if cons_op.name.dialect != "stablehlo" || cons_op.results.len() != 1 {
-                    continue;
-                }
-                let op_short = cons_op.name.name.as_str();
-                let is_unary = cons_op.operands.len() == 1
-                    && matches!(
-                        op_short,
-                        "tanh"
-                            | "abs"
-                            | "negate"
-                            | "exponential"
-                            | "log"
-                            | "logistic"
-                            | "sqrt"
-                            | "rsqrt"
-                    );
-                let is_binary = cons_op.operands.len() == 2
-                    && matches!(op_short, "add" | "multiply" | "maximum");
-                if !is_unary && !is_binary {
-                    continue;
-                }
+        while let Some(cons_id) = worklist.pop_front() {
+            in_worklist.remove(&cons_id);
+            if !rewriter.contains_op(cons_id) {
+                continue;
+            }
+            let Some(cons_op) = module.ops.get(cons_id) else {
+                continue;
+            };
+            if cons_op.name.dialect != "stablehlo" || cons_op.results.len() != 1 {
+                continue;
+            }
+            let cons_res_val = cons_op.results[0];
+            let op_short = cons_op.name.name.as_str();
+            let is_unary = cons_op.operands.len() == 1
+                && matches!(
+                    op_short,
+                    "tanh"
+                        | "abs"
+                        | "negate"
+                        | "exponential"
+                        | "log"
+                        | "logistic"
+                        | "sqrt"
+                        | "rsqrt"
+                );
+            let is_binary =
+                cons_op.operands.len() == 2 && matches!(op_short, "add" | "multiply" | "maximum");
+            if !is_unary && !is_binary {
+                continue;
+            }
 
-                let r_val = cons_op.operands[0];
-                let other_val_opt = is_binary.then(|| cons_op.operands[1]);
-                if module.use_count(r_val) != 1 {
-                    continue;
-                }
-                let ValueDef::OpResult { op: resh_id, .. } = module.values[r_val].def else {
-                    continue;
-                };
-                let Some(resh_op) = module.ops.get(resh_id) else {
-                    continue;
-                };
-                if !resh_op.is_op("stablehlo", "reshape") || resh_op.operands.len() != 1 {
-                    continue;
-                }
-                let src_val = resh_op.operands[0];
-                let src_ty = module.values[src_val].ty.clone();
-                let ValueDef::OpResult { op: prod_id, .. } = module.values[src_val].def else {
-                    continue;
-                };
-                let Some(prod_op) = module.ops.get(prod_id) else {
-                    continue;
-                };
-                let prod_eligible = prod_op.is_op("stablehlo", "dot_general")
-                    || prod_op.is_op("stablehlo", "add")
-                    || prod_op.is_op("stablehlo", "composite");
-                if !prod_eligible {
-                    continue;
-                }
+            let r_val = cons_op.operands[0];
+            let other_val_opt = is_binary.then(|| cons_op.operands[1]);
+            if module.use_count(r_val) != 1 {
+                continue;
+            }
+            let ValueDef::OpResult { op: resh_id, .. } = module.values[r_val].def else {
+                continue;
+            };
+            let Some(resh_op) = module.ops.get(resh_id) else {
+                continue;
+            };
+            if !resh_op.is_op("stablehlo", "reshape") || resh_op.operands.len() != 1 {
+                continue;
+            }
+            let src_val = resh_op.operands[0];
+            let src_ty = module.values[src_val].ty.clone();
+            let ValueDef::OpResult { op: prod_id, .. } = module.values[src_val].def else {
+                continue;
+            };
+            let Some(prod_op) = module.ops.get(prod_id) else {
+                continue;
+            };
+            let prod_eligible = prod_op.is_op("stablehlo", "dot_general")
+                || prod_op.is_op("stablehlo", "add")
+                || prod_op.is_op("stablehlo", "composite");
+            if !prod_eligible {
+                continue;
+            }
 
-                let mut new_operands: SmallVec<[ValueId; 4]> = smallvec::smallvec![src_val];
-                let mut dead_other_resh: Option<OpId> = None;
-                let mut retype_other_const: Option<ValueId> = None;
-                if let Some(other_val) = other_val_opt {
-                    let ValueDef::OpResult { op: other_def, .. } = module.values[other_val].def
-                    else {
-                        continue;
-                    };
-                    let Some(other_op) = module.ops.get(other_def) else {
-                        continue;
-                    };
-                    if other_op.is_op("stablehlo", "reshape")
-                        && other_op.operands.len() == 1
-                        && module.values[other_op.operands[0]].ty == src_ty
-                    {
-                        new_operands.push(other_op.operands[0]);
-                        if module.use_count(other_val) == 1 {
-                            dead_other_resh = Some(other_def);
-                        }
-                    } else if other_op.is_op("stablehlo", "constant")
-                        && module.use_count(other_val) == 1
-                    {
-                        retype_other_const = Some(other_val);
-                        new_operands.push(other_val);
-                    } else {
-                        continue;
+            let mut new_operands: SmallVec<[ValueId; 4]> = smallvec::smallvec![src_val];
+            let mut dead_other_resh: Option<OpId> = None;
+            let mut retype_other_const: Option<ValueId> = None;
+            if let Some(other_val) = other_val_opt {
+                let ValueDef::OpResult { op: other_def, .. } = module.values[other_val].def else {
+                    continue;
+                };
+                let Some(other_op) = module.ops.get(other_def) else {
+                    continue;
+                };
+                if other_op.is_op("stablehlo", "reshape")
+                    && other_op.operands.len() == 1
+                    && module.values[other_op.operands[0]].ty == src_ty
+                {
+                    new_operands.push(other_op.operands[0]);
+                    if module.use_count(other_val) == 1 {
+                        dead_other_resh = Some(other_def);
+                    }
+                } else if other_op.is_op("stablehlo", "constant")
+                    && module.use_count(other_val) == 1
+                {
+                    retype_other_const = Some(other_val);
+                    new_operands.push(other_val);
+                } else {
+                    continue;
+                }
+            }
+
+            let cons_name = cons_op.name.clone();
+            let cons_attrs = cons_op.attributes.clone();
+            let cons_loc = cons_op.location.clone();
+            let resh_attrs = resh_op.attributes.clone();
+            let resh_loc = resh_op.location.clone();
+
+            if let Some(other_val) = retype_other_const {
+                module.values[other_val].ty = src_ty.clone();
+            }
+            module.values[r_val].ty = src_ty;
+            let merged_locs = [resh_loc, cons_loc];
+            module.set_operands(resh_id, new_operands);
+            if let Some(elem_mut) = module.ops.get_mut(resh_id) {
+                elem_mut.name = cons_name;
+                elem_mut.attributes = cons_attrs;
+                stamp_fused_provenance(elem_mut, &merged_locs);
+            }
+            module.set_operands(cons_id, smallvec::smallvec![r_val]);
+            if let Some(resh_mut) = module.ops.get_mut(cons_id) {
+                resh_mut.name = OpName::new("stablehlo", "reshape");
+                resh_mut.attributes = resh_attrs;
+                stamp_fused_provenance(resh_mut, &merged_locs);
+            }
+            if let Some(dead_id) = dead_other_resh {
+                if rewriter.contains_op(dead_id) {
+                    rewriter.erase_op(module, dead_id);
+                } else if let Some(owner) = module.parent_block(dead_id) {
+                    module.remove_op(owner, dead_id);
+                } else {
+                    module.remove_op_unlinked(dead_id);
+                }
+            } else if let Some(other_val) = other_val_opt
+                && module.use_count(other_val) == 1
+            {
+                for user_id in module.users_of(other_val) {
+                    if rewriter.contains_op(user_id) && in_worklist.insert(user_id) {
+                        worklist.push_back(user_id);
                     }
                 }
-
-                let cons_name = cons_op.name.clone();
-                let cons_attrs = cons_op.attributes.clone();
-                let cons_loc = cons_op.location.clone();
-                let resh_attrs = resh_op.attributes.clone();
-                let resh_loc = resh_op.location.clone();
-
-                if let Some(other_val) = retype_other_const {
-                    module.values[other_val].ty = src_ty.clone();
-                }
-                module.values[r_val].ty = src_ty;
-                let merged_locs = [resh_loc, cons_loc];
-                module.set_operands(resh_id, new_operands);
-                if let Some(elem_mut) = module.ops.get_mut(resh_id) {
-                    elem_mut.name = cons_name;
-                    elem_mut.attributes = cons_attrs;
-                    stamp_fused_provenance(elem_mut, &merged_locs);
-                }
-                module.set_operands(cons_id, smallvec::smallvec![r_val]);
-                if let Some(resh_mut) = module.ops.get_mut(cons_id) {
-                    resh_mut.name = OpName::new("stablehlo", "reshape");
-                    resh_mut.attributes = resh_attrs;
-                    stamp_fused_provenance(resh_mut, &merged_locs);
-                }
-                if let Some(dead_id) = dead_other_resh {
-                    module.remove_op(block_id, dead_id);
-                }
-                total_commuted += 1;
-                commuted_in_iter = true;
-                break;
             }
-
-            if !commuted_in_iter {
-                break;
+            for user_id in module.users_of(cons_res_val) {
+                if rewriter.contains_op(user_id) && in_worklist.insert(user_id) {
+                    worklist.push_back(user_id);
+                }
             }
+            total_commuted += 1;
         }
+
+        rewriter.apply(module);
     }
 
     if total_commuted > 0 {

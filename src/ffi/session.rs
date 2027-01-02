@@ -361,6 +361,8 @@ impl Serialize for SessionTensorSpec {
 struct SessionMetadata {
     function: String,
     execution_mode: String,
+    providers: Vec<String>,
+    provider_options: IndexMap<String, serde_json::Value>,
     openmp_enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     intra_op_num_threads: Option<usize>,
@@ -372,9 +374,22 @@ struct SessionMetadata {
     adapter_name: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct ProviderSpec {
+    mode: ExecutionMode,
+    target_cfg: TargetConfig,
+    cache_dir: Option<PathBuf>,
+    no_cache: bool,
+    wgpu_device: crate::codegen::WgpuDeviceOptions,
+    shape_cache_size: usize,
+    allow_lossy_narrowing: bool,
+    raw_options: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Debug)]
 struct ParsedSessionConfig {
     mode: ExecutionMode,
+    providers: Option<Vec<ProviderSpec>>,
     target_cfg: TargetConfig,
     cache_dir: Option<PathBuf>,
     no_cache: bool,
@@ -1412,6 +1427,7 @@ pub struct CastForgeSession {
     interpreter_state: Option<(Module, OpId)>,
     function_name: String,
     execution_mode: ExecutionMode,
+    active_provider_options: serde_json::Map<String, serde_json::Value>,
     allow_lossy_narrowing: bool,
     openmp_enabled: bool,
     intra_op_num_threads: Option<usize>,
@@ -1600,6 +1616,7 @@ impl CastForgeSession {
             interpreter_state: None,
             function_name: meta.function,
             execution_mode: ExecutionMode::Compiled,
+            active_provider_options: serde_json::Map::new(),
             allow_lossy_narrowing: false,
             openmp_enabled: meta.openmp_enabled,
             intra_op_num_threads: effective_threads,
@@ -3433,6 +3450,73 @@ unsafe fn list_devices_inner(out_devices_json: *mut *mut c_char) -> Result<(), F
     Ok(())
 }
 
+fn is_compiled_provider_available() -> bool {
+    cfg!(unix) && crate::codegen::disk_cache::try_compiler_version_fingerprint("cc").is_some()
+}
+
+fn is_wgpu_provider_available() -> bool {
+    #[cfg(feature = "gpu-wgpu")]
+    {
+        crate::codegen::list_wgpu_devices().is_ok_and(|devices| !devices.is_empty())
+    }
+    #[cfg(not(feature = "gpu-wgpu"))]
+    {
+        false
+    }
+}
+
+fn available_providers_list() -> Vec<&'static str> {
+    let mut providers = Vec::with_capacity(3);
+    if is_wgpu_provider_available() {
+        providers.push(ExecutionMode::Wgpu.as_str());
+    }
+    if is_compiled_provider_available() {
+        providers.push(ExecutionMode::Compiled.as_str());
+    }
+    providers.push(ExecutionMode::Interpreter.as_str());
+    providers
+}
+
+/// Enumerates available execution providers on this host and writes a JSON array of provider
+/// names (e.g. `["wgpu","compiled","interpreter"]`) into `*out_providers_json`.
+///
+/// `"wgpu"` is included only when built with `--features gpu-wgpu` and a live adapter exists;
+/// `"compiled"` is included when native compilation is ready; `"interpreter"` is always included.
+/// Never fails with a missing-feature error when `gpu-wgpu` is disabled.
+///
+/// # Safety
+///
+/// - `out_providers_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+pub unsafe extern "C" fn castforge_available_providers(
+    out_providers_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe {
+        init_out_ptr(out_providers_json);
+        init_out_ptr(out_error);
+    }
+    run_ffi_checked(
+        "castforge_available_providers",
+        &[out_providers_json.cast::<()>(), out_error.cast::<()>()],
+        out_error,
+        || unsafe { available_providers_inner(out_providers_json) },
+    )
+}
+
+unsafe fn available_providers_inner(out_providers_json: *mut *mut c_char) -> Result<(), FfiError> {
+    if out_providers_json.is_null() {
+        return Err(FfiError::invalid_argument(
+            "Null pointer passed to castforge_available_providers",
+        ));
+    }
+    let providers = available_providers_list();
+    let json = serde_json::to_string(&providers).map_err(|e| FfiError::runtime(e.to_string()))?;
+    unsafe { write_c_string(out_providers_json, &json) };
+    Ok(())
+}
+
 /// Frees an owned [`CastForgeTensor`] array and its inner `data` and `shape` buffers returned by
 /// [`castforge_session_run`]. Safe to call with null or `num_tensors == 0`.
 ///
@@ -3463,6 +3547,115 @@ pub unsafe extern "C" fn castforge_free_tensors(tensors: *mut CastForgeTensor, n
     drop(boxed);
 }
 
+enum PreparedProviderBackend {
+    Interpreter,
+    CompiledStatic {
+        compiled_lib: CompiledNativeLib,
+        openmp_enabled: bool,
+        intra_op_num_threads: Option<usize>,
+    },
+    CompiledDynamic {
+        openmp_enabled: bool,
+        intra_op_num_threads: Option<usize>,
+    },
+    WgpuStatic {
+        wgpu_executor: Box<crate::codegen::WgpuExecutor>,
+    },
+    WgpuDynamic,
+}
+
+fn try_prepare_provider(
+    provider: &ProviderSpec,
+    module: &Module,
+    function_name: &str,
+    inputs: &[SessionTensorSpec],
+    outputs: &[SessionTensorSpec],
+    is_dynamic: bool,
+) -> Result<PreparedProviderBackend, FfiError> {
+    match provider.mode {
+        ExecutionMode::Compiled => {
+            if is_dynamic {
+                validate_compiled_specs_dtypes(inputs, outputs).map_err(FfiError::unsupported)?;
+                if !is_compiled_provider_available() {
+                    return Err(FfiError::unsupported(
+                        "Compiled execution provider is unavailable: host C compiler `cc` not \
+                         found or unsupported platform",
+                    ));
+                }
+                let omp = provider.target_cfg.uses_openmp_parallel();
+                let threads = if omp {
+                    provider.target_cfg.intra_op_num_threads
+                } else {
+                    Some(1)
+                };
+                Ok(PreparedProviderBackend::CompiledDynamic {
+                    openmp_enabled: omp,
+                    intra_op_num_threads: threads,
+                })
+            } else {
+                validate_compiled_specs(inputs, outputs).map_err(FfiError::unsupported)?;
+                let (loaded, effective_openmp) = compile_and_load_native_lib(
+                    module,
+                    function_name,
+                    &provider.target_cfg,
+                    provider.cache_dir.as_deref(),
+                    provider.no_cache,
+                )
+                .map_err(FfiError::compile)?;
+                let effective_threads = if effective_openmp {
+                    provider.target_cfg.intra_op_num_threads
+                } else {
+                    Some(1)
+                };
+                Ok(PreparedProviderBackend::CompiledStatic {
+                    compiled_lib: loaded,
+                    openmp_enabled: effective_openmp,
+                    intra_op_num_threads: effective_threads,
+                })
+            }
+        }
+        ExecutionMode::Wgpu => {
+            if is_dynamic {
+                validate_wgpu_specs_dtypes(inputs, outputs, provider.allow_lossy_narrowing)
+                    .map_err(FfiError::unsupported)?;
+                let devices = crate::codegen::list_wgpu_devices()
+                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
+                if devices.is_empty() {
+                    return Err(FfiError::device(
+                        "No live `wgpu` compute adapters found on this host",
+                    ));
+                }
+                Ok(PreparedProviderBackend::WgpuDynamic)
+            } else {
+                validate_wgpu_specs(inputs, outputs, provider.allow_lossy_narrowing)
+                    .map_err(FfiError::unsupported)?;
+                let exec = crate::codegen::WgpuExecutor::compile_with_device(
+                    module,
+                    &provider.target_cfg,
+                    Some(function_name),
+                    &provider.wgpu_device,
+                )
+                .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
+                validate_wgpu_storage_compatibility(
+                    inputs,
+                    outputs,
+                    exec.plan(),
+                    provider.allow_lossy_narrowing,
+                )
+                .map_err(FfiError::unsupported)?;
+                Ok(PreparedProviderBackend::WgpuStatic {
+                    wgpu_executor: Box::new(exec),
+                })
+            }
+        }
+        ExecutionMode::Interpreter => {
+            validate_interpreter_specs_dtypes(inputs, outputs, provider.allow_lossy_narrowing)
+                .map_err(FfiError::unsupported)?;
+            Ok(PreparedProviderBackend::Interpreter)
+        }
+    }
+}
+
 unsafe fn build_session_from_module(
     mut module: Module,
     fn_opt: Option<&str>,
@@ -3470,7 +3663,8 @@ unsafe fn build_session_from_module(
     out_session: *mut *mut CastForgeSession,
 ) -> Result<(), FfiError> {
     let ParsedSessionConfig {
-        mode: execution_mode,
+        mode,
+        providers,
         target_cfg,
         cache_dir,
         no_cache,
@@ -3482,6 +3676,18 @@ unsafe fn build_session_from_module(
         profile_file_prefix,
         profile_max_spans,
     } = parsed_cfg;
+    let providers = providers.unwrap_or_else(|| {
+        vec![ProviderSpec {
+            mode,
+            target_cfg,
+            cache_dir,
+            no_cache,
+            wgpu_device,
+            shape_cache_size,
+            allow_lossy_narrowing,
+            raw_options: serde_json::Map::new(),
+        }]
+    });
 
     if !free_dim_overrides.is_empty() {
         apply_shape_overrides(&mut module, &free_dim_overrides)
@@ -3514,114 +3720,108 @@ unsafe fn build_session_from_module(
     }
 
     let is_dynamic = has_dynamic_dims(&inputs, &outputs);
-    let mut module = Some(module);
-    let mut shape_jit = None;
+    let mut errors: Vec<(&'static str, FfiError)> = Vec::new();
+    let mut selected: Option<(ProviderSpec, PreparedProviderBackend)> = None;
 
-    let (compiled_lib, openmp_enabled, intra_op_num_threads) =
-        if execution_mode == ExecutionMode::Compiled {
-            if is_dynamic {
-                validate_compiled_specs_dtypes(&inputs, &outputs).map_err(FfiError::unsupported)?;
-                let omp = target_cfg.uses_openmp_parallel();
-                let threads = if omp {
-                    target_cfg.intra_op_num_threads
-                } else {
-                    Some(1)
-                };
-                if let Some(owned_module) = module.take() {
-                    shape_jit = Some(ShapeJitState::new(
-                        owned_module,
-                        fn_id,
-                        target_cfg,
-                        cache_dir.clone(),
-                        no_cache,
-                        wgpu_device.clone(),
-                        free_dim_overrides.clone(),
-                        shape_cache_size,
-                    ));
-                }
-                (None, omp, threads)
-            } else {
-                validate_compiled_specs(&inputs, &outputs).map_err(FfiError::unsupported)?;
-                let mod_ref = module
-                    .as_ref()
-                    .ok_or_else(|| FfiError::invalid_state("IR module was unexpectedly moved"))?;
-                let (loaded, effective_openmp) = compile_and_load_native_lib(
-                    mod_ref,
-                    &function_name,
-                    &target_cfg,
-                    cache_dir.as_deref(),
-                    no_cache,
-                )
-                .map_err(FfiError::compile)?;
-                let effective_threads = if effective_openmp {
-                    target_cfg.intra_op_num_threads
-                } else {
-                    Some(1)
-                };
-                (Some(loaded), effective_openmp, effective_threads)
+    for provider in providers {
+        match try_prepare_provider(
+            &provider,
+            &module,
+            &function_name,
+            &inputs,
+            &outputs,
+            is_dynamic,
+        ) {
+            Ok(backend) => {
+                selected = Some((provider, backend));
+                break;
             }
-        } else if execution_mode == ExecutionMode::Interpreter {
-            validate_interpreter_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)
-                .map_err(FfiError::unsupported)?;
-            (None, false, Some(1))
-        } else {
-            (None, false, None)
-        };
-
-    let wgpu_executor = if execution_mode == ExecutionMode::Wgpu {
-        if is_dynamic {
-            validate_wgpu_specs_dtypes(&inputs, &outputs, allow_lossy_narrowing)
-                .map_err(FfiError::unsupported)?;
-            #[cfg(not(feature = "gpu-wgpu"))]
-            {
-                let _ = crate::codegen::list_wgpu_devices()
-                    .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
+            Err(err) => {
+                errors.push((provider.mode.as_str(), err));
             }
-            if let Some(owned_module) = module.take() {
-                shape_jit = Some(ShapeJitState::new(
-                    owned_module,
-                    fn_id,
-                    target_cfg,
-                    cache_dir,
-                    no_cache,
-                    wgpu_device,
-                    free_dim_overrides,
-                    shape_cache_size,
-                ));
-            }
-            None
-        } else {
-            validate_wgpu_specs(&inputs, &outputs, allow_lossy_narrowing)
-                .map_err(FfiError::unsupported)?;
-            let mod_ref = module
-                .as_ref()
-                .ok_or_else(|| FfiError::invalid_state("IR module was unexpectedly moved"))?;
-            let exec = crate::codegen::WgpuExecutor::compile_with_device(
-                mod_ref,
-                &target_cfg,
-                Some(&function_name),
-                &wgpu_device,
-            )
-            .map_err(|e| classify_anyhow_error(&e, CastForgeStatus::Device))?;
-            validate_wgpu_storage_compatibility(
-                &inputs,
-                &outputs,
-                exec.plan(),
-                allow_lossy_narrowing,
-            )
-            .map_err(FfiError::unsupported)?;
-            Some(exec)
         }
-    } else {
-        None
+    }
+
+    let Some((chosen, backend)) = selected else {
+        if errors.len() == 1
+            && let Some((_, err)) = errors.pop()
+        {
+            return Err(err);
+        }
+        let summary = errors
+            .into_iter()
+            .map(|(name, err)| format!("[{name}]: {}", err.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(FfiError::runtime(format!(
+            "All requested execution providers failed: {summary}"
+        )));
     };
 
-    let interpreter_state = if execution_mode == ExecutionMode::Interpreter && shape_jit.is_none() {
-        module.map(|m| (m, fn_id))
-    } else {
-        drop(module);
-        None
-    };
+    let execution_mode = chosen.mode;
+    let allow_lossy_narrowing = chosen.allow_lossy_narrowing;
+    let active_provider_options = chosen.raw_options;
+    let mut compiled_lib = None;
+    let mut wgpu_executor = None;
+    let mut shape_jit = None;
+    let mut interpreter_state = None;
+    let openmp_enabled;
+    let intra_op_num_threads;
+
+    match backend {
+        PreparedProviderBackend::Interpreter => {
+            openmp_enabled = false;
+            intra_op_num_threads = Some(1);
+            interpreter_state = Some((module, fn_id));
+        }
+        PreparedProviderBackend::CompiledStatic {
+            compiled_lib: lib,
+            openmp_enabled: omp,
+            intra_op_num_threads: threads,
+        } => {
+            openmp_enabled = omp;
+            intra_op_num_threads = threads;
+            compiled_lib = Some(lib);
+        }
+        PreparedProviderBackend::CompiledDynamic {
+            openmp_enabled: omp,
+            intra_op_num_threads: threads,
+        } => {
+            openmp_enabled = omp;
+            intra_op_num_threads = threads;
+            shape_jit = Some(ShapeJitState::new(
+                module,
+                fn_id,
+                chosen.target_cfg,
+                chosen.cache_dir,
+                chosen.no_cache,
+                chosen.wgpu_device,
+                free_dim_overrides,
+                chosen.shape_cache_size,
+            ));
+        }
+        PreparedProviderBackend::WgpuStatic {
+            wgpu_executor: exec,
+        } => {
+            openmp_enabled = false;
+            intra_op_num_threads = None;
+            wgpu_executor = Some(*exec);
+        }
+        PreparedProviderBackend::WgpuDynamic => {
+            openmp_enabled = false;
+            intra_op_num_threads = None;
+            shape_jit = Some(ShapeJitState::new(
+                module,
+                fn_id,
+                chosen.target_cfg,
+                chosen.cache_dir,
+                chosen.no_cache,
+                chosen.wgpu_device,
+                free_dim_overrides,
+                chosen.shape_cache_size,
+            ));
+        }
+    }
 
     let profiling =
         enable_profiling.then(|| SessionProfilerState::new(profile_file_prefix, profile_max_spans));
@@ -3630,6 +3830,7 @@ unsafe fn build_session_from_module(
         interpreter_state,
         function_name,
         execution_mode,
+        active_provider_options,
         allow_lossy_narrowing,
         openmp_enabled,
         intra_op_num_threads,
@@ -3913,9 +4114,17 @@ unsafe fn session_metadata_inner(
         ));
     }
     let sess = unsafe { &*session };
+    let active_provider = sess.execution_mode.as_str().to_string();
+    let mut provider_options = IndexMap::with_capacity(1);
+    provider_options.insert(
+        active_provider.clone(),
+        serde_json::Value::Object(sess.active_provider_options.clone()),
+    );
     let meta = SessionMetadata {
         function: sess.function_name.clone(),
-        execution_mode: sess.execution_mode.as_str().to_string(),
+        execution_mode: active_provider.clone(),
+        providers: vec![active_provider],
+        provider_options,
         openmp_enabled: sess.openmp_enabled,
         intra_op_num_threads: sess.intra_op_num_threads,
         inputs: sess.inputs.clone(),
@@ -4892,10 +5101,217 @@ unsafe fn session_run_into_inner(
     }
 }
 
+fn parse_provider_name(raw: &str) -> Result<ExecutionMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "interpreter" | "eval" | "reference" => Ok(ExecutionMode::Interpreter),
+        "compiled" | "native" | "jit" => Ok(ExecutionMode::Compiled),
+        "wgpu" | "wgsl" => Ok(ExecutionMode::Wgpu),
+        other => Err(format!(
+            "Unknown execution provider `{other}` \
+             (expected one of: `interpreter`, `compiled`, `wgpu`)"
+        )),
+    }
+}
+
+struct BaseProviderDefaults<'a> {
+    target_map: &'a serde_json::Map<String, serde_json::Value>,
+    target_cfg: &'a TargetConfig,
+    cache_dir: &'a Option<PathBuf>,
+    no_cache: bool,
+    device: &'a Option<String>,
+    allow_cpu_fallback: bool,
+    shape_cache_size: usize,
+    allow_lossy_narrowing: bool,
+}
+
+fn parse_provider_entry(
+    entry: serde_json::Value,
+    idx: usize,
+    defaults: &BaseProviderDefaults<'_>,
+) -> Result<ProviderSpec, String> {
+    let (mode, mut opts_map) = match entry {
+        serde_json::Value::String(s) => (parse_provider_name(&s)?, serde_json::Map::new()),
+        serde_json::Value::Object(mut map) => {
+            let name_val = map.remove("name").ok_or_else(|| {
+                format!(
+                    "Invalid `providers[{idx}]` in config_json: object entry must include a \
+                     string `name` field"
+                )
+            })?;
+            let serde_json::Value::String(name_str) = name_val else {
+                return Err(format!(
+                    "Invalid `providers[{idx}].name` in config_json: expected string"
+                ));
+            };
+            let mode = parse_provider_name(&name_str)?;
+            let opts_map = match map.remove("options") {
+                None | Some(serde_json::Value::Null) => serde_json::Map::new(),
+                Some(serde_json::Value::Object(o)) => o,
+                Some(_) => {
+                    return Err(format!(
+                        "Invalid `providers[{idx}].options` in config_json: expected JSON object"
+                    ));
+                }
+            };
+            if let Some(extra_key) = map.keys().next() {
+                return Err(format!(
+                    "Unknown field `{extra_key}` in `providers[{idx}]` \
+                     (expected only `name` and optional `options`)"
+                ));
+            }
+            (mode, opts_map)
+        }
+        _ => {
+            return Err(format!(
+                "Invalid `providers[{idx}]` in config_json: expected provider name string or \
+                 `{{\"name\": ..., \"options\": ...}}` object"
+            ));
+        }
+    };
+
+    let raw_options = opts_map.clone();
+    if opts_map.is_empty() {
+        return Ok(ProviderSpec {
+            mode,
+            target_cfg: *defaults.target_cfg,
+            cache_dir: defaults.cache_dir.clone(),
+            no_cache: defaults.no_cache,
+            wgpu_device: crate::codegen::WgpuDeviceOptions {
+                device: defaults.device.clone(),
+                allow_cpu_fallback: defaults.allow_cpu_fallback,
+            },
+            shape_cache_size: defaults.shape_cache_size,
+            allow_lossy_narrowing: defaults.allow_lossy_narrowing,
+            raw_options,
+        });
+    }
+
+    let cache_dir = match opts_map.remove("cache_dir") {
+        None => defaults.cache_dir.clone(),
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "Invalid `cache_dir` in `providers[{idx}].options`: expected string"
+            ));
+        }
+    };
+
+    let no_cache = match opts_map.remove("no_cache") {
+        None => defaults.no_cache,
+        Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(format!(
+                "Invalid `no_cache` in `providers[{idx}].options`: expected boolean"
+            ));
+        }
+    };
+    if no_cache && cache_dir.is_some() {
+        return Err(format!(
+            "Invalid `providers[{idx}].options`: `no_cache` and `cache_dir` cannot both be set"
+        ));
+    }
+
+    let device = match opts_map.remove("device") {
+        None => defaults.device.clone(),
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "Invalid `device` in `providers[{idx}].options`: expected string"
+            ));
+        }
+    };
+
+    let allow_cpu_fallback = match opts_map.remove("allow_cpu_fallback") {
+        None => defaults.allow_cpu_fallback,
+        Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(format!(
+                "Invalid `allow_cpu_fallback` in `providers[{idx}].options`: expected boolean"
+            ));
+        }
+    };
+
+    let shape_cache_size = match opts_map.remove("shape_cache_size") {
+        None => defaults.shape_cache_size,
+        Some(serde_json::Value::Null) => DEFAULT_SHAPE_CACHE_SIZE,
+        Some(v) => {
+            let Some(n) = v.as_u64().and_then(|u| usize::try_from(u).ok()) else {
+                return Err(format!(
+                    "Invalid `shape_cache_size` in `providers[{idx}].options`: expected integer \
+                     in 1..={MAX_SHAPE_CACHE_SIZE}"
+                ));
+            };
+            if n == 0 || n > MAX_SHAPE_CACHE_SIZE {
+                return Err(format!(
+                    "Invalid `shape_cache_size` in `providers[{idx}].options`: expected integer \
+                     in 1..={MAX_SHAPE_CACHE_SIZE}, got {n}"
+                ));
+            }
+            n
+        }
+    };
+
+    let allow_lossy_narrowing = match opts_map.remove("allow_lossy_narrowing") {
+        None => defaults.allow_lossy_narrowing,
+        Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(b)) => b,
+        Some(_) => {
+            return Err(format!(
+                "Invalid `allow_lossy_narrowing` in `providers[{idx}].options`: expected boolean"
+            ));
+        }
+    };
+
+    let target_cfg = if opts_map.is_empty() {
+        *defaults.target_cfg
+    } else {
+        let mut merged = defaults.target_map.clone();
+        for (k, v) in opts_map {
+            merged.insert(k, v);
+        }
+        let merged_json =
+            serde_json::to_string(&serde_json::Value::Object(merged)).map_err(|e| e.to_string())?;
+        resolve_target_config(&merged_json).map_err(|e| e.message)?
+    };
+
+    Ok(ProviderSpec {
+        mode,
+        target_cfg,
+        cache_dir,
+        no_cache,
+        wgpu_device: crate::codegen::WgpuDeviceOptions {
+            device,
+            allow_cpu_fallback,
+        },
+        shape_cache_size,
+        allow_lossy_narrowing,
+        raw_options,
+    })
+}
+
 fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
     if cfg_str.is_empty() {
         return Ok(ParsedSessionConfig {
             mode: ExecutionMode::Interpreter,
+            providers: None,
             target_cfg: TargetConfig::default(),
             cache_dir: None,
             no_cache: false,
@@ -4914,12 +5330,12 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
         .as_object_mut()
         .ok_or_else(|| "Invalid config_json: expected JSON object".to_string())?;
 
-    let mode = match obj.remove("execution_mode") {
-        None | Some(serde_json::Value::Null) => ExecutionMode::Interpreter,
+    let raw_mode = match obj.remove("execution_mode") {
+        None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "" | "interpreter" | "eval" | "reference" => ExecutionMode::Interpreter,
-            "compiled" | "native" | "jit" => ExecutionMode::Compiled,
-            "wgpu" | "wgsl" => ExecutionMode::Wgpu,
+            "" | "interpreter" | "eval" | "reference" => Some(ExecutionMode::Interpreter),
+            "compiled" | "native" | "jit" => Some(ExecutionMode::Compiled),
+            "wgpu" | "wgsl" => Some(ExecutionMode::Wgpu),
             other => {
                 return Err(format!(
                     "Unknown execution_mode `{other}` \
@@ -4931,6 +5347,18 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
             return Err("Invalid `execution_mode` in config_json: expected string".to_string());
         }
     };
+
+    let raw_providers = obj.remove("providers");
+    if let (Some(mode), Some(prov_val)) = (raw_mode, raw_providers.as_ref())
+        && !prov_val.is_null()
+        && mode != ExecutionMode::Interpreter
+    {
+        return Err(format!(
+            "Invalid session config: non-default `execution_mode` (`{}`) and `providers` \
+             cannot both be set",
+            mode.as_str()
+        ));
+    }
 
     let cache_dir = match obj.remove("cache_dir") {
         None | Some(serde_json::Value::Null) => None,
@@ -5087,7 +5515,8 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
     };
 
     let explicit_profile_ops = obj.get("profile_ops").is_some_and(|v| !v.is_null());
-    let mut target_cfg = if obj.is_empty() {
+    let target_map = obj.clone();
+    let mut target_cfg = if target_map.is_empty() {
         TargetConfig::default()
     } else {
         let rem = serde_json::to_string(&val).map_err(|e| e.to_string())?;
@@ -5096,8 +5525,47 @@ fn parse_session_config(cfg_str: &str) -> Result<ParsedSessionConfig, String> {
     if enable_profiling && !explicit_profile_ops {
         target_cfg.profile_ops = true;
     }
+
+    let providers = match raw_providers {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(entries)) => {
+            if entries.is_empty() {
+                return Err("Invalid `providers` in config_json: must not be empty \
+                     (expected one or more of: `interpreter`, `compiled`, `wgpu`)"
+                    .to_string());
+            }
+            let defaults = BaseProviderDefaults {
+                target_map: &target_map,
+                target_cfg: &target_cfg,
+                cache_dir: &cache_dir,
+                no_cache,
+                device: &device,
+                allow_cpu_fallback,
+                shape_cache_size,
+                allow_lossy_narrowing,
+            };
+            let mut parsed_providers = Vec::with_capacity(entries.len());
+            for (idx, entry) in entries.into_iter().enumerate() {
+                parsed_providers.push(parse_provider_entry(entry, idx, &defaults)?);
+            }
+            Some(parsed_providers)
+        }
+        Some(_) => {
+            return Err(
+                "Invalid `providers` in config_json: expected non-empty array of provider names \
+                 or `{\"name\": ..., \"options\": ...}` objects"
+                    .to_string(),
+            );
+        }
+    };
+
+    let mode = providers
+        .as_ref()
+        .and_then(|list| list.first().map(|p| p.mode))
+        .unwrap_or_else(|| raw_mode.unwrap_or(ExecutionMode::Interpreter));
     Ok(ParsedSessionConfig {
         mode,
+        providers,
         target_cfg,
         cache_dir,
         no_cache,
@@ -9915,6 +10383,7 @@ mod tests {
         }\n";
         let make_cfg = || ParsedSessionConfig {
             mode: ExecutionMode::Compiled,
+            providers: None,
             target_cfg: TargetConfig::default(),
             cache_dir: Some(cache_dir.clone()),
             no_cache: false,
@@ -12935,6 +13404,210 @@ mod tests {
         assert_eq!(from_art_json["shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["symbolic_shape"], serde_json::json!([2, 3]));
         assert_eq!(from_art_json["dim_params"], serde_json::json!([null, null]));
+    }
+
+    #[test]
+    fn test_castforge_available_providers_discovery_and_guards() {
+        let mut prov_ptr: *mut c_char = std::ptr::null_mut();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let rc = unsafe { castforge_available_providers(&raw mut prov_ptr, &raw mut err_ptr) };
+        assert_eq!(rc, 0, "castforge_available_providers must succeed");
+        assert!(err_ptr.is_null(), "out_error must be null on success");
+        assert!(!prov_ptr.is_null(), "out_providers_json must be non-null");
+        let json_str = unsafe { CStr::from_ptr(prov_ptr) }
+            .to_str()
+            .expect("utf8")
+            .to_string();
+        unsafe { castforge_free_string(prov_ptr) };
+
+        let providers: Vec<String> =
+            serde_json::from_str(&json_str).expect("parse available providers JSON array");
+        assert!(
+            providers.contains(&"interpreter".to_string()),
+            "interpreter must always be available: {providers:?}"
+        );
+        #[cfg(not(feature = "gpu-wgpu"))]
+        assert!(
+            !providers.contains(&"wgpu".to_string()),
+            "wgpu must be omitted when gpu-wgpu feature is disabled: {providers:?}"
+        );
+
+        // Null output pointer fails cleanly.
+        let mut null_err: *mut c_char = std::ptr::null_mut();
+        let rc_null =
+            unsafe { castforge_available_providers(std::ptr::null_mut(), &raw mut null_err) };
+        assert_ne!(rc_null, 0);
+        assert!(!null_err.is_null());
+        unsafe { castforge_free_string(null_err) };
+
+        // Aliased output pointers fail cleanly.
+        let mut alias_slot: *mut c_char = std::ptr::null_mut();
+        let alias_ptr = &raw mut alias_slot;
+        let rc_alias = unsafe { castforge_available_providers(alias_ptr, alias_ptr) };
+        assert_ne!(rc_alias, 0);
+    }
+
+    #[test]
+    fn test_parse_session_config_providers_validation_and_options() {
+        // String entries + object entry with options inheriting base TargetConfig.
+        let parsed = parse_session_config(
+            r#"{
+                "simd_width": 8,
+                "intra_op_num_threads": 2,
+                "providers": [
+                    {
+                        "name": "wgpu",
+                        "options": {"device": "vulkan://0", "allow_cpu_fallback": false}
+                    },
+                    {"name": "compiled", "options": {"intra_op_num_threads": 4, "no_cache": true}},
+                    "interpreter"
+                ]
+            }"#,
+        )
+        .expect("parse providers with options");
+        let list = parsed.providers.expect("providers list");
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].mode, ExecutionMode::Wgpu);
+        assert_eq!(list[0].wgpu_device.device.as_deref(), Some("vulkan://0"));
+        assert!(!list[0].wgpu_device.allow_cpu_fallback);
+        assert_eq!(list[1].mode, ExecutionMode::Compiled);
+        assert_eq!(list[1].target_cfg.intra_op_num_threads, Some(4));
+        assert_eq!(list[1].target_cfg.simd_width, 8);
+        assert!(list[1].no_cache);
+        assert_eq!(list[2].mode, ExecutionMode::Interpreter);
+
+        // Default execution_mode ("interpreter") + providers is allowed.
+        let with_default_mode = parse_session_config(
+            r#"{"execution_mode": "interpreter", "providers": ["wgpu", "interpreter"]}"#,
+        )
+        .expect("default execution_mode with providers");
+        assert_eq!(with_default_mode.providers.expect("providers").len(), 2);
+
+        // Non-default execution_mode + providers is rejected.
+        let conflict = parse_session_config(
+            r#"{"execution_mode": "compiled", "providers": ["wgpu", "interpreter"]}"#,
+        )
+        .expect_err("non-default execution_mode + providers must fail");
+        assert!(conflict.contains("execution_mode"));
+        assert!(conflict.contains("providers"));
+
+        // Empty providers array is rejected and lists valid providers.
+        let empty_err =
+            parse_session_config(r#"{"providers": []}"#).expect_err("empty providers must fail");
+        assert!(empty_err.contains("interpreter"));
+        assert!(empty_err.contains("compiled"));
+        assert!(empty_err.contains("wgpu"));
+
+        // Invalid provider name is rejected and lists valid providers.
+        let bad_name = parse_session_config(r#"{"providers": ["cuda"]}"#)
+            .expect_err("unknown provider must fail");
+        assert!(bad_name.contains("cuda"));
+        assert!(bad_name.contains("interpreter"));
+        assert!(bad_name.contains("compiled"));
+        assert!(bad_name.contains("wgpu"));
+
+        // Non-array providers is rejected.
+        let bad_type = parse_session_config(r#"{"providers": "interpreter"}"#)
+            .expect_err("string providers must fail");
+        assert!(bad_type.contains("providers"));
+
+        // Unknown field in provider entry object is rejected.
+        let bad_field =
+            parse_session_config(r#"{"providers": [{"name": "interpreter", "extra": 1}]}"#)
+                .expect_err("unknown provider field must fail");
+        assert!(bad_field.contains("extra"));
+    }
+
+    #[test]
+    fn test_session_provider_fallback_metadata_and_aggregated_error() {
+        let mlir = "module {\n\
+            func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n\
+                %c = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>\n\
+                %r = stablehlo.add %arg0, %c : tensor<2xf32>\n\
+                return %r : tensor<2xf32>\n\
+            }\n\
+        }\n";
+        let c_mlir = CString::new(mlir).expect("c_mlir");
+
+        let create_and_meta = |cfg: &str| -> Result<serde_json::Value, String> {
+            let c_cfg = CString::new(cfg).expect("c_cfg");
+            let mut sess: *mut CastForgeSession = std::ptr::null_mut();
+            let mut err_ptr: *mut c_char = std::ptr::null_mut();
+            let rc = unsafe {
+                castforge_session_create(
+                    c_mlir.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    c_cfg.as_ptr(),
+                    &raw mut sess,
+                    &raw mut err_ptr,
+                )
+            };
+            if rc != 0 {
+                let msg = if err_ptr.is_null() {
+                    String::new()
+                } else {
+                    let s = unsafe { CStr::from_ptr(err_ptr) }
+                        .to_str()
+                        .expect("utf8")
+                        .to_string();
+                    unsafe { castforge_free_string(err_ptr) };
+                    s
+                };
+                return Err(msg);
+            }
+            let mut meta_ptr: *mut c_char = std::ptr::null_mut();
+            let mut meta_err: *mut c_char = std::ptr::null_mut();
+            let mrc =
+                unsafe { castforge_session_metadata(sess, &raw mut meta_ptr, &raw mut meta_err) };
+            assert_eq!(mrc, 0);
+            let meta_str = unsafe { CStr::from_ptr(meta_ptr) }
+                .to_str()
+                .expect("utf8")
+                .to_string();
+            unsafe {
+                castforge_free_string(meta_ptr);
+                castforge_session_destroy(sess);
+            }
+            Ok(serde_json::from_str(&meta_str).expect("parse metadata"))
+        };
+
+        // Fallback from wgpu to interpreter when gpu-wgpu is disabled.
+        #[cfg(not(feature = "gpu-wgpu"))]
+        {
+            let meta = create_and_meta(r#"{"providers": ["wgpu", "interpreter"]}"#)
+                .expect("wgpu -> interpreter fallback");
+            assert_eq!(meta["execution_mode"], "interpreter");
+            assert_eq!(meta["providers"], serde_json::json!(["interpreter"]));
+            assert_eq!(
+                meta["provider_options"],
+                serde_json::json!({"interpreter": {}})
+            );
+
+            // All failing providers return an aggregated error mentioning each provider.
+            let agg_err = create_and_meta(
+                r#"{"providers": [{"name": "wgpu", "options": {"device": "bad"}}, "wgpu"]}"#,
+            )
+            .expect_err("all failing providers must error");
+            assert!(
+                agg_err.contains("All requested execution providers failed"),
+                "unexpected error: {agg_err}"
+            );
+            assert!(agg_err.contains("[wgpu]:"));
+        }
+
+        // Provider options on winning provider are recorded in metadata.
+        let opts_meta = create_and_meta(
+            r#"{"providers":[{"name":"interpreter","options":{"allow_lossy_narrowing":true}}]}"#,
+        )
+        .expect("interpreter with options");
+        assert_eq!(opts_meta["execution_mode"], "interpreter");
+        assert_eq!(opts_meta["providers"], serde_json::json!(["interpreter"]));
+        assert_eq!(
+            opts_meta["provider_options"],
+            serde_json::json!({"interpreter": {"allow_lossy_narrowing": true}})
+        );
     }
 
     #[test]

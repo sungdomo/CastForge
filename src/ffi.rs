@@ -6,13 +6,13 @@ use crate::codegen::{
     generate_synthetic_inputs, inspect_module, validate_thread_count, validate_workgroup_size,
 };
 use crate::ir::{
-    BytecodeError, ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset, Module, OpId,
-    ParseError, ShapeVerifyError, TensorResolveError, VerifyError, detect_export_format,
-    detect_import_format, export_gguf_file, export_gguf_file_with_options, export_onnx_binary_file,
-    export_onnx_file, import_gguf_bytes, import_gguf_file, import_hf_config_json,
-    import_hf_model_dir, import_onnx_bytes, import_onnx_file, import_onnx_json,
-    import_safetensors_bytes, import_safetensors_file, is_mlir_bytecode, parse_mlir,
-    parse_mlir_bytecode, print_mlir,
+    BytecodeError, ExportTensorView, GgmlType, GgufExportOptions, GgufExportPreset,
+    GgufTensorTypeOverride, MAX_GGUF_TENSOR_TYPE_OVERRIDES, Module, OpId, ParseError,
+    ShapeVerifyError, TensorResolveError, VerifyError, detect_export_format, detect_import_format,
+    export_gguf_file, export_gguf_file_with_options, export_onnx_binary_file, export_onnx_file,
+    import_gguf_bytes, import_gguf_file, import_hf_config_json, import_hf_model_dir,
+    import_onnx_bytes, import_onnx_file, import_onnx_json, import_safetensors_bytes,
+    import_safetensors_file, is_mlir_bytecode, parse_mlir, parse_mlir_bytecode, print_mlir,
 };
 use crate::passes::{PassManager, PassRegistry};
 use serde::Deserialize;
@@ -29,11 +29,12 @@ pub use session::{
     CastForgeDType, CastForgeSession, CastForgeTensor, CompiledExecutionWorkspace,
     SessionTensorData, SessionTensorInfo, ShapeCacheStats, build_artifact_metadata,
     build_artifact_metadata_with_config, build_artifact_metadata_with_overrides,
-    castforge_free_tensors, castforge_list_devices, castforge_session_create,
-    castforge_session_create_from_bytes, castforge_session_create_from_file,
-    castforge_session_create_from_lib, castforge_session_create_from_lib_with_config,
-    castforge_session_destroy, castforge_session_end_profiling, castforge_session_metadata,
-    castforge_session_run, castforge_session_run_into,
+    castforge_available_providers, castforge_free_tensors, castforge_list_devices,
+    castforge_session_create, castforge_session_create_from_bytes,
+    castforge_session_create_from_file, castforge_session_create_from_lib,
+    castforge_session_create_from_lib_with_config, castforge_session_destroy,
+    castforge_session_end_profiling, castforge_session_metadata, castforge_session_run,
+    castforge_session_run_into,
 };
 
 /// ABI version exported by [`castforge_abi_version`] (matches `CASTFORGE_ABI_VERSION`).
@@ -323,6 +324,37 @@ pub(crate) fn classify_anyhow_with_message(
     FfiError::new(default_status, message)
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TensorTypeOverrideJson {
+    Spec(String),
+    Object {
+        pattern: String,
+        #[serde(alias = "type")]
+        target_type: String,
+    },
+}
+
+impl TensorTypeOverrideJson {
+    fn into_override(self) -> Result<GgufTensorTypeOverride, FfiError> {
+        match self {
+            Self::Spec(spec) => GgufTensorTypeOverride::parse(&spec)
+                .map_err(|e| FfiError::invalid_argument(format!("{e:#}"))),
+            Self::Object {
+                pattern,
+                target_type,
+            } => {
+                let target_type = GgmlType::parse_export_target(&target_type)
+                    .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
+                Ok(GgufTensorTypeOverride {
+                    pattern,
+                    target_type,
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ExportOptionsJson {
@@ -334,6 +366,14 @@ struct ExportOptionsJson {
     leave_output_tensor: Option<bool>,
     #[serde(alias = "gguf_output_tensor_type")]
     output_tensor_type: Option<String>,
+    #[serde(alias = "gguf_token_embedding_type")]
+    token_embedding_type: Option<String>,
+    #[serde(
+        alias = "gguf_tensor_type",
+        alias = "tensor_type",
+        alias = "tensor_types"
+    )]
+    tensor_type_overrides: Vec<TensorTypeOverrideJson>,
 }
 
 impl ExportOptionsJson {
@@ -342,6 +382,8 @@ impl ExportOptionsJson {
             || self.pure.is_some()
             || self.leave_output_tensor.is_some()
             || self.output_tensor_type.is_some()
+            || self.token_embedding_type.is_some()
+            || !self.tensor_type_overrides.is_empty()
     }
 
     fn into_gguf_options(self) -> Result<GgufExportOptions, FfiError> {
@@ -357,16 +399,36 @@ impl ExportOptionsJson {
             .map(GgmlType::parse_export_target)
             .transpose()
             .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
+        let token_embedding_type = self
+            .token_embedding_type
+            .as_deref()
+            .map(GgmlType::parse_export_target)
+            .transpose()
+            .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
+        if self.tensor_type_overrides.len() > MAX_GGUF_TENSOR_TYPE_OVERRIDES {
+            return Err(FfiError::invalid_argument(format!(
+                "Too many GGUF tensor type overrides: {} exceeds maximum allowed \
+                 ({MAX_GGUF_TENSOR_TYPE_OVERRIDES})",
+                self.tensor_type_overrides.len()
+            )));
+        }
+        let tensor_type_overrides = self
+            .tensor_type_overrides
+            .into_iter()
+            .map(TensorTypeOverrideJson::into_override)
+            .collect::<Result<Vec<_>, _>>()?;
         let opts = GgufExportOptions {
             target_type: None,
             preset,
             pure: self.pure.unwrap_or(false),
             leave_output_tensor: self.leave_output_tensor.unwrap_or(false),
             output_tensor_type,
+            token_embedding_type,
+            tensor_type_overrides,
             imatrix: None,
         };
         opts.validate()
-            .map_err(|e| FfiError::invalid_argument(e.to_string()))?;
+            .map_err(|e| FfiError::invalid_argument(format!("{e:#}")))?;
         Ok(opts)
     }
 }
@@ -627,7 +689,9 @@ pub unsafe extern "C" fn castforge_export_model(
 /// `onnx`, `onnx-json`, or `safetensors`).
 ///
 /// For `gguf` export, `options_json` may specify `gguf_type` (or `type` / `target_type`), `pure`,
-/// `leave_output_tensor`, and `output_tensor_type`.
+/// `leave_output_tensor`, `output_tensor_type`, `token_embedding_type`, and
+/// `tensor_type_overrides` (list of `"<regex=type>"` strings or `{"pattern", "target_type"}`
+/// objects).
 ///
 /// Returns `0` on success or a non-zero status code on failure (populating `*out_error` when
 /// non-null).
@@ -2590,6 +2654,22 @@ mod tests {
                 r#"{"gguf_type":"q4_k","pure":true,"output_tensor_type":"f16"}"#,
                 "pure",
             ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"token_embedding_type":"q6_k"}"#,
+                "pure",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","pure":true,"tensor_type_overrides":[".*w.*=f16"]}"#,
+                "pure",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","tensor_type_overrides":["[bad=f16"]}"#,
+                "Invalid regex",
+            ),
+            (
+                r#"{"gguf_type":"q4_k","tensor_type_overrides":["a{10000}=f16"]}"#,
+                "size limit",
+            ),
             (r#"{"pure":true}"#, "requires"),
             (r#"{"leave_output_tensor":true}"#, "requires"),
         ] {
@@ -2613,6 +2693,64 @@ mod tests {
                 "expected `{expected}` for {json_str}, got: {err_msg}"
             );
         }
+
+        // Exceeding MAX_GGUF_TENSOR_TYPE_OVERRIDES via FFI JSON fails before regex compilation.
+        let excessive_rules: Vec<String> = (0..=MAX_GGUF_TENSOR_TYPE_OVERRIDES)
+            .map(|i| format!(r#""blk\\.{i}\\.attn_q=f16""#))
+            .collect();
+        let excessive_json = format!(
+            r#"{{"gguf_type":"q4_k","tensor_type_overrides":[{}]}}"#,
+            excessive_rules.join(",")
+        );
+        let excessive_c = CString::new(excessive_json).expect("excessive json");
+        let mut excess_err: *mut c_char = std::ptr::null_mut();
+        let rc_excess = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_q4km_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                excessive_c.as_ptr(),
+                &raw mut excess_err,
+            )
+        };
+        assert_ne!(rc_excess, 0, "expected FFI error for excessive rules");
+        let excess_msg = take_c_string(excess_err);
+        assert!(
+            excess_msg.contains("Too many GGUF tensor type overrides"),
+            "unexpected FFI error for excessive rules: {excess_msg}"
+        );
+
+        // Valid token_embedding_type and tensor_type_overrides succeed via FFI.
+        let out_overrides = tmp_dir.join("overrides.gguf");
+        let out_overrides_c =
+            CString::new(out_overrides.to_str().expect("utf8 path")).expect("cstr");
+        let opts_overrides = CString::new(concat!(
+            r#"{"gguf_type":"q4_k_m","token_embedding_type":"q6_k","#,
+            r#""tensor_type_overrides":[".*attn.*=f16","#,
+            r#"{"pattern":".*router.*","target_type":"f32"}]}"#,
+        ))
+        .expect("overrides json");
+        let mut ov_err: *mut c_char = std::ptr::null_mut();
+        let rc_ov = unsafe {
+            castforge_export_model_with_options(
+                mlir.as_ptr(),
+                out_overrides_c.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                opts_overrides.as_ptr(),
+                &raw mut ov_err,
+            )
+        };
+        assert_eq!(
+            rc_ov,
+            0,
+            "FFI export with overrides failed: {}",
+            take_c_string(ov_err)
+        );
+        assert!(out_overrides.exists());
 
         // Non-GGUF format rejects GGUF quantization options.
         let out_onnx = tmp_dir.join("mismatch.onnx");

@@ -580,3 +580,19 @@ pub unsafe extern "C" fn castforge_list_devices(
 ) -> i32 {
     unsafe { castforge::ffi::castforge_list_devices(out_devices_json, out_error) }
 }
+
+/// Enumerates available execution providers on this host and writes a JSON array of provider names
+/// (e.g. `["compiled","interpreter"]`) to `*out_providers_json`.
+///
+/// # Safety
+///
+/// - `out_providers_json` must be a valid non-null pointer to `*mut c_char`.
+/// - `out_error` may be null or a valid pointer to `*mut c_char`.
+/// - Non-null output pointers must not alias one another.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn castforge_available_providers(
+    out_providers_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    unsafe { castforge::ffi::castforge_available_providers(out_providers_json, out_error) }
+}

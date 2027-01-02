@@ -112,6 +112,7 @@ jobs:
           for entry in \
             bin/castforge \
             include/castforge.h \
+            include/castforge.hpp \
             lib/libcastforge.so \
             lib/libcastforge.a \
             lib/pkgconfig/castforge.pc \

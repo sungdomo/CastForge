@@ -910,6 +910,173 @@ class TargetConfig:
         return result
 
 
+ProviderEntry = str | tuple[str, Mapping[str, Any]] | Mapping[str, Any]
+
+_VALID_PROVIDER_ALIASES: dict[str, str] = {
+    "interpreter": "interpreter",
+    "eval": "interpreter",
+    "reference": "interpreter",
+    "compiled": "compiled",
+    "native": "compiled",
+    "jit": "compiled",
+    "wgpu": "wgpu",
+    "wgsl": "wgpu",
+}
+
+
+def _normalize_provider_name(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise CastForgeInvalidArgumentError(
+            "Invalid provider name: expected a string (one of: `interpreter`, `compiled`, `wgpu`)"
+        )
+    key = raw.strip().lower()
+    canonical = _VALID_PROVIDER_ALIASES.get(key)
+    if canonical is None:
+        raise CastForgeInvalidArgumentError(
+            f"Unknown execution provider `{raw}` "
+            "(expected one of: `interpreter`, `compiled`, `wgpu`)"
+        )
+    return canonical
+
+
+def _normalize_provider_options(opts: Any, idx: int) -> dict[str, Any]:
+    if not isinstance(opts, Mapping):
+        raise CastForgeInvalidArgumentError(
+            f"Invalid options for providers[{idx}]: expected a mapping"
+        )
+    normalized: dict[str, Any] = {}
+    for k, v in opts.items():
+        if not isinstance(k, str) or not k.strip():
+            raise CastForgeInvalidArgumentError(
+                f"Invalid option key `{k!r}` in providers[{idx}]: expected non-empty string"
+            )
+        if v is None:
+            continue
+        normalized[k] = os.fspath(v) if isinstance(v, os.PathLike) else v
+    return normalized
+
+
+def _normalize_providers(providers: Any) -> list[str | dict[str, Any]]:
+    if isinstance(providers, (str, bytes, bytearray)) or not isinstance(providers, Sequence):
+        raise CastForgeInvalidArgumentError(
+            "Invalid providers: expected a non-empty sequence of provider names or "
+            "(name, options) entries (valid providers: `interpreter`, `compiled`, `wgpu`)"
+        )
+    if len(providers) == 0:
+        raise CastForgeInvalidArgumentError(
+            "Invalid providers: must not be empty "
+            "(expected one or more of: `interpreter`, `compiled`, `wgpu`)"
+        )
+    result: list[str | dict[str, Any]] = []
+    for idx, entry in enumerate(providers):
+        if isinstance(entry, str):
+            result.append(_normalize_provider_name(entry))
+        elif isinstance(entry, tuple):
+            if len(entry) != 2:
+                raise CastForgeInvalidArgumentError(
+                    f"Invalid providers[{idx}]: expected a (provider_name, options_dict) pair"
+                )
+            name, opts = entry
+            canon = _normalize_provider_name(name)
+            norm_opts = _normalize_provider_options(opts, idx)
+            result.append({"name": canon, "options": norm_opts})
+        elif isinstance(entry, Mapping):
+            if "name" not in entry:
+                raise CastForgeInvalidArgumentError(
+                    f"Invalid providers[{idx}]: object entry must include a `name` key"
+                )
+            extra = set(entry.keys()) - {"name", "options"}
+            if extra:
+                extra_key = sorted(str(k) for k in extra)[0]
+                raise CastForgeInvalidArgumentError(
+                    f"Unknown key `{extra_key}` in providers[{idx}] "
+                    "(expected only `name` and optional `options`)"
+                )
+            canon = _normalize_provider_name(entry["name"])
+            raw_opts = entry.get("options")
+            if raw_opts is None:
+                result.append({"name": canon, "options": {}})
+            else:
+                result.append(
+                    {"name": canon, "options": _normalize_provider_options(raw_opts, idx)}
+                )
+        else:
+            raise CastForgeInvalidArgumentError(
+                f"Invalid providers[{idx}]: expected a provider name string, "
+                "(name, options) tuple, or {'name': ..., 'options': ...} mapping"
+            )
+    return result
+
+
+def _is_non_default_execution_mode(mode: str | None) -> bool:
+    if mode is None:
+        return False
+    if not isinstance(mode, str):
+        return True
+    return mode.strip().lower() not in ("", "interpreter", "eval", "reference")
+
+
+@dataclass
+class SessionOptions:
+    """Reusable session configuration options for `InferenceSession` and `CastForge`."""
+
+    execution_mode: str | None = None
+    providers: Sequence[ProviderEntry] | None = None
+    config: TargetConfig | Mapping[str, Any] | None = None
+    arch: str | None = None
+    intra_op_num_threads: int | None = None
+    cache_dir: str | os.PathLike[str] | None = None
+    no_cache: bool | None = None
+    device: str | None = None
+    allow_cpu_fallback: bool | None = None
+    allow_lossy_narrowing: bool | None = None
+    free_dim_overrides: Mapping[str, int] | None = None
+    shape_cache_size: int | None = None
+    enable_profiling: bool | None = None
+    profile_file_prefix: str | os.PathLike[str] | None = None
+    pipeline: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize explicitly configured (non-None) `config_json` fields to a JSON-ready dict."""
+        result: dict[str, Any] = {}
+        if isinstance(self.config, TargetConfig):
+            result.update(self.config.to_dict())
+        elif self.config is not None:
+            result.update({k: v for k, v in self.config.items() if v is not None})
+        if self.arch is not None:
+            result["arch"] = self.arch
+        if self.intra_op_num_threads is not None:
+            result["intra_op_num_threads"] = self.intra_op_num_threads
+        if self.cache_dir is not None:
+            result["cache_dir"] = os.fspath(self.cache_dir)
+        if self.no_cache is not None:
+            result["no_cache"] = self.no_cache
+        if self.device is not None:
+            result["device"] = self.device
+        if self.allow_cpu_fallback is not None:
+            result["allow_cpu_fallback"] = self.allow_cpu_fallback
+        if self.allow_lossy_narrowing is not None:
+            result["allow_lossy_narrowing"] = self.allow_lossy_narrowing
+        if self.free_dim_overrides is not None:
+            result["free_dim_overrides"] = dict(self.free_dim_overrides)
+        if self.shape_cache_size is not None:
+            result["shape_cache_size"] = self.shape_cache_size
+        if self.enable_profiling is not None:
+            result["enable_profiling"] = self.enable_profiling
+        if self.profile_file_prefix is not None:
+            result["profile_file_prefix"] = os.fspath(self.profile_file_prefix)
+        if self.providers is not None:
+            if _is_non_default_execution_mode(self.execution_mode):
+                raise CastForgeInvalidArgumentError(
+                    "Invalid session config: non-default `execution_mode` "
+                    f"(`{self.execution_mode}`) and `providers` cannot both be set"
+                )
+            result["providers"] = _normalize_providers(self.providers)
+        elif self.execution_mode is not None:
+            result["execution_mode"] = self.execution_mode
+        return result
+
+
 def _default_lib_name() -> str:
     sys_name = platform.system().lower()
     if sys_name != "linux":
@@ -1205,6 +1372,13 @@ class CastForge:
                     ctypes.POINTER(ctypes.c_void_p),
                 ]
                 self._lib.castforge_list_devices.restype = ctypes.c_int32
+
+            if hasattr(self._lib, "castforge_available_providers"):
+                self._lib.castforge_available_providers.argtypes = [
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                self._lib.castforge_available_providers.restype = ctypes.c_int32
         except AttributeError as exc:
             raise CastForgeUnsupportedError(
                 f"Loaded native library `{self._lib_path}` is missing required CastForge C ABI "
@@ -1543,15 +1717,43 @@ class CastForge:
             self._free_ptr(out_devices)
             self._free_ptr(out_err)
 
+    def get_available_providers(self) -> list[str]:
+        """Return available execution providers on this host in priority order."""
+        if not hasattr(self._lib, "castforge_available_providers"):
+            raise CastForgeUnsupportedError(
+                "Loaded libcastforge does not export `castforge_available_providers`"
+            )
+        out_providers = ctypes.c_void_p()
+        out_err = ctypes.c_void_p()
+        try:
+            rc = self._lib.castforge_available_providers(
+                ctypes.byref(out_providers),
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                self._raise_ffi_error(rc, out_err, "castforge_available_providers")
+            raw_json = self._take_string(out_providers)
+            parsed: Any = json.loads(raw_json) if raw_json else []
+            if not isinstance(parsed, list) or not all(isinstance(p, str) for p in parsed):
+                raise CastForgeRuntimeError(
+                    "Invalid `castforge_available_providers` payload: expected list of strings"
+                )
+            return [str(p) for p in parsed]
+        finally:
+            self._free_ptr(out_providers)
+            self._free_ptr(out_err)
+
     def create_session(
         self,
         model: str | bytes | os.PathLike[str],
         *,
         format: str | None = None,
         func: str | None = None,
-        pipeline: str = "",
+        pipeline: str | None = None,
         weights_path: str | os.PathLike[str] | None = None,
-        execution_mode: str = "interpreter",
+        execution_mode: str | None = None,
+        providers: Sequence[ProviderEntry] | None = None,
+        sess_options: SessionOptions | None = None,
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
@@ -1562,7 +1764,7 @@ class CastForge:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
-        enable_profiling: bool = False,
+        enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
     ) -> InferenceSession:
         """Create a reusable `InferenceSession` backed by this `CastForge` native library.
@@ -1577,6 +1779,8 @@ class CastForge:
             pipeline=pipeline,
             weights_path=weights_path,
             execution_mode=execution_mode,
+            providers=providers,
+            sess_options=sess_options,
             config=config,
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
@@ -1623,71 +1827,160 @@ class InferenceSession:
     """Reusable CastForge inference session with binary tensor transport and N-D NumPy support."""
 
     @staticmethod
+    def _resolve_pipeline(pipeline: str | None, sess_options: SessionOptions | None) -> str:
+        if pipeline is not None:
+            return pipeline
+        if sess_options is not None:
+            if not isinstance(sess_options, SessionOptions):
+                raise CastForgeError(
+                    f"Invalid sess_options: expected SessionOptions, got "
+                    f"{type(sess_options).__name__}"
+                )
+            if sess_options.pipeline is not None:
+                return sess_options.pipeline
+        return ""
+
+    @staticmethod
     def _build_session_config(
         *,
-        execution_mode: str,
-        config: TargetConfig | Mapping[str, Any] | None,
-        arch: str | None,
-        intra_op_num_threads: int | None,
-        cache_dir: str | os.PathLike[str] | None,
+        execution_mode: str | None = None,
+        providers: Sequence[ProviderEntry] | None = None,
+        sess_options: SessionOptions | None = None,
+        config: TargetConfig | Mapping[str, Any] | None = None,
+        arch: str | None = None,
+        intra_op_num_threads: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
         no_cache: bool | None = None,
         device: str | None = None,
         allow_cpu_fallback: bool | None = None,
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
-        enable_profiling: bool = False,
+        enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
+        if sess_options is not None and not isinstance(sess_options, SessionOptions):
+            raise CastForgeError(
+                f"Invalid sess_options: expected SessionOptions, got {type(sess_options).__name__}"
+            )
+
         cfg_dict: dict[str, Any] = {}
+        if sess_options is not None and sess_options.config is not None:
+            if isinstance(sess_options.config, TargetConfig):
+                cfg_dict.update(sess_options.config.to_dict())
+            else:
+                cfg_dict.update({k: v for k, v in sess_options.config.items() if v is not None})
         if isinstance(config, TargetConfig):
             cfg_dict.update(config.to_dict())
         elif config is not None:
             cfg_dict.update({k: v for k, v in config.items() if v is not None})
-        if arch is not None:
-            cfg_dict["arch"] = arch
-        if intra_op_num_threads is not None:
-            if isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int):
+
+        eff_arch = arch if arch is not None else (sess_options.arch if sess_options else None)
+        eff_threads = (
+            intra_op_num_threads
+            if intra_op_num_threads is not None
+            else (sess_options.intra_op_num_threads if sess_options else None)
+        )
+        eff_cache_dir = (
+            cache_dir
+            if cache_dir is not None
+            else (sess_options.cache_dir if sess_options else None)
+        )
+        eff_no_cache = (
+            no_cache if no_cache is not None else (sess_options.no_cache if sess_options else None)
+        )
+        eff_device = (
+            device if device is not None else (sess_options.device if sess_options else None)
+        )
+        eff_cpu_fallback = (
+            allow_cpu_fallback
+            if allow_cpu_fallback is not None
+            else (sess_options.allow_cpu_fallback if sess_options else None)
+        )
+        eff_lossy = (
+            allow_lossy_narrowing
+            if allow_lossy_narrowing is not None
+            else (sess_options.allow_lossy_narrowing if sess_options else None)
+        )
+        eff_free_dims = (
+            free_dim_overrides
+            if free_dim_overrides is not None
+            else (sess_options.free_dim_overrides if sess_options else None)
+        )
+        eff_shape_cache = (
+            shape_cache_size
+            if shape_cache_size is not None
+            else (sess_options.shape_cache_size if sess_options else None)
+        )
+        eff_profiling = (
+            enable_profiling
+            if enable_profiling is not None
+            else (
+                sess_options.enable_profiling
+                if sess_options is not None and sess_options.enable_profiling is not None
+                else False
+            )
+        )
+        eff_prefix = (
+            profile_file_prefix
+            if profile_file_prefix is not None
+            else (sess_options.profile_file_prefix if sess_options else None)
+        )
+        eff_mode = (
+            execution_mode
+            if execution_mode is not None
+            else (sess_options.execution_mode if sess_options else None)
+        )
+        eff_providers = (
+            providers
+            if providers is not None
+            else (sess_options.providers if sess_options else None)
+        )
+
+        if eff_arch is not None:
+            cfg_dict["arch"] = eff_arch
+        if eff_threads is not None:
+            if isinstance(eff_threads, bool) or not isinstance(eff_threads, int):
                 raise CastForgeInvalidArgumentError(
                     "Invalid intra_op_num_threads: expected an integer >= 1"
                 )
-            cfg_dict["intra_op_num_threads"] = intra_op_num_threads
-        if cache_dir is not None:
-            cfg_dict["cache_dir"] = os.fspath(cache_dir)
-        if no_cache is not None:
-            if not isinstance(no_cache, bool):
+            cfg_dict["intra_op_num_threads"] = eff_threads
+        if eff_cache_dir is not None:
+            cfg_dict["cache_dir"] = os.fspath(eff_cache_dir)
+        if eff_no_cache is not None:
+            if not isinstance(eff_no_cache, bool):
                 raise CastForgeInvalidArgumentError("Invalid no_cache: expected a boolean")
-            cfg_dict["no_cache"] = no_cache
+            cfg_dict["no_cache"] = eff_no_cache
         if cfg_dict.get("no_cache") is True:
             raw_cache_dir = cfg_dict.get("cache_dir")
             if isinstance(raw_cache_dir, str) and raw_cache_dir.strip():
                 raise CastForgeInvalidArgumentError(
                     "Invalid session config: `no_cache` and `cache_dir` cannot both be set"
                 )
-        if device is not None:
-            if not isinstance(device, str):
+        if eff_device is not None:
+            if not isinstance(eff_device, str):
                 raise CastForgeInvalidArgumentError("Invalid device: expected a string")
-            cfg_dict["device"] = device
-        if allow_cpu_fallback is not None:
-            if not isinstance(allow_cpu_fallback, bool):
+            cfg_dict["device"] = eff_device
+        if eff_cpu_fallback is not None:
+            if not isinstance(eff_cpu_fallback, bool):
                 raise CastForgeInvalidArgumentError(
                     "Invalid allow_cpu_fallback: expected a boolean"
                 )
-            cfg_dict["allow_cpu_fallback"] = allow_cpu_fallback
-        if allow_lossy_narrowing is not None:
-            if not isinstance(allow_lossy_narrowing, bool):
+            cfg_dict["allow_cpu_fallback"] = eff_cpu_fallback
+        if eff_lossy is not None:
+            if not isinstance(eff_lossy, bool):
                 raise CastForgeInvalidArgumentError(
                     "Invalid allow_lossy_narrowing: expected a boolean"
                 )
-            cfg_dict["allow_lossy_narrowing"] = allow_lossy_narrowing
-        if free_dim_overrides is not None:
-            if not isinstance(free_dim_overrides, Mapping):
+            cfg_dict["allow_lossy_narrowing"] = eff_lossy
+        if eff_free_dims is not None:
+            if not isinstance(eff_free_dims, Mapping):
                 raise CastForgeInvalidArgumentError(
                     "Invalid free_dim_overrides: expected mapping of dimension names to "
                     "positive integers"
                 )
             overrides_dict: dict[str, int] = {}
-            for dim_name, dim_val in free_dim_overrides.items():
+            for dim_name, dim_val in eff_free_dims.items():
                 if not isinstance(dim_name, str) or not dim_name.strip():
                     raise CastForgeInvalidArgumentError(
                         "Invalid free_dim_overrides: dimension names must be non-empty strings"
@@ -1699,27 +1992,27 @@ class InferenceSession:
                     )
                 overrides_dict[dim_name.strip()] = dim_val
             cfg_dict["free_dim_overrides"] = overrides_dict
-        if shape_cache_size is not None:
+        if eff_shape_cache is not None:
             if (
-                isinstance(shape_cache_size, bool)
-                or not isinstance(shape_cache_size, int)
-                or shape_cache_size < 1
-                or shape_cache_size > 256
+                isinstance(eff_shape_cache, bool)
+                or not isinstance(eff_shape_cache, int)
+                or eff_shape_cache < 1
+                or eff_shape_cache > 256
             ):
                 raise CastForgeInvalidArgumentError(
                     "Invalid shape_cache_size: expected an integer in 1..=256"
                 )
-            cfg_dict["shape_cache_size"] = shape_cache_size
-        if not isinstance(enable_profiling, bool):
+            cfg_dict["shape_cache_size"] = eff_shape_cache
+        if not isinstance(eff_profiling, bool):
             raise CastForgeInvalidArgumentError("Invalid enable_profiling: expected a boolean")
-        if enable_profiling:
+        if eff_profiling:
             cfg_dict["enable_profiling"] = True
-        if profile_file_prefix is not None:
-            if not isinstance(profile_file_prefix, (str, os.PathLike)):
+        if eff_prefix is not None:
+            if not isinstance(eff_prefix, (str, os.PathLike)):
                 raise CastForgeInvalidArgumentError(
                     "Invalid profile_file_prefix: expected a string or PathLike"
                 )
-            prefix_str = os.fspath(profile_file_prefix)
+            prefix_str = os.fspath(eff_prefix)
             if "\x00" in prefix_str:
                 raise CastForgeInvalidArgumentError(
                     "Invalid profile_file_prefix: must not contain NUL bytes"
@@ -1729,7 +2022,19 @@ class InferenceSession:
                     "Invalid profile_file_prefix: must not be empty"
                 )
             cfg_dict["profile_file_prefix"] = prefix_str
-        cfg_dict["execution_mode"] = execution_mode
+
+        if eff_providers is not None:
+            if _is_non_default_execution_mode(eff_mode):
+                raise CastForgeInvalidArgumentError(
+                    "Invalid session config: non-default `execution_mode` "
+                    f"(`{eff_mode}`) and `providers` cannot both be set"
+                )
+            cfg_dict["providers"] = _normalize_providers(eff_providers)
+            cfg_dict.pop("execution_mode", None)
+        else:
+            if eff_mode is not None and not isinstance(eff_mode, str):
+                raise CastForgeInvalidArgumentError("Invalid execution_mode: expected a string")
+            cfg_dict["execution_mode"] = eff_mode if eff_mode is not None else "interpreter"
         return cfg_dict
 
     def _init_from_mlir_text(
@@ -1860,9 +2165,11 @@ class InferenceSession:
         *,
         format: str | None = None,
         func: str | None = None,
-        pipeline: str = "",
+        pipeline: str | None = None,
         weights_path: str | os.PathLike[str] | None = None,
-        execution_mode: str = "interpreter",
+        execution_mode: str | None = None,
+        providers: Sequence[ProviderEntry] | None = None,
+        sess_options: SessionOptions | None = None,
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
@@ -1873,15 +2180,18 @@ class InferenceSession:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
-        enable_profiling: bool = False,
+        enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> None:
         self._client = client if client is not None else CastForge(lib_path=lib_path)
         self._handle = ctypes.c_void_p()
+        eff_pipeline = self._resolve_pipeline(pipeline, sess_options)
         cfg_dict = self._build_session_config(
             execution_mode=execution_mode,
+            providers=providers,
+            sess_options=sess_options,
             config=config,
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
@@ -1895,15 +2205,16 @@ class InferenceSession:
             enable_profiling=enable_profiling,
             profile_file_prefix=profile_file_prefix,
         )
+        default_mode = str(cfg_dict.get("execution_mode", "interpreter"))
 
         if isinstance(model, os.PathLike):
             self._init_from_file(
                 model,
                 format=format,
                 func=func,
-                pipeline=pipeline,
+                pipeline=eff_pipeline,
                 weights_path=weights_path,
-                execution_mode=execution_mode,
+                execution_mode=default_mode,
                 cfg_dict=cfg_dict,
             )
             return
@@ -1913,9 +2224,9 @@ class InferenceSession:
                 bytes(model),
                 format=format,
                 func=func,
-                pipeline=pipeline,
+                pipeline=eff_pipeline,
                 weights_path=weights_path,
-                execution_mode=execution_mode,
+                execution_mode=default_mode,
                 cfg_dict=cfg_dict,
             )
             return
@@ -1941,9 +2252,9 @@ class InferenceSession:
                 model,
                 format=format,
                 func=func,
-                pipeline=pipeline,
+                pipeline=eff_pipeline,
                 weights_path=weights_path,
-                execution_mode=execution_mode,
+                execution_mode=default_mode,
                 cfg_dict=cfg_dict,
             )
             return
@@ -1959,9 +2270,9 @@ class InferenceSession:
         self._init_from_mlir_text(
             model,
             func=func,
-            pipeline=pipeline,
+            pipeline=eff_pipeline,
             weights_path=weights_path,
-            execution_mode=execution_mode,
+            execution_mode=default_mode,
             cfg_dict=cfg_dict,
         )
 
@@ -1972,9 +2283,11 @@ class InferenceSession:
         *,
         format: str | None = None,
         func: str | None = None,
-        pipeline: str = "",
+        pipeline: str | None = None,
         weights_path: str | os.PathLike[str] | None = None,
-        execution_mode: str = "interpreter",
+        execution_mode: str | None = None,
+        providers: Sequence[ProviderEntry] | None = None,
+        sess_options: SessionOptions | None = None,
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
@@ -1985,7 +2298,7 @@ class InferenceSession:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
-        enable_profiling: bool = False,
+        enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
@@ -1994,8 +2307,11 @@ class InferenceSession:
         self = cls.__new__(cls)
         self._client = client if client is not None else CastForge(lib_path=lib_path)
         self._handle = ctypes.c_void_p()
+        eff_pipeline = cls._resolve_pipeline(pipeline, sess_options)
         cfg_dict = cls._build_session_config(
             execution_mode=execution_mode,
+            providers=providers,
+            sess_options=sess_options,
             config=config,
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
@@ -2013,9 +2329,9 @@ class InferenceSession:
             path,
             format=format,
             func=func,
-            pipeline=pipeline,
+            pipeline=eff_pipeline,
             weights_path=weights_path,
-            execution_mode=execution_mode,
+            execution_mode=str(cfg_dict.get("execution_mode", "interpreter")),
             cfg_dict=cfg_dict,
         )
         return self
@@ -2027,9 +2343,11 @@ class InferenceSession:
         *,
         format: str | None = None,
         func: str | None = None,
-        pipeline: str = "",
+        pipeline: str | None = None,
         weights_path: str | os.PathLike[str] | None = None,
-        execution_mode: str = "interpreter",
+        execution_mode: str | None = None,
+        providers: Sequence[ProviderEntry] | None = None,
+        sess_options: SessionOptions | None = None,
         config: TargetConfig | Mapping[str, Any] | None = None,
         arch: str | None = None,
         intra_op_num_threads: int | None = None,
@@ -2040,7 +2358,7 @@ class InferenceSession:
         allow_lossy_narrowing: bool | None = None,
         free_dim_overrides: Mapping[str, int] | None = None,
         shape_cache_size: int | None = None,
-        enable_profiling: bool = False,
+        enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
@@ -2051,8 +2369,11 @@ class InferenceSession:
         self = cls.__new__(cls)
         self._client = client if client is not None else CastForge(lib_path=lib_path)
         self._handle = ctypes.c_void_p()
+        eff_pipeline = cls._resolve_pipeline(pipeline, sess_options)
         cfg_dict = cls._build_session_config(
             execution_mode=execution_mode,
+            providers=providers,
+            sess_options=sess_options,
             config=config,
             arch=arch,
             intra_op_num_threads=intra_op_num_threads,
@@ -2070,9 +2391,9 @@ class InferenceSession:
             bytes(data),
             format=format,
             func=func,
-            pipeline=pipeline,
+            pipeline=eff_pipeline,
             weights_path=weights_path,
-            execution_mode=execution_mode,
+            execution_mode=str(cfg_dict.get("execution_mode", "interpreter")),
             cfg_dict=cfg_dict,
         )
         return self
@@ -2083,32 +2404,87 @@ class InferenceSession:
         artifact_path: str | os.PathLike[str],
         *,
         metadata_path: str | os.PathLike[str] | None = None,
+        providers: Sequence[ProviderEntry] | None = None,
+        sess_options: SessionOptions | None = None,
         intra_op_num_threads: int | None = None,
-        enable_profiling: bool = False,
+        enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
         """Load a precompiled `.so` artifact and JSON sidecar without MLIR or a C compiler."""
-        if intra_op_num_threads is not None and (
-            isinstance(intra_op_num_threads, bool) or not isinstance(intra_op_num_threads, int)
+        if sess_options is not None and not isinstance(sess_options, SessionOptions):
+            raise CastForgeError(
+                f"Invalid sess_options: expected SessionOptions, got {type(sess_options).__name__}"
+            )
+
+        eff_providers = (
+            providers
+            if providers is not None
+            else (sess_options.providers if sess_options else None)
+        )
+        compiled_provider_opts: dict[str, Any] = {}
+        if eff_providers is not None:
+            norm_providers = _normalize_providers(eff_providers)
+            found_compiled = False
+            for entry in norm_providers:
+                if entry == "compiled":
+                    found_compiled = True
+                    break
+                if isinstance(entry, dict) and entry.get("name") == "compiled":
+                    found_compiled = True
+                    raw_opts = entry.get("options")
+                    if isinstance(raw_opts, dict):
+                        compiled_provider_opts = dict(raw_opts)
+                    break
+            if not found_compiled:
+                raise CastForgeError(
+                    "InferenceSession.from_lib only supports the `compiled` execution provider; "
+                    f"requested providers `{eff_providers!r}` did not include `compiled`"
+                )
+
+        eff_threads = (
+            intra_op_num_threads
+            if intra_op_num_threads is not None
+            else compiled_provider_opts.get(
+                "intra_op_num_threads",
+                sess_options.intra_op_num_threads if sess_options else None,
+            )
+        )
+        eff_profiling = (
+            enable_profiling
+            if enable_profiling is not None
+            else (
+                sess_options.enable_profiling
+                if sess_options is not None and sess_options.enable_profiling is not None
+                else False
+            )
+        )
+        eff_prefix = (
+            profile_file_prefix
+            if profile_file_prefix is not None
+            else (sess_options.profile_file_prefix if sess_options else None)
+        )
+
+        if eff_threads is not None and (
+            isinstance(eff_threads, bool) or not isinstance(eff_threads, int)
         ):
             raise CastForgeInvalidArgumentError(
                 "Invalid intra_op_num_threads: expected an integer >= 1"
             )
-        if not isinstance(enable_profiling, bool):
+        if not isinstance(eff_profiling, bool):
             raise CastForgeInvalidArgumentError("Invalid enable_profiling: expected a boolean")
         lib_cfg: dict[str, Any] = {}
-        if intra_op_num_threads is not None:
-            lib_cfg["intra_op_num_threads"] = intra_op_num_threads
-        if enable_profiling:
+        if eff_threads is not None:
+            lib_cfg["intra_op_num_threads"] = eff_threads
+        if eff_profiling:
             lib_cfg["enable_profiling"] = True
-        if profile_file_prefix is not None:
-            if not isinstance(profile_file_prefix, (str, os.PathLike)):
+        if eff_prefix is not None:
+            if not isinstance(eff_prefix, (str, os.PathLike)):
                 raise CastForgeInvalidArgumentError(
                     "Invalid profile_file_prefix: expected a string or PathLike"
                 )
-            prefix_str = os.fspath(profile_file_prefix)
+            prefix_str = os.fspath(eff_prefix)
             if "\x00" in prefix_str:
                 raise CastForgeInvalidArgumentError(
                     "Invalid profile_file_prefix: must not contain NUL bytes"
@@ -2171,6 +2547,20 @@ class InferenceSession:
         meta = self._fetch_metadata()
         self._function_name: str = str(meta.get("function", ""))
         self._execution_mode: str = str(meta.get("execution_mode", default_mode))
+        raw_providers = meta.get("providers")
+        if isinstance(raw_providers, list) and all(isinstance(p, str) for p in raw_providers):
+            self._providers: tuple[str, ...] = tuple(str(p) for p in raw_providers)
+        else:
+            self._providers = (self._execution_mode,)
+        raw_provider_opts = meta.get("provider_options")
+        if isinstance(raw_provider_opts, Mapping):
+            parsed_opts: dict[str, dict[str, Any]] = {}
+            for prov_name, prov_cfg in raw_provider_opts.items():
+                if isinstance(prov_name, str) and isinstance(prov_cfg, Mapping):
+                    parsed_opts[prov_name] = dict(prov_cfg)
+            self._provider_options: dict[str, dict[str, Any]] = parsed_opts
+        else:
+            self._provider_options = {p: {} for p in self._providers}
         raw_device_uri = meta.get("device_uri")
         self._device_uri: str | None = str(raw_device_uri) if raw_device_uri is not None else None
         raw_adapter_name = meta.get("adapter_name")
@@ -2300,6 +2690,14 @@ class InferenceSession:
     def get_outputs(self) -> list[TensorSpec]:
         """Return metadata specs for all session output tensors."""
         return list(self._outputs)
+
+    def get_providers(self) -> list[str]:
+        """Return the active execution provider(s) for this session."""
+        return list(self._providers)
+
+    def get_provider_options(self) -> dict[str, dict[str, Any]]:
+        """Return a mapping from active provider name to its configured options."""
+        return {k: dict(v) for k, v in self._provider_options.items()}
 
     def close(self) -> None:
         """Release the native session handle, cached weights, and any compiled shared library."""
@@ -3348,6 +3746,11 @@ def list_devices(lib_path: str | os.PathLike[str] | None = None) -> list[dict[st
     return CastForge(lib_path=lib_path).list_devices()
 
 
+def get_available_providers(lib_path: str | os.PathLike[str] | None = None) -> list[str]:
+    """Return available execution providers on this host in priority order."""
+    return CastForge(lib_path=lib_path).get_available_providers()
+
+
 __all__ = [
     "CastForge",
     "CastForgeCompileError",
@@ -3367,7 +3770,9 @@ __all__ = [
     "IOBinding",
     "InferenceSession",
     "SUPPORTED_ABI_VERSION",
+    "SessionOptions",
     "TargetConfig",
     "TensorSpec",
+    "get_available_providers",
     "list_devices",
 ]

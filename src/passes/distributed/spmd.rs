@@ -11,7 +11,7 @@ use super::autodiff::*;
 use crate::ir::{
     Attribute, BlockId, BlockRewriter, Module, OpDesc, OpId, OpName, Operation, ValueDef, ValueId,
 };
-use crate::passes::{Pass, PassResult, insert_op_before};
+use crate::passes::{Pass, PassResult, rewriter_insert_op_before};
 use anyhow::Result;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
@@ -640,6 +640,7 @@ impl Pass for ScheduleStreamsPass {
 
         for block_id in blocks {
             let ops = module.block_ops(block_id);
+            let mut rewriter = BlockRewriter::new(module, block_id);
             for op_id in ops {
                 let Some(op) = module.ops.get(op_id) else {
                     continue;
@@ -687,7 +688,7 @@ impl Pass for ScheduleStreamsPass {
                     .insert("stream_id".to_string(), Attribute::Int(rhs_stream));
 
                 let synced_rhs =
-                    insert_stream_wait_before(module, block_id, op_id, rhs, rhs_stream);
+                    insert_stream_wait_before(&mut rewriter, module, op_id, rhs, rhs_stream);
                 module.set_operand(op_id, 1, synced_rhs);
                 let op_mut = &mut module.ops[op_id];
                 op_mut
@@ -699,6 +700,7 @@ impl Pass for ScheduleStreamsPass {
                 created += 1;
                 modified += 3;
             }
+            rewriter.apply(module);
         }
 
         Ok(PassResult {
@@ -712,8 +714,8 @@ impl Pass for ScheduleStreamsPass {
 }
 
 fn insert_stream_wait_before(
+    rewriter: &mut BlockRewriter,
     module: &mut Module,
-    block_id: BlockId,
     before_op: OpId,
     val: ValueId,
     wait_stream: i64,
@@ -730,9 +732,9 @@ fn insert_stream_wait_before(
     );
     attrs.insert("wait_stream".to_string(), Attribute::Int(wait_stream));
     attrs.insert("target_stream".to_string(), Attribute::Int(0));
-    insert_op_before(
+    rewriter_insert_op_before(
+        rewriter,
         module,
-        block_id,
         before_op,
         OpName::new("stablehlo", "composite"),
         &[val],

@@ -469,6 +469,21 @@ pub struct OptArgs {
     #[arg(long = "calibration-data", value_name = "PATH")]
     pub calibration_data: Vec<PathBuf>,
 
+    /// Node, tensor key, SSA name, or location glob pattern(s) to exclude from quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-exclude-nodes", value_name = "PATTERN")]
+    pub quantize_exclude_nodes: Vec<String>,
+
+    /// Node, tensor key, SSA name, or location glob pattern(s) to include in quantization
+    /// (repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-include-nodes", value_name = "PATTERN")]
+    pub quantize_include_nodes: Vec<String>,
+
+    /// Qualified or unqualified operator type glob pattern(s) to quantize (e.g.,
+    /// `stablehlo.dot_general`; repeatable; `;`-separated lists supported)
+    #[arg(long = "quantize-op-types", value_name = "OP_TYPE")]
+    pub quantize_op_types: Vec<String>,
+
     /// Verify emitted diagnostics against inline `expected-*` comments
     /// (`all` by default; `--verify-diagnostics=only-expected` ignores unexpected diagnostics)
     #[arg(
@@ -1129,7 +1144,12 @@ pub struct ExportArgs {
     #[arg(
         long = "gguf-pure",
         requires = "gguf_type",
-        conflicts_with_all = ["gguf_leave_output_tensor", "gguf_output_tensor_type"]
+        conflicts_with_all = [
+            "gguf_leave_output_tensor",
+            "gguf_output_tensor_type",
+            "gguf_token_embedding_type",
+            "gguf_tensor_type",
+        ]
     )]
     pub gguf_pure: bool,
 
@@ -1149,6 +1169,16 @@ pub struct ExportArgs {
     /// importance-weighted GGUF K-quant encoding (`Q4_K`, `Q5_K`, `Q6_K`)
     #[arg(long = "imatrix", value_name = "PATH")]
     pub imatrix: Option<PathBuf>,
+
+    /// Explicit GGML type override for token embedding tensors (`token_embd.weight` /
+    /// `embed_tokens.weight`) when exporting to GGUF
+    #[arg(long = "gguf-token-embedding-type", value_name = "TYPE")]
+    pub gguf_token_embedding_type: Option<String>,
+
+    /// Repeatable regex-based per-tensor GGML type override (`<regex=type>`) evaluated in
+    /// declaration order (first match wins; takes precedence over all other GGUF overrides)
+    #[arg(long = "gguf-tensor-type", value_name = "REGEX=TYPE")]
+    pub gguf_tensor_type: Vec<String>,
 
     /// Maximum tensor payload size per SafeTensors shard (e.g. `5GB`, `2GiB`, `500MB`, or byte
     /// count; defaults to `5GB` when `-o` ends with `.safetensors.index.json`)
@@ -1344,6 +1374,10 @@ pub enum CacheCommand {
         /// (e.g. `512M`, `2G`, `1048576`)
         #[arg(long = "max-bytes", value_name = "BYTES")]
         max_bytes: Option<String>,
+
+        /// Verify full SHA-256 integrity digests for surviving cached artifacts
+        #[arg(long = "verify")]
+        verify: bool,
     },
 }
 

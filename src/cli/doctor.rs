@@ -535,7 +535,8 @@ fn probe_cache_dir(cache_dir: Option<&Path>) -> DoctorCheck {
                         status: DoctorStatus::Warn,
                         detail: format!("{} (writable{stats_suffix})", path.display()),
                         hint: Some(
-                            "Run `castforge cache prune` to remove corrupt or orphaned cache files"
+                            "Run `castforge cache prune` (or `castforge cache prune --verify` for \
+                             full SHA-256 verification) to remove corrupt or orphaned cache files"
                                 .to_string(),
                         ),
                     }
@@ -902,12 +903,9 @@ mod tests {
             "unexpected doctor cache detail: {}",
             dirty.detail
         );
-        assert!(
-            dirty
-                .hint
-                .as_deref()
-                .is_some_and(|h| h.contains("castforge cache prune"))
-        );
+        assert!(dirty.hint.as_deref().is_some_and(|h| {
+            h.contains("castforge cache prune") && h.contains("castforge cache prune --verify")
+        }));
         // Verify strictly read-only: corrupt and orphan files must still exist.
         assert!(corrupt_so.is_file());
         assert!(orphan_sc.is_file());
