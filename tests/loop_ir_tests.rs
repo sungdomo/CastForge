@@ -1895,3 +1895,597 @@ fn test_compiled_native_session_non_f32_single_and_multi_thread_parity() {
         );
     }
 }
+
+#[test]
+fn test_loop_ir_tiled_attention_structure_and_split_kv_decode() {
+    use castforge::codegen::{
+        CodegenTarget, TargetConfig, emit_wgsl_module_with_metadata, generate_code_with_config,
+        try_lower_to_loop_ir,
+    };
+    use castforge::ir::{BinaryLoopOp, LoopExpr, LoopStmt};
+
+    fn collect_allocs(stmts: &[LoopStmt], out: &mut Vec<(String, usize)>) {
+        for s in stmts {
+            match s {
+                LoopStmt::Alloc { name, len } => out.push((name.clone(), *len)),
+                LoopStmt::For { body, .. } => collect_allocs(body, out),
+                LoopStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_allocs(then_body, out);
+                    collect_allocs(else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn expr_has_div(e: &LoopExpr) -> bool {
+        match e {
+            LoopExpr::Binary {
+                op: BinaryLoopOp::Div,
+                ..
+            } => true,
+            LoopExpr::Binary { lhs, rhs, .. } | LoopExpr::Compare { lhs, rhs, .. } => {
+                expr_has_div(lhs) || expr_has_div(rhs)
+            }
+            LoopExpr::Unary { arg, .. }
+            | LoopExpr::IsNan(arg)
+            | LoopExpr::DequantI8 { val: arg, .. } => expr_has_div(arg),
+            LoopExpr::Select {
+                cond,
+                on_true,
+                on_false,
+            } => expr_has_div(cond) || expr_has_div(on_true) || expr_has_div(on_false),
+            _ => false,
+        }
+    }
+
+    fn has_div_inside_key_loop(stmts: &[LoopStmt], in_key_loop: bool) -> bool {
+        for s in stmts {
+            match s {
+                LoopStmt::LetScalar { init: e, .. }
+                | LoopStmt::SetScalar { expr: e, .. }
+                | LoopStmt::Assign { expr: e, .. } => {
+                    if in_key_loop && expr_has_div(e) {
+                        return true;
+                    }
+                }
+                LoopStmt::For { var, body, .. } => {
+                    let next = in_key_loop || var == "kj" || var == "ti";
+                    if has_div_inside_key_loop(body, next) {
+                        return true;
+                    }
+                }
+                LoopStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } if has_div_inside_key_loop(then_body, in_key_loop)
+                    || has_div_inside_key_loop(else_body, in_key_loop) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn expr_loads_buf(e: &LoopExpr, buf_name: &str) -> bool {
+        e.references_buffer(buf_name)
+    }
+
+    fn v_reads_only_with_inner_dv(stmts: &[LoopStmt], stack: &mut Vec<String>) -> bool {
+        for s in stmts {
+            match s {
+                LoopStmt::LetScalar { init: e, .. }
+                | LoopStmt::SetScalar { expr: e, .. }
+                | LoopStmt::Assign { expr: e, .. } => {
+                    if expr_loads_buf(e, "v") {
+                        let inner_is_dv = stack.last().is_some_and(|v| v == "dv");
+                        let outer_has_key = stack.iter().any(|v| v == "kj" || v == "ti");
+                        if !inner_is_dv || !outer_has_key {
+                            return false;
+                        }
+                    }
+                }
+                LoopStmt::For { var, body, .. } => {
+                    stack.push(var.clone());
+                    let ok = v_reads_only_with_inner_dv(body, stack);
+                    stack.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                LoopStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } if !v_reads_only_with_inner_dv(then_body, stack)
+                    || !v_reads_only_with_inner_dv(else_body, stack) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    let par_cfg = TargetConfig::default().with_parallel(true);
+
+    // 1. Prefill (seq_q = 128, seq_kv = 256, d_head = 16, d_v = 16): tiled online softmax
+    let prefill_mlir = r#"
+module @attn_prefill {
+  func.func @forward(
+    %q: tensor<128x16xf32>,
+    %k: tensor<256x16xf32>,
+    %v: tensor<256x16xf32>
+  ) -> tensor<128x16xf32> {
+    %o = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", scale = 0.25 : f32, k_transposed = true}
+      : (tensor<128x16xf32>, tensor<256x16xf32>, tensor<256x16xf32>) -> tensor<128x16xf32>
+    func.return %o : tensor<128x16xf32>
+  }
+}
+"#;
+    let prefill_mod = parse_mlir(prefill_mlir).expect("parse prefill");
+    let prefill_loop = try_lower_to_loop_ir(&prefill_mod, &par_cfg).expect("lower prefill");
+    let prefill_k = &prefill_loop.kernels[0];
+    let mut allocs = Vec::new();
+    collect_allocs(&prefill_k.body, &mut allocs);
+    for (name, len) in &allocs {
+        if !prefill_k.is_output_buffer(name) {
+            assert!(
+                *len <= 64,
+                "prefill workspace alloc {name} has len {len} > 64 (quadratic alloc forbidden)"
+            );
+        }
+    }
+    assert!(
+        !has_div_inside_key_loop(&prefill_k.body, false),
+        "prefill Loop-IR must not divide inside key loop"
+    );
+    assert!(
+        v_reads_only_with_inner_dv(&prefill_k.body, &mut Vec::new()),
+        "prefill Loop-IR must read V with dv as inner loop variable"
+    );
+
+    // 2. Decode (seq_q = 1, seq_kv = 256, d_head = 16, d_v = 16): two-stage split-KV
+    let decode_mlir = r#"
+module @attn_decode {
+  func.func @forward(
+    %q: tensor<1x16xf32>,
+    %k: tensor<256x16xf32>,
+    %v: tensor<256x16xf32>
+  ) -> tensor<1x16xf32> {
+    %o = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", scale = 0.25 : f32, k_transposed = true}
+      : (tensor<1x16xf32>, tensor<256x16xf32>, tensor<256x16xf32>) -> tensor<1x16xf32>
+    func.return %o : tensor<1x16xf32>
+  }
+}
+"#;
+    let decode_mod = parse_mlir(decode_mlir).expect("parse decode");
+    let decode_loop = try_lower_to_loop_ir(&decode_mod, &par_cfg).expect("lower decode");
+    let decode_k = &decode_loop.kernels[0];
+    let top_par_fors: Vec<(&str, usize, bool)> = decode_k
+        .body
+        .iter()
+        .filter_map(|s| match s {
+            LoopStmt::For {
+                var,
+                upper,
+                parallel,
+                ..
+            } => Some((var.as_str(), *upper, *parallel)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        top_par_fors,
+        vec![("sp", 4, true), ("dv", 16, true)],
+        "decode must emit two parallel stages over num_splits=4 and d_v=16"
+    );
+    assert!(
+        !has_div_inside_key_loop(&decode_k.body, false),
+        "decode Loop-IR must not divide inside key loop"
+    );
+    assert!(
+        v_reads_only_with_inner_dv(&decode_k.body, &mut Vec::new()),
+        "decode Loop-IR must read V with dv as inner loop variable"
+    );
+
+    // WGSL metadata confirms multi-stage GPU dispatch with stage 0 extent > 1
+    let wgsl_meta =
+        emit_wgsl_module_with_metadata(&decode_mod, &par_cfg).expect("wgsl decode meta");
+    assert_eq!(wgsl_meta.kernels[0].stages.len(), 2);
+    assert_eq!(wgsl_meta.kernels[0].stages[0].extent, 4);
+    assert_eq!(wgsl_meta.kernels[0].stages[1].extent, 16);
+
+    // 3. Long-context decode (seq_q = 1, seq_kv = 8192, d_v = 16): splits capped at 64
+    let long_decode_mlir = r#"
+module @attn_long_decode {
+  func.func @forward(
+    %q: tensor<1x16xf32>,
+    %k: tensor<8192x16xf32>,
+    %v: tensor<8192x16xf32>
+  ) -> tensor<1x16xf32> {
+    %o = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", scale = 0.25 : f32, k_transposed = true}
+      : (tensor<1x16xf32>, tensor<8192x16xf32>, tensor<8192x16xf32>) -> tensor<1x16xf32>
+    func.return %o : tensor<1x16xf32>
+  }
+}
+"#;
+    let long_mod = parse_mlir(long_decode_mlir).expect("parse long decode");
+    let long_loop = try_lower_to_loop_ir(&long_mod, &par_cfg).expect("lower long decode");
+    let mut long_allocs = Vec::new();
+    collect_allocs(&long_loop.kernels[0].body, &mut long_allocs);
+    for (name, len) in &long_allocs {
+        if !long_loop.kernels[0].is_output_buffer(name) {
+            assert!(
+                *len <= 64 * 16,
+                "long decode workspace {name} len {len} must be bounded by 64 * d_v"
+            );
+        }
+    }
+
+    // 4. All GPU + CPU Loop-IR backends emit cleanly for both prefill and split-KV decode
+    for target in [
+        CodegenTarget::Cuda,
+        CodegenTarget::Hip,
+        CodegenTarget::Msl,
+        CodegenTarget::OpenCl,
+        CodegenTarget::Wgsl,
+    ] {
+        let p_src = generate_code_with_config(&prefill_mod, target, &par_cfg)
+            .unwrap_or_else(|e| panic!("prefill {target:?} failed: {e}"));
+        let d_src = generate_code_with_config(&decode_mod, target, &par_cfg)
+            .unwrap_or_else(|e| panic!("decode {target:?} failed: {e}"));
+        assert!(!p_src.contains("attn_scores_"));
+        assert!(!d_src.contains("attn_scores_"));
+        assert!(d_src.contains("attn_pacc_"));
+    }
+}
+
+#[test]
+fn test_loop_ir_tiled_attention_numerical_parity_and_neg_inf_masks() {
+    use castforge::codegen::{
+        TargetConfig, emit_c_from_loop_ir, emit_c_from_loop_ir_with_config, evaluate_module,
+        generate_synthetic_inputs, try_lower_to_loop_ir,
+    };
+    use std::fmt::Write;
+    use std::process::Command;
+
+    let seq_cfg = TargetConfig::default();
+    let par_cfg = TargetConfig::default().with_parallel(true);
+
+    // 1. C99 Loop-IR numerical parity against eval_module for prefill, split-KV decode,
+    //    multi-tile-per-split decode, small-batch decode, masked/unmasked, k_transposed,
+    //    and non-f32 (f64) dtypes.
+    let cases = [
+        (
+            "prefill_masked_kt_f64",
+            true,
+            r#"
+module @prefill_masked_kt_f64 {
+  func.func @forward(
+    %q: tensor<8x8xf64>,
+    %k: tensor<80x8xf64>,
+    %v: tensor<80x10xf64>,
+    %m: tensor<8x80xf64>
+  ) -> tensor<8x10xf64> {
+    %o = stablehlo.composite %q, %k, %v, %m
+      {name = "castforge.fused_attention", scale = 0.25 : f32, k_transposed = true}
+      : (tensor<8x8xf64>, tensor<80x8xf64>, tensor<80x10xf64>, tensor<8x80xf64>)
+      -> tensor<8x10xf64>
+    func.return %o : tensor<8x10xf64>
+  }
+}
+"#,
+        ),
+        (
+            "decode_split_kv_masked_kt_f64",
+            true,
+            r#"
+module @decode_split_kv_masked_kt_f64 {
+  func.func @forward(
+    %q: tensor<1x8xf64>,
+    %k: tensor<130x8xf64>,
+    %v: tensor<130x10xf64>,
+    %m: tensor<1x130xf64>
+  ) -> tensor<1x10xf64> {
+    %o = stablehlo.composite %q, %k, %v, %m
+      {name = "castforge.fused_attention", scale = 0.35355339 : f32, k_transposed = true}
+      : (tensor<1x8xf64>, tensor<130x8xf64>, tensor<130x10xf64>, tensor<1x130xf64>)
+      -> tensor<1x10xf64>
+    func.return %o : tensor<1x10xf64>
+  }
+}
+"#,
+        ),
+        (
+            "decode_split_kv_unmasked_knt_f32",
+            false,
+            r#"
+module @decode_split_kv_unmasked_knt_f32 {
+  func.func @forward(
+    %q: tensor<1x8xf32>,
+    %k: tensor<8x130xf32>,
+    %v: tensor<130x10xf32>
+  ) -> tensor<1x10xf32> {
+    %o = stablehlo.composite %q, %k, %v
+      {name = "castforge.fused_attention", scale = 0.25 : f32, k_transposed = false}
+      : (tensor<1x8xf32>, tensor<8x130xf32>, tensor<130x10xf32>) -> tensor<1x10xf32>
+    func.return %o : tensor<1x10xf32>
+  }
+}
+"#,
+        ),
+        (
+            "small_batch_split_kv_f32",
+            false,
+            r#"
+module @small_batch_split_kv_f32 {
+  func.func @forward(
+    %q: tensor<2x8xf32>,
+    %k: tensor<130x8xf32>,
+    %v: tensor<130x10xf32>,
+    %m: tensor<2x130xf32>
+  ) -> tensor<2x10xf32> {
+    %o = stablehlo.composite %q, %k, %v, %m
+      {name = "castforge.fused_attention", scale = 0.5 : f32, k_transposed = true}
+      : (tensor<2x8xf32>, tensor<130x8xf32>, tensor<130x10xf32>, tensor<2x130xf32>)
+      -> tensor<2x10xf32>
+    func.return %o : tensor<2x10xf32>
+  }
+}
+"#,
+        ),
+    ];
+
+    let tmp_dir = std::env::temp_dir().join(format!("cf_attn_parity_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+    for (label, is_f64, mlir) in cases {
+        let module = parse_mlir(mlir).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        let inputs = generate_synthetic_inputs(&module, None).expect("synth inputs");
+        let expected = &evaluate_module(&module, &inputs).expect("eval ref")[0];
+        let c_ty = if is_f64 { "double" } else { "float" };
+
+        for (tag, cfg) in [("seq", &seq_cfg), ("par", &par_cfg)] {
+            let loop_mod = try_lower_to_loop_ir(&module, cfg).expect("lower loop ir");
+            let c_src =
+                emit_c_from_loop_ir_with_config(&loop_mod, cfg).expect("emit c from loop ir");
+            let mut main_src = String::new();
+            let _ = writeln!(main_src, "{c_src}");
+            let _ = writeln!(main_src, "#include <stdio.h>");
+            let _ = writeln!(main_src, "int main(void) {{");
+            let mut arg_names = Vec::new();
+            for (idx, inp) in inputs.iter().enumerate() {
+                let name = format!("in_{idx}");
+                let _ = write!(main_src, "  {c_ty} {name}[{}] = {{", inp.len());
+                for (j, v) in inp.iter().enumerate() {
+                    if j > 0 {
+                        main_src.push_str(", ");
+                    }
+                    let _ = write!(main_src, "{v:.9e}");
+                }
+                let _ = writeln!(main_src, "}};");
+                arg_names.push(name);
+            }
+            let _ = writeln!(main_src, "  {c_ty} out[{}] = {{0}};", expected.len());
+            let _ = writeln!(main_src, "  forward({}, out);", arg_names.join(", "));
+            let _ = writeln!(
+                main_src,
+                "  for (int i = 0; i < {}; ++i) printf(\"%.7e\\n\", (double)out[i]);",
+                expected.len()
+            );
+            let _ = writeln!(main_src, "  return 0;\n}}");
+
+            let src_path = tmp_dir.join(format!("{label}_{tag}.c"));
+            let bin_path = tmp_dir.join(format!("{label}_{tag}"));
+            std::fs::write(&src_path, main_src).expect("write c");
+            let cc_out = Command::new("cc")
+                .args(["-O2", "-std=c99"])
+                .arg(&src_path)
+                .arg("-lm")
+                .arg("-o")
+                .arg(&bin_path)
+                .output()
+                .expect("cc");
+            assert!(
+                cc_out.status.success(),
+                "cc failed for {label}_{tag}: {}",
+                String::from_utf8_lossy(&cc_out.stderr)
+            );
+            let run_out = Command::new(&bin_path).output().expect("run");
+            assert!(
+                run_out.status.success(),
+                "run failed for {label}_{tag}: {}",
+                String::from_utf8_lossy(&run_out.stderr)
+            );
+            let actual: Vec<f32> = String::from_utf8_lossy(&run_out.stdout)
+                .split_whitespace()
+                .map(|s| s.parse::<f64>().expect("parse float") as f32)
+                .collect();
+            assert_eq!(actual.len(), expected.len(), "{label}_{tag} len mismatch");
+            let max_diff = actual
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "{label}_{tag} max_abs_diff = {max_diff} >= 1e-4"
+            );
+        }
+    }
+
+    // 2. Explicit -inf tile & all-masked row test (prefill + split-KV decode) via C99 Loop-IR
+    let neg_inf_prefill = parse_mlir(
+        r#"
+module @neg_inf_prefill {
+  func.func @forward_prefill(
+    %q: tensor<6x4xf32>,
+    %k: tensor<130x4xf32>,
+    %v: tensor<130x4xf32>,
+    %m: tensor<6x130xf32>
+  ) -> tensor<6x4xf32> {
+    %o = stablehlo.composite %q, %k, %v, %m
+      {name = "castforge.fused_attention", scale = 0.5 : f32, k_transposed = true}
+      : (tensor<6x4xf32>, tensor<130x4xf32>, tensor<130x4xf32>, tensor<6x130xf32>)
+      -> tensor<6x4xf32>
+    func.return %o : tensor<6x4xf32>
+  }
+}
+"#,
+    )
+    .expect("parse neg_inf_prefill");
+    let neg_inf_decode = parse_mlir(
+        r#"
+module @neg_inf_decode {
+  func.func @forward_decode(
+    %q: tensor<1x4xf32>,
+    %k: tensor<130x4xf32>,
+    %v: tensor<130x4xf32>,
+    %m: tensor<1x130xf32>
+  ) -> tensor<1x4xf32> {
+    %o = stablehlo.composite %q, %k, %v, %m
+      {name = "castforge.fused_attention", scale = 0.5 : f32, k_transposed = true}
+      : (tensor<1x4xf32>, tensor<130x4xf32>, tensor<130x4xf32>, tensor<1x130xf32>)
+      -> tensor<1x4xf32>
+    func.return %o : tensor<1x4xf32>
+  }
+}
+"#,
+    )
+    .expect("parse neg_inf_decode");
+
+    let prefill_c = emit_c_from_loop_ir(
+        &try_lower_to_loop_ir(&neg_inf_prefill, &par_cfg).expect("lower neg_inf_prefill"),
+    )
+    .expect("emit prefill c");
+    let decode_c = emit_c_from_loop_ir(
+        &try_lower_to_loop_ir(&neg_inf_decode, &par_cfg).expect("lower neg_inf_decode"),
+    )
+    .expect("emit decode c");
+
+    let driver = r#"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static int check_prefill(void) {
+    float q[6 * 4], k[130 * 4], v[130 * 4], m[6 * 130], out[6 * 4];
+    for (int i = 0; i < 6 * 4; ++i) q[i] = 0.25f;
+    for (int j = 0; j < 130; ++j) {
+        for (int d = 0; d < 4; ++d) {
+            k[j * 4 + d] = 0.1f * (float)((j + d) % 5);
+            v[j * 4 + d] = (float)(j + 1) + 0.1f * (float)d;
+        }
+    }
+    for (int r = 0; r < 6; ++r) {
+        for (int j = 0; j < 130; ++j) {
+            if (r == 0) {
+                /* Entire row masked with -inf -> must produce 0.0, no NaN */
+                m[r * 130 + j] = -INFINITY;
+            } else if (r == 1) {
+                /* Tile 0 (0..64) all -inf, Tile 1 (64..128) finite, Tile 2 all -inf */
+                m[r * 130 + j] = (j >= 64 && j < 128) ? 0.0f : -INFINITY;
+            } else {
+                /* Only key 129 unmasked in tail tile */
+                m[r * 130 + j] = (j == 129) ? 0.0f : -INFINITY;
+            }
+        }
+    }
+    forward_prefill(q, k, v, m, out);
+    for (int i = 0; i < 24; ++i) {
+        if (!isfinite(out[i])) return 1;
+    }
+    /* Row 0: all masked -> 0.0 */
+    for (int d = 0; d < 4; ++d) {
+        if (fabsf(out[d]) > 1e-6f) return 2;
+    }
+    /* Row 2: only key 129 unmasked -> must equal v[129, d] */
+    for (int d = 0; d < 4; ++d) {
+        float expected = v[129 * 4 + d];
+        if (fabsf(out[2 * 4 + d] - expected) > 1e-4f) return 3;
+    }
+    return 0;
+}
+
+static int check_decode(void) {
+    float q[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    float k[130 * 4], v[130 * 4], m[130], out[4];
+    for (int j = 0; j < 130; ++j) {
+        for (int d = 0; d < 4; ++d) {
+            k[j * 4 + d] = 0.1f * (float)((j + d) % 5);
+            v[j * 4 + d] = (float)(j + 1) + 0.1f * (float)d;
+        }
+    }
+    /* Case A: all -inf -> must produce 0.0 */
+    for (int j = 0; j < 130; ++j) m[j] = -INFINITY;
+    forward_decode(q, k, v, m, out);
+    for (int d = 0; d < 4; ++d) {
+        if (!isfinite(out[d]) || fabsf(out[d]) > 1e-6f) return 4;
+    }
+    /* Case B: split 0 and split 1 all -inf, only key 129 in split 2 unmasked */
+    m[129] = 0.0f;
+    forward_decode(q, k, v, m, out);
+    for (int d = 0; d < 4; ++d) {
+        float expected = v[129 * 4 + d];
+        if (!isfinite(out[d]) || fabsf(out[d] - expected) > 1e-4f) return 5;
+    }
+    return 0;
+}
+
+int main(void) {
+    int rc = check_prefill();
+    if (rc != 0) { fprintf(stderr, "prefill failed: %d\n", rc); return rc; }
+    rc = check_decode();
+    if (rc != 0) { fprintf(stderr, "decode failed: %d\n", rc); return rc; }
+    return 0;
+}
+"#;
+
+    let c_path = tmp_dir.join("test_neginf.c");
+    let bin_path = tmp_dir.join("test_neginf");
+    let prefill_path = tmp_dir.join("prefill.c");
+    let decode_path = tmp_dir.join("decode.c");
+    std::fs::write(&prefill_path, prefill_c).expect("write prefill.c");
+    std::fs::write(&decode_path, decode_c).expect("write decode.c");
+    let main_src = format!(
+        "void forward_prefill(const float*, const float*, const float*, const float*, float*);\n\
+         void forward_decode(const float*, const float*, const float*, const float*, float*);\n\
+         {driver}"
+    );
+    std::fs::write(&c_path, main_src).expect("write main.c");
+
+    let cc_out = Command::new("cc")
+        .args(["-O2", "-std=c99"])
+        .arg(&prefill_path)
+        .arg(&decode_path)
+        .arg(&c_path)
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("invoke cc");
+    assert!(
+        cc_out.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+    let run_out = Command::new(&bin_path).output().expect("run test_neginf");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        run_out.status.success(),
+        "test_neginf failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+}

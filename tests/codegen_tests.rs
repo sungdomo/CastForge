@@ -1777,7 +1777,9 @@ module @simd_gemm {
     assert!(!wgsl_o3.contains("var norm: array<f32, 8>;"));
     assert!(wgsl_o3.contains("@compute @workgroup_size("));
     assert!(wgsl_o3.contains("forward_stage_0_wgsl"));
-    assert!(wgsl_o3.contains("(qi * 2u) + kj"));
+    assert!(!wgsl_o3.contains("attn_scores_"));
+    assert!(wgsl_o3.contains("attn_stile_"));
+    assert!(wgsl_o3.contains("(kj * 4u) + dv"));
     assert!(wgsl_o3.contains("fused_gated_mlp"));
 }
 
@@ -4380,19 +4382,19 @@ module @gemv_epilogue {
         );
     }
 
-    // 3. Persistent GPU handles with cf_arena, cf_consts, and attn_scores non-arena workspace.
+    // 3. Persistent GPU handles with cf_arena, cf_consts, and split-KV non-arena workspaces.
     let attn_mlir = r#"
 module @persistent_handle_attn {
   func.func @forward(
-    %q: tensor<4x8xf32>,
-    %k: tensor<4x8xf32>,
-    %v: tensor<4x8xf32>
-  ) -> tensor<4x8xf32> {
-    %c = stablehlo.constant dense<0.25> : tensor<4x8xf32>
-    %qs = stablehlo.add %q, %c : tensor<4x8xf32>
+    %q: tensor<1x8xf32>,
+    %k: tensor<8x80xf32>,
+    %v: tensor<80x8xf32>
+  ) -> tensor<1x8xf32> {
+    %c = stablehlo.constant dense<0.25> : tensor<1x8xf32>
+    %qs = stablehlo.add %q, %c : tensor<1x8xf32>
     %a = castforge.fused_attention %qs, %k, %v {scale = 0.35355339}
-      : (tensor<4x8xf32>, tensor<4x8xf32>, tensor<4x8xf32>) -> tensor<4x8xf32>
-    func.return %a : tensor<4x8xf32>
+      : (tensor<1x8xf32>, tensor<8x80xf32>, tensor<80x8xf32>) -> tensor<1x8xf32>
+    func.return %a : tensor<1x8xf32>
   }
 }
 "#;
@@ -4441,8 +4443,9 @@ module @persistent_handle_attn {
         assert!(
             handle_def.contains("cf_arena")
                 && handle_def.contains("cf_consts")
-                && handle_def.contains("attn_scores_"),
-            "{label} handle must own cf_arena, cf_consts, and attn_scores:\n{handle_def}"
+                && handle_def.contains("attn_pacc_")
+                && !handle_def.contains("attn_scores_"),
+            "{label} handle must own cf_arena, cf_consts, and split-KV workspaces:\n{handle_def}"
         );
         assert!(
             create_def.contains(malloc_fn) && create_def.contains(memcpy_fn),
@@ -4461,7 +4464,7 @@ module @persistent_handle_attn {
         assert!(
             run_def.contains("if (!cf_arena)")
                 && run_def.contains("if (!cf_consts)")
-                && run_def.contains("if (!attn_scores_")
+                && run_def.contains("if (!attn_pacc_")
                 && run_def.matches(&format!("return {invalid_val};")).count() >= 4,
             "{label} _run must validate handle and every device pointer before launch:\n{run_def}"
         );
