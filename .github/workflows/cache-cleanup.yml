@@ -1,0 +1,68 @@
+name: Cache Cleanup
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: ["main"]
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+
+jobs:
+  prune-rust-caches:
+    name: Prune Superseded Rust Caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Prune superseded v0-rust-* caches on refs/heads/main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          caches_json="$(
+            gh api --paginate "repos/${GH_REPO}/actions/caches?per_page=100"
+          )"
+
+          to_delete="$(
+            printf '%s\n' "$caches_json" | jq -rs '
+              [ .[] | (.actions_caches // [])[] ]
+              | map(select(
+                  .ref == "refs/heads/main"
+                  and (.key | startswith("v0-rust-"))
+                ))
+              | group_by(.key | sub("(-[0-9a-fA-F]{8,})+$"; ""))
+              | map(sort_by([.created_at, .id]) | reverse | .[2:])
+              | flatten
+              | .[]
+              | "\(.id)\t\(.key)"
+            '
+          )"
+
+          if [ -z "$to_delete" ]; then
+            echo "No superseded v0-rust-* caches to delete on refs/heads/main."
+            exit 0
+          fi
+
+          deleted=0
+          failed=0
+          while IFS=$'\t' read -r cache_id cache_key; do
+            [ -n "$cache_id" ] || continue
+            echo "Deleting cache ${cache_id} (${cache_key})"
+            if gh api --method DELETE \
+              "repos/${GH_REPO}/actions/caches/${cache_id}" >/dev/null; then
+              deleted=$((deleted + 1))
+            else
+              echo "Warning: failed to delete cache ${cache_id} (${cache_key})" >&2
+              failed=$((failed + 1))
+            fi
+          done <<< "$to_delete"
+
+          echo "Deleted ${deleted} superseded v0-rust-* cache(s) (${failed} failed)."

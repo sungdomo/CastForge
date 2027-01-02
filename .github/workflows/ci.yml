@@ -48,8 +48,6 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
       - name: Install Mesa Lavapipe Vulkan software adapter
         run: >-
           sudo apt-get update &&
@@ -71,7 +69,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
+          shared-key: "cargo-registry"
+          cache-targets: false
       - name: Run --no-default-features tests
         run: ./scripts/check.sh --no-default-features
 
@@ -89,7 +88,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
+          shared-key: "cargo-registry"
+          cache-targets: false
       - name: Run default-features tests and Clippy
         run: ./scripts/check.sh --default-features
 
@@ -107,7 +107,6 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
           workspaces: |
             fuzz -> target
       - name: Check fuzz target formatting and compilation
@@ -128,7 +127,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-on-failure: true
+          shared-key: "cargo-registry"
+          cache-targets: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -218,8 +218,6 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
       - name: Install naga-cli
         run: cargo install --locked --version =31.0.1 naga-cli
       - name: Emit and validate WGSL shaders
@@ -238,8 +236,6 @@ jobs:
           toolchain: stable
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-llvm-cov
