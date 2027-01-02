@@ -37,6 +37,7 @@ from castforge import (  # noqa: E402
     CastForgeTensor,
     InferenceSession,
     IOBinding,
+    SessionOptions,
     TargetConfig,
     TensorSpec,
     _DLDataType,
@@ -49,6 +50,7 @@ from castforge import (  # noqa: E402
     _pycapsule_new,
     _pycapsule_set_name,
     _PyCapsuleDestructor,
+    get_available_providers,
     list_devices,
 )
 
@@ -3374,6 +3376,354 @@ module @i64_id_mod {
         )
         self.assertEqual(scalar_fallback.symbolic_shape, ())
         self.assertEqual(scalar_fallback.dim_params, ())
+
+    def test_get_available_providers_mock_old_lib_and_live(self) -> None:
+        import castforge
+
+        self.assertIn("SessionOptions", castforge.__all__)
+        self.assertIn("get_available_providers", castforge.__all__)
+
+        kept_buffers: list[ctypes.Array[ctypes.c_char]] = []
+        freed_ptrs: list[int] = []
+
+        def _alloc_c_str(text: str) -> int:
+            buf = ctypes.create_string_buffer(text.encode("utf-8"))
+            kept_buffers.append(buf)
+            return ctypes.addressof(buf)
+
+        class _MockProvidersLib:
+            def __init__(self, rc: int, out_json: str | None, err_msg: str | None) -> None:
+                self._rc = rc
+                self._out_json = out_json
+                self._err_msg = err_msg
+
+            def castforge_free_string(self, ptr: ctypes.c_void_p) -> None:
+                if ptr.value:
+                    freed_ptrs.append(int(ptr.value))
+
+            def castforge_available_providers(
+                self,
+                out_prov_ptr: Any,
+                out_err_ptr: Any,
+            ) -> int:
+                if self._out_json is not None:
+                    out_prov_ptr._obj.value = _alloc_c_str(self._out_json)
+                if self._err_msg is not None:
+                    out_err_ptr._obj.value = _alloc_c_str(self._err_msg)
+                return self._rc
+
+        client = CastForge.__new__(CastForge)
+        mock_ok: Any = _MockProvidersLib(0, json.dumps(["compiled", "interpreter"]), None)
+        client._lib = mock_ok
+        client._lib_path = "mock-libcastforge.so"
+        self.assertEqual(client.get_available_providers(), ["compiled", "interpreter"])
+        self.assertEqual(len(freed_ptrs), 1)
+
+        with mock.patch("castforge.CastForge", return_value=client) as cf_cls:
+            top_result = get_available_providers(lib_path="/tmp/fake-libcastforge.so")
+        cf_cls.assert_called_once_with(lib_path="/tmp/fake-libcastforge.so")
+        self.assertEqual(top_result, ["compiled", "interpreter"])
+        self.assertEqual(len(freed_ptrs), 2)
+
+        mock_err: Any = _MockProvidersLib(1, None, "provider probe failed")
+        client._lib = mock_err
+        with self.assertRaises(CastForgeError) as err_ctx:
+            client.get_available_providers()
+        self.assertIn("provider probe failed", str(err_ctx.exception))
+        self.assertEqual(len(freed_ptrs), 3)
+
+        mock_bad: Any = _MockProvidersLib(0, json.dumps({"providers": ["interpreter"]}), None)
+        client._lib = mock_bad
+        with self.assertRaises(CastForgeError):
+            client.get_available_providers()
+        self.assertEqual(len(freed_ptrs), 4)
+
+        # Older libcastforge without castforge_available_providers still binds cleanly.
+        class _FakeFn:
+            argtypes: list[Any]
+            restype: Any
+
+        class _OldLib:
+            def __init__(self) -> None:
+                for sym in (
+                    "castforge_abi_version",
+                    "castforge_version",
+                    "castforge_free_string",
+                    "castforge_optimize_mlir",
+                    "castforge_compile_mlir",
+                    "castforge_compile_mlir_with_config",
+                    "castforge_import_model",
+                    "castforge_export_model",
+                    "castforge_inspect_mlir",
+                    "castforge_run_mlir",
+                    "castforge_session_create",
+                    "castforge_session_destroy",
+                    "castforge_session_metadata",
+                    "castforge_session_run",
+                    "castforge_free_tensors",
+                ):
+                    setattr(self, sym, _FakeFn())
+
+        old_client = CastForge.__new__(CastForge)
+        old_client._lib = _OldLib()  # type: ignore[assignment]
+        old_client._lib_path = "old-libcastforge.so"
+        old_client._bind_symbols()
+        with self.assertRaises(CastForgeError) as missing_ctx:
+            old_client.get_available_providers()
+        self.assertIn("castforge_available_providers", str(missing_ctx.exception))
+
+        # Live library call never fails on CPU-only or GPU builds and includes interpreter.
+        live = self.cf.get_available_providers()
+        self.assertIsInstance(live, list)
+        self.assertIn("interpreter", live)
+
+    def test_session_options_to_dict_reuse_and_overrides(self) -> None:
+        self.assertEqual(SessionOptions().to_dict(), {})
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "cache"
+            opts = SessionOptions(
+                providers=["wgpu", "interpreter"],
+                config=TargetConfig(simd_width=8),
+                intra_op_num_threads=2,
+                cache_dir=cache_path,
+                enable_profiling=True,
+                profile_file_prefix=Path(tmp_dir) / "prof",
+                allow_lossy_narrowing=True,
+                shape_cache_size=8,
+            )
+            serialized = opts.to_dict()
+            self.assertEqual(serialized["providers"], ["wgpu", "interpreter"])
+            self.assertEqual(serialized["simd_width"], 8)
+            self.assertEqual(serialized["intra_op_num_threads"], 2)
+            self.assertEqual(serialized["cache_dir"], str(cache_path))
+            self.assertTrue(serialized["enable_profiling"])
+            self.assertEqual(serialized["profile_file_prefix"], str(Path(tmp_dir) / "prof"))
+            self.assertTrue(serialized["allow_lossy_narrowing"])
+            self.assertEqual(serialized["shape_cache_size"], 8)
+            self.assertNotIn("execution_mode", serialized)
+
+            # Explicit kwargs override fields on SessionOptions.
+            merged = InferenceSession._build_session_config(
+                sess_options=opts,
+                intra_op_num_threads=4,
+                enable_profiling=False,
+                providers=["compiled", "interpreter"],
+            )
+            self.assertEqual(merged["intra_op_num_threads"], 4)
+            self.assertNotIn("enable_profiling", merged)
+            self.assertEqual(merged["providers"], ["compiled", "interpreter"])
+            self.assertEqual(merged["simd_width"], 8)
+
+            # Invalid sess_options type raises CastForgeError.
+            with self.assertRaises(CastForgeError):
+                InferenceSession._build_session_config(
+                    sess_options={"intra_op_num_threads": 2},  # type: ignore[arg-type]
+                )
+
+            # Reuse one SessionOptions across InferenceSession, from_file, from_bytes, and
+            # CastForge.create_session.
+            mlir = (
+                "module {\n"
+                "  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n"
+                "    %c = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>\n"
+                "    %r = stablehlo.add %arg0, %c : tensor<2xf32>\n"
+                "    return %r : tensor<2xf32>\n"
+                "  }\n"
+                "}\n"
+            )
+            mlir_file = Path(tmp_dir) / "add.mlir"
+            mlir_file.write_text(mlir, encoding="utf-8")
+
+            reuse_opts = SessionOptions(
+                providers=["interpreter"],
+                enable_profiling=True,
+                profile_file_prefix=Path(tmp_dir) / "reuse_prof",
+            )
+            sessions = [
+                InferenceSession(mlir, sess_options=reuse_opts, client=self.cf),
+                InferenceSession.from_file(mlir_file, sess_options=reuse_opts, client=self.cf),
+                InferenceSession.from_bytes(
+                    mlir.encode("utf-8"),
+                    format="mlir",
+                    sess_options=reuse_opts,
+                    client=self.cf,
+                ),
+                self.cf.create_session(mlir, sess_options=reuse_opts),
+            ]
+            for sess in sessions:
+                try:
+                    self.assertEqual(sess.get_providers(), ["interpreter"])
+                    out = sess.run([array.array("f", [10.0, 20.0])])
+                    self.assertEqual(len(out), 1)
+                    vals = list(struct.unpack("<2f", out[0].tobytes()))
+                    self.assertEqual(vals, [11.0, 22.0])
+                    prof_path = sess.end_profiling()
+                    self.assertTrue(Path(prof_path).exists())
+                finally:
+                    sess.close()
+
+    def test_providers_fallback_validation_and_inspection(self) -> None:
+        mlir = (
+            "module {\n"
+            "  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n"
+            "    %c = stablehlo.constant dense<[3.0, 4.0]> : tensor<2xf32>\n"
+            "    %r = stablehlo.add %arg0, %c : tensor<2xf32>\n"
+            "    return %r : tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        available = self.cf.get_available_providers()
+        if "wgpu" not in available:
+            with InferenceSession(
+                mlir,
+                providers=["wgpu", "interpreter"],
+                client=self.cf,
+            ) as sess:
+                self.assertEqual(sess.execution_mode, "interpreter")
+                self.assertEqual(sess.get_providers(), ["interpreter"])
+                self.assertEqual(sess.get_provider_options(), {"interpreter": {}})
+                out = sess.run([array.array("f", [1.0, 2.0])])
+                self.assertEqual(list(struct.unpack("<2f", out[0].tobytes())), [4.0, 6.0])
+
+        # Tuple and mapping provider-with-options formats.
+        with InferenceSession(
+            mlir,
+            providers=[("interpreter", {"allow_lossy_narrowing": True})],
+            client=self.cf,
+        ) as sess:
+            self.assertEqual(sess.get_providers(), ["interpreter"])
+            opts_copy = sess.get_provider_options()
+            self.assertEqual(opts_copy, {"interpreter": {"allow_lossy_narrowing": True}})
+            opts_copy["interpreter"]["mutated"] = 1
+            self.assertNotIn("mutated", sess.get_provider_options()["interpreter"])
+
+        with InferenceSession(
+            mlir,
+            providers=[{"name": "interpreter", "options": {"allow_lossy_narrowing": True}}],
+            client=self.cf,
+        ) as sess:
+            self.assertEqual(
+                sess.get_provider_options(),
+                {"interpreter": {"allow_lossy_narrowing": True}},
+            )
+
+        # Validation errors: empty list, bare string, invalid name, conflict with execution_mode.
+        for bad_providers in ([], "interpreter", ["cuda"], [("interpreter",)], [{"bad": 1}]):
+            with self.assertRaises(CastForgeError) as ctx:
+                InferenceSession._build_session_config(
+                    providers=bad_providers,  # type: ignore[arg-type]
+                )
+            msg = str(ctx.exception)
+            if bad_providers in ([], ["cuda"]):
+                self.assertIn("interpreter", msg)
+                self.assertIn("compiled", msg)
+                self.assertIn("wgpu", msg)
+
+        with self.assertRaises(CastForgeError) as conflict_ctx:
+            InferenceSession._build_session_config(
+                execution_mode="compiled",
+                providers=["wgpu", "interpreter"],
+            )
+        self.assertIn("execution_mode", str(conflict_ctx.exception))
+        self.assertIn("providers", str(conflict_ctx.exception))
+
+        with self.assertRaises(CastForgeError):
+            SessionOptions(
+                execution_mode="wgpu",
+                providers=["wgpu", "interpreter"],
+            ).to_dict()
+
+    def test_from_lib_with_session_options_and_providers(self) -> None:
+        # Reject providers that exclude `compiled`.
+        with self.assertRaises(CastForgeError) as ctx:
+            InferenceSession.from_lib(
+                "/tmp/nonexistent.so",
+                providers=["wgpu", "interpreter"],
+                client=self.cf,
+            )
+        self.assertIn("compiled", str(ctx.exception))
+
+        # Reject invalid sess_options type.
+        with self.assertRaises(CastForgeError):
+            InferenceSession.from_lib(
+                "/tmp/nonexistent.so",
+                sess_options="bad",  # type: ignore[arg-type]
+                client=self.cf,
+            )
+
+        # Verify sess_options + providers forwarding to from_lib_with_config.
+        captured_cfg: list[dict[str, Any]] = []
+
+        class _MockFromLib:
+            def castforge_free_string(self, _ptr: ctypes.c_void_p) -> None:
+                pass
+
+            def castforge_session_destroy(self, _handle: ctypes.c_void_p) -> None:
+                pass
+
+            def castforge_session_create_from_lib_with_config(
+                self,
+                _art: bytes,
+                _meta: bytes | None,
+                cfg: bytes,
+                out_sess: Any,
+                _out_err: Any,
+            ) -> int:
+                captured_cfg.append(json.loads(cfg.decode("utf-8")))
+                out_sess._obj.value = 12345
+                return 0
+
+            def castforge_session_metadata(
+                self,
+                _handle: ctypes.c_void_p,
+                out_meta: Any,
+                _out_err: Any,
+            ) -> int:
+                payload = json.dumps(
+                    {
+                        "function": "main",
+                        "execution_mode": "compiled",
+                        "providers": ["compiled"],
+                        "provider_options": {"compiled": {}},
+                        "openmp_enabled": True,
+                        "intra_op_num_threads": 2,
+                        "inputs": [],
+                        "outputs": [],
+                    }
+                ).encode("utf-8")
+                self._meta_buf = ctypes.create_string_buffer(payload)
+                out_meta._obj.value = ctypes.addressof(self._meta_buf)
+                return 0
+
+        mock_client = CastForge.__new__(CastForge)
+        mock_client._lib = _MockFromLib()  # type: ignore[assignment]
+        mock_client._lib_path = "mock-libcastforge.so"
+
+        opts = SessionOptions(
+            providers=["wgpu", ("compiled", {"intra_op_num_threads": 2}), "interpreter"],
+            enable_profiling=True,
+            profile_file_prefix="/tmp/lib_prof",
+        )
+        sess = InferenceSession.from_lib(
+            "/tmp/fake.so",
+            sess_options=opts,
+            client=mock_client,
+        )
+        try:
+            self.assertEqual(sess.get_providers(), ["compiled"])
+            self.assertEqual(
+                captured_cfg,
+                [
+                    {
+                        "intra_op_num_threads": 2,
+                        "enable_profiling": True,
+                        "profile_file_prefix": "/tmp/lib_prof",
+                    }
+                ],
+            )
+        finally:
+            sess.close()
 
 
 def _current_test_host_triple() -> str:

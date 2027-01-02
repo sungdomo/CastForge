@@ -217,9 +217,11 @@ typedef struct CastForgeTensor {
  * worker threads per compiled session, `"cache_dir"` (string path) to specify an explicit
  * persistent disk cache directory, `"no_cache"` (boolean) to disable persistent disk caching
  * for the session (`"no_cache": true` cannot be combined with a non-empty `"cache_dir"`),
- * `"enable_profiling"` (boolean, default `false`) to collect per-operator / execution spans, and
+ * `"enable_profiling"` (boolean, default `false`) to collect per-operator / execution spans,
  * `"profile_file_prefix"` (non-empty string, default `"castforge_profile"`) for the Chrome Trace
- * output path prefix written by `castforge_session_end_profiling`.
+ * output path prefix written by `castforge_session_end_profiling`, and `"providers"` (optional
+ * non-empty JSON array of provider names or `{"name": "...", "options": {...}}` objects tried in
+ * order with fallback; cannot be combined with a non-default `"execution_mode"`).
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_create(
@@ -325,10 +327,11 @@ int32_t castforge_session_end_profiling(
 );
 
 /**
- * Serializes session metadata (target function name, execution mode, and input/output tensor
- * names, integer `shape` arrays, `symbolic_shape` arrays with integer extents / symbolic names /
- * `null` for unnamed dynamic dimensions, `dim_params` arrays with symbolic names or `null`,
- * dtypes, and byte sizes) as JSON into `*out_metadata_json`.
+ * Serializes session metadata (target function name, execution mode, active `providers` list,
+ * `provider_options` map, and input/output tensor names, integer `shape` arrays, `symbolic_shape`
+ * arrays with integer extents / symbolic names / `null` for unnamed dynamic dimensions,
+ * `dim_params` arrays with symbolic names or `null`, dtypes, and byte sizes) as JSON into
+ * `*out_metadata_json`.
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_metadata(
@@ -386,6 +389,20 @@ void castforge_free_tensors(CastForgeTensor *tensors, size_t num_tensors);
  */
 int32_t castforge_list_devices(
     char **out_devices_json,
+    char **out_error
+);
+
+/**
+ * Enumerates available execution providers on this host and writes a JSON array of provider names
+ * (e.g. `["wgpu","compiled","interpreter"]`) into `*out_providers_json` (free with
+ * `castforge_free_string`). `"wgpu"` is included only when built with `--features gpu-wgpu` and
+ * at least one live adapter exists; `"compiled"` is included when native compilation is ready;
+ * `"interpreter"` is always included. Never fails with a missing-feature error when `gpu-wgpu` is
+ * disabled.
+ * Non-null output pointers are initialized to NULL on entry and must not alias one another.
+ */
+int32_t castforge_available_providers(
+    char **out_providers_json,
     char **out_error
 );
 
