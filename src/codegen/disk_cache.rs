@@ -336,10 +336,7 @@ fn emit_warning_once(
 
 /// Formats the stderr warning emitted when an implicit default disk cache directory fails and
 /// compilation falls back to uncached execution.
-pub(crate) fn format_implicit_cache_fallback_warning(
-    cache_root: &Path,
-    err: &anyhow::Error,
-) -> String {
+fn format_implicit_cache_fallback_warning(cache_root: &Path, err: &anyhow::Error) -> String {
     format!(
         "warning: default disk cache at `{}` is unavailable ({err}); \
          continuing without disk caching \
@@ -1914,6 +1911,27 @@ pub struct DiskCacheCleanReport {
     pub freed_bytes: u64,
 }
 
+struct CacheRootFile {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl CacheRootFile {
+    fn mtime_or_epoch(&self) -> SystemTime {
+        self.modified.unwrap_or(UNIX_EPOCH)
+    }
+}
+
+#[derive(Default)]
+struct CacheRootInventory {
+    artifacts: HashMap<(String, String), CacheRootFile>,
+    sidecars: HashMap<(String, String), CacheRootFile>,
+    temp_files: Vec<CacheRootFile>,
+    lock_files: Vec<CacheRootFile>,
+    toolchain_markers: Vec<CacheRootFile>,
+}
+
 fn is_known_cache_artifact_ext(ext: &str) -> bool {
     matches!(ext, "so" | "o" | "a" | "bench" | "dylib" | "dll" | "exe")
 }
@@ -2819,6 +2837,75 @@ impl DiskArtifactCache {
         }
     }
 
+    fn scan_root_inventory(&self, best_effort: bool) -> Result<Option<CacheRootInventory>> {
+        let root_present = if best_effort {
+            matches!(self.validate_existing_root_dir_if_present(), Ok(true))
+        } else {
+            self.validate_existing_root_dir_if_present()?
+        };
+        if !root_present {
+            return Ok(None);
+        }
+
+        let read_dir = match fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(_) if best_effort => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to read disk cache directory `{}`",
+                        self.root.display()
+                    )
+                });
+            }
+        };
+
+        let mut inventory = CacheRootInventory::default();
+
+        for entry_res in read_dir {
+            let entry = if best_effort {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                entry
+            } else {
+                entry_res?
+            };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            let file = CacheRootFile {
+                path,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            };
+            if name.starts_with(".tmp.") {
+                inventory.temp_files.push(file);
+            } else if name.starts_with(".lock.") {
+                inventory.lock_files.push(file);
+            } else if name.starts_with(".toolchain.") {
+                inventory.toolchain_markers.push(file);
+            } else if let Some(pair) = parse_sidecar_filename(name) {
+                inventory.sidecars.insert(pair, file);
+            } else if let Some((key, ext)) = parse_artifact_filename(name)
+                && is_known_cache_artifact_ext(&ext)
+            {
+                inventory.artifacts.insert((key, ext), file);
+            }
+        }
+
+        Ok(Some(inventory))
+    }
+
     fn evict_lru_to_cap_best_effort(&self, protected_key: &str, protected_ext: &str) {
         let Some(limit_bytes) = self.max_bytes else {
             return;
@@ -2832,46 +2919,13 @@ impl DiskArtifactCache {
             return;
         }
         let snapshot = self.eviction_state.begin_scan();
-        let Ok(read_dir) = fs::read_dir(&self.root) else {
+        let Ok(Some(inventory)) = self.scan_root_inventory(true) else {
             return;
         };
         #[cfg(test)]
         self.eviction_state
             .eviction_scan_count
             .fetch_add(1, Ordering::Relaxed);
-
-        let mut artifacts: HashMap<(String, String), (PathBuf, u64, SystemTime)> = HashMap::new();
-        let mut sidecars: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
-
-        for entry_res in read_dir {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if name.starts_with(".tmp.")
-                || name.starts_with(".lock.")
-                || name.starts_with(".toolchain.")
-            {
-                continue;
-            }
-            if let Some(pair) = parse_sidecar_filename(&name) {
-                sidecars.insert(pair, (path, meta.len()));
-            } else if let Some((key, ext)) = parse_artifact_filename(&name)
-                && is_known_cache_artifact_ext(&ext)
-            {
-                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-                artifacts.insert((key, ext), (path, meta.len(), mtime));
-            }
-        }
 
         struct EvictCandidate {
             key: String,
@@ -2883,12 +2937,12 @@ impl DiskArtifactCache {
         }
 
         let mut total_bytes: u64 = 0;
-        let mut candidates: Vec<EvictCandidate> = Vec::with_capacity(artifacts.len());
+        let mut candidates: Vec<EvictCandidate> = Vec::with_capacity(inventory.artifacts.len());
 
-        for ((key, ext), (art_path, art_len, mtime)) in &artifacts {
-            let sc_entry = sidecars.get(&(key.clone(), ext.clone()));
-            let sc_len = sc_entry.map_or(0, |(_, len)| *len);
-            let entry_bytes = art_len.saturating_add(sc_len);
+        for ((key, ext), art) in &inventory.artifacts {
+            let sc_entry = inventory.sidecars.get(&(key.clone(), ext.clone()));
+            let sc_len = sc_entry.map_or(0, |sc| sc.len);
+            let entry_bytes = art.len.saturating_add(sc_len);
             total_bytes = total_bytes.saturating_add(entry_bytes);
             if key == protected_key && ext == protected_ext {
                 continue;
@@ -2896,18 +2950,18 @@ impl DiskArtifactCache {
             candidates.push(EvictCandidate {
                 key: key.clone(),
                 ext: ext.clone(),
-                art_path: art_path.clone(),
-                sc_path: sc_entry.map(|(p, _)| p.clone()),
+                art_path: art.path.clone(),
+                sc_path: sc_entry.map(|sc| sc.path.clone()),
                 entry_bytes,
-                mtime: *mtime,
+                mtime: art.mtime_or_epoch(),
             });
         }
 
         let mut orphan_sidecars: Vec<(String, String, PathBuf, u64)> = Vec::new();
-        for (pair, (sc_path, sc_len)) in &sidecars {
-            if !artifacts.contains_key(pair) {
-                total_bytes = total_bytes.saturating_add(*sc_len);
-                orphan_sidecars.push((pair.0.clone(), pair.1.clone(), sc_path.clone(), *sc_len));
+        for (pair, sc) in &inventory.sidecars {
+            if !inventory.artifacts.contains_key(pair) {
+                total_bytes = total_bytes.saturating_add(sc.len);
+                orphan_sidecars.push((pair.0.clone(), pair.1.clone(), sc.path.clone(), sc.len));
             }
         }
 
@@ -2972,79 +3026,46 @@ impl DiskArtifactCache {
             cache_dir: self.root.clone(),
             ..DiskCacheReport::default()
         };
-        if !self.validate_existing_root_dir_if_present()? {
+        let Some(inventory) = self.scan_root_inventory(false)? else {
             return Ok(report);
-        }
-        let read_dir = match fs::read_dir(&self.root) {
-            Ok(rd) => {
-                report.exists = true;
-                rd
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "Failed to read disk cache directory `{}`",
-                        self.root.display()
-                    )
-                });
-            }
         };
+        report.exists = true;
 
-        let mut artifacts: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
-        let mut sidecars: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
+        for tmp in &inventory.temp_files {
+            report.orphan_temp_files += 1;
+            report.total_bytes = report.total_bytes.saturating_add(tmp.len);
+        }
 
-        for entry_res in read_dir {
-            let entry = entry_res?;
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let len = meta.len();
-            if name.starts_with(".tmp.") {
+        // Deliberately preserve existing 3600s (`STALE_TEMP_FILE_MAX_AGE`) staleness threshold
+        // for `.lock.*` files during inspection (separate from `STALE_LOCK_FILE_MAX_AGE` used
+        // for lock acquisition), and keep `.toolchain.*` markers excluded from `total_bytes`.
+        for lock in &inventory.lock_files {
+            let stale = lock
+                .modified
+                .and_then(|mt| SystemTime::now().duration_since(mt).ok())
+                .is_some_and(|age| age >= STALE_TEMP_FILE_MAX_AGE);
+            if stale {
                 report.orphan_temp_files += 1;
-                report.total_bytes = report.total_bytes.saturating_add(len);
-            } else if name.starts_with(".lock.") {
-                let stale = meta
-                    .modified()
-                    .ok()
-                    .and_then(|mt| SystemTime::now().duration_since(mt).ok())
-                    .is_some_and(|age| age >= STALE_TEMP_FILE_MAX_AGE);
-                if stale {
-                    report.orphan_temp_files += 1;
-                    report.total_bytes = report.total_bytes.saturating_add(len);
-                }
-            } else if let Some(pair) = parse_sidecar_filename(&name) {
-                sidecars.insert(pair, (path, len));
-            } else if let Some((key, ext)) = parse_artifact_filename(&name)
-                && is_known_cache_artifact_ext(&ext)
-            {
-                artifacts.insert((key, ext), (path, len));
+                report.total_bytes = report.total_bytes.saturating_add(lock.len);
             }
         }
 
-        for ((key, ext), (art_path, art_len)) in &artifacts {
-            report.total_bytes = report.total_bytes.saturating_add(*art_len);
-            let sidecar_entry = sidecars.get(&(key.clone(), ext.clone()));
-            if let Some((_, sc_len)) = sidecar_entry {
-                report.total_bytes = report.total_bytes.saturating_add(*sc_len);
-                report.sidecar_bytes = report.sidecar_bytes.saturating_add(*sc_len);
+        for ((key, ext), art) in &inventory.artifacts {
+            report.total_bytes = report.total_bytes.saturating_add(art.len);
+            let sidecar_entry = inventory.sidecars.get(&(key.clone(), ext.clone()));
+            if let Some(sc) = sidecar_entry {
+                report.total_bytes = report.total_bytes.saturating_add(sc.len);
+                report.sidecar_bytes = report.sidecar_bytes.saturating_add(sc.len);
             }
-            let valid = *art_len > 0
+            let valid = art.len > 0
                 && sidecar_entry
-                    .and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
+                    .and_then(|sc| read_and_validate_sidecar(&sc.path, art.len))
                     .is_some_and(|sc| {
                         if verify_hashes {
-                            verify_regular_file_streaming(art_path, ext, sc.byte_len, &sc.sha256)
+                            verify_regular_file_streaming(&art.path, ext, sc.byte_len, &sc.sha256)
                                 .unwrap_or(false)
                         } else {
-                            verify_regular_file_magic(art_path, ext, sc.byte_len).unwrap_or(false)
+                            verify_regular_file_magic(&art.path, ext, sc.byte_len).unwrap_or(false)
                         }
                     });
             if valid {
@@ -3054,11 +3075,11 @@ impl DiskArtifactCache {
             }
         }
 
-        for (pair, (_, sc_len)) in &sidecars {
-            if !artifacts.contains_key(pair) {
+        for (pair, sc) in &inventory.sidecars {
+            if !inventory.artifacts.contains_key(pair) {
                 report.orphan_sidecars += 1;
-                report.total_bytes = report.total_bytes.saturating_add(*sc_len);
-                report.sidecar_bytes = report.sidecar_bytes.saturating_add(*sc_len);
+                report.total_bytes = report.total_bytes.saturating_add(sc.len);
+                report.sidecar_bytes = report.sidecar_bytes.saturating_add(sc.len);
             }
         }
 
@@ -3069,67 +3090,25 @@ impl DiskArtifactCache {
     /// from the cache directory. Leaves symlinks, subdirectories, and unrelated files untouched.
     pub fn clear(&self) -> Result<DiskCacheCleanReport> {
         let mut report = DiskCacheCleanReport::default();
-        if !self.validate_existing_root_dir_if_present()? {
-            return Ok(report);
-        }
         let _scan_guard = self
             .eviction_state
             .scan_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let snapshot = self.eviction_state.begin_scan();
-        let read_dir = match fs::read_dir(&self.root) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "Failed to read disk cache directory `{}`",
-                        self.root.display()
-                    )
-                });
-            }
+        let Some(mut inventory) = self.scan_root_inventory(false)? else {
+            return Ok(report);
         };
 
-        let mut artifacts: HashMap<(String, String), PathBuf> = HashMap::new();
-        let mut sidecars: HashMap<(String, String), PathBuf> = HashMap::new();
-        let mut temp_files: Vec<PathBuf> = Vec::new();
-
-        for entry_res in read_dir {
-            let entry = entry_res?;
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if name.starts_with(".tmp.")
-                || name.starts_with(".toolchain.")
-                || name.starts_with(".lock.")
-            {
-                temp_files.push(path);
-            } else if let Some(pair) = parse_sidecar_filename(&name) {
-                sidecars.insert(pair, path);
-            } else if let Some((key, ext)) = parse_artifact_filename(&name)
-                && is_known_cache_artifact_ext(&ext)
-            {
-                artifacts.insert((key, ext), path);
-            }
-        }
-
-        for (pair, art_path) in &artifacts {
+        for (pair, art) in &inventory.artifacts {
             let mut removed_any = false;
-            if let Some(freed) = remove_regular_file_if_present(art_path)? {
+            if let Some(freed) = remove_regular_file_if_present(&art.path)? {
                 report.removed_files += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(freed);
                 removed_any = true;
             }
-            if let Some(sc_path) = sidecars.remove(pair)
-                && let Some(freed) = remove_regular_file_if_present(&sc_path)?
+            if let Some(sc) = inventory.sidecars.remove(pair)
+                && let Some(freed) = remove_regular_file_if_present(&sc.path)?
             {
                 report.removed_files += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(freed);
@@ -3140,15 +3119,20 @@ impl DiskArtifactCache {
             }
         }
 
-        for sc_path in sidecars.values() {
-            if let Some(freed) = remove_regular_file_if_present(sc_path)? {
+        for sc in inventory.sidecars.values() {
+            if let Some(freed) = remove_regular_file_if_present(&sc.path)? {
                 report.removed_files += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(freed);
             }
         }
 
-        for tmp_path in &temp_files {
-            if let Some(freed) = remove_regular_file_if_present(tmp_path)? {
+        for file in inventory
+            .temp_files
+            .iter()
+            .chain(&inventory.lock_files)
+            .chain(&inventory.toolchain_markers)
+        {
+            if let Some(freed) = remove_regular_file_if_present(&file.path)? {
                 report.removed_files += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(freed);
             }
@@ -3190,64 +3174,28 @@ impl DiskArtifactCache {
         verify_hashes: bool,
     ) -> Result<DiskCacheCleanReport> {
         let mut report = DiskCacheCleanReport::default();
-        if !self.validate_existing_root_dir_if_present()? {
-            return Ok(report);
-        }
+        let now = SystemTime::now();
         let _scan_guard = self
             .eviction_state
             .scan_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let snapshot = self.eviction_state.begin_scan();
-        let read_dir = match fs::read_dir(&self.root) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "Failed to read disk cache directory `{}`",
-                        self.root.display()
-                    )
-                });
-            }
+        let Some(inventory) = self.scan_root_inventory(false)? else {
+            return Ok(report);
         };
 
-        let now = SystemTime::now();
-        let mut artifacts: HashMap<(String, String), (PathBuf, u64, SystemTime)> = HashMap::new();
-        let mut sidecars: HashMap<(String, String), (PathBuf, u64)> = HashMap::new();
-        let mut temp_files: Vec<(PathBuf, SystemTime)> = Vec::new();
-
-        for entry_res in read_dir {
-            let entry = entry_res?;
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_file() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            if name.starts_with(".tmp.") || name.starts_with(".lock.") {
-                temp_files.push((path, mtime));
-            } else if let Some(pair) = parse_sidecar_filename(&name) {
-                sidecars.insert(pair, (path, meta.len()));
-            } else if let Some((key, ext)) = parse_artifact_filename(&name)
-                && is_known_cache_artifact_ext(&ext)
-            {
-                artifacts.insert((key, ext), (path, meta.len(), mtime));
-            }
-        }
-
-        // 1. Remove stale leftover temp/lock files.
+        // 1. Remove stale leftover temp and lock files.
+        // Deliberately preserve existing 3600s (`STALE_TEMP_FILE_MAX_AGE`) default cutoff for
+        // `.lock.*` files (capped by `max_age` when provided) and keep `.toolchain.*` markers.
         let tmp_cutoff =
             max_age.map_or(STALE_TEMP_FILE_MAX_AGE, |d| d.min(STALE_TEMP_FILE_MAX_AGE));
-        for (tmp_path, mtime) in temp_files {
-            let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+        for file in inventory.temp_files.iter().chain(&inventory.lock_files) {
+            let age = now
+                .duration_since(file.mtime_or_epoch())
+                .unwrap_or(Duration::ZERO);
             if age >= tmp_cutoff
-                && let Some(freed) = remove_regular_file_if_present(&tmp_path)?
+                && let Some(freed) = remove_regular_file_if_present(&file.path)?
             {
                 report.removed_files += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(freed);
@@ -3255,9 +3203,9 @@ impl DiskArtifactCache {
         }
 
         // 2. Remove orphan sidecars (metadata-only, before touching artifact payloads).
-        for (pair, (sc_path, _)) in &sidecars {
-            if !artifacts.contains_key(pair)
-                && let Some(freed) = remove_regular_file_if_present(sc_path)?
+        for (pair, sc) in &inventory.sidecars {
+            if !inventory.artifacts.contains_key(pair)
+                && let Some(freed) = remove_regular_file_if_present(&sc.path)?
             {
                 report.removed_files += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(freed);
@@ -3274,34 +3222,34 @@ impl DiskArtifactCache {
             total_bytes: u64,
             mtime: SystemTime,
         }
-        let mut candidates: Vec<PruneCandidate> = Vec::with_capacity(artifacts.len());
+        let mut candidates: Vec<PruneCandidate> = Vec::with_capacity(inventory.artifacts.len());
 
-        for ((key, ext), (art_path, art_len, mtime)) in &artifacts {
-            let sidecar_entry = sidecars.get(&(key.clone(), ext.clone()));
-            let valid_sidecar = if *art_len > 0 {
-                sidecar_entry.and_then(|(sc_path, _)| read_and_validate_sidecar(sc_path, *art_len))
+        for ((key, ext), art) in &inventory.artifacts {
+            let sidecar_entry = inventory.sidecars.get(&(key.clone(), ext.clone()));
+            let valid_sidecar = if art.len > 0 {
+                sidecar_entry.and_then(|sc| read_and_validate_sidecar(&sc.path, art.len))
             } else {
                 None
             };
 
-            if let (Some(sidecar), Some((sc_path, sc_len))) = (valid_sidecar, sidecar_entry) {
+            if let (Some(sidecar), Some(sc)) = (valid_sidecar, sidecar_entry) {
                 candidates.push(PruneCandidate {
                     ext: ext.clone(),
-                    art_path: art_path.clone(),
-                    sc_path: sc_path.clone(),
+                    art_path: art.path.clone(),
+                    sc_path: sc.path.clone(),
                     sidecar,
-                    total_bytes: art_len.saturating_add(*sc_len),
-                    mtime: *mtime,
+                    total_bytes: art.len.saturating_add(sc.len),
+                    mtime: art.mtime_or_epoch(),
                 });
             } else {
                 let mut removed_any = false;
-                if let Some(freed) = remove_regular_file_if_present(art_path)? {
+                if let Some(freed) = remove_regular_file_if_present(&art.path)? {
                     report.removed_files += 1;
                     report.freed_bytes = report.freed_bytes.saturating_add(freed);
                     removed_any = true;
                 }
-                if let Some((sc_path, _)) = sidecar_entry
-                    && let Some(freed) = remove_regular_file_if_present(sc_path)?
+                if let Some(sc) = sidecar_entry
+                    && let Some(freed) = remove_regular_file_if_present(&sc.path)?
                 {
                     report.removed_files += 1;
                     report.freed_bytes = report.freed_bytes.saturating_add(freed);
@@ -4815,5 +4763,174 @@ mod tests {
             "eviction state must be initialized after concurrent writes"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_maintenance_methods_preserve_toolchain_and_lock_policies() {
+        let dir = temp_cache_dir("toolchain_lock_policies");
+        let cache = DiskArtifactCache::new(&dir);
+
+        let mut payload = b"\x7fELF".to_vec();
+        payload.extend_from_slice(&[0x11u8; 64]);
+        let art_path = cache
+            .put_atomic("keep_entry", "so", &payload, true)
+            .expect("put keep_entry");
+        let sc_path = cache.sidecar_path("keep_entry", "so");
+        let expected_entry_bytes = fs::metadata(&art_path).expect("meta art").len()
+            + fs::metadata(&sc_path).expect("meta sc").len();
+
+        // Write a .toolchain.* marker via record_compiler_version.
+        cache.record_compiler_version("cc", "cc-version-test-1.0");
+        let toolchain_path = cache.toolchain_version_path("cc");
+        assert!(toolchain_path.is_file(), "toolchain marker must exist");
+
+        // Write three .lock.* files: fresh (now), mid-age (120s: > 60s lock age, < 3600s temp age),
+        // and stale (3700s: >= 3600s temp age).
+        let now = SystemTime::now();
+        let fresh_lock = dir.join(".lock.fresh.so");
+        let mid_lock = dir.join(".lock.mid.so");
+        let stale_lock = dir.join(".lock.stale.so");
+        fs::write(&fresh_lock, b"fresh-lock").expect("write fresh lock");
+        fs::write(&mid_lock, b"mid-age-lock").expect("write mid lock");
+        fs::write(&stale_lock, b"stale-lock-payload").expect("write stale lock");
+        let stale_lock_len = fs::metadata(&stale_lock).expect("meta stale lock").len();
+
+        let mid_time = now
+            .checked_sub(Duration::from_secs(120))
+            .unwrap_or(UNIX_EPOCH);
+        let stale_time = now
+            .checked_sub(STALE_TEMP_FILE_MAX_AGE + Duration::from_secs(100))
+            .unwrap_or(UNIX_EPOCH);
+        OpenOptions::new()
+            .write(true)
+            .open(&mid_lock)
+            .expect("open mid lock")
+            .set_modified(mid_time)
+            .expect("set mid lock mtime");
+        OpenOptions::new()
+            .write(true)
+            .open(&stale_lock)
+            .expect("open stale lock")
+            .set_modified(stale_time)
+            .expect("set stale lock mtime");
+
+        // 1. inspect_with_verify: excludes .toolchain.* from total_bytes and counts only .lock.*
+        //    files aged >= STALE_TEMP_FILE_MAX_AGE (3600s), not mid-age (120s) or fresh locks.
+        for verify in [false, true] {
+            let report = cache.inspect_with_verify(verify).expect("inspect");
+            assert!(report.exists);
+            assert_eq!(report.entry_count, 1);
+            assert_eq!(report.orphan_temp_files, 1);
+            assert_eq!(report.total_bytes, expected_entry_bytes + stale_lock_len);
+        }
+
+        // 2. evict_lru_to_cap_best_effort: keeps .toolchain.* and all .lock.* files even under a
+        //    tiny cap that evicts unprotected artifacts.
+        let capped = DiskArtifactCache::new(&dir).with_max_bytes(Some(1));
+        capped.evict_lru_to_cap_best_effort("other_protected", "so");
+        assert!(!art_path.exists(), "unprotected artifact must be evicted");
+        assert!(toolchain_path.is_file(), "evict must keep .toolchain.*");
+        assert!(fresh_lock.is_file(), "evict must keep fresh .lock.*");
+        assert!(mid_lock.is_file(), "evict must keep mid-age .lock.*");
+        assert!(stale_lock.is_file(), "evict must keep stale .lock.*");
+
+        // 3. prune(None, None): keeps .toolchain.*, fresh .lock.*, and mid-age (120s) .lock.*,
+        //    while removing only the stale (>= 3600s) .lock.* file.
+        let prune_report = cache.prune(None, None).expect("prune");
+        assert_eq!(prune_report.removed_entries, 0);
+        assert_eq!(prune_report.removed_files, 1);
+        assert_eq!(prune_report.freed_bytes, stale_lock_len);
+        assert!(!stale_lock.exists(), "prune must remove stale .lock.*");
+        assert!(fresh_lock.is_file(), "prune must keep fresh .lock.*");
+        assert!(mid_lock.is_file(), "prune must keep mid-age .lock.*");
+        assert!(toolchain_path.is_file(), "prune must keep .toolchain.*");
+
+        // 4. clear(): removes .toolchain.* markers and all remaining .lock.* files.
+        let clear_report = cache.clear().expect("clear");
+        assert_eq!(clear_report.removed_files, 3);
+        assert!(!toolchain_path.exists(), "clear must remove .toolchain.*");
+        assert!(!fresh_lock.exists(), "clear must remove fresh .lock.*");
+        assert!(!mid_lock.exists(), "clear must remove mid-age .lock.*");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_maintenance_methods_skip_symlinks_and_validate_root() {
+        let base = temp_cache_dir("symlinks_and_root_validation");
+        let cache_dir = base.join("cache");
+        let outside_dir = base.join("outside");
+        fs::create_dir(&outside_dir).expect("create outside dir");
+
+        let cache = DiskArtifactCache::new(&cache_dir);
+        let mut payload = b"\x7fELF".to_vec();
+        payload.extend_from_slice(&[0x22u8; 64]);
+        let real_art = cache
+            .put_atomic("real_entry", "so", &payload, true)
+            .expect("put real_entry");
+
+        // Create external target files and symlink them into the cache root under every bucket
+        // naming convention (.so, .sha256, .tmp.*, .lock.*, .toolchain.*).
+        let outside_target = outside_dir.join("victim.bin");
+        fs::write(&outside_target, b"\x7fELFvictim-target-bytes").expect("write target");
+        let sym_names = [
+            "symlink_art.so",
+            "symlink_sc.so.sha256",
+            ".tmp.symlink",
+            ".lock.symlink.so",
+            ".toolchain.symlink.version",
+        ];
+        for name in sym_names {
+            std::os::unix::fs::symlink(&outside_target, cache_dir.join(name))
+                .expect("create symlink");
+        }
+
+        // inspect_with_verify ignores all symlinks inside the cache root.
+        let report = cache.inspect_with_verify(false).expect("inspect");
+        assert_eq!(report.entry_count, 1);
+        assert_eq!(report.corrupt_entries, 0);
+        assert_eq!(report.orphan_sidecars, 0);
+        assert_eq!(report.orphan_temp_files, 0);
+
+        // evict_lru_to_cap_best_effort leaves symlinks and their targets untouched.
+        let capped = DiskArtifactCache::new(&cache_dir).with_max_bytes(Some(1));
+        capped.evict_lru_to_cap_best_effort("real_entry", "so");
+        assert!(real_art.is_file(), "protected entry must remain");
+        for name in sym_names {
+            assert!(
+                fs::symlink_metadata(cache_dir.join(name)).is_ok(),
+                "evict must leave symlink {name} untouched"
+            );
+        }
+
+        // prune and clear leave symlinks and outside target untouched.
+        let _ = cache.prune(Some(Duration::ZERO), Some(0)).expect("prune");
+        let _ = cache.clear().expect("clear");
+        for name in sym_names {
+            assert!(
+                fs::symlink_metadata(cache_dir.join(name)).is_ok(),
+                "prune/clear must leave symlink {name} untouched"
+            );
+        }
+        assert!(
+            outside_target.is_file(),
+            "symlink target must remain intact"
+        );
+
+        // evict_lru_to_cap_best_effort on a symlinked root returns early without touching target.
+        let real_art_again = cache
+            .put_atomic("victim_entry", "so", &payload, true)
+            .expect("put victim_entry");
+        let link_root = base.join("link_root");
+        std::os::unix::fs::symlink(&cache_dir, &link_root).expect("create root symlink");
+        let link_cache = DiskArtifactCache::new(&link_root).with_max_bytes(Some(1));
+        link_cache.evict_lru_to_cap_best_effort("other", "so");
+        assert!(
+            real_art_again.is_file(),
+            "best-effort evict must not traverse a symlinked cache root"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
