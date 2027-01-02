@@ -29,8 +29,8 @@ pub use config::{
     ConfigSource, DiffProjectConfig, ExportProjectConfig, ImportProjectConfig,
     InspectProjectConfig, LinkProjectConfig, LoadedConfig, LoadedProjectConfig,
     MAX_PROJECT_CONFIG_BYTES, OptProjectConfig, PROJECT_CONFIG_FILENAMES, ParseProjectConfig,
-    ProfileProjectConfig, ProjectConfig, ReduceProjectConfig, RunProjectConfig, VizProjectConfig,
-    discover_project_config, load_cli_config, load_explicit_config,
+    ProfileProjectConfig, ProjectConfig, ReduceProjectConfig, RunProjectConfig, ServeProjectConfig,
+    VizProjectConfig, discover_project_config, load_cli_config, load_explicit_config,
 };
 pub(crate) use diagnostics::{
     InputChunk, ObservedDiagnostic, diagnostic_from_parse_error, diagnostics_from_anyhow_error,

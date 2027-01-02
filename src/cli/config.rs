@@ -88,6 +88,9 @@ pub struct ProjectConfig {
     /// Per-subcommand overrides for `castforge reduce`.
     #[serde(default)]
     pub reduce: ReduceProjectConfig,
+    /// Per-subcommand overrides for `castforge serve`.
+    #[serde(default)]
+    pub serve: ServeProjectConfig,
 }
 
 /// Per-subcommand project configuration overrides for `castforge opt`.
@@ -276,6 +279,66 @@ pub struct ReduceProjectConfig {
     pub verify_shapes: Option<bool>,
 }
 
+/// Per-subcommand project configuration overrides for `castforge serve`.
+///
+/// Supports all 24 non-secret serving options. Inline `api_keys` are intentionally omitted so
+/// secrets are supplied via `api_key_file` or `CASTFORGE_API_KEY` rather than committed to
+/// `castforge.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServeProjectConfig {
+    /// Default path to a precompiled `.so` shared library artifact.
+    pub model: Option<PathBuf>,
+    /// Default path to a multi-model repository directory (`<dir>/<model>/<version>/*.so`).
+    pub model_repository: Option<PathBuf>,
+    /// Default path to the `.castforge.json` metadata sidecar (single-model mode only).
+    pub metadata: Option<PathBuf>,
+    /// Default model repository lifecycle control mode (`"none"`, `"explicit"`, or `"poll"`).
+    pub model_control_mode: Option<String>,
+    /// Default repository polling interval in seconds when `model_control_mode = "poll"` (`>= 1`).
+    pub repository_poll_secs: Option<u64>,
+    /// Default model version loading policy (`"latest"`, `"latest:<N>"`, `"all"`, or
+    /// `"specific:<v1,v2,...>"`).
+    pub model_version_policy: Option<String>,
+    /// Default `--exit-on-error` toggle for multi-model repository startup.
+    pub exit_on_error: Option<bool>,
+    /// Default HTTP listener bind host address.
+    pub host: Option<String>,
+    /// Default HTTP listener TCP port (`0` selects an ephemeral OS port).
+    pub port: Option<u16>,
+    /// Default HTTP worker thread count (`>= 1`; overrides top-level `threads`).
+    pub workers: Option<usize>,
+    /// Default maximum accepted HTTP request body size in bytes (`>= 1`).
+    pub max_body_bytes: Option<usize>,
+    /// Default HTTP/1.1 keep-alive idle timeout in seconds (`0` disables keep-alive).
+    pub keep_alive_timeout_secs: Option<u64>,
+    /// Default maximum requests served per keep-alive HTTP/1.1 connection (`0` disables
+    /// keep-alive).
+    pub max_keep_alive_requests: Option<usize>,
+    /// Default `Access-Control-Allow-Origin` header value.
+    pub cors_allow_origin: Option<String>,
+    /// Default path to a newline-delimited file of accepted API keys.
+    pub api_key_file: Option<PathBuf>,
+    /// Default toggle for Prometheus `/metrics` and KServe v2 model statistics.
+    pub metrics: Option<bool>,
+    /// Default dedicated TCP port for Prometheus `/metrics` scraping.
+    pub metrics_port: Option<u16>,
+    /// Default host address for the dedicated Prometheus `/metrics` listener.
+    pub metrics_address: Option<String>,
+    /// Default maximum combined batch size for opt-in dynamic batching (`>= 1`).
+    pub max_batch_size: Option<usize>,
+    /// Default maximum delay window in microseconds before dispatching a partial dynamic batch.
+    pub max_batch_delay_us: Option<u64>,
+    /// Default preferred batch sizes triggering immediate dispatch (`1..=max_batch_size`).
+    pub preferred_batch_sizes: Option<Vec<usize>>,
+    /// Default toggle for emitting per-request HTTP access logs to stderr.
+    pub access_log: Option<bool>,
+    /// Default format for HTTP access logs (`"text"` or `"json"`).
+    pub log_format: Option<String>,
+    /// Default toggle for including health and metrics probes in access logs.
+    pub access_log_health: Option<bool>,
+}
+
 /// Provenance of a loaded [`ProjectConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSource {
@@ -350,7 +413,7 @@ impl ProjectConfig {
         }
     }
 
-    /// Resolves all relative `weights` and `cache_dir` paths against `base_dir`.
+    /// Resolves all relative `weights`, `cache_dir`, and `serve` paths against `base_dir`.
     fn resolve_relative_paths(&mut self, base_dir: &Path) {
         resolve_opt_path(&mut self.weights, base_dir);
         resolve_opt_path(&mut self.cache_dir, base_dir);
@@ -371,6 +434,10 @@ impl ProjectConfig {
         resolve_opt_path(&mut self.link.weights, base_dir);
         resolve_opt_path(&mut self.chain.weights, base_dir);
         resolve_opt_path(&mut self.reduce.weights, base_dir);
+        resolve_opt_path(&mut self.serve.model, base_dir);
+        resolve_opt_path(&mut self.serve.model_repository, base_dir);
+        resolve_opt_path(&mut self.serve.metadata, base_dir);
+        resolve_opt_path(&mut self.serve.api_key_file, base_dir);
     }
 }
 
@@ -1379,5 +1446,141 @@ mod tests {
                 Some(top_dir)
             );
         }
+    }
+
+    #[test]
+    fn test_serve_table_parses_all_24_keys_and_resolves_relative_paths() {
+        let root = make_temp_dir("serve_all_keys");
+        let nested = root.join("sub").join("deep");
+        fs::create_dir_all(&nested).expect("create nested dir");
+
+        let serve_body = r#"
+model = "artifacts/model.so"
+model_repository = "models/repo"
+metadata = "artifacts/model.castforge.json"
+model_control_mode = "poll"
+repository_poll_secs = 7
+model_version_policy = "latest:2"
+exit_on_error = true
+host = "0.0.0.0"
+port = 9000
+workers = 6
+max_body_bytes = 2097152
+keep_alive_timeout_secs = 12
+max_keep_alive_requests = 250
+cors_allow_origin = "https://app.example.com"
+api_key_file = "secrets/keys.txt"
+metrics = true
+metrics_port = 9091
+metrics_address = "127.0.0.1"
+max_batch_size = 16
+max_batch_delay_us = 2500
+preferred_batch_sizes = [4, 8]
+access_log = false
+log_format = "json"
+access_log_health = true
+"#;
+
+        let check_loaded = |cfg: &ServeProjectConfig, base: &Path| {
+            assert_eq!(cfg.model, Some(base.join("artifacts/model.so")));
+            assert_eq!(cfg.model_repository, Some(base.join("models/repo")));
+            assert_eq!(
+                cfg.metadata,
+                Some(base.join("artifacts/model.castforge.json"))
+            );
+            assert_eq!(cfg.model_control_mode.as_deref(), Some("poll"));
+            assert_eq!(cfg.repository_poll_secs, Some(7));
+            assert_eq!(cfg.model_version_policy.as_deref(), Some("latest:2"));
+            assert_eq!(cfg.exit_on_error, Some(true));
+            assert_eq!(cfg.host.as_deref(), Some("0.0.0.0"));
+            assert_eq!(cfg.port, Some(9000));
+            assert_eq!(cfg.workers, Some(6));
+            assert_eq!(cfg.max_body_bytes, Some(2_097_152));
+            assert_eq!(cfg.keep_alive_timeout_secs, Some(12));
+            assert_eq!(cfg.max_keep_alive_requests, Some(250));
+            assert_eq!(
+                cfg.cors_allow_origin.as_deref(),
+                Some("https://app.example.com")
+            );
+            assert_eq!(cfg.api_key_file, Some(base.join("secrets/keys.txt")));
+            assert_eq!(cfg.metrics, Some(true));
+            assert_eq!(cfg.metrics_port, Some(9091));
+            assert_eq!(cfg.metrics_address.as_deref(), Some("127.0.0.1"));
+            assert_eq!(cfg.max_batch_size, Some(16));
+            assert_eq!(cfg.max_batch_delay_us, Some(2500));
+            assert_eq!(cfg.preferred_batch_sizes, Some(vec![4, 8]));
+            assert_eq!(cfg.access_log, Some(false));
+            assert_eq!(cfg.log_format.as_deref(), Some("json"));
+            assert_eq!(cfg.access_log_health, Some(true));
+        };
+
+        // 1. pyproject.toml ([tool.castforge.serve]) discovered from nested directory
+        fs::write(
+            root.join("pyproject.toml"),
+            format!("[tool.castforge.serve]\n{serve_body}"),
+        )
+        .expect("write pyproject.toml");
+        let py = discover_project_config(&nested)
+            .expect("discover pyproject")
+            .expect("expected pyproject");
+        check_loaded(&py.config.serve, &root);
+
+        // 2. .castforge.toml
+        fs::write(
+            root.join(".castforge.toml"),
+            format!("[serve]\n{serve_body}"),
+        )
+        .expect("write .castforge.toml");
+        let dot = discover_project_config(&nested)
+            .expect("discover .castforge.toml")
+            .expect("expected .castforge.toml");
+        check_loaded(&dot.config.serve, &root);
+
+        // 3. castforge.toml
+        fs::write(
+            root.join("castforge.toml"),
+            format!("[serve]\n{serve_body}"),
+        )
+        .expect("write castforge.toml");
+        let plain = discover_project_config(&nested)
+            .expect("discover castforge.toml")
+            .expect("expected castforge.toml");
+        check_loaded(&plain.config.serve, &root);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_serve_table_rejects_unknown_keys_and_api_keys() {
+        let root = make_temp_dir("serve_reject_unknown");
+        let cfg_path = root.join("castforge.toml");
+
+        fs::write(
+            &cfg_path,
+            "[serve]\nmodel = \"m.so\"\napi_keys = [\"secret\"]\n",
+        )
+        .expect("write api_keys config");
+        let err = load_explicit_config(&cfg_path, &root, false)
+            .expect_err("api_keys must be rejected in [serve]");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("api_keys"),
+            "expected error mentioning `api_keys`, got: {msg}"
+        );
+
+        fs::write(
+            &cfg_path,
+            "[serve]\nmodel = \"m.so\"\nunknown_serve_flag = true\n",
+        )
+        .expect("write unknown key config");
+        let err = load_explicit_config(&cfg_path, &root, false)
+            .expect_err("unknown keys must be rejected in [serve]");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("unknown_serve_flag"),
+            "expected error mentioning `unknown_serve_flag`, got: {msg}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

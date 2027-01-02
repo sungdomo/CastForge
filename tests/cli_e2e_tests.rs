@@ -13533,3 +13533,77 @@ fn test_project_config_new_subcommand_tables_and_empty_passes_clear() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_non_serving_subcommands_parse_castforge_toml_with_serve_table() {
+    let root = std::env::temp_dir().join(format!(
+        "castforge_cli_serve_table_non_serving_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).expect("create nested dir");
+
+    let mlir_path = root.join("simple.mlir");
+    fs::write(
+        &mlir_path,
+        r#"
+module @serve_cfg_coexist {
+  func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %dead = stablehlo.add %x, %y : tensor<4xf32>
+    %out = stablehlo.add %x, %y : tensor<4xf32>
+    return %out : tensor<4xf32>
+  }
+}
+"#,
+    )
+    .expect("write simple.mlir");
+
+    fs::write(
+        root.join("castforge.toml"),
+        r#"
+passes = "dce"
+threads = 2
+
+[serve]
+model_repository = "models/repo"
+model_control_mode = "poll"
+repository_poll_secs = 10
+model_version_policy = "latest:2"
+exit_on_error = true
+host = "127.0.0.1"
+port = 8090
+workers = 4
+max_body_bytes = 2097152
+keep_alive_timeout_secs = 15
+max_keep_alive_requests = 500
+cors_allow_origin = "https://example.com"
+api_key_file = "secrets/keys.txt"
+metrics = true
+metrics_port = 9091
+metrics_address = "127.0.0.1"
+access_log = true
+log_format = "json"
+access_log_health = false
+"#,
+    )
+    .expect("write castforge.toml with [serve]");
+
+    let out = Command::new(bin_path())
+        .current_dir(&nested)
+        .args(["opt", mlir_path.to_str().expect("utf8 path")])
+        .output()
+        .expect("run castforge opt in repo with [serve]");
+    assert!(
+        out.status.success(),
+        "castforge opt must succeed when castforge.toml defines [serve]: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("stablehlo.add"),
+        "expected valid optimized MLIR output:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
