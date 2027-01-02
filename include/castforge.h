@@ -248,7 +248,8 @@ typedef struct CastForgeTensor {
  * for the session (`"no_cache": true` cannot be combined with a non-empty `"cache_dir"`),
  * `"enable_profiling"` (boolean, default `false`) to collect per-operator / execution spans,
  * `"profile_file_prefix"` (non-empty string, default `"castforge_profile"`) for the Chrome Trace
- * output path prefix written by `castforge_session_end_profiling`, and `"providers"` (optional
+ * output path prefix written by `castforge_session_end_profiling`, `"profile_max_spans"`
+ * (integer `>= 1`, default `100000`) to cap collected profiling spans, and `"providers"` (optional
  * non-empty JSON array of provider names or `{"name": "...", "options": {...}}` objects tried in
  * order with fallback; cannot be combined with a non-default `"execution_mode"`).
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
@@ -320,8 +321,9 @@ int32_t castforge_session_create_from_lib(
  * Creates a compiled inference session directly from a precompiled native shared library
  * (`lib_path`), its companion JSON metadata sidecar (`metadata_path`, or
  * `<lib_path>.castforge.json` when NULL or empty), and an optional JSON runtime configuration
- * (`config_json`, e.g. `{"intra_op_num_threads": 4}`), without parsing MLIR or invoking a
- * compiler.
+ * (`config_json`, accepting `"intra_op_num_threads"` [`>= 1`], `"enable_profiling"` [boolean],
+ * `"profile_file_prefix"` [non-empty string], and `"profile_max_spans"` [integer `>= 1`, default
+ * `100000`]), without parsing MLIR or invoking a compiler.
  * Non-null output pointers are initialized to NULL on entry and must not alias one another.
  */
 int32_t castforge_session_create_from_lib_with_config(

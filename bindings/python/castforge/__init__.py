@@ -306,14 +306,14 @@ def _dtype_from_format(
     if itemsize > 1:
         if prefix == "<" and sys.byteorder != "little":
             target = f"{role} `{name}`" if name is not None else role
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"{target} buffer has non-native little-endian format `{fmt}` on a "
                 f"{sys.byteorder}-endian host; convert the buffer to native byte order "
                 "before passing it to CastForge"
             )
         if prefix in (">", "!") and sys.byteorder != "big":
             target = f"{role} `{name}`" if name is not None else role
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"{target} buffer has non-native big-endian format `{fmt}` on a "
                 f"{sys.byteorder}-endian host; convert the buffer to native byte order "
                 "before passing it to CastForge"
@@ -374,6 +374,14 @@ class CastForgeInvalidArgumentError(CastForgeError):
     """Raised on invalid arguments, null/aliasing pointers, or malformed configuration."""
 
     default_code = CastForgeStatus.ERR_INVALID_ARGUMENT
+
+
+class _CastForgeValueError(CastForgeInvalidArgumentError, ValueError):
+    """Invalid-argument error compatible with both `CastForgeError` and `ValueError`."""
+
+
+class _CastForgeTypeError(CastForgeInvalidArgumentError, TypeError):
+    """Invalid-argument error compatible with both `CastForgeError` and `TypeError`."""
 
 
 class CastForgeNotFoundError(CastForgeError):
@@ -1016,6 +1024,14 @@ def _is_non_default_execution_mode(mode: str | None) -> bool:
     return mode.strip().lower() not in ("", "interpreter", "eval", "reference")
 
 
+def _validate_profile_max_spans(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise CastForgeInvalidArgumentError(
+            f"Invalid profile_max_spans: expected an integer >= 1, got {value!r}"
+        )
+    return value
+
+
 @dataclass
 class SessionOptions:
     """Reusable session configuration options for `InferenceSession` and `CastForge`."""
@@ -1034,6 +1050,7 @@ class SessionOptions:
     shape_cache_size: int | None = None
     enable_profiling: bool | None = None
     profile_file_prefix: str | os.PathLike[str] | None = None
+    profile_max_spans: int | None = None
     pipeline: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -1065,6 +1082,8 @@ class SessionOptions:
             result["enable_profiling"] = self.enable_profiling
         if self.profile_file_prefix is not None:
             result["profile_file_prefix"] = os.fspath(self.profile_file_prefix)
+        if self.profile_max_spans is not None:
+            result["profile_max_spans"] = _validate_profile_max_spans(self.profile_max_spans)
         if self.providers is not None:
             if _is_non_default_execution_mode(self.execution_mode):
                 raise CastForgeInvalidArgumentError(
@@ -1766,6 +1785,7 @@ class CastForge:
         shape_cache_size: int | None = None,
         enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
+        profile_max_spans: int | None = None,
     ) -> InferenceSession:
         """Create a reusable `InferenceSession` backed by this `CastForge` native library.
 
@@ -1793,6 +1813,7 @@ class CastForge:
             shape_cache_size=shape_cache_size,
             enable_profiling=enable_profiling,
             profile_file_prefix=profile_file_prefix,
+            profile_max_spans=profile_max_spans,
             client=self,
         )
 
@@ -1832,7 +1853,7 @@ class InferenceSession:
             return pipeline
         if sess_options is not None:
             if not isinstance(sess_options, SessionOptions):
-                raise CastForgeError(
+                raise CastForgeInvalidArgumentError(
                     f"Invalid sess_options: expected SessionOptions, got "
                     f"{type(sess_options).__name__}"
                 )
@@ -1858,9 +1879,10 @@ class InferenceSession:
         shape_cache_size: int | None = None,
         enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
+        profile_max_spans: int | None = None,
     ) -> dict[str, Any]:
         if sess_options is not None and not isinstance(sess_options, SessionOptions):
-            raise CastForgeError(
+            raise CastForgeInvalidArgumentError(
                 f"Invalid sess_options: expected SessionOptions, got {type(sess_options).__name__}"
             )
 
@@ -1925,6 +1947,11 @@ class InferenceSession:
             profile_file_prefix
             if profile_file_prefix is not None
             else (sess_options.profile_file_prefix if sess_options else None)
+        )
+        eff_max_spans = (
+            profile_max_spans
+            if profile_max_spans is not None
+            else (sess_options.profile_max_spans if sess_options else None)
         )
         eff_mode = (
             execution_mode
@@ -2022,6 +2049,8 @@ class InferenceSession:
                     "Invalid profile_file_prefix: must not be empty"
                 )
             cfg_dict["profile_file_prefix"] = prefix_str
+        if eff_max_spans is not None:
+            cfg_dict["profile_max_spans"] = _validate_profile_max_spans(eff_max_spans)
 
         if eff_providers is not None:
             if _is_non_default_execution_mode(eff_mode):
@@ -2182,6 +2211,7 @@ class InferenceSession:
         shape_cache_size: int | None = None,
         enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
+        profile_max_spans: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> None:
@@ -2204,6 +2234,7 @@ class InferenceSession:
             shape_cache_size=shape_cache_size,
             enable_profiling=enable_profiling,
             profile_file_prefix=profile_file_prefix,
+            profile_max_spans=profile_max_spans,
         )
         default_mode = str(cfg_dict.get("execution_mode", "interpreter"))
 
@@ -2300,6 +2331,7 @@ class InferenceSession:
         shape_cache_size: int | None = None,
         enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
+        profile_max_spans: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -2324,6 +2356,7 @@ class InferenceSession:
             shape_cache_size=shape_cache_size,
             enable_profiling=enable_profiling,
             profile_file_prefix=profile_file_prefix,
+            profile_max_spans=profile_max_spans,
         )
         self._init_from_file(
             path,
@@ -2360,6 +2393,7 @@ class InferenceSession:
         shape_cache_size: int | None = None,
         enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
+        profile_max_spans: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
@@ -2386,6 +2420,7 @@ class InferenceSession:
             shape_cache_size=shape_cache_size,
             enable_profiling=enable_profiling,
             profile_file_prefix=profile_file_prefix,
+            profile_max_spans=profile_max_spans,
         )
         self._init_from_bytes(
             bytes(data),
@@ -2409,12 +2444,13 @@ class InferenceSession:
         intra_op_num_threads: int | None = None,
         enable_profiling: bool | None = None,
         profile_file_prefix: str | os.PathLike[str] | None = None,
+        profile_max_spans: int | None = None,
         lib_path: str | os.PathLike[str] | None = None,
         client: CastForge | None = None,
     ) -> InferenceSession:
         """Load a precompiled `.so` artifact and JSON sidecar without MLIR or a C compiler."""
         if sess_options is not None and not isinstance(sess_options, SessionOptions):
-            raise CastForgeError(
+            raise CastForgeInvalidArgumentError(
                 f"Invalid sess_options: expected SessionOptions, got {type(sess_options).__name__}"
             )
 
@@ -2438,7 +2474,7 @@ class InferenceSession:
                         compiled_provider_opts = dict(raw_opts)
                     break
             if not found_compiled:
-                raise CastForgeError(
+                raise CastForgeUnsupportedError(
                     "InferenceSession.from_lib only supports the `compiled` execution provider; "
                     f"requested providers `{eff_providers!r}` did not include `compiled`"
                 )
@@ -2464,6 +2500,11 @@ class InferenceSession:
             profile_file_prefix
             if profile_file_prefix is not None
             else (sess_options.profile_file_prefix if sess_options else None)
+        )
+        eff_max_spans = (
+            profile_max_spans
+            if profile_max_spans is not None
+            else (sess_options.profile_max_spans if sess_options else None)
         )
 
         if eff_threads is not None and (
@@ -2494,6 +2535,8 @@ class InferenceSession:
                     "Invalid profile_file_prefix: must not be empty"
                 )
             lib_cfg["profile_file_prefix"] = prefix_str
+        if eff_max_spans is not None:
+            lib_cfg["profile_max_spans"] = _validate_profile_max_spans(eff_max_spans)
 
         self = cls.__new__(cls)
         self._client = client if client is not None else CastForge(lib_path=lib_path)
@@ -2747,7 +2790,7 @@ class InferenceSession:
                     and stripped in inputs
                 )
                 if has_exact and has_stripped:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"Duplicate input keys `{spec.name}` and `{stripped}` provided for "
                         f"`@{self._function_name}`"
                     )
@@ -2756,7 +2799,7 @@ class InferenceSession:
                     ordered.append(inputs[spec.name])
                 elif has_stripped:
                     if stripped_counts.get(stripped, 0) > 1:
-                        raise ValueError(
+                        raise _CastForgeValueError(
                             f"Ambiguous input key `{stripped}` for `@{self._function_name}`"
                         )
                     matched_keys.add(stripped)
@@ -2769,7 +2812,7 @@ class InferenceSession:
             unexpected = [key for key in inputs if key not in matched_keys]
             if unexpected:
                 unexpected_str = ", ".join(repr(key) for key in unexpected)
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Unexpected input key(s) {unexpected_str} for `@{self._function_name}`"
                 )
             return ordered
@@ -2781,7 +2824,7 @@ class InferenceSession:
         if isinstance(output_names, (str, bytes, bytearray, memoryview)) or not isinstance(
             output_names, Sequence
         ):
-            raise TypeError(
+            raise _CastForgeTypeError(
                 "output_names must be a sequence of output name strings, not "
                 f"{type(output_names).__name__}"
             )
@@ -2795,11 +2838,13 @@ class InferenceSession:
         indices: list[int] = []
         for name in output_names:
             if not isinstance(name, str):
-                raise TypeError(f"output_names entries must be str, got {type(name).__name__}")
+                raise _CastForgeTypeError(
+                    f"output_names entries must be str, got {type(name).__name__}"
+                )
             matches = exact_matches.get(name)
             if matches is not None:
                 if len(matches) > 1:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"Ambiguous output name `{name}` for `@{self._function_name}` "
                         f"(matches indices {matches})"
                     )
@@ -2808,14 +2853,14 @@ class InferenceSession:
             matches = stripped_matches.get(name)
             if matches is not None:
                 if len(matches) > 1:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"Ambiguous output name `{name}` for `@{self._function_name}` "
                         f"(matches indices {matches})"
                     )
                 indices.append(matches[0])
                 continue
             available = [spec.name for spec in self._outputs]
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"Unknown output name `{name}` for `@{self._function_name}`; "
                 f"available outputs: {available}"
             )
@@ -2831,28 +2876,30 @@ class InferenceSession:
     ) -> tuple[_CTensor, tuple[int, ...], int, int]:
         device_info = value.__dlpack_device__()
         if not isinstance(device_info, tuple) or len(device_info) != 2:
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"{role} `{spec.name}` __dlpack_device__() must return a "
                 f"(device_type, device_id) tuple; got {device_info!r}"
             )
         device_type = int(device_info[0])
         if device_type != _DL_DEVICE_CPU:
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"{role} `{spec.name}` resides on unsupported DLPack device_type={device_type}; "
                 "only CPU (kDLCPU=1) is supported"
             )
 
         capsule = value.__dlpack__()
         if not _pycapsule_is_valid(capsule, _DLPACK_CAPSULE_NAME):
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"{role} `{spec.name}` __dlpack__() did not return a valid `dltensor` PyCapsule"
             )
         raw_ptr = _pycapsule_get_pointer(capsule, _DLPACK_CAPSULE_NAME)
         if not raw_ptr:
-            raise ValueError(f"{role} `{spec.name}` DLPack capsule contains a NULL pointer")
+            raise _CastForgeValueError(
+                f"{role} `{spec.name}` DLPack capsule contains a NULL pointer"
+            )
 
         if _pycapsule_set_name(capsule, _DLPACK_USED_CAPSULE_NAME) != 0:
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"Failed to mark DLPack capsule for {role.lower()} `{spec.name}` as `used_dltensor`"
             )
 
@@ -2861,7 +2908,7 @@ class InferenceSession:
         try:
             dl_tensor = managed_ptr.contents.dl_tensor
             if int(dl_tensor.device.device_type) != _DL_DEVICE_CPU:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"{role} `{spec.name}` DLTensor resides on unsupported "
                     f"device_type={int(dl_tensor.device.device_type)}; "
                     "only CPU (kDLCPU=1) is supported"
@@ -2869,16 +2916,18 @@ class InferenceSession:
 
             ndim = int(dl_tensor.ndim)
             if ndim < 0:
-                raise ValueError(f"{role} `{spec.name}` DLPack tensor has negative ndim={ndim}")
+                raise _CastForgeValueError(
+                    f"{role} `{spec.name}` DLPack tensor has negative ndim={ndim}"
+                )
 
             if ndim > 0 and not dl_tensor.shape:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"{role} `{spec.name}` DLPack tensor has NULL shape pointer for ndim={ndim}"
                 )
             shape = tuple(int(dl_tensor.shape[i]) for i in range(ndim)) if ndim > 0 else ()
             for axis, dim in enumerate(shape):
                 if dim < 0:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"{role} `{spec.name}` DLPack tensor has negative dimension "
                         f"{dim} at axis {axis}"
                     )
@@ -2891,7 +2940,7 @@ class InferenceSession:
                     actual_stride = int(dl_tensor.strides[axis])
                     if dim > 1 and actual_stride != expected_stride:
                         actual_strides = tuple(int(dl_tensor.strides[i]) for i in range(ndim))
-                        raise ValueError(
+                        raise _CastForgeValueError(
                             f"{role} `{spec.name}` DLPack tensor must be C-contiguous; "
                             f"got shape={shape} with strides={actual_strides}"
                         )
@@ -2901,13 +2950,13 @@ class InferenceSession:
             dl_bits = int(dl_tensor.dtype.bits)
             dl_lanes = int(dl_tensor.dtype.lanes)
             if dl_lanes != 1:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"{role} `{spec.name}` DLPack tensor has unsupported lanes={dl_lanes}; "
                     "only lanes=1 is supported"
                 )
             dtype_code = _DLPACK_TO_DTYPE.get((dl_code, dl_bits, dl_lanes))
             if dtype_code is None:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"{role} `{spec.name}` has unsupported DLPack dtype "
                     f"(code={dl_code}, bits={dl_bits}, lanes={dl_lanes})"
                 )
@@ -2917,7 +2966,7 @@ class InferenceSession:
                 dtype_code = int(CastForgeDType.INDEX)
 
             if dl_bits == 0 or dl_bits % 8 != 0:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"{role} `{spec.name}` DLPack dtype bits={dl_bits} is not byte-aligned"
                 )
             byte_len = num_elements * (dl_bits // 8)
@@ -2925,7 +2974,7 @@ class InferenceSession:
             byte_offset = int(dl_tensor.byte_offset)
             if byte_len > 0:
                 if base_ptr == 0:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"{role} `{spec.name}` DLPack tensor has NULL data pointer for "
                         f"{byte_len} bytes"
                     )
@@ -2974,7 +3023,7 @@ class InferenceSession:
             if (dtype_itemsize is None or dtype_itemsize > 1) and not getattr(
                 value.dtype, "isnative", True
             ):
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Input `{spec.name}` NumPy array has non-native byte order "
                     f"(`{value.dtype}`); convert it to native byte order first (e.g. "
                     "`arr.astype(arr.dtype.newbyteorder('='), copy=False)` or "
@@ -2982,7 +3031,7 @@ class InferenceSession:
                 )
             if strict_zero_copy:
                 if not value.flags.c_contiguous:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"Input `{spec.name}` NumPy array must be C-contiguous for zero-copy "
                         "IOBinding; convert it first with `np.ascontiguousarray(arr)`"
                     )
@@ -2994,7 +3043,9 @@ class InferenceSession:
             dtype_name = str(arr.dtype.name)
             dtype_code = _NP_NAME_TO_DTYPE.get(dtype_name)
             if dtype_code is None:
-                raise TypeError(f"Unsupported NumPy dtype `{dtype_name}` for CastForge tensor")
+                raise _CastForgeTypeError(
+                    f"Unsupported NumPy dtype `{dtype_name}` for CastForge tensor"
+                )
             if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
                 CastForgeDType.INDEX
             ):
@@ -3025,7 +3076,7 @@ class InferenceSession:
                     value, dtype=getattr(np_mod, np_name) if np_name else None
                 )
                 return InferenceSession._prepare_input_tensor(arr, spec, np_mod, keepalive)
-            raise TypeError(
+            raise _CastForgeTypeError(
                 f"Input `{spec.name}` must be a DLPack tensor, NumPy ndarray, or Python "
                 "buffer-protocol object (memoryview, array.array, bytes, bytearray); "
                 f"got {type(value).__name__}"
@@ -3034,6 +3085,12 @@ class InferenceSession:
         try:
             is_raw_bytes = isinstance(value, (bytes, bytearray))
             if is_raw_bytes and spec.dtype_code != int(CastForgeDType.U8):
+                if not all(dim >= 0 for dim in spec.shape):
+                    raise _CastForgeValueError(
+                        f"Input `{spec.name}` has dynamic shape {spec.shape}; raw "
+                        f"{type(value).__name__} inputs require a static input shape (use a "
+                        "typed shaped array, memoryview, NumPy ndarray, or DLPack tensor instead)"
+                    )
                 dtype_code = spec.dtype_code
                 shape = spec.shape
             else:
@@ -3052,7 +3109,7 @@ class InferenceSession:
 
             if not mv.c_contiguous:
                 if strict_zero_copy:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"Input `{spec.name}` buffer must be C-contiguous for zero-copy "
                         "IOBinding; copy it into a contiguous buffer first (e.g. "
                         "`bytearray(mv.tobytes())` or `np.ascontiguousarray(...)`)"
@@ -3066,7 +3123,7 @@ class InferenceSession:
                     data_ptr = 0
             elif mv.readonly:
                 if strict_zero_copy:
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"Input `{spec.name}` buffer must be writable for zero-copy IOBinding "
                         f"(got read-only {type(value).__name__}); pass a writable buffer such "
                         "as `bytearray`, `array.array`, writable `memoryview`, or a "
@@ -3131,7 +3188,7 @@ class InferenceSession:
             typestr = _DTYPE_TO_ARRAY_TYPESTR.get(dtype_code)
             if np_name is None or typestr is None:
                 dtype_name = CastForgeDType(dtype_code).name
-                raise TypeError(
+                raise _CastForgeTypeError(
                     f"NumPy does not support CastForgeDType.{dtype_name}; "
                     "use output_format='dlpack' instead"
                 )
@@ -3174,7 +3231,7 @@ class InferenceSession:
 
         resolved_format = "dlpack" if return_tensors else output_format
         if resolved_format not in ("auto", "numpy", "dlpack", "tensor"):
-            raise ValueError(
+            raise _CastForgeValueError(
                 f"Unsupported output_format `{output_format}`; "
                 "expected 'auto', 'numpy', or 'dlpack'"
             )
@@ -3287,36 +3344,47 @@ class InferenceSession:
             self._client._free_ptr(out_err)
 
     @staticmethod
+    def _validate_tensor_binding(
+        spec: TensorSpec,
+        dtype_code: int,
+        shape: tuple[int, ...],
+        byte_len: int,
+        *,
+        role: str = "Output",
+    ) -> None:
+        if dtype_code != spec.dtype_code:
+            got_name = CastForgeDType(dtype_code).name.lower()
+            raise _CastForgeValueError(
+                f"{role} `{spec.name}` dtype mismatch: expected `{spec.dtype}`, got `{got_name}`"
+            )
+        if len(shape) != len(spec.shape):
+            raise _CastForgeValueError(
+                f"{role} `{spec.name}` rank mismatch: expected rank {len(spec.shape)} "
+                f"(shape {spec.shape}), got rank {len(shape)} (shape {shape})"
+            )
+        for axis, (got, expected) in enumerate(zip(shape, spec.shape, strict=True)):
+            if got < 0:
+                raise _CastForgeValueError(
+                    f"{role} `{spec.name}` has negative dimension {got} at axis {axis}"
+                )
+            if expected >= 0 and got != expected:
+                raise _CastForgeValueError(
+                    f"{role} `{spec.name}` shape mismatch: expected {spec.shape}, got {shape}"
+                )
+        if all(dim >= 0 for dim in spec.shape) and byte_len != spec.byte_len:
+            raise _CastForgeValueError(
+                f"{role} `{spec.name}` byte length mismatch: expected {spec.byte_len} bytes, "
+                f"got {byte_len}"
+            )
+
+    @staticmethod
     def _validate_output_binding(
         spec: TensorSpec,
         dtype_code: int,
         shape: tuple[int, ...],
         byte_len: int,
     ) -> None:
-        if dtype_code != spec.dtype_code:
-            got_name = CastForgeDType(dtype_code).name.lower()
-            raise ValueError(
-                f"Output `{spec.name}` dtype mismatch: expected `{spec.dtype}`, got `{got_name}`"
-            )
-        if len(shape) != len(spec.shape):
-            raise ValueError(
-                f"Output `{spec.name}` rank mismatch: expected rank {len(spec.shape)} "
-                f"(shape {spec.shape}), got rank {len(shape)} (shape {shape})"
-            )
-        for axis, (got, expected) in enumerate(zip(shape, spec.shape, strict=True)):
-            if got < 0:
-                raise ValueError(
-                    f"Output `{spec.name}` has negative dimension {got} at axis {axis}"
-                )
-            if expected >= 0 and got != expected:
-                raise ValueError(
-                    f"Output `{spec.name}` shape mismatch: expected {spec.shape}, got {shape}"
-                )
-        if all(dim >= 0 for dim in spec.shape) and byte_len != spec.byte_len:
-            raise ValueError(
-                f"Output `{spec.name}` byte length mismatch: expected {spec.byte_len} bytes, "
-                f"got {byte_len}"
-            )
+        InferenceSession._validate_tensor_binding(spec, dtype_code, shape, byte_len, role="Output")
 
     @staticmethod
     def _prepare_output_tensor(
@@ -3329,14 +3397,14 @@ class InferenceSession:
 
         if np_mod is not None and isinstance(value, np_mod.ndarray):
             if not value.flags.writeable:
-                raise ValueError(f"Output `{spec.name}` NumPy array must be writeable")
+                raise _CastForgeValueError(f"Output `{spec.name}` NumPy array must be writeable")
             if not value.flags.c_contiguous:
-                raise ValueError(f"Output `{spec.name}` NumPy array must be C-contiguous")
+                raise _CastForgeValueError(f"Output `{spec.name}` NumPy array must be C-contiguous")
             dtype_itemsize = getattr(value.dtype, "itemsize", None)
             if (dtype_itemsize is None or dtype_itemsize > 1) and not getattr(
                 value.dtype, "isnative", True
             ):
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Output `{spec.name}` NumPy array has non-native byte order "
                     f"(`{value.dtype}`); allocate a native byte-order buffer first (e.g. "
                     "`dtype=arr.dtype.newbyteorder('=')` or `dtype=arr.dtype.name`)"
@@ -3344,7 +3412,7 @@ class InferenceSession:
             dtype_name = str(value.dtype.name)
             dtype_code = _NP_NAME_TO_DTYPE.get(dtype_name)
             if dtype_code is None:
-                raise TypeError(
+                raise _CastForgeTypeError(
                     f"Unsupported NumPy dtype `{dtype_name}` for CastForge output tensor"
                 )
             if dtype_code == int(CastForgeDType.I64) and spec.dtype_code == int(
@@ -3353,7 +3421,9 @@ class InferenceSession:
                 dtype_code = int(CastForgeDType.INDEX)
             shape = tuple(int(d) for d in value.shape)
             byte_len = int(value.nbytes)
-            InferenceSession._validate_output_binding(spec, dtype_code, shape, byte_len)
+            InferenceSession._validate_tensor_binding(
+                spec, dtype_code, shape, byte_len, role="Output"
+            )
             shape_arr = (ctypes.c_int64 * len(shape))(*shape)
             keepalive.append(shape_arr)
             return _CTensor(
@@ -3369,7 +3439,7 @@ class InferenceSession:
         ):
             flags = getattr(value, "flags", None)
             if getattr(flags, "writeable", None) is False:
-                raise ValueError(f"Output `{spec.name}` DLPack tensor must be writeable")
+                raise _CastForgeValueError(f"Output `{spec.name}` DLPack tensor must be writeable")
             probe_mv: memoryview | None = None
             try:
                 probe_mv = memoryview(value)
@@ -3378,7 +3448,7 @@ class InferenceSession:
             if probe_mv is not None:
                 try:
                     if probe_mv.readonly:
-                        raise ValueError(
+                        raise _CastForgeValueError(
                             f"Output `{spec.name}` DLPack buffer must be writable; got read-only "
                             f"{type(value).__name__}"
                         )
@@ -3387,13 +3457,15 @@ class InferenceSession:
             ctensor, shape, dtype_code, byte_len = InferenceSession._prepare_dlpack_tensor(
                 value, spec, keepalive, role="Output"
             )
-            InferenceSession._validate_output_binding(spec, dtype_code, shape, byte_len)
+            InferenceSession._validate_tensor_binding(
+                spec, dtype_code, shape, byte_len, role="Output"
+            )
             return ctensor
 
         try:
             mv = memoryview(value)
         except TypeError as exc:
-            raise TypeError(
+            raise _CastForgeTypeError(
                 f"Output `{spec.name}` must be a writable NumPy ndarray, CPU DLPack tensor, or "
                 "writable Python buffer-protocol object (bytearray, memoryview, array.array); "
                 f"got {type(value).__name__}"
@@ -3401,17 +3473,17 @@ class InferenceSession:
 
         try:
             if mv.readonly:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Output `{spec.name}` buffer must be writable; got read-only "
                     f"{type(value).__name__}"
                 )
             if not mv.c_contiguous:
-                raise ValueError(f"Output `{spec.name}` buffer must be C-contiguous")
+                raise _CastForgeValueError(f"Output `{spec.name}` buffer must be C-contiguous")
 
             byte_len = int(mv.nbytes)
             if isinstance(value, bytearray):
                 if not all(dim >= 0 for dim in spec.shape):
-                    raise ValueError(
+                    raise _CastForgeValueError(
                         f"Output `{spec.name}` has dynamic shape {spec.shape}; raw bytearray "
                         "outputs require a static output shape (use a typed shaped array, "
                         "memoryview, NumPy ndarray, or DLPack tensor instead)"
@@ -3432,7 +3504,9 @@ class InferenceSession:
                     dtype_code = int(CastForgeDType.INDEX)
                 shape = tuple(int(d) for d in mv.shape) if mv.shape is not None else ()
 
-            InferenceSession._validate_output_binding(spec, dtype_code, shape, byte_len)
+            InferenceSession._validate_tensor_binding(
+                spec, dtype_code, shape, byte_len, role="Output"
+            )
 
             if byte_len > 0:
                 flat_mv = mv.cast("B")
@@ -3466,11 +3540,11 @@ class InferenceSession:
         if not self._handle.value:
             raise CastForgeInvalidStateError("InferenceSession is closed")
         if not isinstance(io_binding, IOBinding):
-            raise TypeError(
+            raise _CastForgeTypeError(
                 f"io_binding must be an IOBinding instance, got {type(io_binding).__name__}"
             )
         if io_binding._session is not self:
-            raise ValueError("IOBinding belongs to a different InferenceSession")
+            raise _CastForgeValueError("IOBinding belongs to a different InferenceSession")
         if io_binding._closed:
             raise CastForgeInvalidStateError("IOBinding is closed")
         if not hasattr(self._client._lib, "castforge_session_run_into"):
@@ -3582,11 +3656,11 @@ class IOBinding:
 
     def _resolve_input_index(self, name: str) -> int:
         if not isinstance(name, str):
-            raise TypeError(f"Input name must be str, got {type(name).__name__}")
+            raise _CastForgeTypeError(f"Input name must be str, got {type(name).__name__}")
         matches = self._input_exact_matches.get(name)
         if matches is not None:
             if len(matches) > 1:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Ambiguous input name `{name}` for `@{self._session._function_name}` "
                     f"(matches indices {matches})"
                 )
@@ -3594,7 +3668,7 @@ class IOBinding:
         matches = self._input_stripped_matches.get(name.lstrip("%"))
         if matches is not None:
             if len(matches) > 1:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Ambiguous input name `{name}` for `@{self._session._function_name}` "
                     f"(matches indices {matches})"
                 )
@@ -3606,11 +3680,11 @@ class IOBinding:
 
     def _resolve_output_index(self, name: str) -> int:
         if not isinstance(name, str):
-            raise TypeError(f"Output name must be str, got {type(name).__name__}")
+            raise _CastForgeTypeError(f"Output name must be str, got {type(name).__name__}")
         matches = self._output_exact_matches.get(name)
         if matches is not None:
             if len(matches) > 1:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Ambiguous output name `{name}` for `@{self._session._function_name}` "
                     f"(matches indices {matches})"
                 )
@@ -3618,7 +3692,7 @@ class IOBinding:
         matches = self._output_stripped_matches.get(name.lstrip("%"))
         if matches is not None:
             if len(matches) > 1:
-                raise ValueError(
+                raise _CastForgeValueError(
                     f"Ambiguous output name `{name}` for `@{self._session._function_name}` "
                     f"(matches indices {matches})"
                 )
@@ -3643,6 +3717,15 @@ class IOBinding:
                 self._session._np_mod,
                 keepalive,
                 strict_zero_copy=True,
+            )
+            rank = int(ctensor.rank)
+            shape = tuple(int(ctensor.shape[i]) for i in range(rank)) if rank > 0 else ()
+            InferenceSession._validate_tensor_binding(
+                spec,
+                int(ctensor.dtype),
+                shape,
+                int(ctensor.byte_len),
+                role="Input",
             )
         except BaseException:
             _release_keepalive(keepalive)
