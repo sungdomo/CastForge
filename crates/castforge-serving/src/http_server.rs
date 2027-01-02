@@ -2703,7 +2703,6 @@ fn prepare_infer_request<'a>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_infer_sync(
     body: &[u8],
     inference_header_content_length: Option<usize>,
