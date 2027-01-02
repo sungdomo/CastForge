@@ -51,6 +51,7 @@ todo = "warn"
 unimplemented = "warn"
 uninlined_format_args = "warn"
 unnecessary_wraps = "warn"
+unnested_or_patterns = "warn"
 unused_self = "warn"
 used_underscore_binding = "warn"
 

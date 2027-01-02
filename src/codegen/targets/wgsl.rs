@@ -672,7 +672,7 @@ fn emit_wgsl_op_stmt(
 
     if op.is_op("func", "call") {
         let raw_callee = match op.attributes.get("callee") {
-            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
+            Some(Attribute::SymbolRef(s) | Attribute::String(s)) => {
                 s.trim_start_matches('@').to_string()
             }
             _ => "outlined_fn".to_string(),

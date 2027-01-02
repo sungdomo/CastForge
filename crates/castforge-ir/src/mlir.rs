@@ -919,11 +919,10 @@ impl Operation {
             (self.name.dialect.as_str(), self.name.name.as_str()),
             ("builtin", "module")
                 | ("func", "func")
-                | ("stablehlo", "reduce")
-                | ("stablehlo", "reduce_window")
-                | ("stablehlo", "sort")
-                | ("stablehlo", "scatter")
-                | ("stablehlo", "map")
+                | (
+                    "stablehlo",
+                    "reduce" | "reduce_window" | "sort" | "scatter" | "map"
+                )
         )
     }
 
@@ -933,7 +932,7 @@ impl Operation {
             return false;
         }
         match (self.name.dialect.as_str(), self.name.name.as_str()) {
-            ("func", "return") | ("func", "func") | ("func", "call") => false,
+            ("func", "return" | "func" | "call") => false,
             ("stablehlo", "composite") => {
                 let comp_name = self.attributes.get("name").and_then(|a| a.as_str());
                 !matches!(
