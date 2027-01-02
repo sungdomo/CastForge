@@ -1987,6 +1987,9 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
   .graph-viewport {{
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
     position: relative;
     overflow: clip;
     cursor: grab;
@@ -3634,10 +3637,20 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       padding: 0;
     }}
     .graph-viewport-shell {{
-      min-height: 240px;
+      flex: 0 0 auto;
+      height: clamp(320px, 60vh, 620px);
+      height: clamp(320px, 60dvh, 620px);
+      max-width: 100%;
+      margin: 8px 10px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border-interactive);
+      overflow: clip;
     }}
     .graph-viewport {{
-      min-height: 240px;
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 0;
+      max-height: 100%;
       max-width: 100%;
       overflow: auto;
       touch-action: pan-x pan-y;
@@ -3715,6 +3728,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       flex: 1;
       min-height: 0;
       max-height: none;
+    }}
+  }}
+  @media (max-width: 640px) {{
+    .graph-viewport-shell {{
+      height: clamp(280px, 44vh, 420px);
+      height: clamp(280px, 44dvh, 420px);
     }}
   }}
   @media (max-height: 500px) {{
@@ -9049,6 +9068,7 @@ window.addEventListener('keydown', e => {{
       || active.id === 'graphViewport'
       || active.closest('#mlirCode')
       || active.closest('#graphViewport')
+      || active.closest('#graphViewportShell')
       || inTextInput
       || active.closest('[role="tablist"]')
     )
@@ -11257,11 +11277,53 @@ module @minimap_zoom_test {
             "if (shell) shell.classList.remove('has-overlay');",
             "if (shell) shell.classList.toggle('minimap-collapsed', minimapCollapsed);",
             "if (!isCompactViewport() && (vp.scrollLeft !== 0 || vp.scrollTop !== 0)) {",
+            "|| active.closest('#graphViewportShell')",
         ] {
             assert!(
                 html.contains(needle),
                 "rendered HTML missing viewport shell invariant `{needle}`"
             );
         }
+
+        let compact_1024_block = html
+            .split("@media (max-width: 1024px) {")
+            .nth(1)
+            .and_then(|rest| rest.split("@media (max-height: 500px) {").next())
+            .expect("@media (max-width: 1024px) block must exist");
+        let compact_shell_css = compact_1024_block
+            .split(".graph-viewport-shell {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("compact .graph-viewport-shell rule must exist");
+        assert!(
+            compact_shell_css.contains("height: clamp(320px, 60vh, 620px);")
+                && compact_shell_css.contains("height: clamp(320px, 60dvh, 620px);")
+                && compact_shell_css.contains("border: 1px solid var(--border-interactive);")
+                && compact_shell_css.contains("overflow: clip;")
+                && !compact_shell_css.contains("rgba(7, 11, 20"),
+            "compact .graph-viewport-shell must use theme-safe clamp() height and overflow: clip"
+        );
+        let compact_vp_css = compact_1024_block
+            .split(".graph-viewport {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("compact .graph-viewport rule must exist");
+        assert!(
+            compact_vp_css.contains("height: 100%;")
+                && compact_vp_css.contains("overflow: auto;")
+                && compact_vp_css.contains("touch-action: pan-x pan-y;"),
+            "compact .graph-viewport must fill .graph-viewport-shell with bounded scrolling"
+        );
+        let phone_shell_css = compact_1024_block
+            .split("@media (max-width: 640px) {")
+            .nth(1)
+            .and_then(|rest| rest.split(".graph-viewport-shell {").nth(1))
+            .and_then(|rest| rest.split('}').next())
+            .expect("phone @media (max-width: 640px) .graph-viewport-shell rule must exist");
+        assert!(
+            phone_shell_css.contains("height: clamp(280px, 44vh, 420px);")
+                && phone_shell_css.contains("height: clamp(280px, 44dvh, 420px);"),
+            "phone .graph-viewport-shell must use compact clamp() height"
+        );
     }
 }
