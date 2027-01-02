@@ -103,7 +103,7 @@ impl InferenceBackend for BinaryBenchBackend {
     }
 }
 
-fn build_binary_request(model: &str, batched: bool) -> Vec<u8> {
+fn build_binary_request(model: &str, batched: bool, accept_encoding: Option<&str>) -> Vec<u8> {
     let shape = if batched { "[1, 1]" } else { "[1]" };
     let header_json = format!(
         concat!(
@@ -115,10 +115,14 @@ fn build_binary_request(model: &str, batched: bool) -> Vec<u8> {
     );
     let input_bytes = 1.0f32.to_le_bytes();
     let total_len = header_json.len() + input_bytes.len();
+    let accept_hdr = accept_encoding
+        .map(|enc| format!("Accept-Encoding: {enc}\r\n"))
+        .unwrap_or_default();
     let mut req = format!(
         "POST /v2/models/{model}/infer HTTP/1.1\r\n\
          Host: localhost\r\n\
          Content-Type: application/octet-stream\r\n\
+         {accept_hdr}\
          Inference-Header-Content-Length: {}\r\n\
          Content-Length: {total_len}\r\n\
          Connection: keep-alive\r\n\r\n",
@@ -164,7 +168,7 @@ fn read_one_http_response(stream: &mut TcpStream, scratch: &mut Vec<u8>) -> usiz
     }
 }
 
-fn bench_direct(label: &str, elems: usize, iters: usize) {
+fn bench_direct(label: &str, elems: usize, iters: usize, accept_encoding: Option<&str>) {
     let backend = Arc::new(BinaryBenchBackend::new("direct_bin", elems, false));
     let config = HttpServerConfig {
         port: 0,
@@ -180,7 +184,7 @@ fn bench_direct(label: &str, elems: usize, iters: usize) {
     let srv_handle = thread::spawn(move || {
         server.serve(srv_shutdown).expect("serve direct");
     });
-    let req = build_binary_request("direct_bin", false);
+    let req = build_binary_request("direct_bin", false, accept_encoding);
 
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_nodelay(true).expect("nodelay");
@@ -215,7 +219,13 @@ fn bench_direct(label: &str, elems: usize, iters: usize) {
     srv_handle.join().expect("join direct server");
 }
 
-fn bench_batched(label: &str, elems: usize, batch_size: usize, rounds: usize) {
+fn bench_batched(
+    label: &str,
+    elems: usize,
+    batch_size: usize,
+    rounds: usize,
+    accept_encoding: Option<&str>,
+) {
     let backend = Arc::new(BinaryBenchBackend::new("batched_bin", elems, true));
     let config = HttpServerConfig {
         port: 0,
@@ -233,7 +243,7 @@ fn bench_batched(label: &str, elems: usize, batch_size: usize, rounds: usize) {
     let srv_handle = thread::spawn(move || {
         server.serve(srv_shutdown).expect("serve batched");
     });
-    let req = Arc::new(build_binary_request("batched_bin", true));
+    let req = Arc::new(build_binary_request("batched_bin", true, accept_encoding));
 
     let mut streams: Vec<TcpStream> = (0..batch_size)
         .map(|_| {
@@ -294,8 +304,34 @@ fn main() {
     println!("==================================================================================");
     println!("CastForge KServe v2 Binary Response Benchmark (Direct & Dynamic Batching)");
     println!("==================================================================================");
-    bench_direct("Direct small (4 KiB binary)", 1024, 200);
-    bench_direct("Direct large (4 MiB binary)", 1024 * 1024, 40);
-    bench_batched("Batched small (4x 4 KiB binary)", 1024, 4, 80);
-    bench_batched("Batched large (4x 2 MiB binary)", 512 * 1024, 4, 25);
+    bench_direct("Direct small (4 KiB binary)", 1024, 200, None);
+    bench_direct(
+        "Direct small (4 KiB + gzip AE)",
+        1024,
+        200,
+        Some("gzip, deflate"),
+    );
+    bench_direct("Direct large (4 MiB binary)", 1024 * 1024, 40, None);
+    bench_direct(
+        "Direct large (4 MiB + gzip AE)",
+        1024 * 1024,
+        40,
+        Some("gzip, deflate"),
+    );
+    bench_batched("Batched small (4x 4 KiB binary)", 1024, 4, 80, None);
+    bench_batched(
+        "Batched small (4x 4 KiB + gzip AE)",
+        1024,
+        4,
+        80,
+        Some("gzip, deflate"),
+    );
+    bench_batched("Batched large (4x 2 MiB binary)", 512 * 1024, 4, 25, None);
+    bench_batched(
+        "Batched large (4x 2 MiB + gzip AE)",
+        512 * 1024,
+        4,
+        25,
+        Some("gzip, deflate"),
+    );
 }

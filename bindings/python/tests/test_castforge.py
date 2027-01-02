@@ -22,6 +22,7 @@ _PY_ROOT = Path(__file__).resolve().parents[1]
 if str(_PY_ROOT) not in sys.path:
     sys.path.append(str(_PY_ROOT))
 
+import castforge  # noqa: E402
 from castforge import (  # noqa: E402
     _DL_DEVICE_CPU,
     _DL_DTYPE_BFLOAT,
@@ -32,11 +33,23 @@ from castforge import (  # noqa: E402
     _DLPACK_USED_CAPSULE_NAME,
     SUPPORTED_ABI_VERSION,
     CastForge,
+    CastForgeCompileError,
+    CastForgeDeviceError,
     CastForgeDType,
     CastForgeError,
+    CastForgeInvalidArgumentError,
+    CastForgeInvalidModelError,
+    CastForgeInvalidStateError,
+    CastForgeIOError,
+    CastForgeNotFoundError,
+    CastForgePanicError,
+    CastForgeRuntimeError,
+    CastForgeStatus,
     CastForgeTensor,
+    CastForgeUnsupportedError,
     InferenceSession,
     IOBinding,
+    SessionOptions,
     TargetConfig,
     TensorSpec,
     _DLDataType,
@@ -44,11 +57,13 @@ from castforge import (  # noqa: E402
     _DLManagedTensor,
     _DLManagedTensorDeleter,
     _DLTensor,
+    _make_error,
     _pycapsule_get_pointer,
     _pycapsule_is_valid,
     _pycapsule_new,
     _pycapsule_set_name,
     _PyCapsuleDestructor,
+    get_available_providers,
     list_devices,
 )
 
@@ -1142,7 +1157,7 @@ module @py_gguf_quant {
             sidecar_path = Path(f"{so_file}.castforge.json")
             meta_obj = {
                 "abi_version": SUPPORTED_ABI_VERSION,
-                "session_abi_version": 3,
+                "session_abi_version": 5,
                 "host_triple": _current_test_host_triple(),
                 "function": sess1.function_name,
                 "symbol": sess1.function_name,
@@ -1224,7 +1239,7 @@ module @py_gguf_quant {
             sidecar_path = Path(f"{so_file}.castforge.json")
             meta_obj = {
                 "abi_version": SUPPORTED_ABI_VERSION,
-                "session_abi_version": 3,
+                "session_abi_version": 5,
                 "host_triple": _current_test_host_triple(),
                 "function": fn_name,
                 "symbol": fn_name,
@@ -3223,14 +3238,33 @@ module @i64_id_mod {
                 outs_after = sess.run([a, b])
                 self.assertEqual([float(v) for v in outs_after[0]], [11.0, 22.0, 33.0, 44.0])
 
-            # Compiled session profiling (both default whole-run and profile_ops=True).
+            # Compiled session profiling: default (omitted profile_ops -> per-op spans) and
+            # explicit TargetConfig(profile_ops=False / True).
+            default_prefix = Path(tmpdir) / "py_compiled_default"
+            with self.cf.create_session(
+                ADD_MLIR,
+                execution_mode="compiled",
+                no_cache=True,
+                enable_profiling=True,
+                profile_file_prefix=default_prefix,
+            ) as default_sess:
+                outs = default_sess.run([a, b])
+                self.assertEqual([float(v) for v in outs[0]], [11.0, 22.0, 33.0, 44.0])
+                default_trace = default_sess.end_profiling()
+                doc = json.loads(Path(default_trace).read_text(encoding="utf-8"))
+                names = [ev["name"] for ev in doc["traceEvents"]]
+                self.assertIn("add", names)
+                self.assertIn("stablehlo.add", names)
+
             for profile_ops in (False, True):
                 comp_prefix = Path(tmpdir) / f"py_compiled_{int(profile_ops)}"
+                cfg = TargetConfig(profile_ops=profile_ops)
+                self.assertEqual(cfg.to_dict(), {"profile_ops": profile_ops})
                 with self.cf.create_session(
                     ADD_MLIR,
                     execution_mode="compiled",
                     no_cache=True,
-                    config={"profile_ops": profile_ops},
+                    config=cfg,
                     enable_profiling=True,
                     profile_file_prefix=comp_prefix,
                 ) as comp_sess:
@@ -3242,6 +3276,8 @@ module @i64_id_mod {
                     self.assertIn("add", names)
                     if profile_ops:
                         self.assertIn("stablehlo.add", names)
+                    else:
+                        self.assertNotIn("stablehlo.add", names)
 
         # Unprofiled session must reject end_profiling().
         with self.cf.create_session(ADD_MLIR, execution_mode="interpreter") as unprof:
@@ -3374,6 +3410,519 @@ module @i64_id_mod {
         )
         self.assertEqual(scalar_fallback.symbolic_shape, ())
         self.assertEqual(scalar_fallback.dim_params, ())
+
+    def test_get_available_providers_mock_old_lib_and_live(self) -> None:
+        import castforge
+
+        self.assertIn("SessionOptions", castforge.__all__)
+        self.assertIn("get_available_providers", castforge.__all__)
+
+        kept_buffers: list[ctypes.Array[ctypes.c_char]] = []
+        freed_ptrs: list[int] = []
+
+        def _alloc_c_str(text: str) -> int:
+            buf = ctypes.create_string_buffer(text.encode("utf-8"))
+            kept_buffers.append(buf)
+            return ctypes.addressof(buf)
+
+        class _MockProvidersLib:
+            def __init__(self, rc: int, out_json: str | None, err_msg: str | None) -> None:
+                self._rc = rc
+                self._out_json = out_json
+                self._err_msg = err_msg
+
+            def castforge_free_string(self, ptr: ctypes.c_void_p) -> None:
+                if ptr.value:
+                    freed_ptrs.append(int(ptr.value))
+
+            def castforge_available_providers(
+                self,
+                out_prov_ptr: Any,
+                out_err_ptr: Any,
+            ) -> int:
+                if self._out_json is not None:
+                    out_prov_ptr._obj.value = _alloc_c_str(self._out_json)
+                if self._err_msg is not None:
+                    out_err_ptr._obj.value = _alloc_c_str(self._err_msg)
+                return self._rc
+
+        client = CastForge.__new__(CastForge)
+        mock_ok: Any = _MockProvidersLib(0, json.dumps(["compiled", "interpreter"]), None)
+        client._lib = mock_ok
+        client._lib_path = "mock-libcastforge.so"
+        self.assertEqual(client.get_available_providers(), ["compiled", "interpreter"])
+        self.assertEqual(len(freed_ptrs), 1)
+
+        with mock.patch("castforge.CastForge", return_value=client) as cf_cls:
+            top_result = get_available_providers(lib_path="/tmp/fake-libcastforge.so")
+        cf_cls.assert_called_once_with(lib_path="/tmp/fake-libcastforge.so")
+        self.assertEqual(top_result, ["compiled", "interpreter"])
+        self.assertEqual(len(freed_ptrs), 2)
+
+        mock_err: Any = _MockProvidersLib(1, None, "provider probe failed")
+        client._lib = mock_err
+        with self.assertRaises(CastForgeError) as err_ctx:
+            client.get_available_providers()
+        self.assertIn("provider probe failed", str(err_ctx.exception))
+        self.assertEqual(len(freed_ptrs), 3)
+
+        mock_bad: Any = _MockProvidersLib(0, json.dumps({"providers": ["interpreter"]}), None)
+        client._lib = mock_bad
+        with self.assertRaises(CastForgeError):
+            client.get_available_providers()
+        self.assertEqual(len(freed_ptrs), 4)
+
+        # Older libcastforge without castforge_available_providers still binds cleanly.
+        class _FakeFn:
+            argtypes: list[Any]
+            restype: Any
+
+        class _OldLib:
+            def __init__(self) -> None:
+                for sym in (
+                    "castforge_abi_version",
+                    "castforge_version",
+                    "castforge_free_string",
+                    "castforge_optimize_mlir",
+                    "castforge_compile_mlir",
+                    "castforge_compile_mlir_with_config",
+                    "castforge_import_model",
+                    "castforge_export_model",
+                    "castforge_inspect_mlir",
+                    "castforge_run_mlir",
+                    "castforge_session_create",
+                    "castforge_session_destroy",
+                    "castforge_session_metadata",
+                    "castforge_session_run",
+                    "castforge_free_tensors",
+                ):
+                    setattr(self, sym, _FakeFn())
+
+        old_client = CastForge.__new__(CastForge)
+        old_client._lib = _OldLib()  # type: ignore[assignment]
+        old_client._lib_path = "old-libcastforge.so"
+        old_client._bind_symbols()
+        with self.assertRaises(CastForgeError) as missing_ctx:
+            old_client.get_available_providers()
+        self.assertIn("castforge_available_providers", str(missing_ctx.exception))
+
+        # Live library call never fails on CPU-only or GPU builds and includes interpreter.
+        live = self.cf.get_available_providers()
+        self.assertIsInstance(live, list)
+        self.assertIn("interpreter", live)
+
+    def test_session_options_to_dict_reuse_and_overrides(self) -> None:
+        self.assertEqual(SessionOptions().to_dict(), {})
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cache_path = Path(tmp_dir) / "cache"
+            opts = SessionOptions(
+                providers=["wgpu", "interpreter"],
+                config=TargetConfig(simd_width=8),
+                intra_op_num_threads=2,
+                cache_dir=cache_path,
+                enable_profiling=True,
+                profile_file_prefix=Path(tmp_dir) / "prof",
+                allow_lossy_narrowing=True,
+                shape_cache_size=8,
+            )
+            serialized = opts.to_dict()
+            self.assertEqual(serialized["providers"], ["wgpu", "interpreter"])
+            self.assertEqual(serialized["simd_width"], 8)
+            self.assertEqual(serialized["intra_op_num_threads"], 2)
+            self.assertEqual(serialized["cache_dir"], str(cache_path))
+            self.assertTrue(serialized["enable_profiling"])
+            self.assertEqual(serialized["profile_file_prefix"], str(Path(tmp_dir) / "prof"))
+            self.assertTrue(serialized["allow_lossy_narrowing"])
+            self.assertEqual(serialized["shape_cache_size"], 8)
+            self.assertNotIn("execution_mode", serialized)
+
+            # Explicit kwargs override fields on SessionOptions.
+            merged = InferenceSession._build_session_config(
+                sess_options=opts,
+                intra_op_num_threads=4,
+                enable_profiling=False,
+                providers=["compiled", "interpreter"],
+            )
+            self.assertEqual(merged["intra_op_num_threads"], 4)
+            self.assertNotIn("enable_profiling", merged)
+            self.assertEqual(merged["providers"], ["compiled", "interpreter"])
+            self.assertEqual(merged["simd_width"], 8)
+
+            # Invalid sess_options type raises CastForgeError.
+            with self.assertRaises(CastForgeError):
+                InferenceSession._build_session_config(
+                    sess_options={"intra_op_num_threads": 2},  # type: ignore[arg-type]
+                )
+
+            # Reuse one SessionOptions across InferenceSession, from_file, from_bytes, and
+            # CastForge.create_session.
+            mlir = (
+                "module {\n"
+                "  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n"
+                "    %c = stablehlo.constant dense<[1.0, 2.0]> : tensor<2xf32>\n"
+                "    %r = stablehlo.add %arg0, %c : tensor<2xf32>\n"
+                "    return %r : tensor<2xf32>\n"
+                "  }\n"
+                "}\n"
+            )
+            mlir_file = Path(tmp_dir) / "add.mlir"
+            mlir_file.write_text(mlir, encoding="utf-8")
+
+            reuse_opts = SessionOptions(
+                providers=["interpreter"],
+                enable_profiling=True,
+                profile_file_prefix=Path(tmp_dir) / "reuse_prof",
+            )
+            sessions = [
+                InferenceSession(mlir, sess_options=reuse_opts, client=self.cf),
+                InferenceSession.from_file(mlir_file, sess_options=reuse_opts, client=self.cf),
+                InferenceSession.from_bytes(
+                    mlir.encode("utf-8"),
+                    format="mlir",
+                    sess_options=reuse_opts,
+                    client=self.cf,
+                ),
+                self.cf.create_session(mlir, sess_options=reuse_opts),
+            ]
+            for sess in sessions:
+                try:
+                    self.assertEqual(sess.get_providers(), ["interpreter"])
+                    out = sess.run([array.array("f", [10.0, 20.0])])
+                    self.assertEqual(len(out), 1)
+                    vals = list(struct.unpack("<2f", out[0].tobytes()))
+                    self.assertEqual(vals, [11.0, 22.0])
+                    prof_path = sess.end_profiling()
+                    self.assertTrue(Path(prof_path).exists())
+                finally:
+                    sess.close()
+
+    def test_providers_fallback_validation_and_inspection(self) -> None:
+        mlir = (
+            "module {\n"
+            "  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {\n"
+            "    %c = stablehlo.constant dense<[3.0, 4.0]> : tensor<2xf32>\n"
+            "    %r = stablehlo.add %arg0, %c : tensor<2xf32>\n"
+            "    return %r : tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        available = self.cf.get_available_providers()
+        if "wgpu" not in available:
+            with InferenceSession(
+                mlir,
+                providers=["wgpu", "interpreter"],
+                client=self.cf,
+            ) as sess:
+                self.assertEqual(sess.execution_mode, "interpreter")
+                self.assertEqual(sess.get_providers(), ["interpreter"])
+                self.assertEqual(sess.get_provider_options(), {"interpreter": {}})
+                out = sess.run([array.array("f", [1.0, 2.0])])
+                self.assertEqual(list(struct.unpack("<2f", out[0].tobytes())), [4.0, 6.0])
+
+        # Tuple and mapping provider-with-options formats.
+        with InferenceSession(
+            mlir,
+            providers=[("interpreter", {"allow_lossy_narrowing": True})],
+            client=self.cf,
+        ) as sess:
+            self.assertEqual(sess.get_providers(), ["interpreter"])
+            opts_copy = sess.get_provider_options()
+            self.assertEqual(opts_copy, {"interpreter": {"allow_lossy_narrowing": True}})
+            opts_copy["interpreter"]["mutated"] = 1
+            self.assertNotIn("mutated", sess.get_provider_options()["interpreter"])
+
+        with InferenceSession(
+            mlir,
+            providers=[{"name": "interpreter", "options": {"allow_lossy_narrowing": True}}],
+            client=self.cf,
+        ) as sess:
+            self.assertEqual(
+                sess.get_provider_options(),
+                {"interpreter": {"allow_lossy_narrowing": True}},
+            )
+
+        # Validation errors: empty list, bare string, invalid name, conflict with execution_mode.
+        for bad_providers in ([], "interpreter", ["cuda"], [("interpreter",)], [{"bad": 1}]):
+            with self.assertRaises(CastForgeError) as ctx:
+                InferenceSession._build_session_config(
+                    providers=bad_providers,  # type: ignore[arg-type]
+                )
+            msg = str(ctx.exception)
+            if bad_providers in ([], ["cuda"]):
+                self.assertIn("interpreter", msg)
+                self.assertIn("compiled", msg)
+                self.assertIn("wgpu", msg)
+
+        with self.assertRaises(CastForgeError) as conflict_ctx:
+            InferenceSession._build_session_config(
+                execution_mode="compiled",
+                providers=["wgpu", "interpreter"],
+            )
+        self.assertIn("execution_mode", str(conflict_ctx.exception))
+        self.assertIn("providers", str(conflict_ctx.exception))
+
+        with self.assertRaises(CastForgeError):
+            SessionOptions(
+                execution_mode="wgpu",
+                providers=["wgpu", "interpreter"],
+            ).to_dict()
+
+    def test_from_lib_with_session_options_and_providers(self) -> None:
+        # Reject providers that exclude `compiled`.
+        with self.assertRaises(CastForgeError) as ctx:
+            InferenceSession.from_lib(
+                "/tmp/nonexistent.so",
+                providers=["wgpu", "interpreter"],
+                client=self.cf,
+            )
+        self.assertIn("compiled", str(ctx.exception))
+
+        # Reject invalid sess_options type.
+        with self.assertRaises(CastForgeError):
+            InferenceSession.from_lib(
+                "/tmp/nonexistent.so",
+                sess_options="bad",  # type: ignore[arg-type]
+                client=self.cf,
+            )
+
+        # Verify sess_options + providers forwarding to from_lib_with_config.
+        captured_cfg: list[dict[str, Any]] = []
+
+        class _MockFromLib:
+            def castforge_free_string(self, _ptr: ctypes.c_void_p) -> None:
+                pass
+
+            def castforge_session_destroy(self, _handle: ctypes.c_void_p) -> None:
+                pass
+
+            def castforge_session_create_from_lib_with_config(
+                self,
+                _art: bytes,
+                _meta: bytes | None,
+                cfg: bytes,
+                out_sess: Any,
+                _out_err: Any,
+            ) -> int:
+                captured_cfg.append(json.loads(cfg.decode("utf-8")))
+                out_sess._obj.value = 12345
+                return 0
+
+            def castforge_session_metadata(
+                self,
+                _handle: ctypes.c_void_p,
+                out_meta: Any,
+                _out_err: Any,
+            ) -> int:
+                payload = json.dumps(
+                    {
+                        "function": "main",
+                        "execution_mode": "compiled",
+                        "providers": ["compiled"],
+                        "provider_options": {"compiled": {}},
+                        "openmp_enabled": True,
+                        "intra_op_num_threads": 2,
+                        "inputs": [],
+                        "outputs": [],
+                    }
+                ).encode("utf-8")
+                self._meta_buf = ctypes.create_string_buffer(payload)
+                out_meta._obj.value = ctypes.addressof(self._meta_buf)
+                return 0
+
+        mock_client = CastForge.__new__(CastForge)
+        mock_client._lib = _MockFromLib()  # type: ignore[assignment]
+        mock_client._lib_path = "mock-libcastforge.so"
+
+        opts = SessionOptions(
+            providers=["wgpu", ("compiled", {"intra_op_num_threads": 2}), "interpreter"],
+            enable_profiling=True,
+            profile_file_prefix="/tmp/lib_prof",
+        )
+        sess = InferenceSession.from_lib(
+            "/tmp/fake.so",
+            sess_options=opts,
+            client=mock_client,
+        )
+        try:
+            self.assertEqual(sess.get_providers(), ["compiled"])
+            self.assertEqual(
+                captured_cfg,
+                [
+                    {
+                        "intra_op_num_threads": 2,
+                        "enable_profiling": True,
+                        "profile_file_prefix": "/tmp/lib_prof",
+                    }
+                ],
+            )
+        finally:
+            sess.close()
+
+    def test_typed_status_codes_and_ffi_exception_subclasses(self) -> None:
+        # 1. All subclasses inherit from CastForgeError & RuntimeError and are exported in __all__.
+        subclasses = [
+            CastForgeInvalidArgumentError,
+            CastForgeNotFoundError,
+            CastForgeInvalidModelError,
+            CastForgeUnsupportedError,
+            CastForgeIOError,
+            CastForgeCompileError,
+            CastForgeRuntimeError,
+            CastForgeDeviceError,
+            CastForgeInvalidStateError,
+            CastForgePanicError,
+        ]
+        self.assertIn("CastForgeStatus", castforge.__all__)
+        for cls in subclasses:
+            self.assertTrue(issubclass(cls, CastForgeError))
+            self.assertTrue(issubclass(cls, RuntimeError))
+            self.assertIn(cls.__name__, castforge.__all__)
+
+        # 2. status_name() matches canonical C enum names for all valid and unknown codes.
+        expected_names = {
+            CastForgeStatus.OK: "CASTFORGE_OK",
+            CastForgeStatus.ERR: "CASTFORGE_ERR",
+            CastForgeStatus.ERR_PANIC: "CASTFORGE_ERR_PANIC",
+            CastForgeStatus.ERR_INVALID_ARGUMENT: "CASTFORGE_ERR_INVALID_ARGUMENT",
+            CastForgeStatus.ERR_NOT_FOUND: "CASTFORGE_ERR_NOT_FOUND",
+            CastForgeStatus.ERR_INVALID_MODEL: "CASTFORGE_ERR_INVALID_MODEL",
+            CastForgeStatus.ERR_UNSUPPORTED: "CASTFORGE_ERR_UNSUPPORTED",
+            CastForgeStatus.ERR_IO: "CASTFORGE_ERR_IO",
+            CastForgeStatus.ERR_COMPILE: "CASTFORGE_ERR_COMPILE",
+            CastForgeStatus.ERR_RUNTIME: "CASTFORGE_ERR_RUNTIME",
+            CastForgeStatus.ERR_DEVICE: "CASTFORGE_ERR_DEVICE",
+            CastForgeStatus.ERR_INVALID_STATE: "CASTFORGE_ERR_INVALID_STATE",
+        }
+        for status, expected in expected_names.items():
+            self.assertEqual(self.cf.status_name(status), expected)
+            self.assertEqual(self.cf.status_name(int(status)), expected)
+        self.assertEqual(self.cf.status_name(999), "CASTFORGE_ERR_UNKNOWN")
+
+        # 3. FFI parse error -> CastForgeInvalidModelError + last_error_code.
+        with self.assertRaises(CastForgeInvalidModelError) as ctx_model:
+            self.cf.optimize("not valid mlir {{{", "")
+        self.assertIsInstance(ctx_model.exception, CastForgeError)
+        self.assertEqual(ctx_model.exception.code, CastForgeStatus.ERR_INVALID_MODEL)
+        self.assertEqual(ctx_model.exception.code_name, "CASTFORGE_ERR_INVALID_MODEL")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_INVALID_MODEL)
+
+        # 4. FFI missing file -> CastForgeNotFoundError.
+        with self.assertRaises(CastForgeNotFoundError) as ctx_nf:
+            self.cf.import_model("/tmp/castforge_missing_model_987654321.onnx")
+        self.assertEqual(ctx_nf.exception.code, CastForgeStatus.ERR_NOT_FOUND)
+        self.assertEqual(ctx_nf.exception.code_name, "CASTFORGE_ERR_NOT_FOUND")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_NOT_FOUND)
+
+        # 5. FFI unsupported format -> CastForgeUnsupportedError.
+        with self.assertRaises(CastForgeUnsupportedError) as ctx_unsup:
+            self.cf.import_model("/tmp/any.onnx", format="unknown_fmt")
+        self.assertEqual(ctx_unsup.exception.code, CastForgeStatus.ERR_UNSUPPORTED)
+        self.assertEqual(ctx_unsup.exception.code_name, "CASTFORGE_ERR_UNSUPPORTED")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_UNSUPPORTED)
+
+        # 6. FFI invalid pipeline pass -> CastForgeInvalidArgumentError.
+        valid_mlir = (
+            "module @ok {\n"
+            "  func.func @id(%x: tensor<2xf32>) -> tensor<2xf32> {\n"
+            "    return %x : tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.assertRaises(CastForgeInvalidArgumentError) as ctx_arg:
+            self.cf.optimize(valid_mlir, "definitely-not-a-pass")
+        self.assertEqual(ctx_arg.exception.code, CastForgeStatus.ERR_INVALID_ARGUMENT)
+        self.assertEqual(ctx_arg.exception.code_name, "CASTFORGE_ERR_INVALID_ARGUMENT")
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_INVALID_ARGUMENT)
+
+        # 7. Subsequent successful FFI call resets thread-local last_error_code to OK.
+        opt_mlir, _ = self.cf.optimize(valid_mlir, "")
+        self.assertIn("func.func @id", opt_mlir)
+        self.assertEqual(self.cf.last_error_code(), CastForgeStatus.OK)
+
+        # 8. FFI invalid state (end_profiling when profiling is disabled).
+        with self.cf.create_session(valid_mlir, execution_mode="interpreter") as sess:
+            with self.assertRaises(CastForgeInvalidStateError) as ctx_state:
+                sess.end_profiling()
+            self.assertEqual(ctx_state.exception.code, CastForgeStatus.ERR_INVALID_STATE)
+            self.assertEqual(ctx_state.exception.code_name, "CASTFORGE_ERR_INVALID_STATE")
+            self.assertEqual(self.cf.last_error_code(), CastForgeStatus.ERR_INVALID_STATE)
+
+    def test_python_validation_lifecycle_and_legacy_lib_fallbacks(self) -> None:
+        # 1. Missing native library -> CastForgeNotFoundError.
+        with self.assertRaises(CastForgeNotFoundError) as ctx_lib:
+            CastForge(lib_path="/tmp/nonexistent_libcastforge_987654321.so")
+        self.assertEqual(ctx_lib.exception.code, CastForgeStatus.ERR_NOT_FOUND)
+        self.assertEqual(ctx_lib.exception.code_name, "CASTFORGE_ERR_NOT_FOUND")
+
+        # 2. Missing model path in InferenceSession -> CastForgeNotFoundError.
+        with self.assertRaises(CastForgeNotFoundError) as ctx_path:
+            self.cf.create_session("/tmp/nonexistent_model_987654321.onnx")
+        self.assertEqual(ctx_path.exception.code, CastForgeStatus.ERR_NOT_FOUND)
+
+        # 3. Invalid config arguments -> CastForgeInvalidArgumentError.
+        valid_mlir = (
+            "module @ok {\n"
+            "  func.func @id(%x: tensor<2xf32>) -> tensor<2xf32> {\n"
+            "    return %x : tensor<2xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        with self.assertRaises(CastForgeInvalidArgumentError):
+            self.cf.create_session(valid_mlir, no_cache=True, cache_dir="/tmp/cf_cache")
+        with self.assertRaises(CastForgeInvalidArgumentError):
+            self.cf.create_session(valid_mlir, shape_cache_size=0)
+
+        # 4. Closed session, closed IOBinding, unbound IOBinding, and closed tensor -> InvalidState.
+        sess = self.cf.create_session(valid_mlir, execution_mode="interpreter")
+        io = sess.io_binding()
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.run_with_iobinding(io)
+        with self.assertRaises(CastForgeInvalidStateError):
+            io.get_outputs()
+        io.close()
+        with self.assertRaises(CastForgeInvalidStateError):
+            io.bind_input("x", array.array("f", [1.0, 2.0]))
+        with self.assertRaises(CastForgeInvalidStateError):
+            io.get_outputs()
+
+        tensors = sess.run([array.array("f", [1.0, 2.0])], return_tensors=True)
+        tensor = tensors[0]
+        self.assertIsInstance(tensor, CastForgeTensor)
+        tensor.close()
+        with self.assertRaises(CastForgeInvalidStateError):
+            tensor.__dlpack__()
+
+        sess.close()
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.run([array.array("f", [1.0, 2.0])])
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.end_profiling()
+        with self.assertRaises(CastForgeInvalidStateError):
+            sess.io_binding()
+
+        # 5. Legacy library fallback when castforge_last_error_code / status_name are absent.
+        class _LegacyLib:
+            pass
+
+        with mock.patch.object(self.cf, "_lib", _LegacyLib()):
+            self.assertEqual(self.cf.last_error_code(), CastForgeStatus.OK)
+            self.assertEqual(
+                self.cf.status_name(CastForgeStatus.ERR_NOT_FOUND),
+                "CASTFORGE_ERR_NOT_FOUND",
+            )
+            self.assertEqual(self.cf.status_name(999), "CASTFORGE_ERR_UNKNOWN")
+
+        # 6. Unknown/generic status code maps to base CastForgeError with raw code preserved.
+        generic_err = _make_error(int(CastForgeStatus.ERR), "generic error")
+        self.assertIs(type(generic_err), CastForgeError)
+        self.assertEqual(generic_err.code, CastForgeStatus.ERR)
+        self.assertEqual(generic_err.code_name, "CASTFORGE_ERR")
+
+        unknown_err = _make_error(99, "future status")
+        self.assertIs(type(unknown_err), CastForgeError)
+        self.assertEqual(unknown_err.code, 99)
+        self.assertEqual(unknown_err.code_name, "CASTFORGE_ERR_UNKNOWN")
 
 
 def _current_test_host_triple() -> str:

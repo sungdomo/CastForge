@@ -102,8 +102,14 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             let mut p = OptionParser::new("quantize-weights", opts);
             let bits = p.u8_or(&["bits"], 8)?;
             let min_elements = p.usize_or(&["min_elements"], 2)?;
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
-            Ok(Box::new(QuantizeWeightsPass { bits, min_elements }))
+            Ok(Box::new(QuantizeWeightsPass {
+                bits,
+                min_elements,
+                filter,
+                quiet: false,
+            }))
         },
     );
     reg.register(
@@ -115,12 +121,15 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             let group_size = p.usize_or(&["group_size", "group"], 32)?;
             let awq_salient = p.bool_or(&["awq_salient"], true)?;
             let salient_ratio = p.f32_or(&["salient_ratio"], 0.01)?;
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
             Ok(Box::new(QuantizeGroupwisePass {
                 bits,
                 group_size,
                 awq_salient,
                 salient_ratio,
+                filter,
+                quiet: false,
             }))
         },
     );
@@ -132,11 +141,14 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             let format = p.string_or(&["format", "dtype"], "e4m3");
             let mxfp8 = p.bool_or(&["mxfp8"], true)?;
             let block_size = p.usize_or(&["block_size"], 32)?;
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
             Ok(Box::new(QuantizeFp8Pass {
                 format,
                 mxfp8,
                 block_size,
+                filter,
+                quiet: false,
             }))
         },
     );
@@ -147,8 +159,14 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
             let mut p = OptionParser::new("quantize-fp4", opts);
             let scheme = p.string_or(&["scheme", "format"], "nvfp4");
             let block_size = p.usize_or(&["block_size"], 16)?;
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
-            Ok(Box::new(QuantizeFp4Pass { scheme, block_size }))
+            Ok(Box::new(QuantizeFp4Pass {
+                scheme,
+                block_size,
+                filter,
+                quiet: false,
+            }))
         },
     );
     reg.register(
@@ -175,6 +193,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                      (expected a number in (0, 100])"
                 );
             }
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
             Ok(Box::new(CalibrateQuantizePass {
                 bits,
@@ -182,6 +201,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 calibration_data,
                 observer,
                 percentile,
+                filter,
                 quiet: false,
             }))
         },
@@ -211,6 +231,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                      (expected a number in (0, 100])"
                 );
             }
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
             Ok(Box::new(SmoothQuantizePass {
                 bits,
@@ -219,6 +240,7 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                 calibration_data,
                 observer,
                 percentile,
+                filter,
                 quiet: false,
             }))
         },
@@ -229,8 +251,13 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
         |opts| {
             let mut p = OptionParser::new("insert-qat-ste", opts);
             let bits = p.u8_or(&["bits"], 8)?;
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
-            Ok(Box::new(InsertQatStePass { bits }))
+            Ok(Box::new(InsertQatStePass {
+                bits,
+                filter,
+                quiet: false,
+            }))
         },
     );
     reg.register(
@@ -239,8 +266,13 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
         |opts| {
             let mut p = OptionParser::new("rotate-hadamard", opts);
             let block_size = p.usize_or(&["block_size", "size"], 4)?;
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
-            Ok(Box::new(RotateHadamardPass { block_size }))
+            Ok(Box::new(RotateHadamardPass {
+                block_size,
+                filter,
+                quiet: false,
+            }))
         },
     );
     reg.register(
@@ -258,8 +290,13 @@ pub(super) fn register_leaf_passes(reg: &mut PassRegistry) {
                     "bf16" | "bfloat16" => Some(DType::BF16),
                     _ => None,
                 })?;
+            let filter = QuantizeFilter::from_option_parser(&mut p);
             p.finish()?;
-            Ok(Box::new(LowerMixedPrecisionPass { target_dtype }))
+            Ok(Box::new(LowerMixedPrecisionPass {
+                target_dtype,
+                filter,
+                quiet: false,
+            }))
         },
     );
     reg.register(

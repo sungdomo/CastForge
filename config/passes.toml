@@ -77,6 +77,9 @@ options = [
   { name = "calibration_data", default = "", desc = "Calibration .npy/.safetensors path or dir" },
   { name = "observer", default = "minmax", desc = "Observer (minmax, percentile, or entropy)" },
   { name = "percentile", default = "99.9", desc = "Percentile threshold in (0, 100]" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -656,6 +659,9 @@ child_passes = []
 options = [
   { name = "bits", default = "8", desc = "Quantization bit-width (4 or 8)" },
   { name = "min_elements", default = "2", desc = "Minimum tensor elements to quantize" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -669,6 +675,9 @@ options = [
   { name = "group_size", default = "32", desc = "Channel group size" },
   { name = "awq_salient", default = "true", desc = "Enable AWQ salient-channel scaling" },
   { name = "salient_ratio", default = "0.01", desc = "Salient channel fraction" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -681,6 +690,9 @@ options = [
   { name = "format", default = "e4m3", desc = "FP8 format (e4m3 or e5m2)" },
   { name = "mxfp8", default = "true", desc = "Enable OCP MXFP8 shared E8M0 block scales" },
   { name = "block_size", default = "32", desc = "MXFP8 microscaling block size" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -692,6 +704,9 @@ child_passes = []
 options = [
   { name = "scheme", default = "nvfp4", desc = "4-bit float scheme (nvfp4 or mxfp4)" },
   { name = "block_size", default = "16", desc = "Microscaling block size (16 or 32)" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -706,6 +721,9 @@ options = [
   { name = "calibration_data", default = "", desc = "Calibration .npy/.safetensors path or dir" },
   { name = "observer", default = "minmax", desc = "Observer (minmax, percentile, or entropy)" },
   { name = "percentile", default = "99.9", desc = "Percentile threshold in (0, 100]" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -721,6 +739,9 @@ options = [
   { name = "calibration_data", default = "", desc = "Calibration .npy/.safetensors path or dir" },
   { name = "observer", default = "minmax", desc = "Observer (minmax, percentile, or entropy)" },
   { name = "percentile", default = "99.9", desc = "Percentile threshold in (0, 100]" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -731,6 +752,9 @@ description = "Applies fake-quantization with Straight-Through Estimator (QAT-ST
 child_passes = []
 options = [
   { name = "bits", default = "8", desc = "Simulated quantization bit-width" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -741,6 +765,9 @@ description = "Applies orthogonal Walsh-Hadamard rotation (QuaRot/SpinQuant) to 
 child_passes = []
 options = [
   { name = "block_size", default = "4", desc = "Power-of-two Hadamard block size" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
@@ -751,6 +778,9 @@ description = "Lowers heavy GEMM/Conv ops to F16/BF16 while keeping reductions a
 child_passes = []
 options = [
   { name = "dtype", default = "f16", desc = "Target reduced precision dtype (f16 or bf16)" },
+  { name = "exclude_nodes", default = "", desc = "Semicolon-separated node/tensor globs to skip" },
+  { name = "include_nodes", default = "", desc = "Semicolon-separated node/tensor globs to keep" },
+  { name = "op_types", default = "", desc = "Semicolon-separated op-type globs to quantize" },
 ]
 
 [[pass]]
