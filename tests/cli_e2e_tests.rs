@@ -8630,6 +8630,66 @@ fn test_cli_viz_loads_onnx_gguf_safetensors_hf_dir_and_stdin() {
 }
 
 #[test]
+fn test_cli_viz_direction_flag_mermaid_dot_and_html() {
+    let mlir_src = concat!(
+        "module @viz_dir {\n",
+        "  func.func @forward(%x: tensor<1x4xf32>, %y: tensor<1x4xf32>) -> tensor<1x4xf32> {\n",
+        "    %0 = stablehlo.add %x, %y : tensor<1x4xf32>\n",
+        "    func.return %0 : tensor<1x4xf32>\n",
+        "  }\n",
+        "}\n",
+    );
+
+    let mmd_default = run_cli(&["viz", "-", "-f", "mermaid"], Some(mlir_src));
+    assert!(mmd_default.status.success());
+    assert!(
+        String::from_utf8_lossy(&mmd_default.stdout).starts_with("flowchart TD\n"),
+        "default mermaid direction must remain TD"
+    );
+
+    let mmd_lr = run_cli(
+        &["viz", "-", "-f", "mermaid", "--direction", "lr"],
+        Some(mlir_src),
+    );
+    assert!(mmd_lr.status.success());
+    assert!(
+        String::from_utf8_lossy(&mmd_lr.stdout).starts_with("flowchart LR\n"),
+        "--direction lr must emit flowchart LR"
+    );
+
+    let dot_default = run_cli(&["viz", "-", "-f", "dot"], Some(mlir_src));
+    assert!(dot_default.status.success());
+    assert!(
+        String::from_utf8_lossy(&dot_default.stdout).contains("  rankdir=TB;\n"),
+        "default dot direction must remain TB"
+    );
+
+    let dot_lr = run_cli(
+        &["viz", "-", "-f", "dot", "--direction", "lr"],
+        Some(mlir_src),
+    );
+    assert!(dot_lr.status.success());
+    assert!(
+        String::from_utf8_lossy(&dot_lr.stdout).contains("  rankdir=LR;\n"),
+        "--direction lr must emit rankdir=LR;"
+    );
+
+    let html_default = run_cli(&["viz", "-", "-f", "html"], Some(mlir_src));
+    assert!(html_default.status.success());
+    let html_default_str = String::from_utf8_lossy(&html_default.stdout);
+    assert!(!html_default_str.contains(r#""initial_direction""#));
+
+    let html_lr = run_cli(
+        &["viz", "-", "-f", "html", "--direction", "lr"],
+        Some(mlir_src),
+    );
+    assert!(html_lr.status.success());
+    let html_lr_str = String::from_utf8_lossy(&html_lr.stdout);
+    assert!(html_lr_str.contains(r#""initial_direction":"lr""#));
+    assert!(html_lr_str.contains(r#"id="layoutHorizontalBtn""#));
+}
+
+#[test]
 fn test_cli_bench_baseline_comparison_formats_warnings_and_regression_gates() {
     let mlir_src = r#"
 module @bench_cmp {

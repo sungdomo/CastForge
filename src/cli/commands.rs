@@ -47,8 +47,8 @@ use crate::codegen::{
     trace_spans_from_records, validate_thread_count, validate_workgroup_size, write_chrome_trace,
 };
 use crate::ir::viz::{
-    SharedTimelineFrame, TimelineSnapshot, VizFormat, build_graph_json, diff_modules,
-    render_module, render_shared_timeline_html,
+    SharedTimelineFrame, TimelineSnapshot, VizDirection, VizFormat, build_graph_json, diff_modules,
+    render_module_with_direction, render_shared_timeline_html_with_direction,
 };
 use crate::ir::{
     BytecodeWriteOptions, ColorChoice, DEFAULT_BYTECODE_VERSION, DEFAULT_MAX_INLINE_RESOURCE_BYTES,
@@ -1065,6 +1065,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
             passes,
             weights,
             output,
+            direction,
         } => {
             let passes = resolve_config_passes(
                 passes,
@@ -1077,6 +1078,7 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                 project_cfg.and_then(|cfg| cfg.weights.as_ref()),
             );
             let fmt = parse_viz_format_strict(&format)?;
+            let viz_direction = direction.map(VizDirection::from);
             let mut module = load_any_module(input.as_ref())?;
             load_optional_weights(&mut module, weights.as_ref(), false)?;
 
@@ -1121,14 +1123,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         snapshot,
                     });
                 }
-                render_shared_timeline_html(&frames)
+                render_shared_timeline_html_with_direction(&frames, viz_direction)
             } else {
                 if let Some(spec) = passes {
                     let registry = PassRegistry::with_builtin_passes();
                     let mut pm = crate::cli::output::build_cli_pass_manager(&registry, &spec)?;
                     pm.run(&mut module)?;
                 }
-                render_module(&module, fmt)
+                render_module_with_direction(&module, fmt, viz_direction.unwrap_or_default())
             };
 
             write_text_output(output.as_ref(), &rendered)?;

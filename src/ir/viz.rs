@@ -22,6 +22,17 @@ pub enum VizFormat {
     Html,
 }
 
+/// Graph layout orientation for Mermaid, Graphviz DOT, and interactive HTML exports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VizDirection {
+    /// Top-to-bottom vertical flow (default).
+    #[default]
+    Td,
+    /// Left-to-right horizontal flow.
+    Lr,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GraphJson {
     pub module_name: Option<String>,
@@ -129,9 +140,28 @@ pub struct SharedTimelineFrame {
 
 /// Render a single `Module` into Mermaid, Graphviz DOT, JSON, or standalone HTML.
 pub fn render_module(module: &Module, format: VizFormat) -> String {
+    render_module_inner(module, format, None)
+}
+
+/// Render a single `Module` into Mermaid, Graphviz DOT, JSON, or standalone HTML using an
+/// explicit [`VizDirection`].
+pub fn render_module_with_direction(
+    module: &Module,
+    format: VizFormat,
+    direction: VizDirection,
+) -> String {
+    render_module_inner(module, format, Some(direction))
+}
+
+fn render_module_inner(
+    module: &Module,
+    format: VizFormat,
+    direction: Option<VizDirection>,
+) -> String {
+    let dir = direction.unwrap_or_default();
     match format {
-        VizFormat::Mermaid => render_mermaid(module),
-        VizFormat::Dot => render_dot(module),
+        VizFormat::Mermaid => render_mermaid_with_direction(module, dir),
+        VizFormat::Dot => render_dot_with_direction(module, dir),
         VizFormat::Json => render_json(module),
         VizFormat::Html => {
             let frame = TimelineFrame {
@@ -146,7 +176,7 @@ pub fn render_module(module: &Module, format: VizFormat) -> String {
                 graph: build_graph_json(module),
                 memory_plan: build_memory_plan(module),
             };
-            render_timeline_html(&[frame])
+            render_timeline_html_with_direction(&[frame], direction)
         }
     }
 }
@@ -837,12 +867,18 @@ trait GraphEmitter {
     fn emit_edge(&self, out: &mut String, indent: &str, src: &str, dst: &str, ty: &str);
 }
 
-struct MermaidEmitter;
+struct MermaidEmitter {
+    direction: VizDirection,
+}
 
 impl GraphEmitter for MermaidEmitter {
     fn write_header(&self, out: &mut String, _module: &Module) {
+        let dir = match self.direction {
+            VizDirection::Td => "TD",
+            VizDirection::Lr => "LR",
+        };
+        let _ = writeln!(out, "flowchart {dir}");
         out.push_str(concat!(
-            "flowchart TD\n",
             "  classDef arg fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e\n",
             "  classDef constant fill:#fef3c7,stroke:#d97706,color:#78350f\n",
             "  classDef shape fill:#f3e8ff,stroke:#9333ea,color:#581c87\n",
@@ -888,22 +924,24 @@ impl GraphEmitter for MermaidEmitter {
     }
 }
 
-struct DotEmitter;
+struct DotEmitter {
+    direction: VizDirection,
+}
 
 impl GraphEmitter for DotEmitter {
     fn write_header(&self, out: &mut String, module: &Module) {
         let mod_name = escape_dot_label(module.name.as_deref().unwrap_or("castforge_module"));
-        let _ = write!(
-            out,
-            concat!(
-                "digraph \"{}\" {{\n",
-                "  rankdir=TB;\n",
-                "  node [shape=box, style=\"rounded,filled\", ",
-                "fillcolor=\"#f8fafc\", fontname=\"monospace\"];\n",
-                "  edge [fontname=\"monospace\", fontsize=10];\n",
-            ),
-            mod_name
-        );
+        let rankdir = match self.direction {
+            VizDirection::Td => "TB",
+            VizDirection::Lr => "LR",
+        };
+        let _ = writeln!(out, "digraph \"{mod_name}\" {{");
+        let _ = writeln!(out, "  rankdir={rankdir};");
+        out.push_str(concat!(
+            "  node [shape=box, style=\"rounded,filled\", ",
+            "fillcolor=\"#f8fafc\", fontname=\"monospace\"];\n",
+            "  edge [fontname=\"monospace\", fontsize=10];\n",
+        ));
     }
 
     fn write_footer(&self, out: &mut String) {
@@ -1071,11 +1109,19 @@ fn render_graph<E: GraphEmitter>(module: &Module, emitter: &E) -> String {
 }
 
 pub fn render_mermaid(module: &Module) -> String {
-    render_graph(module, &MermaidEmitter)
+    render_mermaid_with_direction(module, VizDirection::Td)
+}
+
+pub fn render_mermaid_with_direction(module: &Module, direction: VizDirection) -> String {
+    render_graph(module, &MermaidEmitter { direction })
 }
 
 pub fn render_dot(module: &Module) -> String {
-    render_graph(module, &DotEmitter)
+    render_dot_with_direction(module, VizDirection::Td)
+}
+
+pub fn render_dot_with_direction(module: &Module, direction: VizDirection) -> String {
+    render_graph(module, &DotEmitter { direction })
 }
 
 pub fn render_json(module: &Module) -> String {
@@ -1598,6 +1644,14 @@ struct TimelineFrameView<'a> {
 /// Renders a self-contained, zero-dependency interactive HTML Pass Debugger
 /// allowing users to scrub through each pass step, inspect the DAG, and diff MLIR code.
 pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
+    render_timeline_html_with_direction(frames, None)
+}
+
+/// Renders the interactive HTML Pass Debugger with an optional explicit initial layout direction.
+pub fn render_timeline_html_with_direction(
+    frames: &[TimelineFrame],
+    initial_direction: Option<VizDirection>,
+) -> String {
     let views: Vec<TimelineFrameView<'_>> = frames
         .iter()
         .map(|f| TimelineFrameView {
@@ -1614,12 +1668,21 @@ pub fn render_timeline_html(frames: &[TimelineFrame]) -> String {
             snapshot_ptr: None,
         })
         .collect();
-    render_timeline_html_views(&views)
+    render_timeline_html_views(&views, initial_direction)
 }
 
 /// Renders the interactive HTML Pass Debugger from frames sharing [`Arc<TimelineSnapshot>`]
 /// payloads, fast-pathing identical snapshot pointers in O(1) without deep copies or hashing.
 pub fn render_shared_timeline_html(frames: &[SharedTimelineFrame]) -> String {
+    render_shared_timeline_html_with_direction(frames, None)
+}
+
+/// Renders the interactive HTML Pass Debugger from shared frames with an optional explicit
+/// initial layout direction.
+pub fn render_shared_timeline_html_with_direction(
+    frames: &[SharedTimelineFrame],
+    initial_direction: Option<VizDirection>,
+) -> String {
     let views: Vec<TimelineFrameView<'_>> = frames
         .iter()
         .map(|f| TimelineFrameView {
@@ -1636,10 +1699,13 @@ pub fn render_shared_timeline_html(frames: &[SharedTimelineFrame]) -> String {
             snapshot_ptr: Some(Arc::as_ptr(&f.snapshot) as usize),
         })
         .collect();
-    render_timeline_html_views(&views)
+    render_timeline_html_views(&views, initial_direction)
 }
 
-fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
+fn render_timeline_html_views(
+    frames: &[TimelineFrameView<'_>],
+    initial_direction: Option<VizDirection>,
+) -> String {
     #[derive(PartialEq, Eq, Hash, Serialize)]
     struct HtmlMemoryPlanSummary {
         total_constant_bytes: usize,
@@ -1675,6 +1741,8 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     struct HtmlTimelinePayload<'a> {
         snapshots: Vec<HtmlSnapshot<'a>>,
         frames: Vec<HtmlTimelineFrame<'a>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        initial_direction: Option<VizDirection>,
     }
 
     fn hash_snapshot_key(
@@ -1787,6 +1855,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     let payload = HtmlTimelinePayload {
         snapshots,
         frames: html_frames,
+        initial_direction,
     };
     let raw_json = serde_json::to_string(&payload)
         .unwrap_or_else(|_| r#"{"snapshots":[],"frames":[]}"#.to_string());
@@ -2699,6 +2768,44 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     color: var(--export-active-text);
     box-shadow: 0 0 0 2px var(--accent-soft-bg-strong);
   }}
+  .layout-toggle-group {{
+    display: inline-flex;
+    align-items: center;
+    border-radius: 6px;
+    border: 1px solid var(--border-interactive);
+    background: var(--control-bg, #0b1120);
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }}
+  .layout-toggle-btn {{
+    min-height: 24px;
+    padding: 3px 9px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }}
+  .layout-toggle-btn:hover {{
+    color: var(--text);
+    background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));
+  }}
+  .layout-toggle-btn:focus-visible {{
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }}
+  .layout-toggle-btn[aria-pressed="true"] {{
+    background: var(--accent);
+    color: var(--accent-on-solid, #082f49);
+  }}
+  .layout-toggle-btn[aria-pressed="true"]:hover {{
+    background: var(--accent-hover, #7dd3fc);
+    color: var(--accent-on-solid, #082f49);
+  }}
   .edge-labels-btn {{
     min-height: 28px;
     padding: 4px 10px;
@@ -3371,6 +3478,52 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     gap: 14px;
     width: 100%;
     pointer-events: none;
+  }}
+  #canvasContent[data-layout="lr"] {{
+    width: max-content;
+    min-width: 100%;
+  }}
+  #canvasContent[data-layout="lr"] .fn-section {{
+    width: max-content;
+    min-width: min(820px, 100%);
+  }}
+  #canvasContent[data-layout="lr"] .fn-body {{
+    flex-direction: row;
+    align-items: center;
+    gap: 88px;
+    padding: 38px 24px 42px;
+  }}
+  #canvasContent[data-layout="lr"] .inputs-strip {{
+    flex-shrink: 0;
+    align-self: center;
+    min-width: 170px;
+    max-width: 240px;
+  }}
+  #canvasContent[data-layout="lr"] .inputs-chip-list {{
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 10px;
+  }}
+  #canvasContent[data-layout="lr"] .rank-rows {{
+    flex-direction: row;
+    align-items: center;
+    gap: 88px;
+    width: auto;
+  }}
+  #canvasContent[data-layout="lr"] .rank-row {{
+    flex-direction: column;
+    flex-wrap: nowrap;
+    justify-content: center;
+    align-items: stretch;
+    gap: 16px;
+    width: auto;
+    flex-shrink: 0;
+  }}
+  #canvasContent[data-layout="lr"] .rank-row .node-card {{
+    flex: 0 0 auto;
+    width: 220px;
+    max-width: 240px;
   }}
   .empty-state {{
     margin: 24px auto;
@@ -4368,6 +4521,43 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       flex: 1 1 100%;
       max-width: 100%;
     }}
+    #canvasContent[data-layout="lr"],
+    #canvasContent[data-layout="lr"] .fn-section {{
+      width: 100%;
+      min-width: 0;
+    }}
+    #canvasContent[data-layout="lr"] .fn-body {{
+      flex-direction: column;
+      align-items: stretch;
+      gap: 20px;
+      padding: 12px 10px 16px;
+    }}
+    #canvasContent[data-layout="lr"] .inputs-strip {{
+      align-self: stretch;
+      min-width: 0;
+      max-width: 100%;
+    }}
+    #canvasContent[data-layout="lr"] .inputs-chip-list {{
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+    }}
+    #canvasContent[data-layout="lr"] .rank-rows {{
+      flex-direction: column;
+      align-items: stretch;
+      gap: 24px;
+      width: 100%;
+    }}
+    #canvasContent[data-layout="lr"] .rank-row {{
+      flex-direction: row;
+      flex-wrap: wrap;
+      width: 100%;
+    }}
+    #canvasContent[data-layout="lr"] .rank-row .node-card {{
+      flex: 1 1 100%;
+      width: 100%;
+      max-width: 100%;
+    }}
   }}
   @media (max-width: 1024px) {{
     body {{
@@ -4857,6 +5047,31 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
                 title="Reset zoom and pan to 100% (Ctrl/Cmd + 0 or Backspace)"
               >Reset</button>
             </div>
+            <div
+              class="layout-toggle-group"
+              id="layoutToggleGroup"
+              role="group"
+              aria-label="Graph layout direction"
+            >
+              <button
+                id="layoutVerticalBtn"
+                type="button"
+                class="layout-toggle-btn"
+                data-direction="td"
+                aria-pressed="true"
+                aria-keyshortcuts="Control+Shift+L Meta+Shift+L"
+                title="Vertical top-to-bottom layout (Ctrl/Cmd + Shift + L to toggle)"
+              >Vertical</button>
+              <button
+                id="layoutHorizontalBtn"
+                type="button"
+                class="layout-toggle-btn"
+                data-direction="lr"
+                aria-pressed="false"
+                aria-keyshortcuts="Control+Shift+L Meta+Shift+L"
+                title="Horizontal left-to-right layout (Ctrl/Cmd + Shift + L to toggle)"
+              >Horizontal</button>
+            </div>
             <button
               id="edgeLabelsToggleBtn"
               type="button"
@@ -5252,6 +5467,11 @@ const EDGE_LABEL_MAX_CHARS = 24;
 const MINIMAP_W = 184;
 const MINIMAP_H = 112;
 const MINIMAP_PAD = 6;
+const LAYOUT_STORAGE_KEY = 'castforge.viz.layoutDirection';
+const CLI_INITIAL_DIRECTION =
+  TIMELINE_DATA.initial_direction === 'lr' || TIMELINE_DATA.initial_direction === 'td'
+    ? TIMELINE_DATA.initial_direction
+    : null;
 const fnDeclRe = /\bfunc\.func\s+(?:private\s+|public\s+|nested\s+)?@([A-Za-z0-9_$.-]+)/;
 const ssaDefRe = /^\s*(%[A-Za-z0-9_$.-]+(?:\s*,\s*%[A-Za-z0-9_$.-]+)*)\s*=/;
 let currentIdx = FRAMES.length > 0 ? FRAMES.length - 1 : 0;
@@ -5271,6 +5491,7 @@ let selectedEdgePresent = false;
 let hoveredEdgeKey = null;
 const edgeOverlayObstacleBoxes = new Map();
 let showEdgeLabels = true;
+let layoutDirection = 'td';
 let lastEdgeLabelBelowMinZoom = null;
 let hoveredMlirNodeId = null;
 let focusedMlirNodeId = null;
@@ -5317,6 +5538,66 @@ function updateInspectorTabBadge(label) {{
 const compactViewportQuery = window.matchMedia
   ? window.matchMedia('(max-width: 1024px)')
   : null;
+const narrowViewportQuery = window.matchMedia
+  ? window.matchMedia('(max-width: 640px)')
+  : null;
+
+function isHorizontalLayoutActive() {{
+  return layoutDirection === 'lr'
+    && !(narrowViewportQuery && narrowViewportQuery.matches);
+}}
+
+function resolveInitialLayoutDirection() {{
+  if (CLI_INITIAL_DIRECTION) return CLI_INITIAL_DIRECTION;
+  try {{
+    const saved = window.localStorage
+      ? window.localStorage.getItem(LAYOUT_STORAGE_KEY)
+      : null;
+    if (saved === 'lr' || saved === 'td') return saved;
+  }} catch (_err) {{}}
+  return 'td';
+}}
+
+function setLayoutDirection(dir, options = {{}}) {{
+  const next = dir === 'lr' ? 'lr' : 'td';
+  const changed = layoutDirection !== next;
+  layoutDirection = next;
+  const canvas = document.getElementById('canvasContent');
+  if (canvas) canvas.dataset.layout = next;
+  const pane = document.getElementById('canvasPane');
+  if (pane) pane.dataset.layout = next;
+  const vertBtn = document.getElementById('layoutVerticalBtn');
+  const horizBtn = document.getElementById('layoutHorizontalBtn');
+  if (vertBtn) vertBtn.setAttribute('aria-pressed', next === 'td' ? 'true' : 'false');
+  if (horizBtn) horizBtn.setAttribute('aria-pressed', next === 'lr' ? 'true' : 'false');
+  if (options.persist !== false) {{
+    try {{
+      if (window.localStorage) {{
+        window.localStorage.setItem(LAYOUT_STORAGE_KEY, next);
+      }}
+    }} catch (_err) {{}}
+  }}
+  if (options.relayout !== false) {{
+    renderEdgeOverlays();
+    fitGraphToViewport();
+    scheduleEdgeOverlayUpdate();
+  }}
+  if (options.announce && changed) {{
+    announceStatus(
+      next === 'lr'
+        ? 'Switched graph layout to horizontal'
+        : 'Switched graph layout to vertical'
+    );
+  }}
+}}
+
+function toggleLayoutDirection() {{
+  setLayoutDirection(layoutDirection === 'lr' ? 'td' : 'lr', {{
+    persist: true,
+    relayout: true,
+    announce: true
+  }});
+}}
 
 function isCompactViewport() {{
   return Boolean(compactViewportQuery && compactViewportQuery.matches);
@@ -7819,6 +8100,10 @@ function resetViewport() {{
 
 function frameInitialViewport() {{
   if (isGraphOverlayActive()) return;
+  if (isHorizontalLayoutActive()) {{
+    fitGraphToViewport();
+    return;
+  }}
   const vp = document.getElementById('graphViewport');
   const stage = document.getElementById('graphStage');
   if (!vp || !stage) {{
@@ -8562,7 +8847,99 @@ function cubicBezierMidpoint(x0, y0, cx1, cy1, cx2, cy2, x3, y3) {{
   }};
 }}
 
-function buildEdgeBezierGeometry(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) {{
+function buildEdgeBezierGeometry(
+  srcBox,
+  dstBox,
+  srcFrac,
+  dstFrac,
+  allBoxes,
+  bodyW,
+  bodyH = 0,
+  isHorizontal = false
+) {{
+  if (isHorizontal) {{
+    const x1 = srcBox.left + srcBox.width;
+    const y1 = srcBox.top + srcBox.height * srcFrac;
+    const x2 = dstBox.left - 2;
+    const y2 = dstBox.top + dstBox.height * dstFrac;
+    const dx = x2 - x1;
+    let sx = x1;
+    let sy = y1;
+    let cx1 = x1;
+    let cy1 = y1;
+    let cx2 = x2;
+    let cy2 = y2;
+    let ex = x2;
+    let ey = y2;
+    if (dx <= 6) {{
+      const sideY = Math.max(srcBox.top + srcBox.height, dstBox.top + dstBox.height) + 36;
+      const clampedY = bodyH > 0 ? Math.min(bodyH - 8, sideY) : sideY;
+      cx1 = x1 + 24;
+      cy1 = clampedY;
+      cx2 = x2 - 24;
+      cy2 = clampedY;
+    }} else {{
+      let blocked = false;
+      let minObstTop = bodyH > 0 ? bodyH : Infinity;
+      let maxObstBot = 0;
+      const midMinY = Math.min(y1, y2) - 12;
+      const midMaxY = Math.max(y1, y2) + 12;
+      for (const b of allBoxes) {{
+        if (b === srcBox || b === dstBox) continue;
+        const bRight = b.left + b.width;
+        const bBot = b.top + b.height;
+        if (bRight > x1 + 8 && b.left < x2 - 8 && bBot > midMinY && b.top < midMaxY) {{
+          blocked = true;
+          if (b.top < minObstTop) minObstTop = b.top;
+          if (bBot > maxObstBot) maxObstBot = bBot;
+        }}
+      }}
+      if (blocked) {{
+        const goTop = bodyH > 0 ? ((y1 + y2) / 2 <= bodyH / 2) : true;
+        const obstGutterY = goTop
+          ? Math.max(12, minObstTop - 36)
+          : (bodyH > 0 ? Math.min(bodyH - 12, maxObstBot + 36) : maxObstBot + 36);
+        const crossesSrc = goTop
+          ? obstGutterY >= srcBox.top - 8
+          : obstGutterY <= srcBox.top + srcBox.height + 8;
+        ex = dstBox.left + dstBox.width * 0.5;
+        ey = goTop ? dstBox.top - 2 : dstBox.top + dstBox.height + 2;
+        if (srcBox.isArg || crossesSrc) {{
+          sx = x1;
+          sy = y1;
+          const arcY = goTop
+            ? Math.max(12, Math.min(sy - 24, minObstTop - 32))
+            : (bodyH > 0
+              ? Math.min(bodyH - 12, Math.max(sy + 24, maxObstBot + 32))
+              : Math.max(sy + 24, maxObstBot + 32));
+          const ctrlX = Math.min(44, Math.max(16, (ex - sx) * 0.25));
+          cx1 = sx + ctrlX;
+          cy1 = arcY;
+          cx2 = ex - ctrlX;
+          cy2 = arcY;
+        }} else {{
+          sx = srcBox.left + srcBox.width * 0.5;
+          sy = goTop ? srcBox.top : srcBox.top + srcBox.height;
+          cx1 = sx + 18;
+          cy1 = obstGutterY;
+          cx2 = ex - 18;
+          cy2 = obstGutterY;
+        }}
+      }} else {{
+        const ctrl = Math.max(22, Math.min(84, dx * 0.48));
+        cx1 = x1 + ctrl;
+        cy1 = y1;
+        cx2 = x2 - ctrl;
+        cy2 = y2;
+      }}
+    }}
+    const d = `M ${{sx.toFixed(1)}} ${{sy.toFixed(1)}} `
+      + `C ${{cx1.toFixed(1)}} ${{cy1.toFixed(1)}}, `
+      + `${{cx2.toFixed(1)}} ${{cy2.toFixed(1)}}, `
+      + `${{ex.toFixed(1)}} ${{ey.toFixed(1)}}`;
+    const mid = cubicBezierMidpoint(sx, sy, cx1, cy1, cx2, cy2, ex, ey);
+    return {{ d, midX: mid.midX, midY: mid.midY }};
+  }}
   const x1 = srcBox.left + srcBox.width * srcFrac;
   const y1 = srcBox.top + srcBox.height;
   const x2 = dstBox.left + dstBox.width * dstFrac;
@@ -8644,8 +9021,26 @@ function buildEdgeBezierGeometry(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bod
   return {{ d, midX: mid.midX, midY: mid.midY }};
 }}
 
-function buildEdgeBezierPath(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW) {{
-  return buildEdgeBezierGeometry(srcBox, dstBox, srcFrac, dstFrac, allBoxes, bodyW).d;
+function buildEdgeBezierPath(
+  srcBox,
+  dstBox,
+  srcFrac,
+  dstFrac,
+  allBoxes,
+  bodyW,
+  bodyH = 0,
+  isHorizontal = false
+) {{
+  return buildEdgeBezierGeometry(
+    srcBox,
+    dstBox,
+    srcFrac,
+    dstFrac,
+    allBoxes,
+    bodyW,
+    bodyH,
+    isHorizontal
+  ).d;
 }}
 
 function renderEdgeOverlays() {{
@@ -8752,11 +9147,20 @@ function renderEdgeOverlays() {{
       outLists.get(e.from).push(e);
       inLists.get(e.to).push(e);
     }});
+    const horizontal = isHorizontalLayoutActive();
     outLists.forEach(list => {{
-      list.sort((a, b) => boxById.get(a.to).left - boxById.get(b.to).left);
+      list.sort((a, b) => (
+        horizontal
+          ? boxById.get(a.to).top - boxById.get(b.to).top
+          : boxById.get(a.to).left - boxById.get(b.to).left
+      ));
     }});
     inLists.forEach(list => {{
-      list.sort((a, b) => boxById.get(a.from).left - boxById.get(b.from).left);
+      list.sort((a, b) => (
+        horizontal
+          ? boxById.get(a.from).top - boxById.get(b.from).top
+          : boxById.get(a.from).left - boxById.get(b.from).left
+      ));
     }});
 
     const labelLayer = document.createElementNS(SVG_NS, 'g');
@@ -8798,7 +9202,9 @@ function renderEdgeOverlays() {{
         srcFrac,
         dstFrac,
         allBoxes,
-        bodyW
+        bodyW,
+        bodyH,
+        horizontal
       );
       const edgeKey = makeEdgeKey(e);
       const ssa = formatEdgeSsa(e);
@@ -9301,6 +9707,15 @@ function serializeGraphToSvg() {{
   const scaleX = canvas.offsetWidth > 0 ? canvasRect.width / canvas.offsetWidth : 1;
   const scaleY = canvas.offsetHeight > 0 ? canvasRect.height / canvas.offsetHeight : 1;
   const pad = 24;
+  let originLeft = Infinity;
+  let originTop = Infinity;
+  sections.forEach(sec => {{
+    const sr = sec.getBoundingClientRect();
+    if (sr.left < originLeft) originLeft = sr.left;
+    if (sr.top < originTop) originTop = sr.top;
+  }});
+  const baseLeft = Number.isFinite(originLeft) ? originLeft : canvasRect.left;
+  const baseTop = Number.isFinite(originTop) ? originTop : canvasRect.top;
   let maxX = 0;
   let maxY = 0;
   let nodeCount = 0;
@@ -9311,8 +9726,8 @@ function serializeGraphToSvg() {{
   const parts = [];
   sections.forEach((sec, secIdx) => {{
     const sr = sec.getBoundingClientRect();
-    const sx = (sr.left - canvasRect.left) / scaleX + pad;
-    const sy = (sr.top - canvasRect.top) / scaleY + pad;
+    const sx = (sr.left - baseLeft) / scaleX + pad;
+    const sy = (sr.top - baseTop) / scaleY + pad;
     const sw = sr.width / scaleX;
     const sh = sr.height / scaleY;
     if (sx + sw > maxX) maxX = sx + sw;
@@ -9327,8 +9742,8 @@ function serializeGraphToSvg() {{
     const hdr = sec.querySelector('.fn-header');
     if (hdr) {{
       const hr = hdr.getBoundingClientRect();
-      const hx = (hr.left - canvasRect.left) / scaleX + pad;
-      const hy = (hr.top - canvasRect.top) / scaleY + pad;
+      const hx = (hr.left - baseLeft) / scaleX + pad;
+      const hy = (hr.top - baseTop) / scaleY + pad;
       const hw = hr.width / scaleX;
       const hh = hr.height / scaleY;
       parts.push(
@@ -9357,14 +9772,14 @@ function serializeGraphToSvg() {{
     const body = sec.querySelector('.fn-body');
     if (!body) return;
     const br = body.getBoundingClientRect();
-    const bx = (br.left - canvasRect.left) / scaleX + pad;
-    const by = (br.top - canvasRect.top) / scaleY + pad;
+    const bx = (br.left - baseLeft) / scaleX + pad;
+    const by = (br.top - baseTop) / scaleY + pad;
 
     const strip = body.querySelector('.inputs-strip');
     if (strip) {{
       const stR = strip.getBoundingClientRect();
-      const stX = (stR.left - canvasRect.left) / scaleX + pad;
-      const stY = (stR.top - canvasRect.top) / scaleY + pad;
+      const stX = (stR.left - baseLeft) / scaleX + pad;
+      const stY = (stR.top - baseTop) / scaleY + pad;
       const stW = stR.width / scaleX;
       const stH = stR.height / scaleY;
       parts.push(
@@ -9400,8 +9815,8 @@ function serializeGraphToSvg() {{
     body.querySelectorAll('.arg-chip').forEach(chip => {{
       nodeCount += 1;
       const cr = chip.getBoundingClientRect();
-      const cx = (cr.left - canvasRect.left) / scaleX + pad;
-      const cy = (cr.top - canvasRect.top) / scaleY + pad;
+      const cx = (cr.left - baseLeft) / scaleX + pad;
+      const cy = (cr.top - baseTop) / scaleY + pad;
       const cw = cr.width / scaleX;
       const ch = cr.height / scaleY;
       const stroke = expTheme.cats.arg.stroke;
@@ -9426,8 +9841,8 @@ function serializeGraphToSvg() {{
     body.querySelectorAll('.node-card').forEach(card => {{
       nodeCount += 1;
       const cr = card.getBoundingClientRect();
-      const cx = (cr.left - canvasRect.left) / scaleX + pad;
-      const cy = (cr.top - canvasRect.top) / scaleY + pad;
+      const cx = (cr.left - baseLeft) / scaleX + pad;
+      const cy = (cr.top - baseTop) / scaleY + pad;
       const cw = cr.width / scaleX;
       const ch = cr.height / scaleY;
       const catMatch = (card.className || '').match(/\bcat-([a-z]+)\b/);
@@ -9475,8 +9890,8 @@ function serializeGraphToSvg() {{
       if (opEl) {{
         const opR = opEl.getBoundingClientRect();
         if (opR.width > 0 && opR.height > 0) {{
-          const opX = (opR.left - canvasRect.left) / scaleX + pad;
-          const opY = (opR.top - canvasRect.top) / scaleY + pad;
+          const opX = (opR.left - baseLeft) / scaleX + pad;
+          const opY = (opR.top - baseTop) / scaleY + pad;
           const opW = opR.width / scaleX;
           const opH = opR.height / scaleY;
           const opMaxCh = Math.max(6, Math.floor((opW - 4) / 6.4));
@@ -9496,8 +9911,8 @@ function serializeGraphToSvg() {{
       if (targetEl) {{
         const tgR = targetEl.getBoundingClientRect();
         if (tgR.width > 0 && tgR.height > 0) {{
-          const tgX = (tgR.left - canvasRect.left) / scaleX + pad;
-          const tgY = (tgR.top - canvasRect.top) / scaleY + pad;
+          const tgX = (tgR.left - baseLeft) / scaleX + pad;
+          const tgY = (tgR.top - baseTop) / scaleY + pad;
           const tgW = tgR.width / scaleX;
           const tgH = tgR.height / scaleY;
           const tgMaxCh = Math.max(6, Math.floor((tgW - 8) / 5.8));
@@ -9515,8 +9930,8 @@ function serializeGraphToSvg() {{
       if (tyEl) {{
         const tyR = tyEl.getBoundingClientRect();
         if (tyR.width > 0 && tyR.height > 0) {{
-          const tyX = (tyR.left - canvasRect.left) / scaleX + pad;
-          const tyY = (tyR.top - canvasRect.top) / scaleY + pad;
+          const tyX = (tyR.left - baseLeft) / scaleX + pad;
+          const tyY = (tyR.top - baseTop) / scaleY + pad;
           const tyW = tyR.width / scaleX;
           const tyH = tyR.height / scaleY;
           parts.push(
@@ -9535,8 +9950,8 @@ function serializeGraphToSvg() {{
       if (inputsEl) {{
         const inR = inputsEl.getBoundingClientRect();
         if (inR.width > 0 && inR.height > 0) {{
-          const inX = (inR.left - canvasRect.left) / scaleX + pad;
-          const inY = (inR.top - canvasRect.top) / scaleY + pad;
+          const inX = (inR.left - baseLeft) / scaleX + pad;
+          const inY = (inR.top - baseTop) / scaleY + pad;
           const inW = inR.width / scaleX;
           parts.push(
             `<line x1="${{inX.toFixed(1)}}" y1="${{inY.toFixed(1)}}" `
@@ -9548,8 +9963,8 @@ function serializeGraphToSvg() {{
       if (inputPillEl) {{
         const ipR = inputPillEl.getBoundingClientRect();
         if (ipR.width > 0 && ipR.height > 0) {{
-          const ipX = (ipR.left - canvasRect.left) / scaleX + pad;
-          const ipY = (ipR.top - canvasRect.top) / scaleY + pad;
+          const ipX = (ipR.left - baseLeft) / scaleX + pad;
+          const ipY = (ipR.top - baseTop) / scaleY + pad;
           const ipW = ipR.width / scaleX;
           const ipH = ipR.height / scaleY;
           const ipMaxCh = Math.max(6, Math.floor((ipW - 10) / 6.0));
@@ -10349,6 +10764,22 @@ if (mlirCodeEl) {{
 }}
 document.getElementById('copyNodeJsonBtn').onclick = () => copySelectedNodeJson();
 document.getElementById('clearSelectionBtn').onclick = () => clearSelection();
+const layoutVerticalBtn = document.getElementById('layoutVerticalBtn');
+if (layoutVerticalBtn) {{
+  layoutVerticalBtn.onclick = () => setLayoutDirection('td', {{
+    persist: true,
+    relayout: true,
+    announce: true
+  }});
+}}
+const layoutHorizontalBtn = document.getElementById('layoutHorizontalBtn');
+if (layoutHorizontalBtn) {{
+  layoutHorizontalBtn.onclick = () => setLayoutDirection('lr', {{
+    persist: true,
+    relayout: true,
+    announce: true
+  }});
+}}
 const edgeLabelsToggleBtn = document.getElementById('edgeLabelsToggleBtn');
 if (edgeLabelsToggleBtn) {{
   edgeLabelsToggleBtn.onclick = () => {{
@@ -10365,6 +10796,16 @@ window.addEventListener('keydown', e => {{
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && String(e.key || '').toLowerCase() === 'e') {{
     e.preventDefault();
     exportGraphSvg();
+    return;
+  }}
+  if (
+    (e.ctrlKey || e.metaKey)
+    && e.shiftKey
+    && !e.altKey
+    && String(e.key || '').toLowerCase() === 'l'
+  ) {{
+    e.preventDefault();
+    toggleLayoutDirection();
     return;
   }}
   if (
@@ -10440,6 +10881,17 @@ if (compactViewportQuery) {{
     compactViewportQuery.addListener(syncCompactTabpanelSemantics);
   }}
 }}
+if (narrowViewportQuery) {{
+  const onNarrowChange = () => {{
+    renderEdgeOverlays();
+    scheduleEdgeOverlayUpdate();
+  }};
+  if (typeof narrowViewportQuery.addEventListener === 'function') {{
+    narrowViewportQuery.addEventListener('change', onNarrowChange);
+  }} else if (typeof narrowViewportQuery.addListener === 'function') {{
+    narrowViewportQuery.addListener(onNarrowChange);
+  }}
+}}
 syncCompactTabpanelSemantics();
 setupThemeSwitcher();
 setupPaneSplitter();
@@ -10456,6 +10908,11 @@ if (typeof ResizeObserver === 'function') {{
 setMlirWrap(false);
 setCompactTimelineOpen(false);
 setActiveCompactPane('graph', false);
+setLayoutDirection(resolveInitialLayoutDirection(), {{
+  persist: false,
+  relayout: false,
+  announce: false
+}});
 selectStep(FRAMES.length - 1);
 frameInitialViewport();
 themeInitialized = true;
@@ -12545,6 +13002,76 @@ module @minimap_zoom_test {
             assert!(
                 !html.contains(forbidden),
                 "rendered HTML must not contain `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn render_mermaid_dot_and_html_direction_variants() {
+        let mlir = concat!(
+            "module @dir_test {\n",
+            "  func.func @forward(%x: tensor<1x768xf32>, %w: tensor<768x768xf32>) ",
+            "-> tensor<1x768xf32> {\n",
+            "    %0 = stablehlo.dot %x, %w : (tensor<1x768xf32>, tensor<768x768xf32>) ",
+            "-> tensor<1x768xf32>\n",
+            "    func.return %0 : tensor<1x768xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let module = crate::ir::parse_mlir(mlir).expect("valid MLIR");
+
+        let mmd_td = render_mermaid(&module);
+        assert!(mmd_td.starts_with("flowchart TD\n"));
+        let mmd_lr = render_mermaid_with_direction(&module, VizDirection::Lr);
+        assert!(mmd_lr.starts_with("flowchart LR\n"));
+        assert_eq!(
+            mmd_lr.strip_prefix("flowchart LR\n"),
+            mmd_td.strip_prefix("flowchart TD\n")
+        );
+
+        let dot_td = render_dot(&module);
+        assert!(dot_td.contains("  rankdir=TB;\n"));
+        let dot_lr = render_dot_with_direction(&module, VizDirection::Lr);
+        assert!(dot_lr.contains("  rankdir=LR;\n"));
+        assert_eq!(dot_lr.replace("  rankdir=LR;\n", "  rankdir=TB;\n"), dot_td);
+
+        let html_default = render_module(&module, VizFormat::Html);
+        assert!(
+            !html_default.contains(r#""initial_direction""#),
+            "default HTML omits initial_direction so localStorage preference applies"
+        );
+        let html_lr = render_module_with_direction(&module, VizFormat::Html, VizDirection::Lr);
+        assert!(html_lr.contains(r#""initial_direction":"lr""#));
+        let html_td = render_module_with_direction(&module, VizFormat::Html, VizDirection::Td);
+        assert!(html_td.contains(r#""initial_direction":"td""#));
+
+        for needle in [
+            r#"id="layoutToggleGroup""#,
+            r#"id="layoutVerticalBtn""#,
+            r#"id="layoutHorizontalBtn""#,
+            r#"data-direction="td""#,
+            r#"data-direction="lr""#,
+            r#"aria-keyshortcuts="Control+Shift+L Meta+Shift+L""#,
+            r#"#canvasContent[data-layout="lr"] .fn-body {"#,
+            r#"#canvasContent[data-layout="lr"] .inputs-strip {"#,
+            r#"#canvasContent[data-layout="lr"] .rank-rows {"#,
+            r#"#canvasContent[data-layout="lr"] .rank-row {"#,
+            "background: var(--control-bg, #0b1120);",
+            "background: var(--accent-soft-bg, rgba(56, 189, 248, 0.14));",
+            "color: var(--accent-on-solid, #082f49);",
+            "background: var(--accent-hover, #7dd3fc);",
+            "const LAYOUT_STORAGE_KEY = 'castforge.viz.layoutDirection';",
+            "function isHorizontalLayoutActive()",
+            "function resolveInitialLayoutDirection()",
+            "function setLayoutDirection(dir, options = {})",
+            "function toggleLayoutDirection()",
+            "Switched graph layout to horizontal",
+            "Switched graph layout to vertical",
+            "isHorizontal = false",
+        ] {
+            assert!(
+                html_lr.contains(needle),
+                "rendered HTML missing layout toggle invariant `{needle}`"
             );
         }
     }
