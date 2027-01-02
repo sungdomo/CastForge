@@ -1837,17 +1837,17 @@ pub fn has_valid_binary_magic(ext: &str, bytes: &[u8]) -> bool {
     }
     // Mach-O 32-bit, 64-bit, and Universal/Fat (big & little endian)
     if bytes.len() >= 4 {
-        let head = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if matches!(
-            head,
-            [0xfe, 0xed, 0xfa, 0xce]
-                | [0xce, 0xfa, 0xed, 0xfe]
-                | [0xfe, 0xed, 0xfa, 0xcf]
-                | [0xcf, 0xfa, 0xed, 0xfe]
-                | [0xca, 0xfe, 0xba, 0xbe]
-                | [0xbe, 0xba, 0xfe, 0xca]
-                | [0xca, 0xfe, 0xba, 0xbf]
-                | [0xbf, 0xba, 0xfe, 0xca]
+            magic,
+            0xfeed_face
+                | 0xcefa_edfe
+                | 0xfeed_facf
+                | 0xcffa_edfe
+                | 0xcafe_babe
+                | 0xbeba_feca
+                | 0xcafe_babf
+                | 0xbfba_feca
         ) {
             return true;
         }
@@ -1856,8 +1856,8 @@ pub fn has_valid_binary_magic(ext: &str, bytes: &[u8]) -> bool {
     if matches!(ext, "o" | "obj")
         && bytes.len() >= 20
         && matches!(
-            [bytes[0], bytes[1]],
-            [0x64, 0x86] | [0x4c, 0x01] | [0x64, 0xaa]
+            u16::from_le_bytes([bytes[0], bytes[1]]),
+            0x8664 | 0x014c | 0xaa64
         )
     {
         return true;

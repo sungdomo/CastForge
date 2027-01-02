@@ -103,7 +103,7 @@ pub(crate) fn is_profiled_op(module: &Module, op: &Operation) -> bool {
     }
     if op.is_op("func", "call") {
         let callee_sym = match op.attributes.get("callee") {
-            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => s.trim_start_matches('@'),
+            Some(Attribute::SymbolRef(s) | Attribute::String(s)) => s.trim_start_matches('@'),
             _ => "",
         };
         let is_internal = module.functions().into_iter().any(|fid| {
@@ -140,7 +140,7 @@ pub(crate) fn op_profile_metadata(module: &Module, op_id: OpId, op_index: usize)
         }
     } else if op.is_op("func", "call") {
         let callee = match op.attributes.get("callee") {
-            Some(Attribute::SymbolRef(s)) | Some(Attribute::String(s)) => {
+            Some(Attribute::SymbolRef(s) | Attribute::String(s)) => {
                 s.trim_start_matches('@').to_string()
             }
             _ => "callee".to_string(),

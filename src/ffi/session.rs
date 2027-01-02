@@ -5541,20 +5541,24 @@ fn wgsl_storage_type_label(storage_type: WgslStorageType) -> &'static str {
 fn is_wgsl_storage_compatible(dtype: CastForgeDType, storage_type: WgslStorageType) -> bool {
     matches!(
         (dtype, storage_type),
-        (CastForgeDType::F32, WgslStorageType::F32)
-            | (CastForgeDType::F16, WgslStorageType::F32)
-            | (CastForgeDType::BF16, WgslStorageType::F32)
-            | (CastForgeDType::F64, WgslStorageType::F32)
-            | (CastForgeDType::I8, WgslStorageType::I32)
-            | (CastForgeDType::I16, WgslStorageType::I32)
-            | (CastForgeDType::I32, WgslStorageType::I32)
-            | (CastForgeDType::I64, WgslStorageType::I32)
-            | (CastForgeDType::Index, WgslStorageType::I32)
-            | (CastForgeDType::I1, WgslStorageType::U32)
-            | (CastForgeDType::U8, WgslStorageType::U32)
-            | (CastForgeDType::U16, WgslStorageType::U32)
-            | (CastForgeDType::U32, WgslStorageType::U32)
-            | (CastForgeDType::U64, WgslStorageType::U32)
+        (
+            CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 | CastForgeDType::F64,
+            WgslStorageType::F32,
+        ) | (
+            CastForgeDType::I8
+                | CastForgeDType::I16
+                | CastForgeDType::I32
+                | CastForgeDType::I64
+                | CastForgeDType::Index,
+            WgslStorageType::I32,
+        ) | (
+            CastForgeDType::I1
+                | CastForgeDType::U8
+                | CastForgeDType::U16
+                | CastForgeDType::U32
+                | CastForgeDType::U64,
+            WgslStorageType::U32,
+        )
     )
 }
 
@@ -5787,22 +5791,24 @@ fn wgsl_unmarshal_host_byte_len(
 fn wgsl_unmarshal_supported(dtype: CastForgeDType, storage_type: WgslStorageType) -> bool {
     matches!(
         (dtype, storage_type),
-        (CastForgeDType::F32, WgslStorageType::F32)
-            | (CastForgeDType::I32, WgslStorageType::I32)
-            | (CastForgeDType::U32, WgslStorageType::U32)
-            | (CastForgeDType::I1, WgslStorageType::U32)
-            | (CastForgeDType::I8, WgslStorageType::I32)
-            | (CastForgeDType::I16, WgslStorageType::I32)
-            | (CastForgeDType::U8, WgslStorageType::U32)
-            | (CastForgeDType::U16, WgslStorageType::U32)
-            | (
-                CastForgeDType::I64 | CastForgeDType::Index,
-                WgslStorageType::I32
-            )
-            | (CastForgeDType::U64, WgslStorageType::U32)
-            | (CastForgeDType::F16, WgslStorageType::F32)
-            | (CastForgeDType::BF16, WgslStorageType::F32)
-            | (CastForgeDType::F64, WgslStorageType::F32)
+        (
+            CastForgeDType::F32 | CastForgeDType::F16 | CastForgeDType::BF16 | CastForgeDType::F64,
+            WgslStorageType::F32,
+        ) | (
+            CastForgeDType::I8
+                | CastForgeDType::I16
+                | CastForgeDType::I32
+                | CastForgeDType::I64
+                | CastForgeDType::Index,
+            WgslStorageType::I32,
+        ) | (
+            CastForgeDType::I1
+                | CastForgeDType::U8
+                | CastForgeDType::U16
+                | CastForgeDType::U32
+                | CastForgeDType::U64,
+            WgslStorageType::U32,
+        )
     )
 }
 
