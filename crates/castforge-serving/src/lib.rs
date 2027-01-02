@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod access_log;
 mod batcher;
 pub mod error;
 pub mod http_server;
@@ -12,6 +13,7 @@ pub mod protocol;
 pub mod registry;
 pub mod security;
 
+pub use access_log::{AccessLogFormat, AccessLogRecord, RequestContext, TraceContext};
 pub use castforge_ir::EngineKvFormat;
 pub use error::{ServingError, ServingResult};
 pub use http_server::{

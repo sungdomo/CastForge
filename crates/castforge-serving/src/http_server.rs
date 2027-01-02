@@ -1,6 +1,10 @@
 //! Minimal pure-Rust HTTP/1.1 KServe Open Inference Protocol v2 server with a bounded worker
 //! thread pool, request body caps, header read timeouts, and graceful shutdown.
 
+use crate::access_log::{
+    AccessLogFormat, AccessLogRecord, AccessLogger, MAX_TRACESTATE_LEN, RequestContext,
+    duration_to_ms, format_utc_iso8601,
+};
 use crate::batcher::{
     BatchCoordinatorConfig, BatchCoordinatorShared, BatchExecutionWork, BatchSubmitError,
     BatchSubmitter, CompletedBatchItem, OutputBuffer, run_batch_coordinator, run_batch_executor,
@@ -38,7 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroize;
 
 /// Default maximum HTTP request body size (`16 MiB`).
@@ -87,9 +91,10 @@ fn metrics_socket_timeouts(
     )
 }
 const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
-const CORS_ALLOW_HEADERS: &str =
-    "Content-Type, Content-Encoding, Authorization, X-API-Key, Inference-Header-Content-Length";
-const CORS_EXPOSE_HEADERS: &str = "Inference-Header-Content-Length, Retry-After";
+const CORS_ALLOW_HEADERS: &str = "Content-Type, Content-Encoding, Authorization, X-API-Key, \
+     Inference-Header-Content-Length, X-Request-Id, traceparent, tracestate";
+const CORS_EXPOSE_HEADERS: &str =
+    "Inference-Header-Content-Length, Retry-After, X-Request-Id, traceparent, tracestate";
 const SOCKET_READ_BUF_BYTES: usize = 16 * 1024;
 const TIMEOUT_REFRESH_THRESHOLD: Duration = Duration::from_millis(50);
 const COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
@@ -335,6 +340,14 @@ pub struct HttpServerConfig {
     /// Optional bounded queue capacity for pending dynamic-batch requests (`None` defaults to
     /// `max_queue_size` when dynamic batching is enabled).
     pub max_batch_queue_size: Option<usize>,
+    /// Whether to emit one structured access log line per completed HTTP request (default:
+    /// `true`).
+    pub access_log_enabled: bool,
+    /// Output format for structured HTTP access logs (`text` or `json`, default: `text`).
+    pub access_log_format: AccessLogFormat,
+    /// Whether to include `/v2/health/*`, `/health`, and `/metrics` probe requests in access logs
+    /// (default: `false`).
+    pub access_log_health: bool,
 }
 
 impl Default for HttpServerConfig {
@@ -365,6 +378,9 @@ impl Default for HttpServerConfig {
             max_batch_delay: None,
             preferred_batch_sizes: Vec::new(),
             max_batch_queue_size: None,
+            access_log_enabled: true,
+            access_log_format: AccessLogFormat::Text,
+            access_log_health: false,
         }
     }
 }
@@ -501,6 +517,7 @@ pub struct HttpServer {
     metrics_local_addr: Option<SocketAddr>,
     config: HttpServerConfig,
     registry: Arc<ModelRegistry>,
+    access_log_writer: Option<Arc<Mutex<dyn Write + Send>>>,
 }
 
 impl HttpServer {
@@ -566,7 +583,14 @@ impl HttpServer {
             metrics_local_addr,
             config,
             registry,
+            access_log_writer: None,
         })
+    }
+
+    /// Overrides the access log destination writer (defaults to locked `stderr`).
+    pub fn with_access_log_writer(mut self, writer: Arc<Mutex<dyn Write + Send>>) -> Self {
+        self.access_log_writer = Some(writer);
+        self
     }
 
     /// Returns the actual bound local socket address (useful when binding port `0`).
@@ -606,6 +630,13 @@ impl HttpServer {
             .metrics_enabled
             .then(|| Arc::new(ServingMetrics::new(Arc::clone(&queued_count))));
         let serve_metrics_on_primary = self.metrics_listener.is_none();
+        let access_logger = self.config.access_log_enabled.then(|| {
+            AccessLogger::new(
+                self.config.access_log_format,
+                self.config.access_log_health,
+                self.access_log_writer.clone(),
+            )
+        });
         let queue_pressure_threshold = (self.config.max_queue_size / 2).max(1);
         let max_idle_connections = self.config.max_idle_connections;
         let overload_queue_size = self.config.max_queue_size.clamp(16, 256);
@@ -864,6 +895,7 @@ impl HttpServer {
                     let resp_overload_slot = Arc::clone(&shared_overload_tx);
                     let resp_ready = Arc::clone(&ready);
                     let resp_metrics = metrics.clone();
+                    let resp_access_logger = access_logger.clone();
                     let resp_cors = cors_allow_origin.clone();
                     let resp_write_timeout = self.config.write_timeout;
                     let resp_read_timeout = self.config.read_timeout;
@@ -875,6 +907,7 @@ impl HttpServer {
                                 &resp_ready,
                                 resp_cors.as_deref(),
                                 resp_metrics.as_deref(),
+                                resp_access_logger.as_ref(),
                                 resp_read_timeout,
                                 resp_write_timeout,
                                 keep_alive_timeout,
@@ -980,6 +1013,7 @@ impl HttpServer {
                 let verifier = api_key_verifier.clone();
                 let cors = cors_allow_origin.clone();
                 let worker_metrics = metrics.clone();
+                let worker_access_logger = access_logger.clone();
                 let worker_batch_submitter = batch_shared
                     .as_ref()
                     .map(BatchCoordinatorShared::new_submitter);
@@ -1011,6 +1045,7 @@ impl HttpServer {
                                 cors.as_deref(),
                                 worker_metrics.as_ref(),
                                 serve_metrics_on_primary,
+                                worker_access_logger.as_ref(),
                                 max_body_bytes,
                                 max_header_bytes,
                                 read_timeout,
@@ -1034,6 +1069,7 @@ impl HttpServer {
             drop(idle_tx);
 
             let overload_cors = cors_allow_origin.clone();
+            let overload_access_logger = access_logger.clone();
             let overload_stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("castforge-http-overload".to_string())
@@ -1043,7 +1079,12 @@ impl HttpServer {
                             let _ = stream.shutdown(Shutdown::Write);
                             continue;
                         }
-                        send_overload_response(stream, overload_cors.as_deref(), &overload_stop);
+                        send_overload_response(
+                            stream,
+                            overload_cors.as_deref(),
+                            overload_access_logger.as_ref(),
+                            &overload_stop,
+                        );
                     }
                 })
                 .map_err(|e| {
@@ -1060,6 +1101,7 @@ impl HttpServer {
                 for idx in 0..METRICS_WORKER_COUNT {
                     let rx_clone = Arc::clone(shared_metrics_rx);
                     let worker_metrics = Arc::clone(metrics_arc);
+                    let worker_access_logger = access_logger.clone();
                     let worker_stop = Arc::clone(&stop);
                     thread::Builder::new()
                         .name(format!("castforge-http-metrics-{idx}"))
@@ -1081,6 +1123,7 @@ impl HttpServer {
                                 handle_metrics_connection(
                                     stream,
                                     worker_metrics.as_ref(),
+                                    worker_access_logger.as_ref(),
                                     max_header_bytes,
                                     metrics_read_timeout,
                                     metrics_write_timeout,
@@ -1556,8 +1599,11 @@ fn drain_unread_nonblocking(stream: &mut TcpStream, stop: &AtomicBool) {
 fn send_overload_response(
     mut stream: TcpStream,
     cors_allow_origin: Option<&str>,
+    access_logger: Option<&AccessLogger>,
     stop: &AtomicBool,
 ) {
+    let req_start = Instant::now();
+    let correlation = RequestContext::generate();
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(OVERLOAD_WRITE_TIMEOUT));
@@ -1567,7 +1613,33 @@ fn send_overload_response(
         &ErrorResponse::new("server overloaded: worker queue is at capacity"),
     );
     resp.retry_after_secs = Some(1);
-    let write_ok = write_response(&mut stream, &resp, None, cors_allow_origin, None).is_ok();
+    let write_res = write_response(
+        &mut stream,
+        &resp,
+        None,
+        cors_allow_origin,
+        None,
+        &correlation,
+    );
+    let write_ok = write_res.is_ok();
+    let response_bytes = write_res.unwrap_or_else(|_| resp.content_length().unwrap_or(0));
+    if let Some(logger) = access_logger {
+        logger.log(&AccessLogRecord {
+            timestamp: format_utc_iso8601(SystemTime::now()),
+            method: "-".to_string(),
+            path: "-".to_string(),
+            status: resp.status,
+            response_bytes,
+            latency_ms: duration_to_ms(req_start.elapsed()),
+            queue_wait_ms: None,
+            inference_ms: None,
+            request_id: correlation.request_id.clone(),
+            trace_id: correlation.trace.trace_id.clone(),
+            span_id: correlation.trace.span_id.clone(),
+            model: None,
+            version: None,
+        });
+    }
     let _ = stream.shutdown(Shutdown::Write);
     if write_ok && !stop.load(Ordering::Acquire) {
         drain_unread_nonblocking(&mut stream, stop);
@@ -1683,6 +1755,7 @@ struct ParsedRequest {
     inference_header_content_length: Option<usize>,
     keep_alive: bool,
     response_encoding: Option<ResponseEncoding>,
+    request_context: RequestContext,
 }
 
 struct BinaryResponsePayload {
@@ -1834,6 +1907,38 @@ enum ReadRequestError {
     Closed,
 }
 
+struct ReadRequestFailure {
+    error: ReadRequestError,
+    context: RequestContext,
+    method: Option<String>,
+    path: Option<String>,
+}
+
+impl ReadRequestFailure {
+    fn without_headers(error: ReadRequestError) -> Box<Self> {
+        Box::new(Self {
+            error,
+            context: RequestContext::generate(),
+            method: None,
+            path: None,
+        })
+    }
+
+    fn with_headers(
+        error: ReadRequestError,
+        context: RequestContext,
+        method: String,
+        path: String,
+    ) -> Box<Self> {
+        Box::new(Self {
+            error,
+            context,
+            method: Some(method),
+            path: Some(path),
+        })
+    }
+}
+
 struct ConnBuf {
     buf: Vec<u8>,
     cursor: usize,
@@ -1912,6 +2017,10 @@ struct ParkedBatchRequest {
     requests_served: usize,
     req_keep_alive: bool,
     response_encoding: Option<ResponseEncoding>,
+    request_context: RequestContext,
+    method: String,
+    path: String,
+    request_start: Instant,
     backend: Arc<dyn InferenceBackend>,
     resolved_model_name: String,
     requested_version: Option<String>,
@@ -1924,11 +2033,35 @@ struct ParkedBatchRequest {
     active_guard: Option<ActiveRequestGuard>,
 }
 
+#[derive(Default)]
+struct AccessLogMeta {
+    model: Option<String>,
+    version: Option<String>,
+    queue_wait: Option<Duration>,
+    inference_dur: Option<Duration>,
+}
+
 enum DispatchOutcome {
-    Response(HttpResponse),
+    Response {
+        response: HttpResponse,
+        log_meta: AccessLogMeta,
+    },
     /// Validated inference request was handed off to the dynamic batch coordinator along with
     /// ownership of the client socket.
     HandedOff,
+}
+
+impl DispatchOutcome {
+    fn response(response: HttpResponse) -> Self {
+        Self::Response {
+            response,
+            log_meta: AccessLogMeta::default(),
+        }
+    }
+
+    fn response_with_meta(response: HttpResponse, log_meta: AccessLogMeta) -> Self {
+        Self::Response { response, log_meta }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1937,6 +2070,7 @@ fn run_batch_response_writer(
     ready: &AtomicBool,
     cors_allow_origin: Option<&str>,
     metrics: Option<&ServingMetrics>,
+    access_logger: Option<&AccessLogger>,
     read_timeout: Duration,
     write_timeout: Duration,
     keep_alive_timeout: Option<Duration>,
@@ -1973,8 +2107,10 @@ fn run_batch_response_writer(
             .or_else(|| metadata.versions.first().map(String::as_str))
             .unwrap_or("");
 
-        let (response, force_close) = match completed.reply {
+        let (response, force_close, total_queue_wait, infer_dur) = match completed.reply {
             Ok(outcome) => {
+                let total_wait = parked.queue_wait.saturating_add(outcome.batch_wait);
+                let infer_dur = outcome.compute_infer;
                 let resp = finalize_infer_response(
                     outcome.outputs,
                     metadata,
@@ -1992,11 +2128,11 @@ fn run_batch_response_writer(
                     outcome.compute_infer,
                     outcome.execution_count_delta,
                 );
-                (resp, false)
+                (resp, false, total_wait, Some(infer_dur))
             }
             Err(failure) if failure.shutting_down => {
+                let total_wait = parked.queue_wait.saturating_add(failure.batch_wait);
                 if let Some(m) = metrics {
-                    let total_wait = parked.queue_wait.saturating_add(failure.batch_wait);
                     m.record_inference_failure(
                         metric_model,
                         metric_version,
@@ -2011,11 +2147,11 @@ fn run_batch_response_writer(
                 }
                 let mut resp = HttpResponse::error(503, "Service Unavailable", failure.message);
                 resp.retry_after_secs = Some(1);
-                (resp, true)
+                (resp, true, total_wait, None)
             }
             Err(failure) => {
+                let total_wait = parked.queue_wait.saturating_add(failure.batch_wait);
                 if let Some(m) = metrics {
-                    let total_wait = parked.queue_wait.saturating_add(failure.batch_wait);
                     m.record_inference_failure(
                         metric_model,
                         metric_version,
@@ -2031,6 +2167,8 @@ fn run_batch_response_writer(
                 (
                     HttpResponse::error(500, "Internal Server Error", failure.message),
                     false,
+                    total_wait,
+                    Some(failure.compute_infer),
                 )
             }
         };
@@ -2049,14 +2187,35 @@ fn run_batch_response_writer(
         });
 
         let _ = parked.stream.set_write_timeout(Some(write_timeout));
-        let write_ok = write_response(
+        let write_res = write_response(
             &mut parked.stream,
             &response,
             keep_alive_header,
             cors_allow_origin,
             parked.response_encoding,
-        )
-        .is_ok();
+            &parked.request_context,
+        );
+        let write_ok = write_res.is_ok();
+        let response_bytes = write_res.unwrap_or_else(|_| response.content_length().unwrap_or(0));
+
+        if let Some(logger) = access_logger {
+            let model_version = (!metric_version.is_empty()).then(|| metric_version.to_string());
+            logger.log(&AccessLogRecord {
+                timestamp: format_utc_iso8601(SystemTime::now()),
+                method: parked.method.clone(),
+                path: parked.path.clone(),
+                status: response.status,
+                response_bytes,
+                latency_ms: duration_to_ms(parked.request_start.elapsed()),
+                queue_wait_ms: Some(duration_to_ms(total_queue_wait)),
+                inference_ms: infer_dur.map(duration_to_ms),
+                request_id: parked.request_context.request_id.clone(),
+                trace_id: parked.request_context.trace.trace_id.clone(),
+                span_id: parked.request_context.trace.span_id.clone(),
+                model: Some(parked.resolved_model_name.clone()),
+                version: model_version,
+            });
+        }
 
         drop(parked.active_guard.take());
 
@@ -2119,6 +2278,7 @@ fn handle_connection(
     cors_allow_origin: Option<&str>,
     metrics: Option<&Arc<ServingMetrics>>,
     serve_metrics_endpoint: bool,
+    access_logger: Option<&AccessLogger>,
     max_body_bytes: usize,
     max_header_bytes: usize,
     read_timeout: Duration,
@@ -2147,84 +2307,99 @@ fn handle_connection(
         let Some(active_conn) = conn_slot.as_mut() else {
             return;
         };
-        let (response, keep_alive, response_encoding) = match read_http_request(
-            &mut active_conn.stream,
-            &mut active_conn.conn_buf,
-            api_key_verifier,
-            cors_allow_origin.is_some(),
-            max_header_bytes,
-            max_body_bytes,
-            read_timeout,
-            &mut timeout_state,
-        ) {
-            Ok(req) => {
-                active_conn.requests_served += 1;
-                let req_queue_wait = std::mem::replace(&mut pending_queue_wait, Duration::ZERO);
-                let mut active_guard = metrics.map(ServingMetrics::enter_active_request);
-                let resp = match dispatch_request(
-                    &req,
-                    &mut conn_slot,
-                    &mut active_guard,
-                    registry,
-                    batch_submitter,
-                    ready,
-                    api_key_verifier,
-                    cors_allow_origin,
-                    metrics.map(Arc::as_ref),
-                    serve_metrics_endpoint,
-                    req_queue_wait,
-                ) {
-                    DispatchOutcome::Response(resp) => resp,
-                    DispatchOutcome::HandedOff => return,
-                };
-                let requests_served = conn_slot
-                    .as_ref()
-                    .map_or(max_keep_alive_requests, |c| c.requests_served);
-                let under_queue_pressure =
-                    queued_count.load(Ordering::Acquire) >= queue_pressure_threshold;
-                let keep = keep_alive_enabled
-                    && req.keep_alive
-                    && requests_served < max_keep_alive_requests
-                    && ready.load(Ordering::Acquire)
-                    && !under_queue_pressure;
-                (resp, keep, req.response_encoding)
-            }
-            Err(ReadRequestError::Closed) => break,
-            Err(ReadRequestError::Unauthorized(msg)) => {
-                (HttpResponse::unauthorized(msg), false, None)
-            }
-            Err(ReadRequestError::NotAcceptable(msg)) => {
-                (HttpResponse::error(406, "Not Acceptable", msg), false, None)
-            }
-            Err(ReadRequestError::Timeout) => (
-                HttpResponse::error(408, "Request Timeout", "request timed out while reading"),
-                false,
-                None,
-            ),
-            Err(ReadRequestError::HeadersTooLarge(msg)) => (
-                HttpResponse::error(431, "Request Header Fields Too Large", msg),
-                false,
-                None,
-            ),
-            Err(ReadRequestError::LengthRequired(msg)) => (
-                HttpResponse::error(411, "Length Required", msg),
-                false,
-                None,
-            ),
-            Err(ReadRequestError::PayloadTooLarge(msg)) => (
-                HttpResponse::error(413, "Payload Too Large", msg),
-                false,
-                None,
-            ),
-            Err(ReadRequestError::UnsupportedMediaType(msg)) => (
-                HttpResponse::error(415, "Unsupported Media Type", msg),
-                false,
-                None,
-            ),
-            Err(ReadRequestError::BadRequest(msg)) => {
-                (HttpResponse::error(400, "Bad Request", msg), false, None)
-            }
-        };
+        let request_start = Instant::now();
+        let (response, keep_alive, response_encoding, req_ctx, method, path, log_meta) =
+            match read_http_request(
+                &mut active_conn.stream,
+                &mut active_conn.conn_buf,
+                api_key_verifier,
+                cors_allow_origin.is_some(),
+                max_header_bytes,
+                max_body_bytes,
+                read_timeout,
+                &mut timeout_state,
+            ) {
+                Ok(req) => {
+                    active_conn.requests_served += 1;
+                    let req_queue_wait = std::mem::replace(&mut pending_queue_wait, Duration::ZERO);
+                    let mut active_guard = metrics.map(ServingMetrics::enter_active_request);
+                    let (resp, meta) = match dispatch_request(
+                        &req,
+                        request_start,
+                        &mut conn_slot,
+                        &mut active_guard,
+                        registry,
+                        batch_submitter,
+                        ready,
+                        api_key_verifier,
+                        cors_allow_origin,
+                        metrics.map(Arc::as_ref),
+                        serve_metrics_endpoint,
+                        req_queue_wait,
+                    ) {
+                        DispatchOutcome::Response { response, log_meta } => (response, log_meta),
+                        DispatchOutcome::HandedOff => return,
+                    };
+                    let requests_served = conn_slot
+                        .as_ref()
+                        .map_or(max_keep_alive_requests, |c| c.requests_served);
+                    let under_queue_pressure =
+                        queued_count.load(Ordering::Acquire) >= queue_pressure_threshold;
+                    let keep = keep_alive_enabled
+                        && req.keep_alive
+                        && requests_served < max_keep_alive_requests
+                        && ready.load(Ordering::Acquire)
+                        && !under_queue_pressure;
+                    (
+                        resp,
+                        keep,
+                        req.response_encoding,
+                        req.request_context,
+                        req.method,
+                        req.path,
+                        meta,
+                    )
+                }
+                Err(failure) => {
+                    let failure = *failure;
+                    let resp = match failure.error {
+                        ReadRequestError::Closed => break,
+                        ReadRequestError::Unauthorized(msg) => HttpResponse::unauthorized(msg),
+                        ReadRequestError::NotAcceptable(msg) => {
+                            HttpResponse::error(406, "Not Acceptable", msg)
+                        }
+                        ReadRequestError::Timeout => HttpResponse::error(
+                            408,
+                            "Request Timeout",
+                            "request timed out while reading",
+                        ),
+                        ReadRequestError::HeadersTooLarge(msg) => {
+                            HttpResponse::error(431, "Request Header Fields Too Large", msg)
+                        }
+                        ReadRequestError::LengthRequired(msg) => {
+                            HttpResponse::error(411, "Length Required", msg)
+                        }
+                        ReadRequestError::PayloadTooLarge(msg) => {
+                            HttpResponse::error(413, "Payload Too Large", msg)
+                        }
+                        ReadRequestError::UnsupportedMediaType(msg) => {
+                            HttpResponse::error(415, "Unsupported Media Type", msg)
+                        }
+                        ReadRequestError::BadRequest(msg) => {
+                            HttpResponse::error(400, "Bad Request", msg)
+                        }
+                    };
+                    (
+                        resp,
+                        false,
+                        None,
+                        failure.context,
+                        failure.method.unwrap_or_else(|| "-".to_string()),
+                        failure.path.unwrap_or_else(|| "-".to_string()),
+                        AccessLogMeta::default(),
+                    )
+                }
+            };
 
         let Some(active_conn) = conn_slot.as_mut() else {
             return;
@@ -2234,16 +2409,36 @@ fn handle_connection(
             max_requests: max_keep_alive_requests.saturating_sub(active_conn.requests_served),
         });
 
-        if write_response(
+        let write_res = write_response(
             &mut active_conn.stream,
             &response,
             keep_alive_header,
             cors_allow_origin,
             response_encoding,
-        )
-        .is_err()
-            || !keep_alive
-        {
+            &req_ctx,
+        );
+        let write_failed = write_res.is_err();
+        let response_bytes = write_res.unwrap_or_else(|_| response.content_length().unwrap_or(0));
+
+        if let Some(logger) = access_logger {
+            logger.log(&AccessLogRecord {
+                timestamp: format_utc_iso8601(SystemTime::now()),
+                method,
+                path,
+                status: response.status,
+                response_bytes,
+                latency_ms: duration_to_ms(request_start.elapsed()),
+                queue_wait_ms: log_meta.queue_wait.map(duration_to_ms),
+                inference_ms: log_meta.inference_dur.map(duration_to_ms),
+                request_id: req_ctx.request_id,
+                trace_id: req_ctx.trace.trace_id,
+                span_id: req_ctx.trace.span_id,
+                model: log_meta.model,
+                version: log_meta.version,
+            });
+        }
+
+        if write_failed || !keep_alive {
             break;
         }
 
@@ -2275,6 +2470,7 @@ fn handle_connection(
 fn handle_metrics_connection(
     mut stream: TcpStream,
     metrics: &ServingMetrics,
+    access_logger: Option<&AccessLogger>,
     max_header_bytes: usize,
     read_timeout: Duration,
     write_timeout: Duration,
@@ -2285,7 +2481,8 @@ fn handle_metrics_connection(
 
     let mut conn_buf = ConnBuf::new();
     let mut timeout_state = ReadTimeoutState::default();
-    let (response, response_encoding) = match read_http_request(
+    let request_start = Instant::now();
+    let (response, response_encoding, req_ctx, method, path) = match read_http_request(
         &mut stream,
         &mut conn_buf,
         None,
@@ -2310,40 +2507,80 @@ fn handle_metrics_connection(
             } else {
                 HttpResponse::error(404, "Not Found", format!("unknown endpoint `{}`", req.path))
             };
-            (resp, req.response_encoding)
+            (
+                resp,
+                req.response_encoding,
+                req.request_context,
+                req.method,
+                req.path,
+            )
         }
-        Err(ReadRequestError::Closed) => {
-            let _ = stream.shutdown(Shutdown::Write);
-            return;
-        }
-        Err(ReadRequestError::Unauthorized(msg)) => (HttpResponse::unauthorized(msg), None),
-        Err(ReadRequestError::NotAcceptable(msg)) => {
-            (HttpResponse::error(406, "Not Acceptable", msg), None)
-        }
-        Err(ReadRequestError::Timeout) => (
-            HttpResponse::error(408, "Request Timeout", "request timed out while reading"),
-            None,
-        ),
-        Err(ReadRequestError::HeadersTooLarge(msg)) => (
-            HttpResponse::error(431, "Request Header Fields Too Large", msg),
-            None,
-        ),
-        Err(ReadRequestError::LengthRequired(msg)) => {
-            (HttpResponse::error(411, "Length Required", msg), None)
-        }
-        Err(ReadRequestError::PayloadTooLarge(msg)) => {
-            (HttpResponse::error(413, "Payload Too Large", msg), None)
-        }
-        Err(ReadRequestError::UnsupportedMediaType(msg)) => (
-            HttpResponse::error(415, "Unsupported Media Type", msg),
-            None,
-        ),
-        Err(ReadRequestError::BadRequest(msg)) => {
-            (HttpResponse::error(400, "Bad Request", msg), None)
+        Err(failure) => {
+            let failure = *failure;
+            let resp = match failure.error {
+                ReadRequestError::Closed => {
+                    let _ = stream.shutdown(Shutdown::Write);
+                    return;
+                }
+                ReadRequestError::Unauthorized(msg) => HttpResponse::unauthorized(msg),
+                ReadRequestError::NotAcceptable(msg) => {
+                    HttpResponse::error(406, "Not Acceptable", msg)
+                }
+                ReadRequestError::Timeout => {
+                    HttpResponse::error(408, "Request Timeout", "request timed out while reading")
+                }
+                ReadRequestError::HeadersTooLarge(msg) => {
+                    HttpResponse::error(431, "Request Header Fields Too Large", msg)
+                }
+                ReadRequestError::LengthRequired(msg) => {
+                    HttpResponse::error(411, "Length Required", msg)
+                }
+                ReadRequestError::PayloadTooLarge(msg) => {
+                    HttpResponse::error(413, "Payload Too Large", msg)
+                }
+                ReadRequestError::UnsupportedMediaType(msg) => {
+                    HttpResponse::error(415, "Unsupported Media Type", msg)
+                }
+                ReadRequestError::BadRequest(msg) => HttpResponse::error(400, "Bad Request", msg),
+            };
+            (
+                resp,
+                None,
+                failure.context,
+                failure.method.unwrap_or_else(|| "-".to_string()),
+                failure.path.unwrap_or_else(|| "-".to_string()),
+            )
         }
     };
 
-    let _ = write_response(&mut stream, &response, None, None, response_encoding);
+    let write_res = write_response(
+        &mut stream,
+        &response,
+        None,
+        None,
+        response_encoding,
+        &req_ctx,
+    );
+    let response_bytes = write_res.unwrap_or_else(|_| response.content_length().unwrap_or(0));
+
+    if let Some(logger) = access_logger {
+        logger.log(&AccessLogRecord {
+            timestamp: format_utc_iso8601(SystemTime::now()),
+            method,
+            path,
+            status: response.status,
+            response_bytes,
+            latency_ms: duration_to_ms(request_start.elapsed()),
+            queue_wait_ms: None,
+            inference_ms: None,
+            request_id: req_ctx.request_id,
+            trace_id: req_ctx.trace.trace_id,
+            span_id: req_ctx.trace.span_id,
+            model: None,
+            version: None,
+        });
+    }
+
     let _ = stream.shutdown(Shutdown::Write);
 }
 
@@ -2511,6 +2748,7 @@ fn is_server_ready(ready: &AtomicBool, registry: &ModelRegistry) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn dispatch_request(
     req: &ParsedRequest,
+    request_start: Instant,
     conn_slot: &mut Option<ActiveConnection>,
     active_guard: &mut Option<ActiveRequestGuard>,
     registry: &ModelRegistry,
@@ -2526,7 +2764,7 @@ fn dispatch_request(
     let method = req.method.as_str();
 
     if method == "OPTIONS" && cors_allow_origin.is_some() {
-        return DispatchOutcome::Response(HttpResponse::cors_preflight());
+        return DispatchOutcome::response(HttpResponse::cors_preflight());
     }
 
     if serve_metrics_endpoint
@@ -2534,12 +2772,12 @@ fn dispatch_request(
         && let Some(metrics) = metrics
     {
         if method != "GET" {
-            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+            return DispatchOutcome::response(HttpResponse::method_not_allowed(
                 "GET",
                 "expected GET for /metrics",
             ));
         }
-        return DispatchOutcome::Response(HttpResponse::text(
+        return DispatchOutcome::response(HttpResponse::text(
             200,
             "OK",
             PROMETHEUS_CONTENT_TYPE,
@@ -2549,12 +2787,12 @@ fn dispatch_request(
 
     if path == "/health" {
         if method != "GET" {
-            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+            return DispatchOutcome::response(HttpResponse::method_not_allowed(
                 "GET",
                 "expected GET for /health",
             ));
         }
-        return DispatchOutcome::Response(if is_server_ready(ready, registry) {
+        return DispatchOutcome::response(if is_server_ready(ready, registry) {
             HttpResponse::json(
                 200,
                 "OK",
@@ -2575,7 +2813,7 @@ fn dispatch_request(
 
     if path == "/v2" {
         if method != "GET" {
-            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+            return DispatchOutcome::response(HttpResponse::method_not_allowed(
                 "GET",
                 "expected GET for /v2",
             ));
@@ -2590,7 +2828,7 @@ fn dispatch_request(
         if registry.has_repository() {
             extensions.push(KSERVE_EXT_MODEL_REPOSITORY.to_string());
         }
-        return DispatchOutcome::Response(HttpResponse::json(
+        return DispatchOutcome::response(HttpResponse::json(
             200,
             "OK",
             &ServerMetadataResponse {
@@ -2603,12 +2841,12 @@ fn dispatch_request(
 
     if path == "/v2/health/live" {
         if method != "GET" {
-            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+            return DispatchOutcome::response(HttpResponse::method_not_allowed(
                 "GET",
                 "expected GET for /v2/health/live",
             ));
         }
-        return DispatchOutcome::Response(HttpResponse::json(
+        return DispatchOutcome::response(HttpResponse::json(
             200,
             "OK",
             &HealthLiveResponse { live: true },
@@ -2617,12 +2855,12 @@ fn dispatch_request(
 
     if path == "/v2/health/ready" {
         if method != "GET" {
-            return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+            return DispatchOutcome::response(HttpResponse::method_not_allowed(
                 "GET",
                 "expected GET for /v2/health/ready",
             ));
         }
-        return DispatchOutcome::Response(if is_server_ready(ready, registry) {
+        return DispatchOutcome::response(if is_server_ready(ready, registry) {
             HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
         } else {
             HttpResponse::json(
@@ -2635,20 +2873,20 @@ fn dispatch_request(
 
     if let Some(rest) = path.strip_prefix("/v2/repository/") {
         if !registry.has_repository() {
-            return DispatchOutcome::Response(HttpResponse::error(
+            return DispatchOutcome::response(HttpResponse::error(
                 404,
                 "Not Found",
                 format!("route `{path}` not found"),
             ));
         }
         if let Err(resp) = check_auth(req, api_key_verifier) {
-            return DispatchOutcome::Response(resp);
+            return DispatchOutcome::response(resp);
         }
         if let Some(route) = parse_repository_route(rest) {
             let resp = match route {
                 RepositoryRoute::Index => {
                     if method != "POST" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/repository/index",
                         ));
@@ -2657,14 +2895,14 @@ fn dispatch_request(
                 }
                 RepositoryRoute::Load { model } => {
                     if method != "POST" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/repository/models/<model_name>/load",
                         ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return DispatchOutcome::Response(resp),
+                        Err(resp) => return DispatchOutcome::response(resp),
                     };
                     match registry.load_decoded_model(&model_name) {
                         Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
@@ -2679,14 +2917,14 @@ fn dispatch_request(
                 }
                 RepositoryRoute::Unload { model } => {
                     if method != "POST" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/repository/models/<model_name>/unload",
                         ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return DispatchOutcome::Response(resp),
+                        Err(resp) => return DispatchOutcome::response(resp),
                     };
                     match registry.unload_decoded_model(&model_name) {
                         Ok(()) => HttpResponse::json(200, "OK", &Map::<String, Value>::new()),
@@ -2700,29 +2938,29 @@ fn dispatch_request(
                     }
                 }
             };
-            return DispatchOutcome::Response(resp);
+            return DispatchOutcome::response(resp);
         }
     }
 
     if let Some(rest) = path.strip_prefix("/v2/models/") {
         if let Err(resp) = check_auth(req, api_key_verifier) {
-            return DispatchOutcome::Response(resp);
+            return DispatchOutcome::response(resp);
         }
         if rest == "stats" && registry.resolve("stats", None).is_none() {
             let Some(metrics) = metrics else {
-                return DispatchOutcome::Response(HttpResponse::error(
+                return DispatchOutcome::response(HttpResponse::error(
                     404,
                     "Not Found",
                     format!("route `{path}` not found"),
                 ));
             };
             if method != "GET" {
-                return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                return DispatchOutcome::response(HttpResponse::method_not_allowed(
                     "GET",
                     "expected GET for /v2/models/stats",
                 ));
             }
-            return DispatchOutcome::Response(HttpResponse::json(
+            return DispatchOutcome::response(HttpResponse::json(
                 200,
                 "OK",
                 &metrics.kserve_all_models_stats(),
@@ -2732,25 +2970,38 @@ fn dispatch_request(
             return match route {
                 ModelRoute::Infer { model, version } => {
                     if method != "POST" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "POST",
                             "expected POST for /v2/models/<model_name>/infer",
                         ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return DispatchOutcome::Response(resp),
+                        Err(resp) => return DispatchOutcome::response(resp),
                     };
                     let (resolved_version, backend) =
                         match resolve_model_and_version(registry, &model_name, version) {
                             Ok(resolved) => resolved,
-                            Err(resp) => return DispatchOutcome::Response(resp),
+                            Err(resp) => {
+                                return DispatchOutcome::response_with_meta(
+                                    resp,
+                                    AccessLogMeta {
+                                        model: Some(model_name),
+                                        version: version.map(str::to_owned),
+                                        ..AccessLogMeta::default()
+                                    },
+                                );
+                            }
                         };
                     handle_infer_with_batching(
                         &req.body,
                         req.inference_header_content_length,
                         req.keep_alive,
                         req.response_encoding,
+                        &req.request_context,
+                        method,
+                        path,
+                        request_start,
                         conn_slot,
                         active_guard,
                         &backend,
@@ -2763,48 +3014,58 @@ fn dispatch_request(
                 }
                 ModelRoute::Stats { model, version } => {
                     let Some(metrics) = metrics else {
-                        return DispatchOutcome::Response(HttpResponse::error(
+                        return DispatchOutcome::response(HttpResponse::error(
                             404,
                             "Not Found",
                             format!("route `{path}` not found"),
                         ));
                     };
                     if method != "GET" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "GET",
                             "expected GET for /v2/models/<model_name>/stats",
                         ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return DispatchOutcome::Response(resp),
+                        Err(resp) => return DispatchOutcome::response(resp),
                     };
                     let (resolved_version, _) =
                         match resolve_model_and_version(registry, &model_name, version) {
                             Ok(resolved) => resolved,
-                            Err(resp) => return DispatchOutcome::Response(resp),
+                            Err(resp) => return DispatchOutcome::response(resp),
                         };
-                    DispatchOutcome::Response(HttpResponse::json(
+                    let resp = HttpResponse::json(
                         200,
                         "OK",
                         &metrics.kserve_model_stats(&model_name, Some(&resolved_version)),
-                    ))
+                    );
+                    DispatchOutcome::response_with_meta(
+                        resp,
+                        AccessLogMeta {
+                            model: Some(model_name),
+                            version: (!resolved_version.is_empty()).then_some(resolved_version),
+                            ..AccessLogMeta::default()
+                        },
+                    )
                 }
                 ModelRoute::Ready { model, version } => {
                     if method != "GET" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "GET",
                             "expected GET for /v2/models/<model_name>/ready",
                         ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return DispatchOutcome::Response(resp),
+                        Err(resp) => return DispatchOutcome::response(resp),
                     };
-                    if let Err(resp) = resolve_model_and_version(registry, &model_name, version) {
-                        return DispatchOutcome::Response(resp);
-                    }
-                    DispatchOutcome::Response(if ready.load(Ordering::Acquire) {
+                    let (resolved_version, _) =
+                        match resolve_model_and_version(registry, &model_name, version) {
+                            Ok(resolved) => resolved,
+                            Err(resp) => return DispatchOutcome::response(resp),
+                        };
+                    let resp = if ready.load(Ordering::Acquire) {
                         HttpResponse::json(200, "OK", &HealthReadyResponse { ready: true })
                     } else {
                         HttpResponse::json(
@@ -2812,41 +3073,60 @@ fn dispatch_request(
                             "Service Unavailable",
                             &HealthReadyResponse { ready: false },
                         )
-                    })
+                    };
+                    DispatchOutcome::response_with_meta(
+                        resp,
+                        AccessLogMeta {
+                            model: Some(model_name),
+                            version: (!resolved_version.is_empty()).then_some(resolved_version),
+                            ..AccessLogMeta::default()
+                        },
+                    )
                 }
                 ModelRoute::Metadata { model, version } => {
                     if method != "GET" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "GET",
                             "expected GET for /v2/models/<model_name>",
                         ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return DispatchOutcome::Response(resp),
+                        Err(resp) => return DispatchOutcome::response(resp),
                     };
                     let Some(metadata) = registry.model_metadata(&model_name, version) else {
-                        return DispatchOutcome::Response(missing_model_or_version_response(
+                        return DispatchOutcome::response(missing_model_or_version_response(
                             registry,
                             &model_name,
                             version,
                         ));
                     };
-                    DispatchOutcome::Response(HttpResponse::json(200, "OK", &metadata))
+                    let resp = HttpResponse::json(200, "OK", &metadata);
+                    let ver = version
+                        .map(str::to_owned)
+                        .or_else(|| metadata.versions.first().cloned());
+                    DispatchOutcome::response_with_meta(
+                        resp,
+                        AccessLogMeta {
+                            model: Some(model_name),
+                            version: ver,
+                            ..AccessLogMeta::default()
+                        },
+                    )
                 }
                 ModelRoute::Config { model, version } => {
                     if method != "GET" {
-                        return DispatchOutcome::Response(HttpResponse::method_not_allowed(
+                        return DispatchOutcome::response(HttpResponse::method_not_allowed(
                             "GET",
                             "expected GET for /v2/models/<model_name>/config",
                         ));
                     }
                     let model_name = match decode_http_model_name(model) {
                         Ok(name) => name,
-                        Err(resp) => return DispatchOutcome::Response(resp),
+                        Err(resp) => return DispatchOutcome::response(resp),
                     };
                     let Some(metadata) = registry.model_metadata(&model_name, version) else {
-                        return DispatchOutcome::Response(missing_model_or_version_response(
+                        return DispatchOutcome::response(missing_model_or_version_response(
                             registry,
                             &model_name,
                             version,
@@ -2860,13 +3140,24 @@ fn dispatch_request(
                         batch_submitter.map(BatchSubmitter::config),
                         supports_native_batching,
                     );
-                    DispatchOutcome::Response(HttpResponse::json(200, "OK", &model_config))
+                    let resp = HttpResponse::json(200, "OK", &model_config);
+                    let ver = version
+                        .map(str::to_owned)
+                        .or_else(|| metadata.versions.first().cloned());
+                    DispatchOutcome::response_with_meta(
+                        resp,
+                        AccessLogMeta {
+                            model: Some(model_name),
+                            version: ver,
+                            ..AccessLogMeta::default()
+                        },
+                    )
                 }
             };
         }
     }
 
-    DispatchOutcome::Response(HttpResponse::error(
+    DispatchOutcome::response(HttpResponse::error(
         404,
         "Not Found",
         format!("route `{path}` not found"),
@@ -3083,7 +3374,7 @@ fn handle_infer_sync(
     requested_version: Option<&str>,
     metrics: Option<&ServingMetrics>,
     queue_wait: Duration,
-) -> HttpResponse {
+) -> (HttpResponse, Option<Duration>) {
     let metadata = backend.metadata();
     let prepared = match prepare_infer_request(
         body,
@@ -3096,28 +3387,32 @@ fn handle_infer_sync(
         None,
     ) {
         Ok(prepared) => prepared,
-        Err(resp) => return resp,
+        Err(resp) => return (resp, None),
     };
 
     let compute_start = Instant::now();
     let raw_outputs = match backend.infer(&prepared.ordered_inputs) {
         Ok(out) => out,
         Err(e) => {
+            let compute_infer_dur = compute_start.elapsed();
             prepared.failure_recorder.record(
                 true,
                 Some(prepared.compute_input_dur),
-                Some(compute_start.elapsed()),
+                Some(compute_infer_dur),
             );
-            return HttpResponse::error(
-                500,
-                "Internal Server Error",
-                format!("inference execution failed: {e}"),
+            return (
+                HttpResponse::error(
+                    500,
+                    "Internal Server Error",
+                    format!("inference execution failed: {e}"),
+                ),
+                Some(compute_infer_dur),
             );
         }
     };
     let compute_infer_dur = compute_start.elapsed();
     let raw_outputs: Vec<OutputBuffer> = raw_outputs.into_iter().map(OutputBuffer::Owned).collect();
-    finalize_infer_response(
+    let resp = finalize_infer_response(
         raw_outputs,
         metadata,
         resolved_model_name,
@@ -3133,7 +3428,8 @@ fn handle_infer_sync(
         prepared.compute_input_dur,
         compute_infer_dur,
         1,
-    )
+    );
+    (resp, Some(compute_infer_dur))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3142,6 +3438,10 @@ fn handle_infer_with_batching(
     inference_header_content_length: Option<usize>,
     req_keep_alive: bool,
     response_encoding: Option<ResponseEncoding>,
+    request_context: &RequestContext,
+    method: &str,
+    path: &str,
+    request_start: Instant,
     conn_slot: &mut Option<ActiveConnection>,
     active_guard: &mut Option<ActiveRequestGuard>,
     backend: &Arc<dyn InferenceBackend>,
@@ -3151,8 +3451,14 @@ fn handle_infer_with_batching(
     metrics: Option<&ServingMetrics>,
     queue_wait: Duration,
 ) -> DispatchOutcome {
+    let metadata = backend.metadata();
+    let log_model = Some(resolved_model_name.unwrap_or(&metadata.name).to_string());
+    let log_version = requested_version
+        .or_else(|| metadata.versions.first().map(String::as_str))
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
     let Some(submitter) = batch_submitter else {
-        return DispatchOutcome::Response(handle_infer_sync(
+        let (resp, infer_dur) = handle_infer_sync(
             body,
             inference_header_content_length,
             backend.as_ref(),
@@ -3160,10 +3466,18 @@ fn handle_infer_with_batching(
             requested_version,
             metrics,
             queue_wait,
-        ));
+        );
+        return DispatchOutcome::response_with_meta(
+            resp,
+            AccessLogMeta {
+                model: log_model,
+                version: log_version,
+                queue_wait: Some(queue_wait),
+                inference_dur: infer_dur,
+            },
+        );
     };
 
-    let metadata = backend.metadata();
     let prepared = match prepare_infer_request(
         body,
         inference_header_content_length,
@@ -3175,18 +3489,36 @@ fn handle_infer_with_batching(
         Some(submitter.max_batch_size()),
     ) {
         Ok(prepared) => prepared,
-        Err(resp) => return DispatchOutcome::Response(resp),
+        Err(resp) => {
+            return DispatchOutcome::response_with_meta(
+                resp,
+                AccessLogMeta {
+                    model: log_model,
+                    version: log_version,
+                    queue_wait: Some(queue_wait),
+                    inference_dur: None,
+                },
+            );
+        }
     };
 
     let Some(conn) = conn_slot.take() else {
         prepared
             .failure_recorder
             .record(true, Some(prepared.compute_input_dur), None);
-        return DispatchOutcome::Response(HttpResponse::error(
-            500,
-            "Internal Server Error",
-            "missing connection state for dynamic batch handoff",
-        ));
+        return DispatchOutcome::response_with_meta(
+            HttpResponse::error(
+                500,
+                "Internal Server Error",
+                "missing connection state for dynamic batch handoff",
+            ),
+            AccessLogMeta {
+                model: log_model,
+                version: log_version,
+                queue_wait: Some(queue_wait),
+                inference_dur: None,
+            },
+        );
     };
     // Release potentially large (up to max_body_bytes) read buffer when no pipelined bytes remain.
     let conn_buf = if conn.conn_buf.is_empty() {
@@ -3201,6 +3533,10 @@ fn handle_infer_with_batching(
         requests_served: conn.requests_served,
         req_keep_alive,
         response_encoding,
+        request_context: request_context.clone(),
+        method: method.to_string(),
+        path: path.to_string(),
+        request_start,
         backend: Arc::clone(backend),
         resolved_model_name: prepared.failure_recorder.metric_model.to_string(),
         requested_version: requested_version.map(str::to_owned),
@@ -3237,7 +3573,15 @@ fn handle_infer_with_batching(
                         "dynamic batch queue is full; retry later",
                     );
                     resp.retry_after_secs = Some(1);
-                    DispatchOutcome::Response(resp)
+                    DispatchOutcome::response_with_meta(
+                        resp,
+                        AccessLogMeta {
+                            model: log_model,
+                            version: log_version,
+                            queue_wait: Some(queue_wait),
+                            inference_dur: None,
+                        },
+                    )
                 }
                 BatchSubmitError::ShuttingDown => {
                     prepared
@@ -3249,7 +3593,15 @@ fn handle_infer_with_batching(
                         "server is shutting down; retry later",
                     );
                     resp.retry_after_secs = Some(1);
-                    DispatchOutcome::Response(resp)
+                    DispatchOutcome::response_with_meta(
+                        resp,
+                        AccessLogMeta {
+                            model: log_model,
+                            version: log_version,
+                            queue_wait: Some(queue_wait),
+                            inference_dur: None,
+                        },
+                    )
                 }
             }
         }
@@ -3539,7 +3891,7 @@ fn read_http_request(
     max_body_bytes: usize,
     read_timeout: Duration,
     timeout_state: &mut ReadTimeoutState,
-) -> Result<ParsedRequest, ReadRequestError> {
+) -> Result<ParsedRequest, Box<ReadRequestFailure>> {
     let mut chunk = [0u8; SOCKET_READ_BUF_BYTES];
 
     let deadline = Instant::now() + read_timeout;
@@ -3550,26 +3902,35 @@ fn read_http_request(
         if let Some(rel) = find_header_end(&conn_buf.unread()[scan_from..]) {
             let pos = scan_from + rel;
             if pos > max_header_bytes {
-                return Err(ReadRequestError::HeadersTooLarge(format!(
-                    "request headers exceed limit of {max_header_bytes} bytes"
-                )));
+                return Err(ReadRequestFailure::without_headers(
+                    ReadRequestError::HeadersTooLarge(format!(
+                        "request headers exceed limit of {max_header_bytes} bytes"
+                    )),
+                ));
             }
             header_end = pos;
             break;
         }
         if conn_buf.unread_len() >= max_header_bytes {
-            return Err(ReadRequestError::HeadersTooLarge(format!(
-                "request headers exceed limit of {max_header_bytes} bytes"
-            )));
+            return Err(ReadRequestFailure::without_headers(
+                ReadRequestError::HeadersTooLarge(format!(
+                    "request headers exceed limit of {max_header_bytes} bytes"
+                )),
+            ));
         }
         scan_from = conn_buf.unread_len().saturating_sub(3);
-        let n = read_socket_chunk(stream, &mut chunk, deadline, timeout_state)?;
+        let n = read_socket_chunk(stream, &mut chunk, deadline, timeout_state)
+            .map_err(ReadRequestFailure::without_headers)?;
         if n == 0 {
             if conn_buf.is_empty() {
-                return Err(ReadRequestError::Closed);
+                return Err(ReadRequestFailure::without_headers(
+                    ReadRequestError::Closed,
+                ));
             }
-            return Err(ReadRequestError::BadRequest(
-                "unexpected EOF while reading HTTP headers".to_string(),
+            return Err(ReadRequestFailure::without_headers(
+                ReadRequestError::BadRequest(
+                    "unexpected EOF while reading HTTP headers".to_string(),
+                ),
             ));
         }
         // Keep the full read chunk so body bytes arriving in the same packet past
@@ -3578,17 +3939,21 @@ fn read_http_request(
         if let Some(rel) = find_header_end(&conn_buf.unread()[scan_from..]) {
             let pos = scan_from + rel;
             if pos > max_header_bytes {
-                return Err(ReadRequestError::HeadersTooLarge(format!(
-                    "request headers exceed limit of {max_header_bytes} bytes"
-                )));
+                return Err(ReadRequestFailure::without_headers(
+                    ReadRequestError::HeadersTooLarge(format!(
+                        "request headers exceed limit of {max_header_bytes} bytes"
+                    )),
+                ));
             }
             header_end = pos;
             break;
         }
         if conn_buf.unread_len() >= max_header_bytes {
-            return Err(ReadRequestError::HeadersTooLarge(format!(
-                "request headers exceed limit of {max_header_bytes} bytes"
-            )));
+            return Err(ReadRequestFailure::without_headers(
+                ReadRequestError::HeadersTooLarge(format!(
+                    "request headers exceed limit of {max_header_bytes} bytes"
+                )),
+            ));
         }
     }
 
@@ -3603,36 +3968,49 @@ fn read_http_request(
         keep_alive,
         content_encoding_res,
         negotiated_encoding,
+        request_context,
     ) = {
         let header_bytes = &conn_buf.unread()[..header_end];
         let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
-            ReadRequestError::BadRequest("HTTP headers must be valid UTF-8/ASCII".to_string())
+            ReadRequestFailure::without_headers(ReadRequestError::BadRequest(
+                "HTTP headers must be valid UTF-8/ASCII".to_string(),
+            ))
         })?;
 
         let mut lines = header_str.split("\r\n");
-        let request_line = lines
-            .next()
-            .ok_or_else(|| ReadRequestError::BadRequest("empty HTTP request".to_string()))?;
+        let request_line = lines.next().ok_or_else(|| {
+            ReadRequestFailure::without_headers(ReadRequestError::BadRequest(
+                "empty HTTP request".to_string(),
+            ))
+        })?;
         let mut parts = request_line.split_whitespace();
         let method = parts
             .next()
-            .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP method".to_string()))?
+            .ok_or_else(|| {
+                ReadRequestFailure::without_headers(ReadRequestError::BadRequest(
+                    "missing HTTP method".to_string(),
+                ))
+            })?
             .to_string();
         let target = parts.next().ok_or_else(|| {
-            ReadRequestError::BadRequest("missing HTTP request target".to_string())
+            ReadRequestFailure::without_headers(ReadRequestError::BadRequest(
+                "missing HTTP request target".to_string(),
+            ))
         })?;
-        let version = parts
-            .next()
-            .ok_or_else(|| ReadRequestError::BadRequest("missing HTTP version".to_string()))?;
+        let version = parts.next().ok_or_else(|| {
+            ReadRequestFailure::without_headers(ReadRequestError::BadRequest(
+                "missing HTTP version".to_string(),
+            ))
+        })?;
         if parts.next().is_some() {
-            return Err(ReadRequestError::BadRequest(
-                "malformed HTTP request line".to_string(),
+            return Err(ReadRequestFailure::without_headers(
+                ReadRequestError::BadRequest("malformed HTTP request line".to_string()),
             ));
         }
         if version != "HTTP/1.1" && version != "HTTP/1.0" {
-            return Err(ReadRequestError::BadRequest(format!(
-                "unsupported HTTP version `{version}`"
-            )));
+            return Err(ReadRequestFailure::without_headers(
+                ReadRequestError::BadRequest(format!("unsupported HTTP version `{version}`")),
+            ));
         }
         let is_http_1_1 = version == "HTTP/1.1";
         let path = target.split('?').next().unwrap_or(target).to_string();
@@ -3647,50 +4025,65 @@ fn read_http_request(
         let mut api_key_header = SecretHeader(None);
         let mut content_encoding_res: Result<Option<ContentEncoding>, String> = Ok(None);
         let mut accept_encoding = AcceptEncodingPrefs::default();
+        let mut raw_request_id: Option<&str> = None;
+        let mut raw_traceparent: Option<&str> = None;
+        let mut duplicate_traceparent = false;
+        let mut raw_tracestate: Option<String> = None;
+        let mut tracestate_overflow = false;
 
         for line in lines {
             if line.is_empty() {
                 continue;
             }
             let Some((name, raw_val)) = line.split_once(':') else {
-                return Err(ReadRequestError::BadRequest(
-                    "malformed HTTP header line".to_string(),
+                return Err(ReadRequestFailure::without_headers(
+                    ReadRequestError::BadRequest("malformed HTTP header line".to_string()),
                 ));
             };
             let val = raw_val.trim();
             if name.eq_ignore_ascii_case("content-length") {
                 if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(ReadRequestError::BadRequest(format!(
-                        "invalid Content-Length header `{val}`"
-                    )));
+                    return Err(ReadRequestFailure::without_headers(
+                        ReadRequestError::BadRequest(format!(
+                            "invalid Content-Length header `{val}`"
+                        )),
+                    ));
                 }
                 let parsed: usize = val.parse().map_err(|_| {
-                    ReadRequestError::BadRequest(format!("invalid Content-Length header `{val}`"))
+                    ReadRequestFailure::without_headers(ReadRequestError::BadRequest(format!(
+                        "invalid Content-Length header `{val}`"
+                    )))
                 })?;
                 if let Some(prev) = content_length
                     && prev != parsed
                 {
-                    return Err(ReadRequestError::BadRequest(
-                        "conflicting Content-Length headers".to_string(),
+                    return Err(ReadRequestFailure::without_headers(
+                        ReadRequestError::BadRequest(
+                            "conflicting Content-Length headers".to_string(),
+                        ),
                     ));
                 }
                 content_length = Some(parsed);
             } else if name.eq_ignore_ascii_case("inference-header-content-length") {
                 if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(ReadRequestError::BadRequest(format!(
-                        "invalid Inference-Header-Content-Length header `{val}`"
-                    )));
+                    return Err(ReadRequestFailure::without_headers(
+                        ReadRequestError::BadRequest(format!(
+                            "invalid Inference-Header-Content-Length header `{val}`"
+                        )),
+                    ));
                 }
                 let parsed: usize = val.parse().map_err(|_| {
-                    ReadRequestError::BadRequest(format!(
+                    ReadRequestFailure::without_headers(ReadRequestError::BadRequest(format!(
                         "invalid Inference-Header-Content-Length header `{val}`"
-                    ))
+                    )))
                 })?;
                 if let Some(prev) = inference_header_content_length
                     && prev != parsed
                 {
-                    return Err(ReadRequestError::BadRequest(
-                        "conflicting Inference-Header-Content-Length headers".to_string(),
+                    return Err(ReadRequestFailure::without_headers(
+                        ReadRequestError::BadRequest(
+                            "conflicting Inference-Header-Content-Length headers".to_string(),
+                        ),
                     ));
                 }
                 inference_header_content_length = Some(parsed);
@@ -3708,13 +4101,46 @@ fn read_http_request(
                 } else {
                     api_key_header.set(Ok(val.to_string()));
                 }
+            } else if name.eq_ignore_ascii_case("x-request-id") {
+                if raw_request_id.is_none() {
+                    raw_request_id = Some(val);
+                }
+            } else if name.eq_ignore_ascii_case("traceparent") {
+                if raw_traceparent.is_some() {
+                    duplicate_traceparent = true;
+                } else {
+                    raw_traceparent = Some(val);
+                }
+            } else if name.eq_ignore_ascii_case("tracestate") {
+                if !val.is_empty() && !tracestate_overflow {
+                    match raw_tracestate.as_mut() {
+                        Some(existing) => {
+                            if existing.len() + 1 + val.len() <= MAX_TRACESTATE_LEN {
+                                existing.push(',');
+                                existing.push_str(val);
+                            } else {
+                                tracestate_overflow = true;
+                                raw_tracestate = None;
+                            }
+                        }
+                        None => {
+                            if val.len() <= MAX_TRACESTATE_LEN {
+                                raw_tracestate = Some(val.to_string());
+                            } else {
+                                tracestate_overflow = true;
+                            }
+                        }
+                    }
+                }
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
                 if val.eq_ignore_ascii_case("chunked") {
                     is_chunked = true;
                 } else {
-                    return Err(ReadRequestError::BadRequest(format!(
-                        "unsupported Transfer-Encoding `{val}`"
-                    )));
+                    return Err(ReadRequestFailure::without_headers(
+                        ReadRequestError::BadRequest(format!(
+                            "unsupported Transfer-Encoding `{val}`"
+                        )),
+                    ));
                 }
             } else if name.eq_ignore_ascii_case("content-encoding") {
                 if let Ok(slot) = &mut content_encoding_res
@@ -3763,6 +4189,14 @@ fn read_http_request(
             }
         };
 
+        let traceparent = if duplicate_traceparent {
+            None
+        } else {
+            raw_traceparent
+        };
+        let request_context =
+            RequestContext::from_headers(raw_request_id, traceparent, raw_tracestate.as_deref());
+
         (
             method,
             path,
@@ -3774,6 +4208,7 @@ fn read_http_request(
             keep_alive,
             content_encoding_res,
             accept_encoding.select(),
+            request_context,
         )
     };
 
@@ -3784,59 +4219,101 @@ fn read_http_request(
         match &auth {
             AuthCredentials::Token(token) if verifier.verify_token(Some(token.as_str())) => {}
             AuthCredentials::Missing => {
-                return Err(ReadRequestError::Unauthorized(
-                    "missing API key: supply Authorization: Bearer <token> or X-API-Key"
-                        .to_string(),
+                return Err(ReadRequestFailure::with_headers(
+                    ReadRequestError::Unauthorized(
+                        "missing API key: supply Authorization: Bearer <token> or X-API-Key"
+                            .to_string(),
+                    ),
+                    request_context,
+                    method,
+                    path,
                 ));
             }
             AuthCredentials::Invalid(reason) => {
-                return Err(ReadRequestError::Unauthorized((*reason).to_string()));
+                return Err(ReadRequestFailure::with_headers(
+                    ReadRequestError::Unauthorized((*reason).to_string()),
+                    request_context,
+                    method,
+                    path,
+                ));
             }
             AuthCredentials::Token(_) => {
-                return Err(ReadRequestError::Unauthorized(
-                    "invalid API key".to_string(),
+                return Err(ReadRequestFailure::with_headers(
+                    ReadRequestError::Unauthorized("invalid API key".to_string()),
+                    request_context,
+                    method,
+                    path,
                 ));
             }
         }
     }
 
-    let content_encoding = content_encoding_res
-        .map_err(ReadRequestError::UnsupportedMediaType)?
-        .unwrap_or(ContentEncoding::Identity);
+    let content_encoding = match content_encoding_res {
+        Ok(enc) => enc.unwrap_or(ContentEncoding::Identity),
+        Err(msg) => {
+            return Err(ReadRequestFailure::with_headers(
+                ReadRequestError::UnsupportedMediaType(msg),
+                request_context,
+                method,
+                path,
+            ));
+        }
+    };
 
     let response_encoding = match negotiated_encoding {
         NegotiatedEncoding::Identity => None,
         NegotiatedEncoding::Gzip => Some(ResponseEncoding::Gzip),
         NegotiatedEncoding::Deflate => Some(ResponseEncoding::Deflate),
         NegotiatedEncoding::NotAcceptable => {
-            return Err(ReadRequestError::NotAcceptable(
-                "Accept-Encoding rejects all supported content codings \
-                 (supported: identity, gzip, deflate)"
-                    .to_string(),
+            return Err(ReadRequestFailure::with_headers(
+                ReadRequestError::NotAcceptable(
+                    "Accept-Encoding rejects all supported content codings \
+                     (supported: identity, gzip, deflate)"
+                        .to_string(),
+                ),
+                request_context,
+                method,
+                path,
             ));
         }
     };
 
     if is_chunked && content_length.is_some() {
-        return Err(ReadRequestError::BadRequest(
-            "conflicting Content-Length and Transfer-Encoding headers".to_string(),
+        return Err(ReadRequestFailure::with_headers(
+            ReadRequestError::BadRequest(
+                "conflicting Content-Length and Transfer-Encoding headers".to_string(),
+            ),
+            request_context,
+            method,
+            path,
         ));
     }
 
     if let Some(len) = content_length
         && len > max_body_bytes
     {
-        return Err(ReadRequestError::PayloadTooLarge(format!(
-            "request body of {len} bytes exceeds limit of {max_body_bytes} bytes"
-        )));
+        return Err(ReadRequestFailure::with_headers(
+            ReadRequestError::PayloadTooLarge(format!(
+                "request body of {len} bytes exceeds limit of {max_body_bytes} bytes"
+            )),
+            request_context,
+            method,
+            path,
+        ));
     }
 
     if let Some(hdr_len) = inference_header_content_length
         && hdr_len > max_body_bytes
     {
-        return Err(ReadRequestError::PayloadTooLarge(format!(
-            "Inference-Header-Content-Length ({hdr_len}) exceeds limit of {max_body_bytes} bytes"
-        )));
+        return Err(ReadRequestFailure::with_headers(
+            ReadRequestError::PayloadTooLarge(format!(
+                "Inference-Header-Content-Length ({hdr_len}) exceeds limit of {max_body_bytes} \
+                 bytes"
+            )),
+            request_context,
+            method,
+            path,
+        ));
     }
 
     if content_encoding == ContentEncoding::Identity
@@ -3844,14 +4321,24 @@ fn read_http_request(
         && let Some(len) = content_length
         && hdr_len > len
     {
-        return Err(ReadRequestError::BadRequest(format!(
-            "Inference-Header-Content-Length ({hdr_len}) exceeds Content-Length ({len})"
-        )));
+        return Err(ReadRequestFailure::with_headers(
+            ReadRequestError::BadRequest(format!(
+                "Inference-Header-Content-Length ({hdr_len}) exceeds Content-Length ({len})"
+            )),
+            request_context,
+            method,
+            path,
+        ));
     }
 
     if method == "POST" && !is_chunked && content_length.is_none() {
-        return Err(ReadRequestError::LengthRequired(
-            "POST requests require a Content-Length or Transfer-Encoding header".to_string(),
+        return Err(ReadRequestFailure::with_headers(
+            ReadRequestError::LengthRequired(
+                "POST requests require a Content-Length or Transfer-Encoding header".to_string(),
+            ),
+            request_context,
+            method,
+            path,
         ));
     }
 
@@ -3861,22 +4348,48 @@ fn read_http_request(
     }
 
     conn_buf.consume(header_end + 4);
-    let raw_body = if is_chunked {
-        read_chunked_body(stream, conn_buf, max_body_bytes, deadline, timeout_state)?
+    let raw_body_res = if is_chunked {
+        read_chunked_body(stream, conn_buf, max_body_bytes, deadline, timeout_state)
     } else if let Some(len) = content_length {
-        read_fixed_body(stream, conn_buf, len, deadline, timeout_state)?
+        read_fixed_body(stream, conn_buf, len, deadline, timeout_state)
     } else {
-        Vec::new()
+        Ok(Vec::new())
     };
-    let body = decompress_request_body(raw_body, content_encoding, max_body_bytes)?;
+    let raw_body = match raw_body_res {
+        Ok(b) => b,
+        Err(err) => {
+            return Err(ReadRequestFailure::with_headers(
+                err,
+                request_context,
+                method,
+                path,
+            ));
+        }
+    };
+    let body = match decompress_request_body(raw_body, content_encoding, max_body_bytes) {
+        Ok(b) => b,
+        Err(err) => {
+            return Err(ReadRequestFailure::with_headers(
+                err,
+                request_context,
+                method,
+                path,
+            ));
+        }
+    };
 
     if let Some(hdr_len) = inference_header_content_length
         && hdr_len > body.len()
     {
-        return Err(ReadRequestError::BadRequest(format!(
-            "Inference-Header-Content-Length ({hdr_len}) exceeds request body length ({})",
-            body.len()
-        )));
+        return Err(ReadRequestFailure::with_headers(
+            ReadRequestError::BadRequest(format!(
+                "Inference-Header-Content-Length ({hdr_len}) exceeds request body length ({})",
+                body.len()
+            )),
+            request_context,
+            method,
+            path,
+        ));
     }
 
     Ok(ParsedRequest {
@@ -3887,6 +4400,7 @@ fn read_http_request(
         inference_header_content_length,
         keep_alive,
         response_encoding,
+        request_context,
     })
 }
 
@@ -4371,13 +4885,15 @@ fn write_response(
     keep_alive: Option<KeepAliveHeader>,
     cors_allow_origin: Option<&str>,
     response_encoding: Option<ResponseEncoding>,
-) -> std::io::Result<()> {
+    correlation: &RequestContext,
+) -> std::io::Result<usize> {
     write_response_to(
         stream,
         resp,
         keep_alive,
         cors_allow_origin,
         response_encoding,
+        correlation,
     )
 }
 
@@ -4387,7 +4903,8 @@ fn write_response_to<W: Write>(
     keep_alive: Option<KeepAliveHeader>,
     cors_allow_origin: Option<&str>,
     response_encoding: Option<ResponseEncoding>,
-) -> std::io::Result<()> {
+    correlation: &RequestContext,
+) -> std::io::Result<usize> {
     let binary_segments = resp.binary_segments();
     let uncompressed_len = if resp.status == 204 {
         0
@@ -4415,6 +4932,7 @@ fn write_response_to<W: Write>(
         } else {
             (None, "")
         };
+    let correlation_headers = correlation.format_response_headers();
     let allow_header = resp
         .allow
         .map(|methods| format!("Allow: {methods}\r\n"))
@@ -4465,21 +4983,27 @@ fn write_response_to<W: Write>(
         ),
         None => ("close", String::new()),
     };
-    let head = if resp.status == 204 {
+    let (head, response_bytes) = if resp.status == 204 {
         // RFC 9110 §8.6: MUST NOT send Content-Length in a 204 No Content response.
-        format!(
-            "HTTP/1.1 {} {}\r\n{allow_header}{retry_after_header}{cors_headers}{vary_header}\
-             Connection: {connection}\r\n{keep_alive_header}\r\n",
-            resp.status, resp.reason
+        (
+            format!(
+                "HTTP/1.1 {} {}\r\n{correlation_headers}{allow_header}{retry_after_header}\
+                 {cors_headers}{vary_header}Connection: {connection}\r\n{keep_alive_header}\r\n",
+                resp.status, resp.reason
+            ),
+            0usize,
         )
     } else {
         let content_length = compressed_body.as_ref().map_or(uncompressed_len, Vec::len);
-        format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{content_encoding_header}{infer_header}\
-             Content-Length: {content_length}\r\n{allow_header}{retry_after_header}\
-             {www_auth_header}{cors_headers}{vary_header}Connection: {connection}\r\n\
-             {keep_alive_header}\r\n",
-            resp.status, resp.reason, resp.content_type
+        (
+            format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{content_encoding_header}{infer_header}\
+                 Content-Length: {content_length}\r\n{correlation_headers}{allow_header}\
+                 {retry_after_header}{www_auth_header}{cors_headers}{vary_header}\
+                 Connection: {connection}\r\n{keep_alive_header}\r\n",
+                resp.status, resp.reason, resp.content_type
+            ),
+            content_length,
         )
     };
     if resp.status == 204 {
@@ -4505,7 +5029,8 @@ fn write_response_to<W: Write>(
         }
         write_all_vectored(stream, &segments)?;
     }
-    stream.flush()
+    stream.flush()?;
+    Ok(response_bytes)
 }
 
 #[cfg(test)]
@@ -4515,7 +5040,7 @@ mod tests {
     use serde_json::json;
 
     fn handle_infer(body: &[u8], backend: &dyn InferenceBackend) -> HttpResponse {
-        handle_infer_sync(body, None, backend, None, None, None, Duration::ZERO)
+        handle_infer_sync(body, None, backend, None, None, None, Duration::ZERO).0
     }
 
     struct AddBackend {
@@ -6344,8 +6869,16 @@ mod tests {
             let addr = listener.local_addr().expect("local addr");
             let client = TcpStream::connect(addr).expect("connect loopback");
             let (mut server_stream, _) = listener.accept().expect("accept loopback");
-            write_response(&mut server_stream, resp, None, cors_allow_origin, None)
-                .expect("write response");
+            let ctx = RequestContext::generate();
+            write_response(
+                &mut server_stream,
+                resp,
+                None,
+                cors_allow_origin,
+                None,
+                &ctx,
+            )
+            .expect("write response");
             drop(server_stream);
             let mut client = client;
             let mut raw = String::new();
@@ -6363,7 +6896,7 @@ mod tests {
         );
         assert_eq!(
             header_value(&raw_origin, "Access-Control-Expose-Headers"),
-            Some("Inference-Header-Content-Length, Retry-After")
+            Some(CORS_EXPOSE_HEADERS)
         );
         assert_eq!(header_value(&raw_origin, "Vary"), Some("Origin"));
 
@@ -6375,7 +6908,7 @@ mod tests {
         );
         assert_eq!(
             header_value(&raw_star, "Access-Control-Expose-Headers"),
-            Some("Inference-Header-Content-Length, Retry-After")
+            Some(CORS_EXPOSE_HEADERS)
         );
         assert!(header_value(&raw_star, "Vary").is_none());
 
@@ -9458,11 +9991,16 @@ mod tests {
         let mut conn_slot = Some(ActiveConnection::new(server_stream));
         let metrics = Arc::new(ServingMetrics::new(Arc::new(AtomicUsize::new(0))));
         let mut guard = Some(metrics.enter_active_request());
+        let req_ctx = RequestContext::generate();
         let outcome = handle_infer_with_batching(
             body.as_bytes(),
             None,
             false,
             None,
+            &req_ctx,
+            "POST",
+            "/v2/models/dyn_model/infer",
+            Instant::now(),
             &mut conn_slot,
             &mut guard,
             &closed_backend,
@@ -9472,7 +10010,7 @@ mod tests {
             Some(metrics.as_ref()),
             Duration::ZERO,
         );
-        let DispatchOutcome::Response(resp) = outcome else {
+        let DispatchOutcome::Response { response: resp, .. } = outcome else {
             panic!("closed coordinator must return immediate 503 response");
         };
         assert_eq!(resp.status, 503);
@@ -9795,7 +10333,8 @@ mod tests {
             calls: 0,
             max_slices_seen: 0,
         };
-        write_response_to(&mut writer, &resp, None, None, None).expect("vectored write");
+        let ctx = RequestContext::generate();
+        write_response_to(&mut writer, &resp, None, None, None, &ctx).expect("vectored write");
         assert!(writer.calls > 10, "expected many short writes");
         assert!(
             writer.max_slices_seen <= MAX_IO_SLICES,
@@ -10505,7 +11044,7 @@ mod tests {
         } in cases
         {
             let sync_metrics = Arc::new(ServingMetrics::new(Arc::new(AtomicUsize::new(0))));
-            let sync_resp = handle_infer_sync(
+            let (sync_resp, _) = handle_infer_sync(
                 body,
                 header_len,
                 backend.as_ref(),
@@ -10518,11 +11057,19 @@ mod tests {
             let batched_metrics = Arc::new(ServingMetrics::new(Arc::new(AtomicUsize::new(0))));
             let mut conn_slot = None;
             let mut active_guard = None;
-            let DispatchOutcome::Response(batched_resp) = handle_infer_with_batching(
+            let req_ctx = RequestContext::generate();
+            let DispatchOutcome::Response {
+                response: batched_resp,
+                ..
+            } = handle_infer_with_batching(
                 body,
                 header_len,
                 false,
                 None,
+                &req_ctx,
+                "POST",
+                "/v2/models/test/infer",
+                Instant::now(),
                 &mut conn_slot,
                 &mut active_guard,
                 &backend,
@@ -10531,7 +11078,8 @@ mod tests {
                 Some("1"),
                 Some(batched_metrics.as_ref()),
                 Duration::ZERO,
-            ) else {
+            )
+            else {
                 panic!("case `{name}` must return an immediate error response");
             };
 
@@ -10990,12 +11538,14 @@ mod tests {
         let mut client = TcpStream::connect(loop_addr).expect("connect loopback");
         let (mut server_stream, _) = listener.accept().expect("accept loopback");
         let empty_resp = HttpResponse::text(200, "OK", "text/plain", String::new());
+        let ctx = RequestContext::generate();
         write_response(
             &mut server_stream,
             &empty_resp,
             None,
             None,
             Some(ResponseEncoding::Gzip),
+            &ctx,
         )
         .expect("write empty");
         drop(server_stream);
@@ -11753,7 +12303,8 @@ mod tests {
             (ResponseEncoding::Deflate, "deflate"),
         ] {
             let mut wire = Vec::new();
-            write_response_to(&mut wire, &resp, None, None, Some(enc)).expect("write");
+            let ctx = RequestContext::generate();
+            write_response_to(&mut wire, &resp, None, None, Some(enc), &ctx).expect("write");
             let hdr_end = find_header_end(&wire).expect("header end");
             let head_str = std::str::from_utf8(&wire[..hdr_end]).expect("utf8 head");
             assert_eq!(header_value(head_str, "Content-Encoding"), Some(enc_name));
@@ -11781,6 +12332,436 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         handle.join().expect("join server").expect("clean exit");
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedLogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedLogBuffer {
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        fn writer(&self) -> Arc<Mutex<dyn Write + Send>> {
+            Arc::new(Mutex::new(self.clone()))
+        }
+
+        fn text(&self) -> String {
+            let guard = self.0.lock().expect("lock log buffer");
+            String::from_utf8(guard.clone()).expect("utf8 access logs")
+        }
+    }
+
+    impl Write for SharedLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut guard = self
+                .0
+                .lock()
+                .map_err(|_| std::io::Error::other("shared log buffer mutex poisoned"))?;
+            guard.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_read_http_request_correlation_headers_and_malformed_fallback() {
+        fn parse_raw(raw: &str) -> ParsedRequest {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().expect("local addr");
+            let mut client = TcpStream::connect(addr).expect("connect");
+            let (mut server, _) = listener.accept().expect("accept");
+            client.write_all(raw.as_bytes()).expect("write raw req");
+            drop(client);
+            let mut conn_buf = ConnBuf::new();
+            let mut timeout_state = ReadTimeoutState::default();
+            read_http_request(
+                &mut server,
+                &mut conn_buf,
+                None,
+                false,
+                DEFAULT_MAX_HEADER_BYTES,
+                DEFAULT_MAX_BODY_BYTES,
+                Duration::from_secs(2),
+                &mut timeout_state,
+            )
+            .ok()
+            .expect("parsed request")
+        }
+
+        // Case-insensitive valid headers are extracted and preserved.
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let req = parse_raw(&format!(
+            "GET /v2 HTTP/1.1\r\nHost: localhost\r\nx-ReQuEsT-iD: gw-req-42\r\n\
+             TrAcEpArEnT: {tp}\r\nTrAcEsTaTe: vendor1=abc\r\n\r\n"
+        ));
+        assert_eq!(req.request_context.request_id, "gw-req-42");
+        assert_eq!(
+            req.request_context.trace.trace_id,
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+        assert_eq!(
+            req.request_context.trace.parent_span_id.as_deref(),
+            Some("00f067aa0ba902b7")
+        );
+        assert_ne!(req.request_context.trace.span_id, "00f067aa0ba902b7");
+        assert_eq!(
+            req.request_context.trace.tracestate.as_deref(),
+            Some("vendor1=abc")
+        );
+
+        // Malformed traceparent & invalid X-Request-Id fall back to fresh generated values and
+        // drop tracestate.
+        let bad = parse_raw(
+            "GET /v2 HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: \x07bad\r\n\
+             traceparent: 00-00000000000000000000000000000000-00f067aa0ba902b7-01\r\n\
+             tracestate: vendor1=should_drop\r\n\r\n",
+        );
+        assert_ne!(bad.request_context.request_id, "\x07bad");
+        assert!(crate::access_log::is_valid_request_id(
+            &bad.request_context.request_id
+        ));
+        assert!(
+            crate::access_log::parse_traceparent(&bad.request_context.trace.traceparent_header())
+                .is_some()
+        );
+        assert!(bad.request_context.trace.tracestate.is_none());
+    }
+
+    fn send_raw_request(addr: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect to test server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .write_all(request.as_bytes())
+            .expect("write raw request");
+        stream.flush().expect("flush raw request");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).expect("read raw response");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn test_correlation_headers_and_json_access_logs_across_routes_and_errors() {
+        let secret_key = "sk-super-secret-do-not-log-999";
+        let log_buf = SharedLogBuffer::new();
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_body_bytes: 256,
+            cors_allow_origin: Some("https://console.example.com".to_string()),
+            api_key_verifier: Some(Arc::new(
+                ApiKeyVerifier::new([secret_key]).expect("verifier"),
+            )),
+            access_log_enabled: true,
+            access_log_format: AccessLogFormat::Json,
+            access_log_health: false,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, Arc::new(AddBackend::new()))
+            .expect("bind server")
+            .with_access_log_writer(log_buf.writer());
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(shutdown_srv));
+
+        // 1. Health and metrics probes return correlation headers but are omitted from logs.
+        for probe in ["/v2/health/live", "/v2/health/ready", "/health", "/metrics"] {
+            let raw = send_raw_request(
+                addr,
+                &format!("GET {probe} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            );
+            assert!(
+                raw.starts_with("HTTP/1.1 200 OK\r\n"),
+                "probe {probe}: {raw}"
+            );
+            assert!(header_value(&raw, "X-Request-Id").is_some());
+            let tp = header_value(&raw, "traceparent").expect("traceparent on probe");
+            assert!(crate::access_log::parse_traceparent(tp).is_some());
+        }
+
+        // 2. 204 CORS preflight emits X-Request-Id, traceparent, and updated CORS allow headers.
+        let preflight_tp = "00-11111111111111111111111111111111-2222222222222222-01";
+        let preflight = send_raw_request(
+            addr,
+            &format!(
+                "OPTIONS /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Origin: https://console.example.com\r\n\
+                 X-Request-Id: req-preflight-1\r\n\
+                 traceparent: {preflight_tp}\r\n\
+                 tracestate: gw=preflight\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(preflight.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert_eq!(
+            header_value(&preflight, "X-Request-Id"),
+            Some("req-preflight-1")
+        );
+        let preflight_out_tp = header_value(&preflight, "traceparent").expect("204 traceparent");
+        let parsed_pre = crate::access_log::parse_traceparent(preflight_out_tp).expect("valid tp");
+        assert_eq!(parsed_pre.trace_id, "11111111111111111111111111111111");
+        assert_eq!(header_value(&preflight, "tracestate"), Some("gw=preflight"));
+        let allow_hdrs =
+            header_value(&preflight, "Access-Control-Allow-Headers").expect("allow headers");
+        assert!(allow_hdrs.contains("X-Request-Id"));
+        assert!(allow_hdrs.contains("traceparent"));
+        assert!(allow_hdrs.contains("tracestate"));
+
+        // 3. Direct inference with valid API key + incoming traceparent echoes correlation headers
+        //    and logs model/version/latency/trace without leaking the API key.
+        let infer_body = json!({
+            "id": "body-id-1",
+            "inputs": [
+                {"name": "a", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]},
+                {"name": "b", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]}
+            ]
+        })
+        .to_string();
+        let infer_tp = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+        let infer_resp = send_raw_request(
+            addr,
+            &format!(
+                "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Bearer {secret_key}\r\n\
+                 X-Request-Id: req-infer-1\r\n\
+                 traceparent: {infer_tp}\r\n\
+                 tracestate: vendor=infer\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{infer_body}",
+                infer_body.len()
+            ),
+        );
+        assert!(
+            infer_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{infer_resp}"
+        );
+        assert_eq!(
+            header_value(&infer_resp, "X-Request-Id"),
+            Some("req-infer-1")
+        );
+        let infer_out_tp = header_value(&infer_resp, "traceparent").expect("infer traceparent");
+        let parsed_inf = crate::access_log::parse_traceparent(infer_out_tp).expect("valid tp");
+        assert_eq!(parsed_inf.trace_id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(
+            header_value(&infer_resp, "tracestate"),
+            Some("vendor=infer")
+        );
+        let expose_hdrs =
+            header_value(&infer_resp, "Access-Control-Expose-Headers").expect("expose headers");
+        assert!(expose_hdrs.contains("X-Request-Id"));
+        assert!(expose_hdrs.contains("traceparent"));
+        assert!(expose_hdrs.contains("tracestate"));
+
+        // 4. Early ReadRequestError responses (401 Unauthorized, 411 Length Required, 413 Too
+        //    Large) all include X-Request-Id and valid traceparent.
+        let unauth = send_raw_request(
+            addr,
+            "POST /v2/models/add_vec/infer HTTP/1.1\r\nHost: localhost\r\n\
+             X-API-Key: wrong-secret-token-xyz\r\n\
+             X-Request-Id: req-unauth-1\r\n\
+             Content-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert_eq!(header_value(&unauth, "X-Request-Id"), Some("req-unauth-1"));
+        assert!(
+            crate::access_log::parse_traceparent(
+                header_value(&unauth, "traceparent").expect("401 traceparent")
+            )
+            .is_some()
+        );
+
+        let len_req = send_raw_request(
+            addr,
+            "POST /v2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(len_req.starts_with("HTTP/1.1 411 Length Required\r\n"));
+        assert!(header_value(&len_req, "X-Request-Id").is_some());
+        assert!(
+            crate::access_log::parse_traceparent(
+                header_value(&len_req, "traceparent").expect("411 traceparent")
+            )
+            .is_some()
+        );
+
+        let too_large = send_raw_request(
+            addr,
+            "POST /v2 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999\r\n\
+             Connection: close\r\n\r\n",
+        );
+        assert!(too_large.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+        assert!(header_value(&too_large, "X-Request-Id").is_some());
+        assert!(
+            crate::access_log::parse_traceparent(
+                header_value(&too_large, "traceparent").expect("413 traceparent")
+            )
+            .is_some()
+        );
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+
+        let logs = log_buf.text();
+        assert!(!logs.contains(secret_key), "API key leaked into access log");
+        assert!(
+            !logs.contains("wrong-secret-token-xyz"),
+            "invalid API key leaked into access log"
+        );
+        let records: Vec<Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid JSON access log line"))
+            .collect();
+        // Probes omitted: expect 5 logged requests (OPTIONS, infer 200, 401, 411, 413).
+        assert_eq!(records.len(), 5, "unexpected log records: {logs}");
+        assert!(
+            records.iter().all(|r| {
+                let p = r["path"].as_str().unwrap_or("");
+                !crate::access_log::is_health_or_metrics_path(p)
+            }),
+            "health/metrics probes must be omitted when access_log_health=false: {logs}"
+        );
+        let infer_rec = records
+            .iter()
+            .find(|r| r["request_id"] == "req-infer-1")
+            .expect("infer access log record");
+        assert_eq!(infer_rec["method"], "POST");
+        assert_eq!(infer_rec["path"], "/v2/models/add_vec/infer");
+        assert_eq!(infer_rec["status"], 200);
+        assert_eq!(infer_rec["trace_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(infer_rec["span_id"], parsed_inf.parent_id);
+        assert_eq!(infer_rec["model"], "add_vec");
+        assert_eq!(infer_rec["version"], "1");
+        assert!(infer_rec["latency_ms"].as_f64().is_some());
+        assert!(infer_rec["queue_wait_ms"].as_f64().is_some());
+        assert!(infer_rec["inference_ms"].as_f64().is_some());
+    }
+
+    #[test]
+    fn test_text_access_logs_with_health_enabled_and_dynamic_batching_correlation() {
+        let log_buf = SharedLogBuffer::new();
+        let backend = Arc::new(DynamicBatchTestBackend::new(-1));
+        let config = HttpServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workers: 2,
+            max_batch_size: Some(4),
+            max_batch_delay: Some(Duration::from_millis(25)),
+            preferred_batch_sizes: vec![2],
+            access_log_enabled: true,
+            access_log_format: AccessLogFormat::Text,
+            access_log_health: true,
+            ..HttpServerConfig::default()
+        };
+        let server = HttpServer::bind(config, backend)
+            .expect("bind batched server")
+            .with_access_log_writer(log_buf.writer());
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || server.serve(shutdown_srv));
+
+        // 1. Health endpoint is logged when access_log_health = true.
+        let health = send_raw_request(
+            addr,
+            "GET /v2/health/live HTTP/1.1\r\nHost: localhost\r\n\
+             X-Request-Id: req-health-1\r\nConnection: close\r\n\r\n",
+        );
+        assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // 2. Two concurrent dynamic-batched requests retain distinct correlation headers and logs.
+        let req1 = thread::spawn(move || {
+            let body = json!({
+                "id": "b1",
+                "inputs": [{"name": "x", "shape": [1, 2], "datatype": "FP32",
+                            "data": [1.0, 2.0]}]
+            })
+            .to_string();
+            send_raw_request(
+                addr,
+                &format!(
+                    "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+                     X-Request-Id: batch-req-1\r\n\
+                     traceparent: 00-11111111111111111111111111111111-1111111111111111-01\r\n\
+                     tracestate: batch=one\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        });
+        let req2 = thread::spawn(move || {
+            let body = json!({
+                "id": "b2",
+                "inputs": [{"name": "x", "shape": [1, 2], "datatype": "FP32",
+                            "data": [5.0, 6.0]}]
+            })
+            .to_string();
+            send_raw_request(
+                addr,
+                &format!(
+                    "POST /v2/models/dyn_model/infer HTTP/1.1\r\nHost: localhost\r\n\
+                     X-Request-Id: batch-req-2\r\n\
+                     traceparent: 00-22222222222222222222222222222222-2222222222222222-01\r\n\
+                     tracestate: batch=two\r\n\
+                     Content-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        });
+
+        let r1 = req1.join().expect("join req1");
+        let r2 = req2.join().expect("join req2");
+        assert!(r1.starts_with("HTTP/1.1 200 OK\r\n"), "{r1}");
+        assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "{r2}");
+        assert_eq!(header_value(&r1, "X-Request-Id"), Some("batch-req-1"));
+        assert_eq!(header_value(&r2, "X-Request-Id"), Some("batch-req-2"));
+        assert_eq!(header_value(&r1, "tracestate"), Some("batch=one"));
+        assert_eq!(header_value(&r2, "tracestate"), Some("batch=two"));
+        let tp1 =
+            crate::access_log::parse_traceparent(header_value(&r1, "traceparent").expect("r1 tp"))
+                .expect("valid r1 tp");
+        let tp2 =
+            crate::access_log::parse_traceparent(header_value(&r2, "traceparent").expect("r2 tp"))
+                .expect("valid r2 tp");
+        assert_eq!(tp1.trace_id, "11111111111111111111111111111111");
+        assert_eq!(tp2.trace_id, "22222222222222222222222222222222");
+
+        shutdown.store(true, Ordering::Release);
+        handle.join().expect("join server").expect("clean exit");
+
+        let logs = log_buf.text();
+        let lines: Vec<&str> = logs.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 text log lines, got:\n{logs}");
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("GET /v2/health/live") && l.contains("request_id=req-health-1")
+            }),
+            "expected health probe text log:\n{logs}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("POST /v2/models/dyn_model/infer")
+                    && l.contains("request_id=batch-req-1")
+                    && l.contains("trace_id=11111111111111111111111111111111")
+                    && l.contains("model=dyn_model")
+            }),
+            "expected batch-req-1 text log:\n{logs}"
+        );
+        assert!(
+            lines.iter().any(|l| {
+                l.contains("POST /v2/models/dyn_model/infer")
+                    && l.contains("request_id=batch-req-2")
+                    && l.contains("trace_id=22222222222222222222222222222222")
+                    && l.contains("model=dyn_model")
+            }),
+            "expected batch-req-2 text log:\n{logs}"
+        );
     }
 
     #[test]
@@ -11845,6 +12826,7 @@ mod tests {
 
     #[test]
     fn test_compression_threshold_boundary_and_inflation_guard() {
+        let ctx = RequestContext::generate();
         // 1. Sub-threshold (255 bytes) skips compression and omits Vary: Accept-Encoding.
         let below = HttpResponse::text(
             200,
@@ -11853,8 +12835,15 @@ mod tests {
             "a".repeat(MIN_COMPRESSION_BYTES - 1),
         );
         let mut wire = Vec::new();
-        write_response_to(&mut wire, &below, None, None, Some(ResponseEncoding::Gzip))
-            .expect("write below");
+        write_response_to(
+            &mut wire,
+            &below,
+            None,
+            None,
+            Some(ResponseEncoding::Gzip),
+            &ctx,
+        )
+        .expect("write below");
         let hdr_end = find_header_end(&wire).expect("hdr_end");
         let head = std::str::from_utf8(&wire[..hdr_end]).expect("utf8");
         assert!(header_value(head, "Content-Encoding").is_none());
@@ -11871,6 +12860,7 @@ mod tests {
             None,
             None,
             Some(ResponseEncoding::Gzip),
+            &ctx,
         )
         .expect("write at threshold");
         let hdr_end = find_header_end(&wire).expect("hdr_end");
@@ -11887,6 +12877,7 @@ mod tests {
             None,
             Some("https://app.example.com"),
             None,
+            &ctx,
         )
         .expect("write uncompressed at threshold");
         let hdr_end = find_header_end(&wire).expect("hdr_end");
@@ -11917,7 +12908,7 @@ mod tests {
         };
         for enc in [ResponseEncoding::Gzip, ResponseEncoding::Deflate] {
             let mut wire = Vec::new();
-            write_response_to(&mut wire, &incompressible, None, None, Some(enc))
+            write_response_to(&mut wire, &incompressible, None, None, Some(enc), &ctx)
                 .expect("write incompressible");
             let hdr_end = find_header_end(&wire).expect("hdr_end");
             let head = std::str::from_utf8(&wire[..hdr_end]).expect("utf8");
