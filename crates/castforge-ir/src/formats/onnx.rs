@@ -6,6 +6,7 @@ use super::onnx_proto::{
     encoded_model_proto_len, ir_dtype_to_onnx, pack_4bit_nibbles, validate_static_dims,
 };
 use super::{fmt_shape, sanitize_name};
+use crate::tensor_store::ExternalSliceReader;
 use crate::{
     Attribute, DType, Dim, Module, TensorBacking, TensorEntry, TensorStore, TensorType,
     f32_to_bf16_bits, f32_to_f16_bits, format_dense_f32_literal, parse_dense_f32_literal,
@@ -1860,6 +1861,7 @@ fn resolve_initializer_payload<'a>(
     attr: &'a Attribute,
     num_elems: usize,
     expected_bytes: usize,
+    ext_reader: &mut ExternalSliceReader,
 ) -> Result<InitializerPayload<'a>> {
     let storage_dtype = onnx_storage_dtype(&ty.dtype);
     let is_4bit = matches!(storage_dtype, DType::I4 | DType::U4);
@@ -1920,10 +1922,14 @@ fn resolve_initializer_payload<'a>(
                         );
                     }
                     if is_4bit {
-                        let slice = TensorStore::read_external_slice(path, *offset, *length)
-                            .with_context(|| {
-                                format!("Failed to read external tensor `{key}` for binary ONNX")
-                            })?;
+                        let slice =
+                            ext_reader
+                                .read_slice(path, *offset, *length)
+                                .with_context(|| {
+                                    format!(
+                                        "Failed to read external tensor `{key}` for binary ONNX"
+                                    )
+                                })?;
                         let signed_4bit = matches!(storage_dtype, DType::I4);
                         Ok(InitializerPayload::OwnedBytes(pack_4bit_nibbles(
                             &slice,
@@ -2032,6 +2038,7 @@ fn encode_constant_initializer<'a>(
     ty: &TensorType,
     value_attr: Option<&'a Attribute>,
     sidecar: Option<&mut SidecarWriter>,
+    ext_reader: &mut ExternalSliceReader,
 ) -> Result<OnnxTensorProto<'a>> {
     let data_type = ir_dtype_to_onnx(&ty.dtype)?;
     let mut dims = Vec::with_capacity(ty.shape.len());
@@ -2058,7 +2065,15 @@ fn encode_constant_initializer<'a>(
     let attr = value_attr.ok_or_else(|| {
         anyhow!("ONNX initializer `{name}` (`stablehlo.constant`) is missing `value` attribute")
     })?;
-    let payload = resolve_initializer_payload(module, &name, ty, attr, num_elems, expected_bytes)?;
+    let payload = resolve_initializer_payload(
+        module,
+        &name,
+        ty,
+        attr,
+        num_elems,
+        expected_bytes,
+        ext_reader,
+    )?;
 
     if let Some(sc) = sidecar
         && sc.should_spill(expected_onnx_bytes_u64)
@@ -2084,9 +2099,11 @@ fn encode_constant_initializer<'a>(
                 offset,
                 length,
             } => {
-                TensorStore::stream_external_slice(path, offset, length, writer).with_context(
-                    || format!("Failed to stream external tensor `{key}` for binary ONNX"),
-                )?;
+                ext_reader
+                    .stream_slice(path, offset, length, writer)
+                    .with_context(|| {
+                        format!("Failed to stream external tensor `{key}` for binary ONNX")
+                    })?;
             }
         }
         sc.offset = start_offset
@@ -2128,8 +2145,9 @@ fn encode_constant_initializer<'a>(
             offset,
             length,
         } => {
-            let slice =
-                TensorStore::read_external_slice(path, offset, length).with_context(|| {
+            let slice = ext_reader
+                .read_slice(path, offset, length)
+                .with_context(|| {
                     format!("Failed to read external tensor `{key}` for binary ONNX")
                 })?;
             OnnxRawData::Owned(slice)
@@ -3506,6 +3524,7 @@ fn build_onnx_proto_model<'a>(
     let mut outputs = Vec::new();
     let mut output_names: HashSet<String> = HashSet::new();
     let mut qdq_min_opset: i64 = 18;
+    let mut ext_reader = ExternalSliceReader::new();
 
     for (op_idx, &op_id) in block.ops.iter().enumerate() {
         let op = &module.ops[op_id];
@@ -3545,6 +3564,7 @@ fn build_onnx_proto_model<'a>(
                 out_ty,
                 op.attributes.get("value"),
                 sidecar.as_deref_mut(),
+                &mut ext_reader,
             )?;
             ctx.initializers.push(init);
             continue;
@@ -6175,6 +6195,162 @@ module @borrowed_backings {
                 .expect_err("sidecar must reject Symbolic")
                 .to_string()
                 .contains("symbolic")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_onnx_binary_export_reuses_shard_handles_inline_4bit_and_sidecar() {
+        let dir = std::env::temp_dir().join(format!(
+            "castforge_onnx_cache_export_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        const NUM_SHARDS: usize = 3;
+        const TENSORS_PER_SHARD: usize = 30;
+        const ELEMS_F32: usize = 32;
+        const BYTES_F32: usize = ELEMS_F32 * 4;
+        const ELEMS_I4: usize = 8;
+
+        let mut mlir = String::from(concat!(
+            "module @onnx_cache_test {\n",
+            "  func.func @main(%x: tensor<32xf32>) -> tensor<32xf32> {\n",
+        ));
+        let mut entries = Vec::new();
+        let mut acc = "%x".to_string();
+
+        for shard_idx in 0..NUM_SHARDS {
+            let shard_path = dir.join(format!("onnx_shard_{shard_idx}.bin"));
+            let mut shard_bytes = Vec::new();
+
+            for t_idx in 0..TENSORS_PER_SHARD {
+                let name = format!("w_{shard_idx}_{t_idx:02}");
+                let offset = shard_bytes.len() as u64;
+                for elem in 0..ELEMS_F32 {
+                    let val = (shard_idx * 100 + t_idx + elem) as f32 * 0.125;
+                    shard_bytes.extend_from_slice(&val.to_le_bytes());
+                }
+                entries.push(TensorEntry {
+                    name: name.clone(),
+                    ty: TensorType::new(vec![Dim::Static(ELEMS_F32 as i64)], DType::F32),
+                    backing: TensorBacking::ExternalFile {
+                        path: shard_path.clone(),
+                        offset,
+                        length: BYTES_F32 as u64,
+                    },
+                });
+                let c_ssa = format!("%c_{shard_idx}_{t_idx:02}");
+                let next_ssa = format!("%a_{shard_idx}_{t_idx:02}");
+                let _ = writeln!(
+                    mlir,
+                    "    {c_ssa} = stablehlo.constant dense_resource<{name}> : tensor<32xf32>"
+                );
+                let _ = writeln!(
+                    mlir,
+                    "    {next_ssa} = stablehlo.add {acc}, {c_ssa} : tensor<32xf32>"
+                );
+                acc = next_ssa;
+            }
+
+            // Also add an external 4-bit tensor in the same shard to exercise
+            // resolve_initializer_payload's read_slice path.
+            let i4_offset = shard_bytes.len() as u64;
+            shard_bytes.extend_from_slice(&[(-8i8) as u8, (-3i8) as u8, 0, 1, 2, 3, 5, 7]);
+            entries.push(TensorEntry {
+                name: format!("q4_{shard_idx}"),
+                ty: TensorType::new(vec![Dim::Static(ELEMS_I4 as i64)], DType::I4),
+                backing: TensorBacking::ExternalFile {
+                    path: shard_path.clone(),
+                    offset: i4_offset,
+                    length: ELEMS_I4 as u64,
+                },
+            });
+
+            fs::write(&shard_path, &shard_bytes).expect("write onnx shard");
+        }
+        let _ = writeln!(mlir, "    func.return {acc} : tensor<32xf32>\n  }}\n}}");
+
+        let mut module = parse_mlir(&mlir).expect("parse onnx_cache_test");
+        for entry in entries {
+            module.tensor_store.insert(entry);
+        }
+
+        // Directly instrument encode_constant_initializer across inline, 4-bit, and sidecar paths.
+        let mut ext_reader = ExternalSliceReader::new();
+        let inst_model_path = dir.join("inst.onnx");
+        let resolved_sidecar =
+            resolve_sidecar_output_path(&inst_model_path, Some("inst.onnx.data"))
+                .expect("sidecar path");
+        let mut sidecar = SidecarWriter::new(resolved_sidecar, 64);
+        for shard_idx in 0..NUM_SHARDS {
+            for t_idx in 0..TENSORS_PER_SHARD {
+                let key = format!("w_{shard_idx}_{t_idx:02}");
+                let ty = TensorType::new(vec![Dim::Static(ELEMS_F32 as i64)], DType::F32);
+                let attr = Attribute::TensorRef {
+                    key: key.clone(),
+                    ty: ty.clone(),
+                };
+                // Half inline, half sidecar-spilled.
+                let sc = (t_idx % 2 == 0).then_some(&mut sidecar);
+                let _proto = encode_constant_initializer(
+                    &module,
+                    key,
+                    &ty,
+                    Some(&attr),
+                    sc,
+                    &mut ext_reader,
+                )
+                .expect("encode f32 external initializer");
+            }
+            let q4_key = format!("q4_{shard_idx}");
+            let q4_ty = TensorType::new(vec![Dim::Static(ELEMS_I4 as i64)], DType::I4);
+            let q4_attr = Attribute::TensorRef {
+                key: q4_key.clone(),
+                ty: q4_ty.clone(),
+            };
+            let _q4_proto = encode_constant_initializer(
+                &module,
+                q4_key,
+                &q4_ty,
+                Some(&q4_attr),
+                None,
+                &mut ext_reader,
+            )
+            .expect("encode i4 external initializer");
+        }
+        assert_eq!(
+            ext_reader.open_count(),
+            NUM_SHARDS,
+            "93 external ONNX initializers across 3 shards must open only 3 file handles"
+        );
+        assert_eq!(ext_reader.cached_handles(), NUM_SHARDS);
+
+        // Full end-to-end binary ONNX export (inline + sidecar) round-trips cleanly.
+        let inline_bytes = export_onnx_bytes(&module).expect("export inline onnx");
+        let imported_inline = import_onnx_bytes(&inline_bytes).expect("import inline onnx");
+        assert_eq!(
+            imported_inline.tensor_store.len(),
+            NUM_SHARDS * TENSORS_PER_SHARD
+        );
+
+        let onnx_file = dir.join("model.onnx");
+        let opts = OnnxExportOptions {
+            external_data_mode: OnnxExternalDataMode::Always,
+            size_threshold_bytes: 64,
+            ..OnnxExportOptions::default()
+        };
+        export_onnx_binary_file_with_options(&module, &onnx_file, &opts)
+            .expect("export sidecar onnx");
+        let imported_sidecar = import_onnx_file(&onnx_file).expect("import sidecar onnx");
+        assert_eq!(
+            imported_sidecar.tensor_store.len(),
+            NUM_SHARDS * TENSORS_PER_SHARD
         );
 
         let _ = fs::remove_dir_all(&dir);

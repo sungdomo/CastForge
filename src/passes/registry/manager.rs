@@ -986,7 +986,16 @@ pub trait Pass: Send + Sync {
 
     /// Supplies CLI-level calibration dataset paths to calibration-aware passes when no
     /// pass-local `calibration_data` option was configured.
-    fn set_calibration_data(&mut self, _paths: &[PathBuf]) {}
+    ///
+    /// Returns `true` if this pass consumes calibration data (either storing `paths` or
+    /// preserving already-configured pass-local paths), and `false` otherwise.
+    fn set_calibration_data(&mut self, _paths: &[PathBuf]) -> bool {
+        false
+    }
+
+    /// Supplies CLI-level quantization filter defaults to quantization passes when no
+    /// pass-local filter option was configured.
+    fn set_quantize_filter(&mut self, _filter: &crate::passes::QuantizeFilter) {}
 
     /// Configures quiet mode so passes suppress non-fatal diagnostic warnings to stderr.
     fn set_quiet(&mut self, _quiet: bool) {}
@@ -1270,13 +1279,28 @@ impl PassManager {
             .collect()
     }
 
-    /// Propagates CLI-provided calibration dataset paths to all calibration-aware passes.
-    pub fn set_calibration_data(&mut self, paths: &[PathBuf]) {
+    /// Propagates CLI-provided calibration dataset paths to all calibration-aware passes
+    /// and returns the number of scheduled passes that consumed them.
+    pub fn set_calibration_data(&mut self, paths: &[PathBuf]) -> usize {
         if paths.is_empty() {
+            return 0;
+        }
+        let mut consumed = 0usize;
+        for pass in &mut self.passes {
+            if pass.set_calibration_data(paths) {
+                consumed += 1;
+            }
+        }
+        consumed
+    }
+
+    /// Propagates CLI-provided quantization filter defaults to all scheduled quantization passes.
+    pub fn set_quantize_filter(&mut self, filter: &crate::passes::QuantizeFilter) {
+        if filter.is_empty() {
             return;
         }
         for pass in &mut self.passes {
-            pass.set_calibration_data(paths);
+            pass.set_quantize_filter(filter);
         }
     }
 

@@ -1154,6 +1154,8 @@ fn test_castforge_serve_model_repository_multi_model_and_versions() {
             "serve",
             "--model-repository",
             repo.to_str().expect("utf8 repo"),
+            "--model-version-policy",
+            "all",
             "--host",
             "127.0.0.1",
             "--port",
@@ -2221,4 +2223,380 @@ fn test_castforge_serve_poll_mode_e2e_lifecycle_failure_recovery_and_sigterm() {
             start.elapsed()
         );
     }
+}
+
+#[test]
+fn test_castforge_serve_quiet_suppresses_banner_and_loader_poller_warnings() {
+    let repo = fresh_temp_dir("repo_quiet_e2e");
+    let _cleanup = DirCleanup(repo.clone());
+    let staging = fresh_temp_dir("repo_quiet_staging");
+    let _staging_cleanup = DirCleanup(staging.clone());
+
+    // Populate one valid model and one corrupt model to trigger loader/poller warnings.
+    let add_src = compile_mlir_artifact(&staging.join("add"), ADD_MLIR, "libmodel.so");
+    let add_sidecar = sidecar_path_for_lib(&add_src);
+    let add_v1 = repo.join("add_ok/1");
+    fs::create_dir_all(&add_v1).expect("create add_ok/1");
+    fs::copy(&add_src, add_v1.join("libmodel.so")).expect("copy add .so");
+    fs::copy(&add_sidecar, add_v1.join("libmodel.so.castforge.json")).expect("copy add sidecar");
+
+    let broken_v1 = repo.join("broken_model/1");
+    fs::create_dir_all(&broken_v1).expect("create broken_model/1");
+    fs::write(broken_v1.join("libmodel.so"), b"not-a-valid-elf").expect("write broken .so");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let child = Command::new(bin)
+        .args([
+            "-q",
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--model-control-mode",
+            "poll",
+            "--repository-poll-secs",
+            "1",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &addr.port().to_string(),
+            "--workers",
+            "1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn quiet castforge serve");
+
+    let mut guard = ChildGuard(Some(child));
+
+    // Wait until the quiet server responds to /v2/health/ready without needing a stdout banner.
+    let mut ready = false;
+    for _ in 0..40 {
+        if TcpStream::connect(addr).is_ok() {
+            let (st, body) = send_http(
+                addr,
+                b"GET /v2/health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            if st == 200 && body["ready"] == true {
+                ready = true;
+                break;
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        ready,
+        "quiet castforge serve did not become ready on {addr}"
+    );
+
+    let (st, _) = send_http(
+        addr,
+        b"GET /v2/models/add_ok/ready HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200, "valid model should still be served under -q");
+
+    // Allow at least one background poll tick so poller warnings would fire if not suppressed.
+    thread::sleep(std::time::Duration::from_millis(1200));
+
+    #[cfg(unix)]
+    {
+        let child = guard.0.take().expect("child process");
+        let pid = child.id();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("send SIGTERM");
+        assert!(kill_status.success());
+
+        let output = child
+            .wait_with_output()
+            .expect("wait for quiet serve output");
+        assert!(
+            output.status.success(),
+            "expected clean exit on SIGTERM, got: {}",
+            output.status
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.is_empty(),
+            "expected -q to suppress serve startup banner on stdout, got:\n{stdout}"
+        );
+        assert!(
+            !stderr.contains("Warning: failed to load model"),
+            "expected -q to suppress startup model load warnings, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("Warning: poll failed to load model"),
+            "expected -q to suppress poller per-model load warnings, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("castforge-serve: poll loaded model"),
+            "expected -q to suppress informational poller load messages, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("castforge-serve: failed to load `broken_model`"),
+            "expected operator-only loader failure cause to remain visible under -q, got:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_castforge_serve_model_version_policy_default_latest_and_poll_unload() {
+    let repo = fresh_temp_dir("repo_version_policy");
+    let _cleanup = DirCleanup(repo.clone());
+    let staging = fresh_temp_dir("repo_version_policy_staging");
+    let _staging_cleanup = DirCleanup(staging.clone());
+
+    let add_src = compile_mlir_artifact(&staging.join("add"), ADD_MLIR, "libarith.so");
+    let add_sidecar = sidecar_path_for_lib(&add_src);
+    let sub_src = compile_mlir_artifact(&staging.join("sub"), SUB_MLIR, "libarith.so");
+    let sub_sidecar = sidecar_path_for_lib(&sub_src);
+
+    // Start with both arith/1 (add) and arith/2 (sub) on disk; default policy is latest:1.
+    let v1_dir = repo.join("arith/1");
+    let v2_dir = repo.join("arith/2");
+    fs::create_dir_all(&v1_dir).expect("create v1 dir");
+    fs::create_dir_all(&v2_dir).expect("create v2 dir");
+    fs::copy(&add_src, v1_dir.join("libarith.so")).expect("copy v1 so");
+    fs::copy(&add_sidecar, v1_dir.join("libarith.so.castforge.json")).expect("copy v1 sidecar");
+    fs::copy(&sub_src, v2_dir.join("libarith.so")).expect("copy v2 so");
+    fs::copy(&sub_sidecar, v2_dir.join("libarith.so.castforge.json")).expect("copy v2 sidecar");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--model-control-mode",
+            "poll",
+            "--repository-poll-secs",
+            "1",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve with default latest:1 policy");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    assert!(
+        startup_line.contains("arith[v2]") && !startup_line.contains("arith[v1"),
+        "expected only arith[v2] loaded under default latest:1, got: {startup_line}"
+    );
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // POST /v2/repository/index lists v1 as UNAVAILABLE and v2 as READY.
+    let (st, index) = send_http(
+        addr,
+        b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        index,
+        json!([
+            {"name": "arith", "version": "1", "state": "UNAVAILABLE"},
+            {"name": "arith", "version": "2", "state": "READY"}
+        ])
+    );
+
+    // Explicit v1 returns 404 because it was not loaded.
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": "a", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]},
+            {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+        ]
+    }))
+    .expect("serialize payload");
+    let req_v1 = format!(
+        "POST /v2/models/arith/versions/1/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st, _) = send_http(addr, req_v1.as_bytes());
+    assert_eq!(st, 404);
+
+    // Adding arith/3 (add) causes poll to load v3 and unload superseded v2.
+    let v3_dir = repo.join("arith/3");
+    fs::create_dir_all(&v3_dir).expect("create v3 dir");
+    fs::copy(&add_src, v3_dir.join("libarith.so")).expect("copy v3 so");
+    fs::copy(&add_sidecar, v3_dir.join("libarith.so.castforge.json")).expect("copy v3 sidecar");
+
+    let mut loaded_v3 = false;
+    for _ in 0..40 {
+        let (st, resp) = post_infer(addr, "arith", &payload);
+        if st == 200
+            && resp["model_version"] == "3"
+            && resp["outputs"][0]["data"] == json!([11.0, 22.0, 33.0, 44.0])
+        {
+            loaded_v3 = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(loaded_v3, "expected poll to load arith v3");
+
+    // Superseded v2 must now return 404 and appear as UNAVAILABLE in repository index.
+    let req_v2 = format!(
+        "POST /v2/models/arith/versions/2/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st, _) = send_http(addr, req_v2.as_bytes());
+    assert_eq!(st, 404);
+
+    let (st, index_after) = send_http(
+        addr,
+        b"POST /v2/repository/index HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        index_after,
+        json!([
+            {"name": "arith", "version": "1", "state": "UNAVAILABLE"},
+            {"name": "arith", "version": "2", "state": "UNAVAILABLE"},
+            {"name": "arith", "version": "3", "state": "READY"}
+        ])
+    );
+}
+
+#[test]
+fn test_castforge_serve_stats_multi_version_zero_traffic_and_unload() {
+    let repo = fresh_temp_dir("repo_stats_visibility");
+    let _cleanup = DirCleanup(repo.clone());
+
+    compile_mlir_artifact(&repo.join("arith/1"), ADD_MLIR, "libarith.so");
+    compile_mlir_artifact(&repo.join("arith/2"), SUB_MLIR, "libarith.so");
+    compile_mlir_artifact(&repo.join("mul_vec/1"), MUL_MLIR, "libmul_vec.so");
+
+    let bin = env!("CARGO_BIN_EXE_castforge");
+    let mut child = Command::new(bin)
+        .args([
+            "serve",
+            "--model-repository",
+            repo.to_str().expect("utf8 repo"),
+            "--model-control-mode",
+            "explicit",
+            "--model-version-policy",
+            "all",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workers",
+            "2",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn castforge serve for stats visibility test");
+
+    let stdout = child.stdout.take().expect("capture stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut startup_line = String::new();
+    reader
+        .read_line(&mut startup_line)
+        .expect("read startup line");
+    let addr = parse_bound_addr(&startup_line);
+    let _guard = ChildGuard(Some(child));
+
+    // Load both models explicitly, then check /v2/models/stats before any inference traffic.
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/arith/load HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/mul_vec/load HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+
+    let (st, startup_stats) = send_http(
+        addr,
+        b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let entries = startup_stats["model_stats"]
+        .as_array()
+        .expect("model_stats array");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["name"], "arith");
+    assert_eq!(entries[0]["version"], "1");
+    assert_eq!(entries[0]["inference_count"], 0);
+    assert_eq!(entries[1]["name"], "arith");
+    assert_eq!(entries[1]["version"], "2");
+    assert_eq!(entries[1]["inference_count"], 0);
+    assert_eq!(entries[2]["name"], "mul_vec");
+    assert_eq!(entries[2]["version"], "1");
+    assert_eq!(entries[2]["inference_count"], 0);
+
+    // Send traffic only to older version 1 of `arith`.
+    let payload = serde_json::to_string(&json!({
+        "inputs": [
+            {"name": "a", "shape": [4], "datatype": "FP32", "data": [10.0, 20.0, 30.0, 40.0]},
+            {"name": "b", "shape": [4], "datatype": "FP32", "data": [1.0, 2.0, 3.0, 4.0]}
+        ]
+    }))
+    .expect("serialize payload");
+    let req_v1 = format!(
+        "POST /v2/models/arith/versions/1/infer HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    );
+    let (st, _) = send_http(addr, req_v1.as_bytes());
+    assert_eq!(st, 200);
+
+    // Unversioned GET /v2/models/arith/stats returns both version 1 (with traffic) and version 2
+    // (zero traffic) in deterministic order.
+    let (st, arith_stats) = send_http(
+        addr,
+        b"GET /v2/models/arith/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let arith_entries = arith_stats["model_stats"]
+        .as_array()
+        .expect("arith model_stats array");
+    assert_eq!(arith_entries.len(), 2);
+    assert_eq!(arith_entries[0]["version"], "1");
+    assert_eq!(arith_entries[0]["inference_count"], 1);
+    assert_eq!(arith_entries[1]["version"], "2");
+    assert_eq!(arith_entries[1]["inference_count"], 0);
+
+    // Unload `mul_vec` and verify GET /v2/models/stats excludes the unloaded model.
+    let (st, _) = send_http(
+        addr,
+        b"POST /v2/repository/models/mul_vec/unload HTTP/1.1\r\nHost: localhost\r\n\
+          Content-Length: 0\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+
+    let (st, after_unload) = send_http(
+        addr,
+        b"GET /v2/models/stats HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(st, 200);
+    let remaining = after_unload["model_stats"]
+        .as_array()
+        .expect("remaining model_stats array");
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|e| e["name"] == "arith"));
 }

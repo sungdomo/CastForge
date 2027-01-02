@@ -626,10 +626,11 @@ pub fn build_reduced_block_candidate(
     }
 
     let mut to_promote = Vec::new();
+    let mut to_promote_seen = HashSet::new();
     for opnd in retained_operands {
         if let ValueDef::OpResult { op: prod_op, .. } = candidate.values[opnd].def
             && removed_set.contains(&prod_op)
-            && !to_promote.contains(&opnd)
+            && to_promote_seen.insert(opnd)
         {
             to_promote.push(opnd);
         }
@@ -707,10 +708,11 @@ pub fn build_reduced_block_candidate(
         candidate.set_operands(term_id, new_operands);
     }
 
-    // 4. Remove eliminated compute operations.
+    // 4. Remove eliminated compute operations in one O(N) block pass.
+    candidate.retain_block_ops(block_id, |id| !removed_set.contains(&id));
     for &op_id in &compute_ops {
         if removed_set.contains(&op_id) {
-            candidate.remove_op(block_id, op_id);
+            candidate.remove_op_unlinked(op_id);
         }
     }
 
