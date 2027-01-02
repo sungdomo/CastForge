@@ -3078,14 +3078,14 @@ fn run_cli_with_matches(cli: Cli, sub_matches: Option<&ArgMatches>, cwd: &Path) 
                         castforge_serving::ModelControlMode::Poll
                     }
                 };
-                let log_format = match args.log_format {
+                let log_format = args.log_format.map(|fmt| match fmt {
                     crate::cli::args::LogFormatArg::Text => {
                         castforge_serving::AccessLogFormat::Text
                     }
                     crate::cli::args::LogFormatArg::Json => {
                         castforge_serving::AccessLogFormat::Json
                     }
-                };
+                });
                 let model_version_policy = match args.model_version_policy {
                     crate::cli::args::ModelVersionPolicyArg::Latest { num_versions } => {
                         castforge_serving::ModelVersionPolicy::Latest { num_versions }

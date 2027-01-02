@@ -953,8 +953,9 @@ pub struct ServeOptions<'a> {
     pub metadata: Option<&'a Path>,
     /// Model repository lifecycle control mode (`none`, `explicit`, or `poll`).
     pub model_control_mode: ModelControlMode,
-    /// Repository polling interval in seconds when `model_control_mode == ModelControlMode::Poll`.
-    pub repository_poll_secs: u64,
+    /// Optional repository polling interval in seconds (only valid when
+    /// `model_control_mode == ModelControlMode::Poll`; defaults to `15`).
+    pub repository_poll_secs: Option<u64>,
     /// Model version selection policy for `--model-repository` (defaults to `latest:1`).
     pub model_version_policy: ModelVersionPolicy,
     /// Exit immediately at startup if any model in `--model-repository` fails to load.
@@ -991,8 +992,8 @@ pub struct ServeOptions<'a> {
     pub preferred_batch_sizes: &'a [usize],
     /// Whether to emit per-request HTTP access logs to stderr.
     pub access_log: bool,
-    /// Structured access log output format (`text` or `json`).
-    pub log_format: AccessLogFormat,
+    /// Optional structured access log output format (`text` or `json`; defaults to `text`).
+    pub log_format: Option<AccessLogFormat>,
     /// Whether to include `/v2/health/*`, `/health`, and `/metrics` probes in access logs.
     pub access_log_health: bool,
 }
@@ -1025,10 +1026,145 @@ fn validate_session_dynamic_batching(metadata: &ModelMetadataResponse) -> Result
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ValidatedServeOptions {
+    repository_poll_secs: Option<u64>,
+    log_format: AccessLogFormat,
+}
+
+fn validate_serve_options(opts: &ServeOptions<'_>) -> Result<ValidatedServeOptions> {
+    match (opts.model, opts.model_repository) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("--model and --model-repository cannot be used together");
+        }
+        (None, None) => {
+            anyhow::bail!("either --model or --model-repository must be specified");
+        }
+        (None, Some(_)) if opts.metadata.is_some() => {
+            anyhow::bail!("--metadata cannot be used with --model-repository");
+        }
+        (Some(_), None) if opts.model_control_mode != ModelControlMode::None => {
+            anyhow::bail!(
+                "--model-control-mode {} requires --model-repository",
+                opts.model_control_mode.as_str()
+            );
+        }
+        (Some(_), None) if opts.repository_poll_secs.is_some() => {
+            anyhow::bail!(
+                "--repository-poll-secs requires --model-repository and --model-control-mode poll"
+            );
+        }
+        (Some(_), None) if opts.exit_on_error => {
+            anyhow::bail!("--exit-on-error requires --model-repository");
+        }
+        (Some(_), None) if opts.model_version_policy != ModelVersionPolicy::default() => {
+            anyhow::bail!("--model-version-policy requires --model-repository");
+        }
+        (None, Some(_))
+            if opts.model_control_mode != ModelControlMode::Poll
+                && opts.repository_poll_secs.is_some() =>
+        {
+            anyhow::bail!("--repository-poll-secs requires --model-control-mode poll");
+        }
+        (None, Some(_))
+            if opts.model_control_mode == ModelControlMode::Poll
+                && opts.repository_poll_secs == Some(0) =>
+        {
+            anyhow::bail!("--repository-poll-secs must be >= 1");
+        }
+        _ => {}
+    }
+
+    if opts.model_repository.is_some() {
+        opts.model_version_policy
+            .validate()
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        if opts.max_batch_size.is_some() {
+            anyhow::bail!(
+                "--max-batch-size is not supported with --model-repository; use single-model \
+                 --model mode for dynamic batching"
+            );
+        }
+    }
+
+    if !opts.access_log {
+        if opts.log_format.is_some() {
+            anyhow::bail!("--log-format cannot be used with --access-log=false");
+        }
+        if opts.access_log_health {
+            anyhow::bail!("--access-log-health cannot be used with --access-log=false");
+        }
+    }
+
+    if opts.host.trim().is_empty() {
+        anyhow::bail!("--host must not be empty");
+    }
+    if opts.workers == Some(0) {
+        anyhow::bail!("--workers must be >= 1");
+    }
+    if opts.max_body_bytes == 0 {
+        anyhow::bail!("--max-body-bytes must be >= 1");
+    }
+    if let Some(origin) = opts.cors_allow_origin {
+        if origin.trim().is_empty() {
+            anyhow::bail!("--cors-allow-origin must not be empty or whitespace-only");
+        }
+        if origin.bytes().any(|b| b.is_ascii_control()) {
+            anyhow::bail!("--cors-allow-origin must not contain ASCII control characters");
+        }
+    }
+    if !opts.metrics_enabled && (opts.metrics_port.is_some() || opts.metrics_address.is_some()) {
+        anyhow::bail!("--metrics-port and --metrics-address cannot be used with --metrics=false");
+    }
+    if opts.metrics_address.is_some() && opts.metrics_port.is_none() {
+        anyhow::bail!("--metrics-address requires --metrics-port");
+    }
+    if let Some(metrics_address) = opts.metrics_address
+        && metrics_address.trim().is_empty()
+    {
+        anyhow::bail!("--metrics-address must not be empty");
+    }
+    match opts.max_batch_size {
+        None => {
+            if opts.max_batch_delay_us.is_some() {
+                anyhow::bail!("--max-batch-delay-us requires --max-batch-size");
+            }
+            if !opts.preferred_batch_sizes.is_empty() {
+                anyhow::bail!("--preferred-batch-size requires --max-batch-size");
+            }
+        }
+        Some(0) => {
+            anyhow::bail!("--max-batch-size must be >= 1");
+        }
+        Some(max_batch) => {
+            for &pref in opts.preferred_batch_sizes {
+                if pref == 0 || pref > max_batch {
+                    anyhow::bail!(
+                        "--preferred-batch-size {pref} must be between 1 and --max-batch-size \
+                         ({max_batch})"
+                    );
+                }
+            }
+        }
+    }
+
+    let repository_poll_secs = (opts.model_control_mode == ModelControlMode::Poll).then_some(
+        opts.repository_poll_secs
+            .unwrap_or(crate::cli::args::DEFAULT_SERVE_REPOSITORY_POLL_SECS),
+    );
+    let log_format = opts.log_format.unwrap_or(AccessLogFormat::Text);
+
+    Ok(ValidatedServeOptions {
+        repository_poll_secs,
+        log_format,
+    })
+}
+
 fn build_http_server_config(
     opts: &ServeOptions<'_>,
     api_key_verifier: Option<Arc<ApiKeyVerifier>>,
 ) -> Result<HttpServerConfig> {
+    let validated = validate_serve_options(opts)?;
     let keep_alive_timeout = (opts.keep_alive_timeout_secs > 0)
         .then(|| Duration::from_secs(opts.keep_alive_timeout_secs));
     let mut config = HttpServerConfig {
@@ -1046,7 +1182,7 @@ fn build_http_server_config(
         max_batch_delay: opts.max_batch_delay_us.map(Duration::from_micros),
         preferred_batch_sizes: opts.preferred_batch_sizes.to_vec(),
         access_log_enabled: opts.access_log,
-        access_log_format: opts.log_format,
+        access_log_format: validated.log_format,
         access_log_health: opts.access_log_health,
         ..HttpServerConfig::default()
     };
@@ -1332,41 +1468,7 @@ fn spawn_repository_poller(
 /// SHA-256 sidecar verification, binds the KServe v2 HTTP server, and serves requests until
 /// `SIGINT` or `SIGTERM` is received.
 pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
-    match (opts.model, opts.model_repository) {
-        (Some(_), Some(_)) => {
-            anyhow::bail!("--model and --model-repository cannot be used together");
-        }
-        (None, None) => {
-            anyhow::bail!("either --model or --model-repository must be specified");
-        }
-        (None, Some(_)) if opts.metadata.is_some() => {
-            anyhow::bail!("--metadata cannot be used with --model-repository");
-        }
-        (Some(_), None) if opts.model_control_mode != ModelControlMode::None => {
-            anyhow::bail!(
-                "--model-control-mode {} requires --model-repository",
-                opts.model_control_mode.as_str()
-            );
-        }
-        (Some(_), None) if opts.exit_on_error => {
-            anyhow::bail!("--exit-on-error requires --model-repository");
-        }
-        (Some(_), None) if opts.model_version_policy != ModelVersionPolicy::default() => {
-            anyhow::bail!("--model-version-policy requires --model-repository");
-        }
-        (None, Some(_))
-            if opts.model_control_mode == ModelControlMode::Poll
-                && opts.repository_poll_secs == 0 =>
-        {
-            anyhow::bail!("--repository-poll-secs must be >= 1");
-        }
-        _ => {}
-    }
-    if opts.model_repository.is_some() {
-        opts.model_version_policy
-            .validate()
-            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
-    }
+    let validated = validate_serve_options(opts)?;
 
     let env_api_key = match std::env::var(API_KEY_ENV_VAR) {
         Ok(val) => Some(SecretString(val)),
@@ -1380,6 +1482,9 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         opts.api_key_file,
         env_api_key.as_ref().map(|s| s.0.as_str()),
     )?;
+
+    let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
+    let config = build_http_server_config(opts, api_key_verifier)?;
 
     if !opts.api_keys.is_empty() {
         status_eprintln!(
@@ -1405,8 +1510,6 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         );
     }
 
-    let api_key_verifier = loaded_auth.as_ref().map(|auth| Arc::clone(&auth.verifier));
-    let config = build_http_server_config(opts, api_key_verifier)?;
     let worker_count = config.workers;
     verbose_eprintln!(
         "[castforge:verbose] serve: bind={}:{}, workers={}",
@@ -1414,12 +1517,6 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
         opts.port,
         worker_count,
     );
-    if opts.model_repository.is_some() && config.max_batch_size.is_some() {
-        anyhow::bail!(
-            "--max-batch-size is not supported with --model-repository; use single-model --model \
-             mode for dynamic batching"
-        );
-    }
     if config.max_batch_size.is_some() {
         status_eprintln!(
             "Notice: precompiled SessionInferenceBackend does not support native cross-request \
@@ -1512,7 +1609,7 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
             server.metrics_local_addr(),
             worker_count,
             opts.model_control_mode,
-            Some(opts.repository_poll_secs),
+            validated.repository_poll_secs,
             loaded_auth.as_ref(),
         );
         (server, banner, poll_registry)
@@ -1554,12 +1651,12 @@ pub fn run_serve(opts: &ServeOptions<'_>) -> Result<()> {
     #[cfg(not(unix))]
     SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
 
-    let _poll_guard = match poll_registry {
-        Some(registry) => Some(spawn_repository_poller(
+    let _poll_guard = match (poll_registry, validated.repository_poll_secs) {
+        (Some(registry), Some(poll_secs)) => Some(spawn_repository_poller(
             registry,
-            Duration::from_secs(opts.repository_poll_secs),
+            Duration::from_secs(poll_secs),
         )?),
-        None => None,
+        _ => None,
     };
 
     if !crate::cli::output::is_quiet() {
@@ -1771,7 +1868,7 @@ mod tests {
             model: Some(model_path),
             model_repository: None,
             model_control_mode: ModelControlMode::None,
-            repository_poll_secs: 15,
+            repository_poll_secs: None,
             model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: false,
             metadata: None,
@@ -1791,7 +1888,7 @@ mod tests {
             max_batch_delay_us: Some(2000),
             preferred_batch_sizes: &[2, 4],
             access_log: true,
-            log_format: AccessLogFormat::Json,
+            log_format: Some(AccessLogFormat::Json),
             access_log_health: true,
         };
         let repo_batch_opts = ServeOptions {
@@ -1898,7 +1995,7 @@ mod tests {
             model: Some(Path::new("dummy.so")),
             model_repository: None,
             model_control_mode: ModelControlMode::None,
-            repository_poll_secs: 15,
+            repository_poll_secs: None,
             model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: true,
             metadata: None,
@@ -1918,7 +2015,7 @@ mod tests {
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
             access_log: true,
-            log_format: AccessLogFormat::Text,
+            log_format: None,
             access_log_health: false,
         };
         let single_err =
@@ -2152,7 +2249,7 @@ mod tests {
             model: Some(Path::new("dummy.so")),
             model_repository: None,
             model_control_mode: ModelControlMode::Poll,
-            repository_poll_secs: 15,
+            repository_poll_secs: Some(15),
             model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: false,
             metadata: None,
@@ -2172,7 +2269,7 @@ mod tests {
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
             access_log: true,
-            log_format: AccessLogFormat::Text,
+            log_format: None,
             access_log_health: false,
         };
         let err = run_serve(&poll_single_opts).expect_err("poll with --model must fail");
@@ -2186,7 +2283,7 @@ mod tests {
         let zero_poll_opts = ServeOptions {
             model: None,
             model_repository: Some(Path::new(".")),
-            repository_poll_secs: 0,
+            repository_poll_secs: Some(0),
             ..poll_single_opts
         };
         let err = run_serve(&zero_poll_opts).expect_err("poll secs 0 must fail");
@@ -2229,7 +2326,7 @@ mod tests {
             model: Some(Path::new("dummy.so")),
             model_repository: None,
             model_control_mode: ModelControlMode::None,
-            repository_poll_secs: 15,
+            repository_poll_secs: None,
             model_version_policy: ModelVersionPolicy::default(),
             exit_on_error: false,
             metadata: None,
@@ -2249,7 +2346,7 @@ mod tests {
             max_batch_delay_us: None,
             preferred_batch_sizes: &[],
             access_log: true,
-            log_format: AccessLogFormat::Text,
+            log_format: None,
             access_log_health: false,
         };
 
@@ -2658,7 +2755,7 @@ mod tests {
             model: Some(Path::new("dummy.so")),
             model_repository: None,
             model_control_mode: ModelControlMode::None,
-            repository_poll_secs: 15,
+            repository_poll_secs: None,
             model_version_policy: ModelVersionPolicy::All,
             exit_on_error: false,
             metadata: None,
@@ -2679,7 +2776,7 @@ mod tests {
             preferred_batch_sizes: &[],
             access_log: false,
             access_log_health: false,
-            log_format: AccessLogFormat::Text,
+            log_format: None,
         };
         let err = run_serve(&single_with_policy)
             .expect_err("non-default --model-version-policy with --model must fail");
@@ -2697,5 +2794,217 @@ mod tests {
         assert!(run_serve(&repo_invalid_policy).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_serve_options_rejects_inactive_flags_and_formats_cli_flag_names() {
+        let base_model = ServeOptions {
+            model: Some(Path::new("dummy.so")),
+            model_repository: None,
+            model_control_mode: ModelControlMode::None,
+            repository_poll_secs: None,
+            model_version_policy: ModelVersionPolicy::default(),
+            exit_on_error: false,
+            metadata: None,
+            host: "127.0.0.1",
+            port: 8080,
+            workers: Some(2),
+            max_body_bytes: 1024,
+            keep_alive_timeout_secs: 5,
+            max_keep_alive_requests: 100,
+            cors_allow_origin: None,
+            api_keys: &[],
+            api_key_file: None,
+            metrics_enabled: true,
+            metrics_port: None,
+            metrics_address: None,
+            max_batch_size: None,
+            max_batch_delay_us: None,
+            preferred_batch_sizes: &[],
+            access_log: true,
+            log_format: None,
+            access_log_health: false,
+        };
+
+        // Defaults resolve poll interval in poll mode and text log format.
+        let poll_default = ServeOptions {
+            model: None,
+            model_repository: Some(Path::new(".")),
+            model_control_mode: ModelControlMode::Poll,
+            ..base_model.clone()
+        };
+        let resolved = validate_serve_options(&poll_default).expect("poll defaults valid");
+        assert_eq!(
+            resolved.repository_poll_secs,
+            Some(crate::cli::args::DEFAULT_SERVE_REPOSITORY_POLL_SECS)
+        );
+        assert_eq!(resolved.log_format, AccessLogFormat::Text);
+
+        // --access-log=false with --access-log-health=false and no --log-format is valid.
+        let disabled_access_log = ServeOptions {
+            access_log: false,
+            access_log_health: false,
+            log_format: None,
+            ..base_model.clone()
+        };
+        assert!(validate_serve_options(&disabled_access_log).is_ok());
+
+        // Inactive --repository-poll-secs outside poll mode is rejected.
+        for mode in [ModelControlMode::None, ModelControlMode::Explicit] {
+            let inactive_poll = ServeOptions {
+                model: None,
+                model_repository: Some(Path::new(".")),
+                model_control_mode: mode,
+                repository_poll_secs: Some(5),
+                ..base_model.clone()
+            };
+            let err = validate_serve_options(&inactive_poll)
+                .expect_err("explicit --repository-poll-secs outside poll mode must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--repository-poll-secs") && msg.contains("--model-control-mode poll"),
+                "unexpected error: {msg}"
+            );
+        }
+
+        // Inactive --log-format and --access-log-health with --access-log=false are rejected.
+        let inactive_log_fmt = ServeOptions {
+            access_log: false,
+            log_format: Some(AccessLogFormat::Json),
+            ..base_model.clone()
+        };
+        let err = validate_serve_options(&inactive_log_fmt)
+            .expect_err("--log-format with --access-log=false must fail");
+        assert!(
+            err.to_string().contains("--log-format")
+                && err.to_string().contains("--access-log=false"),
+            "unexpected error: {err}"
+        );
+
+        let inactive_log_health = ServeOptions {
+            access_log: false,
+            access_log_health: true,
+            ..base_model.clone()
+        };
+        let err = validate_serve_options(&inactive_log_health)
+            .expect_err("--access-log-health with --access-log=false must fail");
+        assert!(
+            err.to_string().contains("--access-log-health")
+                && err.to_string().contains("--access-log=false"),
+            "unexpected error: {err}"
+        );
+
+        // HTTP/metrics/batching validation errors report CLI flag names instead of struct fields.
+        let flag_cases: Vec<(&str, ServeOptions<'_>, &[&str])> = vec![
+            (
+                "empty --host",
+                ServeOptions {
+                    host: "   ",
+                    ..base_model.clone()
+                },
+                &["--host"],
+            ),
+            (
+                "zero --workers",
+                ServeOptions {
+                    workers: Some(0),
+                    ..base_model.clone()
+                },
+                &["--workers"],
+            ),
+            (
+                "zero --max-body-bytes",
+                ServeOptions {
+                    max_body_bytes: 0,
+                    ..base_model.clone()
+                },
+                &["--max-body-bytes"],
+            ),
+            (
+                "--metrics=false with --metrics-port",
+                ServeOptions {
+                    metrics_enabled: false,
+                    metrics_port: Some(8002),
+                    ..base_model.clone()
+                },
+                &["--metrics-port", "--metrics=false"],
+            ),
+            (
+                "--metrics-address without --metrics-port",
+                ServeOptions {
+                    metrics_address: Some("127.0.0.1"),
+                    ..base_model.clone()
+                },
+                &["--metrics-address", "--metrics-port"],
+            ),
+            (
+                "empty --metrics-address",
+                ServeOptions {
+                    metrics_port: Some(8002),
+                    metrics_address: Some("  "),
+                    ..base_model.clone()
+                },
+                &["--metrics-address"],
+            ),
+            (
+                "--max-batch-delay-us without --max-batch-size",
+                ServeOptions {
+                    max_batch_delay_us: Some(500),
+                    ..base_model.clone()
+                },
+                &["--max-batch-delay-us", "--max-batch-size"],
+            ),
+            (
+                "--preferred-batch-size without --max-batch-size",
+                ServeOptions {
+                    preferred_batch_sizes: &[4],
+                    ..base_model.clone()
+                },
+                &["--preferred-batch-size", "--max-batch-size"],
+            ),
+            (
+                "zero --max-batch-size",
+                ServeOptions {
+                    max_batch_size: Some(0),
+                    ..base_model.clone()
+                },
+                &["--max-batch-size"],
+            ),
+            (
+                "--preferred-batch-size exceeding --max-batch-size",
+                ServeOptions {
+                    max_batch_size: Some(4),
+                    preferred_batch_sizes: &[8],
+                    ..base_model
+                },
+                &["--preferred-batch-size", "--max-batch-size"],
+            ),
+        ];
+
+        for (label, opts, expected_tokens) in flag_cases {
+            let err = build_http_server_config(&opts, None)
+                .expect_err(&format!("{label} must fail validation"));
+            let msg = err.to_string();
+            for token in expected_tokens {
+                assert!(
+                    msg.contains(token),
+                    "{label}: expected `{token}` in error `{msg}`"
+                );
+            }
+            for internal_field in [
+                "metrics_port",
+                "metrics_host",
+                "metrics_enabled",
+                "max_body_bytes",
+                "preferred_batch_size",
+                "max_batch_size",
+                "max_batch_delay",
+            ] {
+                assert!(
+                    !msg.contains(internal_field),
+                    "{label}: unexpected internal field `{internal_field}` in `{msg}`"
+                );
+            }
+        }
     }
 }
