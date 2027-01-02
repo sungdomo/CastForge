@@ -2766,7 +2766,6 @@ pub unsafe extern "C" fn castforge_session_create(
 /// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
 /// - `out_error` may be null or a valid pointer to `*mut c_char`.
 /// - Non-null output pointers must not alias one another.
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn castforge_session_create_from_file(
     input_path: *const c_char,
     format: *const c_char,
@@ -2812,7 +2811,6 @@ pub unsafe extern "C" fn castforge_session_create_from_file(
 /// - `out_session` must be a valid non-null pointer to `*mut CastForgeSession`.
 /// - `out_error` may be null or a valid pointer to `*mut c_char`.
 /// - Non-null output pointers must not alias one another.
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn castforge_session_create_from_bytes(
     data: *const u8,
     data_len: usize,

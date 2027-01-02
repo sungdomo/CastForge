@@ -381,6 +381,41 @@ fn stmts_use_round_nearest_even(stmts: &[LoopStmt]) -> bool {
     })
 }
 
+/// Emits the deterministic `cf_round_ties_even_f32` helper (independent of host `fegetround()`
+/// state) for C-family dialects. When `wrap_ternary` is `true`, wraps the nested ternary onto a
+/// continuation line.
+pub(super) fn emit_round_ties_even_f32_helper(
+    out: &mut String,
+    dialect: LoopDialect,
+    wrap_ternary: bool,
+) -> Result<()> {
+    let qual = match dialect {
+        LoopDialect::C99 | LoopDialect::OpenCl => "static inline",
+        LoopDialect::Cuda | LoopDialect::Hip => "__device__ static inline",
+        LoopDialect::Msl => "inline",
+        LoopDialect::Rust | LoopDialect::Wgsl => return Ok(()),
+    };
+    let (abs_f, floor_f, cs_f) = match dialect {
+        LoopDialect::Msl | LoopDialect::OpenCl => ("fabs", "floor", "copysign"),
+        _ => ("fabsf", "floorf", "copysignf"),
+    };
+    let ternary_sep = if wrap_ternary { "\n        " } else { " " };
+    writeln!(
+        out,
+        "{qual} float cf_round_ties_even_f32(float x) {{\n\
+         \x20   if (!(x == x) || {abs_f}(x) >= 8388608.0f) return x;\n\
+         \x20   float a = {abs_f}(x);\n\
+         \x20   if (a < 0.5f) return {cs_f}(0.0f, x);\n\
+         \x20   float f = {floor_f}(a);\n\
+         \x20   float d = a - f;\n\
+         \x20   float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f{ternary_sep}\
+         : (({floor_f}(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));\n\
+         \x20   return {cs_f}(r, x);\n\
+         }}"
+    )?;
+    Ok(())
+}
+
 /// Emits deterministic round-to-nearest-even helpers (independent of host `fegetround()` state)
 /// for C-family dialects whenever `loop_mod` contains [`UnaryLoopOp::RoundNearestEven`].
 pub(crate) fn emit_round_ties_even_helpers(
@@ -398,47 +433,25 @@ pub(crate) fn emit_round_ties_even_helpers(
     if !needed {
         return Ok(());
     }
+    emit_round_ties_even_f32_helper(out, dialect, true)?;
     let qual = match dialect {
         LoopDialect::C99 | LoopDialect::OpenCl => "static inline",
         LoopDialect::Cuda | LoopDialect::Hip => "__device__ static inline",
-        LoopDialect::Msl => "inline",
-        LoopDialect::Rust | LoopDialect::Wgsl => return Ok(()),
-    };
-    let (abs_f, floor_f, cs_f) = match dialect {
-        LoopDialect::Msl | LoopDialect::OpenCl => ("fabs", "floor", "copysign"),
-        _ => ("fabsf", "floorf", "copysignf"),
+        LoopDialect::Msl | LoopDialect::Rust | LoopDialect::Wgsl => return Ok(()),
     };
     writeln!(
         out,
-        "{qual} float cf_round_ties_even_f32(float x) {{\n\
-         \x20   if (!(x == x) || {abs_f}(x) >= 8388608.0f) return x;\n\
-         \x20   float a = {abs_f}(x);\n\
-         \x20   if (a < 0.5f) return {cs_f}(0.0f, x);\n\
-         \x20   float f = {floor_f}(a);\n\
-         \x20   float d = a - f;\n\
-         \x20   float r = (d > 0.5f) ? (f + 1.0f) : (d < 0.5f) ? f\n\
-         \x20       : (({floor_f}(f * 0.5f) == f * 0.5f) ? f : (f + 1.0f));\n\
-         \x20   return {cs_f}(r, x);\n\
+        "{qual} double cf_round_ties_even_f64(double x) {{\n\
+         \x20   if (!(x == x) || fabs(x) >= 4503599627370496.0) return x;\n\
+         \x20   double a = fabs(x);\n\
+         \x20   if (a < 0.5) return copysign(0.0, x);\n\
+         \x20   double f = floor(a);\n\
+         \x20   double d = a - f;\n\
+         \x20   double r = (d > 0.5) ? (f + 1.0) : (d < 0.5) ? f\n\
+         \x20       : ((floor(f * 0.5) == f * 0.5) ? f : (f + 1.0));\n\
+         \x20   return copysign(r, x);\n\
          }}"
     )?;
-    if matches!(
-        dialect,
-        LoopDialect::C99 | LoopDialect::Cuda | LoopDialect::Hip | LoopDialect::OpenCl
-    ) {
-        writeln!(
-            out,
-            "{qual} double cf_round_ties_even_f64(double x) {{\n\
-             \x20   if (!(x == x) || fabs(x) >= 4503599627370496.0) return x;\n\
-             \x20   double a = fabs(x);\n\
-             \x20   if (a < 0.5) return copysign(0.0, x);\n\
-             \x20   double f = floor(a);\n\
-             \x20   double d = a - f;\n\
-             \x20   double r = (d > 0.5) ? (f + 1.0) : (d < 0.5) ? f\n\
-             \x20       : ((floor(f * 0.5) == f * 0.5) ? f : (f + 1.0));\n\
-             \x20   return copysign(r, x);\n\
-             }}"
-        )?;
-    }
     Ok(())
 }
 
@@ -1108,6 +1121,31 @@ fn write_load_to_mode(
     }
 }
 
+fn write_narrow_f64_to_f32(
+    out: &mut String,
+    src_mode: ComputeMode,
+    dialect: LoopDialect,
+    write_expr: impl FnOnce(&mut String) -> Result<()>,
+) -> Result<()> {
+    if src_mode == ComputeMode::F64 {
+        match dialect {
+            LoopDialect::Rust => {
+                out.push('(');
+                write_expr(out)?;
+                out.push_str(" as f32)");
+            }
+            _ => {
+                out.push_str("((float)(");
+                write_expr(out)?;
+                out.push_str("))");
+            }
+        }
+        Ok(())
+    } else {
+        write_expr(out)
+    }
+}
+
 fn write_cast_mode_for_store(
     out: &mut String,
     src_mode: ComputeMode,
@@ -1118,78 +1156,36 @@ fn write_cast_mode_for_store(
     match (src_mode, dst_dt) {
         (ComputeMode::F32, LoopDType::F32) | (ComputeMode::F64, LoopDType::F64) => write_expr(out),
         (ComputeMode::Int(m), dt) if m == dt => write_expr(out),
-        (_, LoopDType::F16) => {
-            let write_as_f32 = |out: &mut String| -> Result<()> {
-                if src_mode == ComputeMode::F64 {
-                    match dialect {
-                        LoopDialect::Rust => {
-                            out.push('(');
-                            write_expr(out)?;
-                            out.push_str(" as f32)");
-                        }
-                        _ => {
-                            out.push_str("((float)(");
-                            write_expr(out)?;
-                            out.push_str("))");
-                        }
-                    }
-                    Ok(())
-                } else {
-                    write_expr(out)
-                }
-            };
-            match dialect {
-                LoopDialect::Msl => {
-                    out.push_str("half(");
-                    let start = out.len();
-                    write_as_f32(out)?;
-                    strip_outer_parens_from(out, start);
-                    out.push(')');
-                    Ok(())
-                }
-                LoopDialect::Wgsl => write_as_f32(out),
-                _ => {
-                    out.push_str("cf_f32_to_f16(");
-                    let start = out.len();
-                    write_as_f32(out)?;
-                    strip_outer_parens_from(out, start);
-                    out.push(')');
-                    Ok(())
-                }
+        (_, LoopDType::F16) => match dialect {
+            LoopDialect::Msl => {
+                out.push_str("half(");
+                let start = out.len();
+                write_narrow_f64_to_f32(out, src_mode, dialect, write_expr)?;
+                strip_outer_parens_from(out, start);
+                out.push(')');
+                Ok(())
             }
-        }
-        (_, LoopDType::BF16) => {
-            let write_as_f32 = |out: &mut String| -> Result<()> {
-                if src_mode == ComputeMode::F64 {
-                    match dialect {
-                        LoopDialect::Rust => {
-                            out.push('(');
-                            write_expr(out)?;
-                            out.push_str(" as f32)");
-                        }
-                        _ => {
-                            out.push_str("((float)(");
-                            write_expr(out)?;
-                            out.push_str("))");
-                        }
-                    }
-                    Ok(())
-                } else {
-                    write_expr(out)
-                }
-            };
-            match dialect {
-                LoopDialect::Wgsl => write_as_f32(out),
-                _ => {
-                    out.push_str("cf_f32_to_bf16(");
-                    let start = out.len();
-                    write_as_f32(out)?;
-                    strip_outer_parens_from(out, start);
-                    out.push(')');
-                    Ok(())
-                }
+            LoopDialect::Wgsl => write_narrow_f64_to_f32(out, src_mode, dialect, write_expr),
+            _ => {
+                out.push_str("cf_f32_to_f16(");
+                let start = out.len();
+                write_narrow_f64_to_f32(out, src_mode, dialect, write_expr)?;
+                strip_outer_parens_from(out, start);
+                out.push(')');
+                Ok(())
             }
-        }
+        },
+        (_, LoopDType::BF16) => match dialect {
+            LoopDialect::Wgsl => write_narrow_f64_to_f32(out, src_mode, dialect, write_expr),
+            _ => {
+                out.push_str("cf_f32_to_bf16(");
+                let start = out.len();
+                write_narrow_f64_to_f32(out, src_mode, dialect, write_expr)?;
+                strip_outer_parens_from(out, start);
+                out.push(')');
+                Ok(())
+            }
+        },
         (_, LoopDType::Bool) => {
             let zero = match (src_mode, dialect) {
                 (ComputeMode::F64, LoopDialect::Rust) => "0.0_f64",
