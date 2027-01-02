@@ -8494,6 +8494,7 @@ function isEventInTextInput(e) {{
 }}
 
 function handleGraphZoomKey(e) {{
+  if (e.defaultPrevented) return false;
   if (isGraphOverlayActive()) return false;
   if (e.altKey) return false;
   if (
@@ -10854,6 +10855,7 @@ window.addEventListener('keydown', e => {{
     }}
     return;
   }}
+  if (handleGraphZoomKey(e)) return;
   if (FRAMES.length <= 1) return;
   if (
     active
@@ -12956,6 +12958,7 @@ module @minimap_zoom_test {
             r#"id="minimapNodes""#,
             r#"id="minimapViewportRect""#,
             "function handleGraphZoomKey(e)",
+            "if (e.defaultPrevented) return false;",
             "if (hasMod && (key === '+' || key === '=')) {",
             "if (hasMod && key === '-' && !e.shiftKey) {",
             "(hasMod && key === '0' && !e.shiftKey)",
@@ -13004,6 +13007,18 @@ module @minimap_zoom_test {
                 "rendered HTML must not contain `{forbidden}`"
             );
         }
+        let window_keydown_start = html
+            .find("window.addEventListener('keydown', e => {")
+            .expect("rendered HTML should attach a global window keydown listener");
+        let timeline_guard_offset = html[window_keydown_start..]
+            .find("if (FRAMES.length <= 1) return;")
+            .expect("window keydown listener should guard timeline stepping");
+        let window_keydown_prefix =
+            &html[window_keydown_start..window_keydown_start + timeline_guard_offset];
+        assert!(
+            window_keydown_prefix.contains("if (handleGraphZoomKey(e)) return;"),
+            "window keydown listener must delegate graph zoom keys before timeline stepping"
+        );
     }
 
     #[test]
