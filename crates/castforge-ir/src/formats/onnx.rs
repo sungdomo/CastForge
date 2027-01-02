@@ -858,7 +858,7 @@ fn create_sibling_temp_file(target: &Path) -> Result<(TempFileGuard, fs::File)> 
             .open(&candidate)
         {
             Ok(file) => return Ok((TempFileGuard::new(candidate), file)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => {
                 return Err(err).with_context(|| {
                     format!(

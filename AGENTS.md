@@ -219,10 +219,11 @@ On headless Linux without a hardware GPU, ensure the Vulkan prerequisite above i
   `unused_qualifications`, `clippy::as_ptr_cast_mut`, `clippy::assigning_clones`,
   `clippy::borrow_as_ptr`, `clippy::cast_lossless`, `clippy::dbg_macro`,
   `clippy::explicit_iter_loop`, `clippy::format_push_string`, `clippy::if_then_some_else_none`,
-  `clippy::manual_let_else`, `clippy::manual_midpoint`, `clippy::needless_pass_by_ref_mut`,
-  `clippy::or_fun_call`, `clippy::ptr_as_ptr`, `clippy::ptr_cast_constness`,
-  `clippy::redundant_clone`, `clippy::todo`, `clippy::unimplemented`,
-  `clippy::uninlined_format_args`, `clippy::unnecessary_wraps`, `clippy::unnested_or_patterns`,
-  `clippy::unused_self`, and `clippy::used_underscore_binding` are enabled in root `Cargo.toml` and
-  `fuzz/Cargo.toml`, and treated as errors under Clippy (`-D warnings`) for
-  `--no-default-features`, default features, `--all-features`, and `fuzz/`.
+  `clippy::manual_let_else`, `clippy::manual_midpoint`, `clippy::needless_continue`,
+  `clippy::needless_pass_by_ref_mut`, `clippy::or_fun_call`, `clippy::ptr_as_ptr`,
+  `clippy::ptr_cast_constness`, `clippy::redundant_clone`, `clippy::redundant_else`,
+  `clippy::todo`, `clippy::unimplemented`, `clippy::uninlined_format_args`,
+  `clippy::unnecessary_wraps`, `clippy::unnested_or_patterns`, `clippy::unused_self`, and
+  `clippy::used_underscore_binding` are enabled in root `Cargo.toml` and `fuzz/Cargo.toml`, and
+  treated as errors under Clippy (`-D warnings`) for `--no-default-features`, default features,
+  `--all-features`, and `fuzz/`.

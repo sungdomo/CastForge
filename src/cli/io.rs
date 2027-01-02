@@ -74,7 +74,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             let candidate = parent.join(format!(".{fname}.castforge_tmp.{rand_id:032x}"));
             match open_exclusive_temp(&candidate) {
                 Ok(file) => return Ok((candidate, file)),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
             }
         }

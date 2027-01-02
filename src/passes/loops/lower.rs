@@ -1011,15 +1011,14 @@ fn lower_constant(ctx: &LowerCtx<'_>, body: &mut Vec<LoopStmt>) -> Result<()> {
     }
     if ctx.strict {
         bail!("Unable to materialize constant `{}`", ctx.dst);
-    } else {
-        body.push(LoopStmt::ConstFill {
-            dst: ctx.dst.to_string(),
-            values: ConstFillValues::Splat {
-                value: 0.0,
-                len: ctx.len,
-            },
-        });
     }
+    body.push(LoopStmt::ConstFill {
+        dst: ctx.dst.to_string(),
+        values: ConstFillValues::Splat {
+            value: 0.0,
+            len: ctx.len,
+        },
+    });
     Ok(())
 }
 

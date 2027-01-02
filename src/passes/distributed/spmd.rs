@@ -309,7 +309,6 @@ fn shard_tp_ring_and_coalesce_single_traversal(
                             rewriter.erase_op(module, op_id);
                             removed += 1;
                         }
-                        continue;
                     }
                 } else if op.is_op("stablehlo", "add")
                     && op.operands.len() == 2
