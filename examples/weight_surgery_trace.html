@@ -524,9 +524,21 @@
     border-color: #7dd3fc;
     color: #082f49;
   }
+  .graph-viewport-frame {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
   .graph-viewport {
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
     position: relative;
     overflow: hidden;
     cursor: grab;
@@ -561,11 +573,11 @@
     user-select: none;
     box-shadow: 0 1px 4px rgba(2, 6, 23, 0.35);
   }
-  .graph-viewport.minimap-collapsed .graph-viewport-hint {
+  .graph-viewport-frame.minimap-collapsed .graph-viewport-hint {
     max-width: calc(100% - 134px);
   }
-  .graph-viewport.has-overlay .graph-viewport-hint,
-  .graph-viewport.has-overlay .graph-minimap {
+  .graph-viewport-frame.has-overlay .graph-viewport-hint,
+  .graph-viewport-frame.has-overlay .graph-minimap {
     display: none;
   }
   .graph-minimap {
@@ -796,10 +808,10 @@
     line-height: 1.3;
     box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
   }
-  .graph-viewport.minimap-collapsed .export-toast {
+  .graph-viewport-frame.minimap-collapsed .export-toast {
     bottom: 52px;
   }
-  .graph-viewport.has-overlay .export-toast {
+  .graph-viewport-frame.has-overlay .export-toast {
     bottom: 16px;
   }
   .export-toast[hidden] {
@@ -2167,8 +2179,22 @@
       overflow: auto;
       padding: 0;
     }
+    .graph-viewport-frame {
+      flex: 0 0 auto;
+      height: clamp(320px, 60vh, 620px);
+      height: clamp(320px, 60dvh, 620px);
+      max-width: 100%;
+      margin: 8px 10px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border-interactive);
+      background: rgba(7, 11, 20, 0.45);
+      overflow: hidden;
+    }
     .graph-viewport {
-      min-height: 240px;
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 0;
+      max-height: 100%;
       max-width: 100%;
       overflow: auto;
       touch-action: pan-x pan-y;
@@ -2178,7 +2204,7 @@
       bottom: 10px;
       max-width: calc(100% - 204px);
     }
-    .graph-viewport.minimap-collapsed .graph-viewport-hint {
+    .graph-viewport-frame.minimap-collapsed .graph-viewport-hint {
       max-width: calc(100% - 120px);
     }
     .export-toast {
@@ -2186,7 +2212,7 @@
       bottom: 160px;
       max-width: calc(100% - 20px);
     }
-    .graph-viewport.minimap-collapsed .export-toast {
+    .graph-viewport-frame.minimap-collapsed .export-toast {
       bottom: 48px;
     }
     .graph-minimap {
@@ -2244,6 +2270,12 @@
       flex: 1;
       min-height: 0;
       max-height: none;
+    }
+  }
+  @media (max-width: 640px) {
+    .graph-viewport-frame {
+      height: clamp(280px, 44vh, 420px);
+      height: clamp(280px, 44dvh, 420px);
     }
   }
   @media (max-height: 500px) {
@@ -2487,13 +2519,19 @@
         </div>
         <div id="legendHost"></div>
       </div>
-      <div
-        class="graph-viewport"
-        id="graphViewport"
-        tabindex="0"
-        role="region"
-        aria-label="IR graph viewport"
-      >
+      <div class="graph-viewport-frame" id="graphViewportFrame">
+        <div
+          class="graph-viewport"
+          id="graphViewport"
+          tabindex="0"
+          role="region"
+          aria-label="IR graph viewport"
+        >
+          <div class="graph-stage" id="graphStage">
+            <div id="canvasContent"></div>
+          </div>
+          <div class="graph-overlay" id="graphOverlay" hidden></div>
+        </div>
         <div
           class="search-zero-match-banner"
           id="searchZeroMatchBanner"
@@ -2512,10 +2550,6 @@
             >Clear search</button>
           </span>
         </div>
-        <div class="graph-stage" id="graphStage">
-          <div id="canvasContent"></div>
-        </div>
-        <div class="graph-overlay" id="graphOverlay" hidden></div>
         <div
           class="export-toast"
           id="exportToast"
@@ -4938,6 +4972,7 @@ function showGraphOverlay(content) {
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const frame = document.getElementById('graphViewportFrame');
   if (overlay) {
     overlay.innerHTML = '';
     if (content) overlay.appendChild(content);
@@ -4945,18 +4980,21 @@ function showGraphOverlay(content) {
   }
   if (stage) stage.hidden = true;
   if (vp) vp.classList.add('has-overlay');
+  if (frame) frame.classList.add('has-overlay');
 }
 
 function clearGraphOverlay() {
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const frame = document.getElementById('graphViewportFrame');
   if (overlay) {
     overlay.innerHTML = '';
     overlay.hidden = true;
   }
   if (stage) stage.hidden = false;
   if (vp) vp.classList.remove('has-overlay');
+  if (frame) frame.classList.remove('has-overlay');
 }
 
 function ensureGraphVisibleInViewport() {
@@ -5466,10 +5504,12 @@ function handleGraphZoomKey(e) {
 function setMinimapCollapsed(collapsed, fromUser) {
   minimapCollapsed = Boolean(collapsed);
   if (fromUser) minimapUserToggled = true;
+  const frame = document.getElementById('graphViewportFrame');
   const vp = document.getElementById('graphViewport');
   const card = document.getElementById('graphMinimap');
   const body = document.getElementById('graphMinimapBody');
   const btn = document.getElementById('minimapToggleBtn');
+  if (frame) frame.classList.toggle('minimap-collapsed', minimapCollapsed);
   if (vp) vp.classList.toggle('minimap-collapsed', minimapCollapsed);
   if (card) card.classList.toggle('is-collapsed', minimapCollapsed);
   if (body) body.hidden = minimapCollapsed;
@@ -7525,6 +7565,7 @@ window.addEventListener('keydown', e => {
       || active.id === 'graphViewport'
       || active.closest('#mlirCode')
       || active.closest('#graphViewport')
+      || active.closest('#graphViewportFrame')
       || inTextInput
       || active.closest('[role="tablist"]')
     )

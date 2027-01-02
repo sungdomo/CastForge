@@ -1975,9 +1975,21 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     border-color: #7dd3fc;
     color: #082f49;
   }}
+  .graph-viewport-frame {{
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }}
   .graph-viewport {{
     flex: 1;
     min-height: 0;
+    min-width: 0;
+    width: 100%;
+    height: 100%;
     position: relative;
     overflow: hidden;
     cursor: grab;
@@ -2012,11 +2024,11 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     user-select: none;
     box-shadow: 0 1px 4px rgba(2, 6, 23, 0.35);
   }}
-  .graph-viewport.minimap-collapsed .graph-viewport-hint {{
+  .graph-viewport-frame.minimap-collapsed .graph-viewport-hint {{
     max-width: calc(100% - 134px);
   }}
-  .graph-viewport.has-overlay .graph-viewport-hint,
-  .graph-viewport.has-overlay .graph-minimap {{
+  .graph-viewport-frame.has-overlay .graph-viewport-hint,
+  .graph-viewport-frame.has-overlay .graph-minimap {{
     display: none;
   }}
   .graph-minimap {{
@@ -2247,10 +2259,10 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
     line-height: 1.3;
     box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
   }}
-  .graph-viewport.minimap-collapsed .export-toast {{
+  .graph-viewport-frame.minimap-collapsed .export-toast {{
     bottom: 52px;
   }}
-  .graph-viewport.has-overlay .export-toast {{
+  .graph-viewport-frame.has-overlay .export-toast {{
     bottom: 16px;
   }}
   .export-toast[hidden] {{
@@ -3618,8 +3630,22 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       overflow: auto;
       padding: 0;
     }}
+    .graph-viewport-frame {{
+      flex: 0 0 auto;
+      height: clamp(320px, 60vh, 620px);
+      height: clamp(320px, 60dvh, 620px);
+      max-width: 100%;
+      margin: 8px 10px 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border-interactive);
+      background: rgba(7, 11, 20, 0.45);
+      overflow: hidden;
+    }}
     .graph-viewport {{
-      min-height: 240px;
+      flex: 1 1 auto;
+      height: 100%;
+      min-height: 0;
+      max-height: 100%;
       max-width: 100%;
       overflow: auto;
       touch-action: pan-x pan-y;
@@ -3629,7 +3655,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       bottom: 10px;
       max-width: calc(100% - 204px);
     }}
-    .graph-viewport.minimap-collapsed .graph-viewport-hint {{
+    .graph-viewport-frame.minimap-collapsed .graph-viewport-hint {{
       max-width: calc(100% - 120px);
     }}
     .export-toast {{
@@ -3637,7 +3663,7 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       bottom: 160px;
       max-width: calc(100% - 20px);
     }}
-    .graph-viewport.minimap-collapsed .export-toast {{
+    .graph-viewport-frame.minimap-collapsed .export-toast {{
       bottom: 48px;
     }}
     .graph-minimap {{
@@ -3695,6 +3721,12 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
       flex: 1;
       min-height: 0;
       max-height: none;
+    }}
+  }}
+  @media (max-width: 640px) {{
+    .graph-viewport-frame {{
+      height: clamp(280px, 44vh, 420px);
+      height: clamp(280px, 44dvh, 420px);
     }}
   }}
   @media (max-height: 500px) {{
@@ -3938,13 +3970,19 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
         </div>
         <div id="legendHost"></div>
       </div>
-      <div
-        class="graph-viewport"
-        id="graphViewport"
-        tabindex="0"
-        role="region"
-        aria-label="IR graph viewport"
-      >
+      <div class="graph-viewport-frame" id="graphViewportFrame">
+        <div
+          class="graph-viewport"
+          id="graphViewport"
+          tabindex="0"
+          role="region"
+          aria-label="IR graph viewport"
+        >
+          <div class="graph-stage" id="graphStage">
+            <div id="canvasContent"></div>
+          </div>
+          <div class="graph-overlay" id="graphOverlay" hidden></div>
+        </div>
         <div
           class="search-zero-match-banner"
           id="searchZeroMatchBanner"
@@ -3963,10 +4001,6 @@ fn render_timeline_html_views(frames: &[TimelineFrameView<'_>]) -> String {
             >Clear search</button>
           </span>
         </div>
-        <div class="graph-stage" id="graphStage">
-          <div id="canvasContent"></div>
-        </div>
-        <div class="graph-overlay" id="graphOverlay" hidden></div>
         <div
           class="export-toast"
           id="exportToast"
@@ -6389,6 +6423,7 @@ function showGraphOverlay(content) {{
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const frame = document.getElementById('graphViewportFrame');
   if (overlay) {{
     overlay.innerHTML = '';
     if (content) overlay.appendChild(content);
@@ -6396,18 +6431,21 @@ function showGraphOverlay(content) {{
   }}
   if (stage) stage.hidden = true;
   if (vp) vp.classList.add('has-overlay');
+  if (frame) frame.classList.add('has-overlay');
 }}
 
 function clearGraphOverlay() {{
   const overlay = document.getElementById('graphOverlay');
   const stage = document.getElementById('graphStage');
   const vp = document.getElementById('graphViewport');
+  const frame = document.getElementById('graphViewportFrame');
   if (overlay) {{
     overlay.innerHTML = '';
     overlay.hidden = true;
   }}
   if (stage) stage.hidden = false;
   if (vp) vp.classList.remove('has-overlay');
+  if (frame) frame.classList.remove('has-overlay');
 }}
 
 function ensureGraphVisibleInViewport() {{
@@ -6917,10 +6955,12 @@ function handleGraphZoomKey(e) {{
 function setMinimapCollapsed(collapsed, fromUser) {{
   minimapCollapsed = Boolean(collapsed);
   if (fromUser) minimapUserToggled = true;
+  const frame = document.getElementById('graphViewportFrame');
   const vp = document.getElementById('graphViewport');
   const card = document.getElementById('graphMinimap');
   const body = document.getElementById('graphMinimapBody');
   const btn = document.getElementById('minimapToggleBtn');
+  if (frame) frame.classList.toggle('minimap-collapsed', minimapCollapsed);
   if (vp) vp.classList.toggle('minimap-collapsed', minimapCollapsed);
   if (card) card.classList.toggle('is-collapsed', minimapCollapsed);
   if (body) body.hidden = minimapCollapsed;
@@ -8976,6 +9016,7 @@ window.addEventListener('keydown', e => {{
       || active.id === 'graphViewport'
       || active.closest('#mlirCode')
       || active.closest('#graphViewport')
+      || active.closest('#graphViewportFrame')
       || inTextInput
       || active.closest('[role="tablist"]')
     )
@@ -9637,6 +9678,17 @@ mod tests {
                 && !compact_canvas_rule.contains("overflow: visible;")
                 && compact_canvas_rule.contains("min-height: 220px;"),
             "compact .canvas-pane must keep overflow: auto and a usable min-height"
+        );
+        let compact_frame_rule = compact_block
+            .split(".graph-viewport-frame {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("compact .graph-viewport-frame rule must exist");
+        assert!(
+            compact_frame_rule.contains("height: clamp(320px, 60vh, 620px);")
+                && compact_frame_rule.contains("height: clamp(320px, 60dvh, 620px);")
+                && compact_frame_rule.contains("overflow: hidden;"),
+            "compact .graph-viewport-frame must bound height and clip static overlay frame"
         );
 
         let short_block = html
@@ -10577,16 +10629,45 @@ mod tests {
             .split("@media (max-width: 1024px) {")
             .nth(1)
             .expect("@media (max-width: 1024px) block must exist");
+        let compact_frame_block = compact_1024_block
+            .split(".graph-viewport-frame {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("@media (max-width: 1024px) .graph-viewport-frame rule must exist");
+        assert!(
+            compact_frame_block.contains("height: clamp(320px, 60vh, 620px);")
+                && compact_frame_block.contains("height: clamp(320px, 60dvh, 620px);")
+                && compact_frame_block.contains("overflow: hidden;"),
+            "@media (max-width: 1024px) .graph-viewport-frame must bound viewport height"
+        );
         let compact_vp_block = compact_1024_block
             .split(".graph-viewport {")
             .nth(1)
             .and_then(|rest| rest.split('}').next())
             .expect("@media (max-width: 1024px) .graph-viewport rule must exist");
         assert!(
-            compact_vp_block.contains("overflow: auto;")
+            compact_vp_block.contains("height: 100%;")
+                && compact_vp_block.contains("overflow: auto;")
                 && compact_vp_block.contains("max-width: 100%;")
                 && compact_vp_block.contains("touch-action: pan-x pan-y;"),
             "@media (max-width: 1024px) .graph-viewport must enable bounded scrolling"
+        );
+        assert!(
+            html.contains(r#"<div class="graph-viewport-frame" id="graphViewportFrame">"#),
+            "HTML must wrap #graphViewport in a static .graph-viewport-frame container"
+        );
+        let vp_section = html
+            .split(r#"id="graphViewport""#)
+            .nth(1)
+            .and_then(|rest| rest.split(r#"id="searchZeroMatchBanner""#).next())
+            .expect("#graphViewport must precede sibling #searchZeroMatchBanner");
+        assert!(
+            vp_section.contains(r#"id="graphOverlay""#)
+                && vp_section.contains("</div>")
+                && !vp_section.contains(r#"id="exportToast""#)
+                && !vp_section.contains(r#"id="graphMinimap""#)
+                && !vp_section.contains(r#"id="graphViewportHint""#),
+            "static overlays must be siblings of #graphViewport inside #graphViewportFrame"
         );
 
         // Must stay 100% self-contained and offline with zero external script/CSS links.
@@ -11068,8 +11149,9 @@ module @minimap_zoom_test {
             "const x1 = Math.max(1, Math.min(MINIMAP_W - 7, rawX));",
             "const y1 = Math.max(1, Math.min(MINIMAP_H - 7, rawY));",
             "vp.addEventListener('scroll', () => {",
-            ".graph-viewport.minimap-collapsed .export-toast {",
-            ".graph-viewport.minimap-collapsed .graph-viewport-hint {",
+            ".graph-viewport-frame.minimap-collapsed .export-toast {",
+            ".graph-viewport-frame.minimap-collapsed .graph-viewport-hint {",
+            ".graph-viewport-frame.has-overlay .export-toast {",
             "function getVisibleMinimapObstacle(pad)",
             "function ensureRectInViewportSafeArea(vp, targetRect)",
             "const mm = document.getElementById('graphMinimap');",
