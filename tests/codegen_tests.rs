@@ -2631,8 +2631,20 @@ fn test_viz_label_and_category_color_parity_across_renderers() {
     assert!(mmd.contains("classDef shape fill:#f3e8ff,stroke:#9333ea"));
     assert!(dot.contains("fillcolor=\"#fef3c7\""));
     assert!(dot.contains("fillcolor=\"#f3e8ff\""));
-    assert!(html.contains(".cat-constant { border-color: #f59e0b; background: #382509; }"));
-    assert!(html.contains(".cat-shape { border-color: #a855f7; background: #2a1442; }"));
+    assert!(html.contains(concat!(
+        ".cat-constant { border-color: var(--cat-constant-border); ",
+        "background: var(--cat-constant-bg); }",
+    )));
+    assert!(html.contains(concat!(
+        ".cat-shape { border-color: var(--cat-shape-border); ",
+        "background: var(--cat-shape-bg); }",
+    )));
+    assert!(html.contains("--cat-constant-border: #f59e0b;"));
+    assert!(html.contains("--cat-constant-bg: #382509;"));
+    assert!(html.contains("--cat-constant-bg: #fef3c7;"));
+    assert!(html.contains("--cat-shape-border: #a855f7;"));
+    assert!(html.contains("--cat-shape-bg: #2a1442;"));
+    assert!(html.contains("--cat-shape-bg: #f3e8ff;"));
 }
 
 #[test]
