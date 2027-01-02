@@ -529,6 +529,15 @@ impl TensorMetadata {
         let _ = i64::try_from(max_batch_size).map_err(|_| {
             ServingError::invalid_arg(format!("max_batch_size {max_batch_size} exceeds i64::MAX"))
         })?;
+        if self.shape.len() < 2 {
+            return Err(ServingError::invalid_arg(format!(
+                "tensor `{}` has shape {:?} (rank {}); dynamic batching requires rank >= 2 \
+                 (a leading batch dimension plus at least one inner dimension)",
+                self.name,
+                self.shape,
+                self.shape.len()
+            )));
+        }
         let dtype = KServeDataType::parse(&self.datatype)?;
         let per_sample_elems = self.per_sample_num_elements()?;
         let per_sample_bytes =
@@ -3485,6 +3494,23 @@ mod tests {
         };
         assert!(rank0.per_sample_num_elements().is_err());
         assert!(rank0.validate_dynamic_batch_spec(8).is_err());
+
+        for rank1_shape in [vec![1], vec![-1]] {
+            let rank1 = TensorMetadata {
+                name: "flag".to_string(),
+                datatype: "FP32".to_string(),
+                shape: rank1_shape,
+            };
+            let err = rank1
+                .validate_dynamic_batch_spec(8)
+                .expect_err("rank-1 tensor must be rejected for dynamic batching");
+            assert!(
+                err.message().contains("rank >= 2"),
+                "unexpected rank-1 error message: {}",
+                err.message()
+            );
+        }
+        assert!(dyn_spec.validate_dynamic_batch_spec(8).is_ok());
 
         let neg_trailing = TensorMetadata {
             name: "bad_tail".to_string(),

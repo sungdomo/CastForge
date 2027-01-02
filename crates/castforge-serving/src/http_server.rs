@@ -7782,7 +7782,35 @@ mod tests {
             max_batch_size: Some(4),
             ..HttpServerConfig::default()
         };
-        assert!(HttpServer::bind(bad_bind_cfg, rank0).is_err());
+        assert!(HttpServer::bind(bad_bind_cfg.clone(), rank0).is_err());
+
+        for rank1_shape in [vec![1], vec![-1]] {
+            let rank1 = Arc::new(RankZeroBackend {
+                meta: ModelMetadataResponse {
+                    name: "rank1_batched".to_string(),
+                    versions: vec!["1".to_string()],
+                    platform: CASTFORGE_PLATFORM.to_string(),
+                    inputs: vec![TensorMetadata {
+                        name: "x".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape.clone(),
+                    }],
+                    outputs: vec![TensorMetadata {
+                        name: "y".to_string(),
+                        datatype: KSERVE_DATATYPE_FP32.to_string(),
+                        shape: rank1_shape,
+                    }],
+                },
+            });
+            let err = HttpServer::bind(bad_bind_cfg.clone(), rank1)
+                .err()
+                .expect("HttpServer::bind must reject rank-1 batched tensors");
+            assert!(
+                err.message().contains("rank >= 2"),
+                "expected rank >= 2 error from HttpServer::bind, got: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]
